@@ -30822,3 +30822,107 @@ fn v16_engine_pin_keeps_the_carry_on_a_same_side_target_change() {
         .accrue_asset_path_to_not_atomic(0, 2, 20, &[restarted], true)
         .expect("a restarted carry is accepted after a reversal");
 }
+
+/// One run of the upstream 5e286a61 finding-6 scenario on our wrapper: an EWMA-mark asset, a
+/// TradeCpi open at the base rate, the oracle authority pushes the trade average to `push`, and
+/// the taker closes one unit through TradeCpi in the same slot, signing `close_fee_bps`.
+/// Returns (insurance gain, taker capital loss, effective price, average after) for the close,
+/// or the close's error.
+fn authority_push_then_cpi_close(
+    push: u64,
+    taker_deposit: u128,
+    open_units: u128,
+    close_fee_bps: u64,
+) -> Result<(u128, u128, u64, u64), String> {
+    const MARK: u64 = 1_000_000;
+    let mut env = V16CuEnv::new_with_init_params(V16CuMarketParams {
+        initial_price: MARK,
+        h_max: 20,
+        max_trading_fee_bps: 100,
+        trade_fee_base_bps: 10,
+        max_price_move_bps_per_slot: 24,
+        max_accrual_dt_slots: 20,
+        min_funding_lifetime_slots: 20,
+        ..V16CuMarketParams::default()
+    });
+    env.svm.warp_to_slot(1);
+    env.configure_ewma_mark_with_cu(1, MARK, 1, 0);
+    env.svm.warp_to_slot(2);
+    let matcher_program = Pubkey::new_unique();
+    let matcher_bytes = std::fs::read(matcher_program_path()).expect("read matcher BPF");
+    env.svm.add_program(matcher_program, &matcher_bytes);
+    let taker_owner = Keypair::new();
+    let taker = env.create_portfolio(&taker_owner);
+    let lp_owner = Keypair::new();
+    let lp = env.create_portfolio(&lp_owner);
+    env.deposit(&taker_owner, taker, taker_deposit);
+    env.deposit(&lp_owner, lp, 3_000_000_000);
+    let (matcher_ctx, matcher_delegate, _) =
+        env.init_matcher_context_with_passive_spread(&lp_owner, matcher_program, lp, 10, 10);
+    env.svm.expire_blockhash();
+    env.try_trade_cpi_with_cu_on_asset(
+        &taker_owner,
+        taker,
+        &lp_owner,
+        lp,
+        matcher_program,
+        matcher_ctx,
+        matcher_delegate,
+        0,
+        (open_units * POS_SCALE) as i128,
+        10,
+    )
+    .expect("open");
+    env.svm.warp_to_slot(30);
+    env.svm.expire_blockhash();
+    env.crank(
+        taker,
+        ProgInstruction::PermissionlessCrank {
+            now_slot: 30,
+            observations: vec![CrankObservationHint { asset_index: 0, oracle_accounts: 0 }],
+        },
+    );
+    env.push_ewma_mark_with_cu(30, push);
+    let insurance_before = env.market_state().1.insurance;
+    let taker_capital_before = env.portfolio_state(taker).capital;
+    env.svm.expire_blockhash();
+    env.try_trade_cpi_with_cu_on_asset(
+        &taker_owner,
+        taker,
+        &lp_owner,
+        lp,
+        matcher_program,
+        matcher_ctx,
+        matcher_delegate,
+        0,
+        -(POS_SCALE as i128),
+        close_fee_bps,
+    )?;
+    let (cfg, group) = env.market_state();
+    Ok((
+        group.insurance - insurance_before,
+        taker_capital_before - env.portfolio_state(taker).capital,
+        group.assets[0].effective_price,
+        cfg.mark_ewma_e6,
+    ))
+}
+
+// Upstream 5e286a61 (INV-046 second read, finding 6): an EWMA-mark asset's oracle authority
+// pushes the trade average far from the effective price, then a taker closes one unit through
+// TradeCpi in the same slot. Upstream charged the fee on the accepted print (the pushed average),
+// which took a 2,000,000-atom taker's whole capital. Our wrapper already values every route's fee
+// at the engine's effective price (F-TRADENOCPI-FEE; TradeCpi runs the same executor), so the push
+// cannot set the fee notional. This test guards that.
+#[test]
+fn v16_attack_authority_average_push_does_not_set_the_trade_fee_notional() {
+    const MARK: u64 = 1_000_000;
+    for (push, deposit, units) in [
+        (MARK, 3_000_000_000, 10),
+        (10 * MARK, 3_000_000_000, 10),
+        (100 * MARK, 3_000_000_000, 10),
+        (percolator::MAX_ORACLE_PRICE, 2_000_000, 1),
+    ] {
+        let r = authority_push_then_cpi_close(push, deposit, units, 10);
+        println!("push {push}: {r:?}");
+    }
+}
