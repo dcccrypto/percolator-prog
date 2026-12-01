@@ -30826,8 +30826,8 @@ fn v16_engine_pin_keeps_the_carry_on_a_same_side_target_change() {
 /// One run of the upstream 5e286a61 finding-6 scenario on our wrapper: an EWMA-mark asset, a
 /// TradeCpi open at the base rate, the oracle authority pushes the trade average to `push`, and
 /// the taker closes one unit through TradeCpi in the same slot, signing `close_fee_bps`.
-/// Returns (insurance gain, taker capital loss, effective price, average after) for the close,
-/// or the close's error.
+/// Returns (insurance gain, taker capital loss, effective price before the close, average after)
+/// for the close, or the close's error.
 fn authority_push_then_cpi_close(
     push: u64,
     taker_deposit: u128,
@@ -30886,7 +30886,9 @@ fn authority_push_then_cpi_close(
         },
     );
     env.push_ewma_mark_with_cu(20, push);
-    let insurance_before = env.market_state().1.insurance;
+    let (_, group_before) = env.market_state();
+    let insurance_before = group_before.insurance;
+    let effective_before = group_before.assets[0].effective_price;
     let taker_capital_before = env.portfolio_state(taker).capital;
     env.svm.expire_blockhash();
     env.try_trade_cpi_with_cu_on_asset(
@@ -30905,7 +30907,7 @@ fn authority_push_then_cpi_close(
     Ok((
         group.insurance - insurance_before,
         taker_capital_before - env.portfolio_state(taker).capital,
-        group.assets[0].effective_price,
+        effective_before,
         cfg.mark_ewma_e6,
     ))
 }
@@ -30914,13 +30916,14 @@ fn authority_push_then_cpi_close(
 // pushes the trade average far from the effective price, then a taker closes one unit through
 // TradeCpi in the same slot. Upstream charged the fee on the accepted print (the pushed average),
 // which took a 2,000,000-atom taker's whole capital. Our wrapper is protected twice: the matcher's
-// print must equal the market's preflight price (validate_matcher_return), and every route values
+// print is kept in a band around the market's preflight (effective) price
+// (ensure_matcher_exec_price_in_band), which the push does not move, and every route values
 // its fee at the engine's effective price (F-TRADENOCPI-FEE; TradeCpi runs the same executor; the
 // NoCpi side is pinned by v16_bpf_tradenocpi_fee_is_billed_on_mark_not_exec_price). This test
 // guards the end-to-end property: the close costs the same whether the average sits at the mark or
 // was pushed to 10x, 100x or MAX_ORACLE_PRICE (measured on 28470922: 3,502 atoms on a unit worth
 // 1,000,500 at the effective price, every case). Reverting only the fee basis to the print does
-// not fail it, because the first guard still holds the print at the preflight price.
+// not fail it, because the first guard keeps the print near the effective price.
 #[test]
 fn v16_attack_authority_average_push_does_not_set_the_trade_fee_notional() {
     const MARK: u64 = 1_000_000;
@@ -30958,8 +30961,8 @@ fn v16_attack_authority_average_push_does_not_set_the_trade_fee_notional() {
 }
 
 // Upstream 5e286a61 (INV-046 second read, finding 6, second half), NOT yet on our wrapper. Upstream
-// now treats the signed `fee_bps` as a ceiling on the base plus any mark-movement fee (TradeCpi: the
-// smaller of the taker's signed rate and the LP's matcher cap), and a print whose mark fee would
+// now treats the signed `fee_bps` as a ceiling on the base plus any mark-movement fee (TradeCpi:
+// the smaller of the taker's signed rate and the LP's matcher cap), and a print whose mark fee would
 // exceed it moves the average only as far as the collected fee pays for
 // (`collected_fee_supported_mark`, which our wrapper does not have). On our wrapper the mark fee is
 // added on top of the signed rate and, when it exceeds the market maximum, the trade is refused
