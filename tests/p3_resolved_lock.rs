@@ -184,6 +184,11 @@ pub struct EscrowSweep {
     pub sweep: bool,
     /// Sweep calls allowed (None = unlimited): models a holder who claims once and walks away.
     pub budget: Option<u32>,
+    /// F-M5-G1: a stranger names THIS key (the escrow PDA) as `accounts[0]` instead of the
+    /// current holder, with the holder's real NFT trio attached. None = name the holder.
+    pub payee_override: Option<Pubkey>,
+    /// F-M5-G1 control: drop the NFT trio (indices 8..9), leaving only the registry at 7.
+    pub omit_trio: bool,
 }
 
 impl World {
@@ -1029,10 +1034,12 @@ impl World {
                 if let Some(b) = e.budget.as_mut() {
                     *b -= 1;
                 }
-                (
-                    e.holder,
-                    vec![AccountMeta::new_readonly(e.nft_pda, false), AccountMeta::new_readonly(e.holder_nft_ata, false)],
-                )
+                let trio = if e.omit_trio {
+                    vec![]
+                } else {
+                    vec![AccountMeta::new_readonly(e.nft_pda, false), AccountMeta::new_readonly(e.holder_nft_ata, false)]
+                };
+                (e.payee_override.unwrap_or(e.holder), trio)
             }
             _ => (self.owners[u].pubkey(), vec![]),
         }
@@ -4773,6 +4780,13 @@ enum EscrowMode {
     /// The NFT was parked PRE-CLOSE in a token account owned by the escrow PDA itself: the
     /// proven holder is the escrow PDA, and the stranger's sweep pays it (holder's own choice).
     SweepEscrowPdaParked,
+    /// F-M5-G1: the NFT is held by a third-party wallet, but a stranger names the ESCROW PDA as
+    /// `accounts[0]` (unsigned) and attaches the holder's real trio. Must be refused (6
+    /// ExpectedSigner): otherwise the payout lands in an escrow-owned token account nobody can
+    /// move it out of.
+    StrangerNamesEscrowPda,
+    /// F-M5-G1 control: same, but the stranger attaches NO NFT trio (registry only).
+    StrangerNamesEscrowPdaNoTrio,
     /// The holder claims ONCE (the diluted first close leaves an open receipt) and walks away:
     /// option (b) lets the seniors and junior exit while that remainder stays reserved.
     SweepOnceThenIdle,
@@ -4832,7 +4846,7 @@ impl World {
         self.env.svm.set_account(nft_pda, Account { lamports: 1_000_000_000, data: nd, owner: nft_prog, executable: false, rent_epoch: 0 }).unwrap();
         let holder_nft_ata = Pubkey::new_unique();
         self.env.svm.set_account(holder_nft_ata, Account { lamports: 1_000_000_000, data: make_token_data(nft_mint, holder, nft_amount), owner: spl_token::ID, executable: false, rent_epoch: 0 }).unwrap();
-        self.escrow = Some(EscrowSweep { u, holder, nft_pda, holder_nft_ata, sweep, budget: None });
+        self.escrow = Some(EscrowSweep { u, holder, nft_pda, holder_nft_ata, sweep, budget: None, payee_override: None, omit_trio: false });
         holder
     }
 }
@@ -4867,6 +4881,14 @@ fn escrow_winner_run(mode: EscrowMode) -> (Result<(), String>, u128, u128, u128,
     }
     let amount = if mode == EscrowMode::SweepUnproven { 0 } else { 1 };
     let holder = w.escrow_portfolio(u, holder, amount, mode != EscrowMode::NoSweep);
+    if matches!(mode, EscrowMode::StrangerNamesEscrowPda | EscrowMode::StrangerNamesEscrowPdaNoTrio) {
+        let nft_prog = Pubkey::new_from_array(percolator_prog::constants::NFT_PROGRAM_ID.to_bytes());
+        let escrow_pda = state::derive_nft_mint_authority(&nft_prog).0;
+        assert_ne!(escrow_pda, holder, "vacuity: the named payee is the escrow PDA, not the holder");
+        let e = w.escrow.as_mut().unwrap();
+        e.payee_override = Some(escrow_pda);
+        e.omit_trio = mode == EscrowMode::StrangerNamesEscrowPdaNoTrio;
+    }
     if mode == EscrowMode::SweepOnceThenIdle {
         w.escrow.as_mut().unwrap().budget = Some(1);
     }
@@ -4980,5 +5002,63 @@ fn p3_escrowed_dust_winner_negative_controls() {
         assert!(e.contains("SENIORS LOCKED"), "{mode:?}: expected P3-f, got {e}");
         assert_eq!(holder_got, 0, "{mode:?}: nothing reaches the holder without a proven sweep");
         assert_eq!(owner_got, 0, "{mode:?}: the owner of record is never paid for an escrowed portfolio");
+    }
+}
+
+/// F-M5-G1 (HIGH, our V2.2 code, introduced by 65068843 / bd4fe5f8): an unsigned terminal payout
+/// of an NFT-escrowed portfolio must pay only the PROVEN current holder. Before the fix, the
+/// unsigned escrowed branch called `authorize_owner_or_nft_holder_raw`, whose first line is the
+/// `portfolio_owner == signer` short-circuit, so a stranger naming the escrow PDA itself as
+/// `accounts[0]` passed and the payout landed in an escrow-owned token account that no
+/// instruction can move out of. The fix (Lean `terminalPayoutFixed`) uses the holder-only
+/// verifier, so the escrow-PDA payee passes only when the escrow PDA's own token account holds
+/// the bound NFT (`SweepEscrowPdaParked`, covered by the positive test above).
+#[test]
+fn fm5_g1_stranger_naming_escrow_pda_cannot_strand_escrowed_payout() {
+    let _g = ANVIL_ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let nft_prog = Pubkey::new_from_array(percolator_prog::constants::NFT_PROGRAM_ID.to_bytes());
+    let escrow_pda = state::derive_nft_mint_authority(&nft_prog).0;
+    for mode in [EscrowMode::StrangerNamesEscrowPda, EscrowMode::StrangerNamesEscrowPdaNoTrio] {
+        let (r, value, holder_got, _, _) = escrow_winner_run(mode);
+        let escrow_got = LAST_ESCROW_WORLD.with(|x| x.borrow().as_ref().unwrap().holdings_of(&escrow_pda));
+        eprintln!("{mode:?}: {:?} value {value} holder {holder_got} escrow-PDA-owned {escrow_got}", r.as_ref().err().map(|e| e.chars().take(160).collect::<String>()));
+        assert_eq!(escrow_got, 0, "{mode:?}: nothing may land in an escrow-PDA-owned token account");
+        assert_eq!(holder_got, 0, "{mode:?}: the stranger's misdirected sweep pays nobody");
+        // Direct probe: the unsigned call naming the escrow PDA is refused with 6 ExpectedSigner
+        // (the GH#496 error), on both CloseResolved (tag 45) and ClaimResolvedPayoutTopup (tag 46).
+        LAST_ESCROW_WORLD.with(|x| {
+            let mut b = x.borrow_mut();
+            let w = b.as_mut().unwrap();
+            let u = w.escrow.as_ref().unwrap().u;
+            let rc = w.do_close_resolved(u);
+            let rt = w.do_claim_topup(u);
+            let cc = rc.as_ref().err().and_then(|e| custom_code(e));
+            let ct = rt.as_ref().err().and_then(|e| custom_code(e));
+            eprintln!("{mode:?}: direct unsigned escrow-PDA-payee probe: CloseResolved {:?} (code {:?}), tag46 {:?} (code {:?})", rc.is_ok(), cc, rt.is_ok(), ct);
+            assert_eq!(cc, Some(6), "{mode:?}: CloseResolved naming the escrow PDA must be refused with 6 ExpectedSigner: {:?}", rc.as_ref().err().map(|e| e.chars().take(200).collect::<String>()));
+            // tag 46 may stop earlier in the engine (21 EngineLockActive: nothing to top up yet);
+            // what matters is that it never succeeds for the escrow-PDA payee.
+            assert!(rt.is_err(), "{mode:?}: tag 46 naming the escrow PDA must not succeed");
+        });
+        // Liveness: once the stranger names the real holder, the proven holder is paid in full.
+        LAST_ESCROW_WORLD.with(|x| {
+            let mut b = x.borrow_mut();
+            let w = b.as_mut().unwrap();
+            {
+                let e = w.escrow.as_mut().unwrap();
+                e.payee_override = None;
+                e.omit_trio = false;
+            }
+            let holder = w.escrow.as_ref().unwrap().holder;
+            let before = w.holdings_of(&holder);
+            let u = w.escrow.as_ref().unwrap().u;
+            let _ = w.do_close_resolved(u);
+            let _ = w.do_claim_topup(u);
+            let got = w.holdings_of(&holder) - before;
+            let escrow_after = w.holdings_of(&escrow_pda);
+            eprintln!("{mode:?}: genuine holder sweep paid {got} of {value}; escrow-PDA-owned {escrow_after}");
+            assert!(got + 2 >= value, "{mode:?}: the proven holder is still paid in full: {got} of {value}");
+            assert_eq!(escrow_after, 0, "{mode:?}: escrow PDA still receives nothing");
+        });
     }
 }
