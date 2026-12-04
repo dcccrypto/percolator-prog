@@ -221,15 +221,9 @@ x5_terminal_reclaim_liveness_via_rotate_no_lockout_v5
 sec_d2_zero_mint_donation_inflation_takes_the_stake_pools_deployment
 sec_d4_entry_exit_gap_with_receivable_taxes_new_stakers
 #
-# (2) 3 tests (earn_drain_replay): #395 (upstream 083a0d08) made the public B chunk the engine constant
-# PUBLIC_B_CHUNK_ATOMS = 1e16. These tests build a bust whose residual (~1,700 USDC) exceeds the old 1e9
-# chunk floor so the crank declares Recovery; under the constant no such residual exists and the market
-# stays Live. The premise is gone, not the wrapper path; re-state them for the constant chunk. The
-# sec_v22a_r3 copy of a5_real_bust_* (same premise, same name, so it cannot be listed separately here) is
-# #[ignore]d with this reason.
-a5_explore_real_chunked_bankruptcy
-a5_real_bust_pending_negative_pnl_refuses_the_signed_fallback
-wedge_residual_above_chunk_goes_recovery_then_resolved_and_closes
+# (2) REMOVED 2026-12-04 (refresh onto rc23 28470922, engine e474de3d): the 3 earn_drain_replay bust tests
+# pass. rc23 #794 (0a630f3b) re-stated them for the 1e16 constant chunk (big_bust world, 30% walk), so the
+# premise exists again; the sec_v22a_r3 a5_real_bust_* #[ignore] is dropped for the same reason.
 #
 # (3) 5 tests (v16_wrapper f05_*, host-side): the C-W-04 fixture's owner-signed tag-43 forfeit, the call
 # that flipped the market to Recovery, is now refused EngineInvalidConfig (Custom 14) by the engine, so
@@ -241,16 +235,11 @@ f05_f02_route3_open_ledger_still_hits_lock_active_through_the_wired_crank
 f05_old_c_w_04_lock_assertions_must_now_fail - should panic
 f05_permissionless_crank_advances_recovery_to_resolved_and_unlocks_bystanders
 #
-# (4) 4 tests, other engine behaviour changes on the new pin:
+# (4) 1 test (was 4), other engine behaviour changes on the new pin:
 #  - f2_regression_tag5_*: #386 re-derives each side's A index from its raw-basis sum after every change
 #    (upstream 3a690205), so a matched close on a latched side moves A by rounding (924845230769230 ->
 #    924845235027245, 4.6e-9 relative); the test asserts A exactly unchanged.
-#  - q8_engine_liquidation_refusal_surface_is_pinned: pins the engine's liquidation helper list, which
-#    the batch port changed; needs a review of the new helpers and a re-pin.
-#  - v16_w2_autocrank_d63c4dc9_*: the victim is no longer certified liquidatable after the re-certification.
-#  - v16_wrapper_configuring_empty_asset_*: the engine no longer refuses the empty-asset oracle
-#    reconfigure while another asset has OI ("instruction should reject").
+#  - 2026-12-04 (rc23 28470922 + engine e474de3d): q8_engine_liquidation_refusal_surface_is_pinned,
+#    v16_w2_autocrank_d63c4dc9_* and v16_wrapper_configuring_empty_asset_* now PASS and are removed
+#    (measured locally with scripts/local-test-env.sh: 2313 passed / 90 failed, failing set = this list).
 f2_regression_tag5_matched_close_on_a_latched_market_neither_deepens_nor_lifts
-q8_engine_liquidation_refusal_surface_is_pinned
-v16_w2_autocrank_d63c4dc9_liquidation_gated_on_all_active_legs
-v16_wrapper_configuring_empty_asset_does_not_advance_other_asset_fee_anchor
