@@ -5024,21 +5024,18 @@ fn fm5_g1_stranger_naming_escrow_pda_cannot_strand_escrowed_payout() {
         eprintln!("{mode:?}: {:?} value {value} holder {holder_got} escrow-PDA-owned {escrow_got}", r.as_ref().err().map(|e| e.chars().take(160).collect::<String>()));
         assert_eq!(escrow_got, 0, "{mode:?}: nothing may land in an escrow-PDA-owned token account");
         assert_eq!(holder_got, 0, "{mode:?}: the stranger's misdirected sweep pays nobody");
-        // Direct probe: the unsigned call naming the escrow PDA is refused with 6 ExpectedSigner
-        // (the GH#496 error), on both CloseResolved (tag 45) and ClaimResolvedPayoutTopup (tag 46).
+        // Direct probe: the unsigned CloseResolved (tag 30; tag 45 is FinalizeResetSide)
+        // naming the escrow PDA is refused with 6 ExpectedSigner (the GH#496 error).
+        // Tag 46 is probed below, after a pending receipt is actually open — calling it
+        // here would exit earlier with 21 EngineLockActive and never reach the payout guard.
         LAST_ESCROW_WORLD.with(|x| {
             let mut b = x.borrow_mut();
             let w = b.as_mut().unwrap();
             let u = w.escrow.as_ref().unwrap().u;
             let rc = w.do_close_resolved(u);
-            let rt = w.do_claim_topup(u);
             let cc = rc.as_ref().err().and_then(|e| custom_code(e));
-            let ct = rt.as_ref().err().and_then(|e| custom_code(e));
-            eprintln!("{mode:?}: direct unsigned escrow-PDA-payee probe: CloseResolved {:?} (code {:?}), tag46 {:?} (code {:?})", rc.is_ok(), cc, rt.is_ok(), ct);
+            eprintln!("{mode:?}: direct unsigned escrow-PDA-payee probe: CloseResolved (tag 30) {:?} (code {:?})", rc.is_ok(), cc);
             assert_eq!(cc, Some(6), "{mode:?}: CloseResolved naming the escrow PDA must be refused with 6 ExpectedSigner: {:?}", rc.as_ref().err().map(|e| e.chars().take(200).collect::<String>()));
-            // tag 46 may stop earlier in the engine (21 EngineLockActive: nothing to top up yet);
-            // what matters is that it never succeeds for the escrow-PDA payee.
-            assert!(rt.is_err(), "{mode:?}: tag 46 naming the escrow PDA must not succeed");
         });
         // Liveness: once the stranger names the real holder, the proven holder is paid in full.
         LAST_ESCROW_WORLD.with(|x| {
@@ -5061,4 +5058,80 @@ fn fm5_g1_stranger_naming_escrow_pda_cannot_strand_escrowed_payout() {
             assert_eq!(escrow_after, 0, "{mode:?}: escrow PDA still receives nothing");
         });
     }
+
+    // Tag 46 (ClaimResolvedPayoutTopup) only reaches the payout guard when a top-up is
+    // really pending. SweepOnceThenIdle does one genuine holder close (budget 1), leaves
+    // an open receipt, and lets the seniors exit; then a stranger naming the escrow PDA
+    // must be refused with 6 ExpectedSigner (not 21 EngineLockActive).
+    let (r, value, holder_got, _, _) = escrow_winner_run(EscrowMode::SweepOnceThenIdle);
+    r.expect("seniors and junior exit beside an open receipt (tag-46 fixture)");
+    LAST_ESCROW_WORLD.with(|x| {
+        let mut b = x.borrow_mut();
+        let w = b.as_mut().unwrap();
+        let u = w.escrow.as_ref().unwrap().u;
+        let holder = w.escrow.as_ref().unwrap().holder;
+        let rcpt = w.env.portfolio_state(w.ports[u]).resolved_payout_receipt;
+        assert!(rcpt.present && !rcpt.finalized, "vacuity: an open receipt is pending");
+        let owed = rcpt.terminal_positive_claim_face - rcpt.paid_effective;
+        assert!(owed > 0, "vacuity: a real remainder is owed ({owed})");
+        assert_eq!(w.holdings_of(&escrow_pda), 0, "pre-probe: escrow PDA owns nothing");
+
+        for omit_trio in [false, true] {
+            {
+                let e = w.escrow.as_mut().unwrap();
+                // budget is Some(0) after the first close; None re-enables the escrow payee path.
+                e.budget = None;
+                e.payee_override = Some(escrow_pda);
+                e.omit_trio = omit_trio;
+            }
+            let vault_before = w.token_amount(&w.env.vault);
+            let escrow_before = w.holdings_of(&escrow_pda);
+            let owed_before = {
+                let rc = w.env.portfolio_state(w.ports[u]).resolved_payout_receipt;
+                rc.terminal_positive_claim_face - rc.paid_effective
+            };
+            let rt = w.do_claim_topup(u);
+            let ct = rt.as_ref().err().and_then(|e| custom_code(e));
+            eprintln!(
+                "tag46 pending-topup omit_trio={omit_trio}: {:?} code {:?}; escrow {} vault {}",
+                rt.is_ok(),
+                ct,
+                w.holdings_of(&escrow_pda),
+                w.token_amount(&w.env.vault)
+            );
+            assert_eq!(
+                ct,
+                Some(6),
+                "tag 46 naming the escrow PDA must be refused with 6 ExpectedSigner (not 21 EngineLockActive): {:?}",
+                rt.as_ref().err().map(|e| e.chars().take(200).collect::<String>())
+            );
+            assert_eq!(w.holdings_of(&escrow_pda), escrow_before, "tag 46 must not move tokens to the escrow PDA");
+            assert_eq!(w.token_amount(&w.env.vault), vault_before, "tag 46 refusal must not drain the vault");
+            let rc = w.env.portfolio_state(w.ports[u]).resolved_payout_receipt;
+            assert!(rc.present && !rc.finalized, "refusal must not finalize the receipt");
+            let owed_after = rc.terminal_positive_claim_face - rc.paid_effective;
+            assert_eq!(owed_after, owed_before, "refusal must leave the remainder owed");
+        }
+
+        // Liveness: the proven holder still claims the remainder in full.
+        {
+            let e = w.escrow.as_mut().unwrap();
+            e.budget = None;
+            e.payee_override = None;
+            e.omit_trio = false;
+        }
+        let before = w.holdings_of(&holder);
+        let _ = w.do_claim_topup(u);
+        let got = w.holdings_of(&holder) - before;
+        let escrow_after = w.holdings_of(&escrow_pda);
+        let rc = w.env.portfolio_state(w.ports[u]).resolved_payout_receipt;
+        eprintln!(
+            "tag46 pending-topup: genuine holder late claim paid {got} of {owed}; escrow-PDA-owned {escrow_after}; finalized {}",
+            rc.finalized || !rc.present
+        );
+        assert!(got + 2 >= owed, "the proven holder is still paid the remainder in full: {got} of {owed}");
+        assert_eq!(escrow_after, 0, "escrow PDA still receives nothing");
+        assert!(rc.finalized || !rc.present, "the receipt is finalised by the late claim");
+        assert!(holder_got + got + 2 >= value, "partial {holder_got} + late {got} covers value {value}");
+    });
 }

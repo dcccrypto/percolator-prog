@@ -50849,7 +50849,7 @@ pub mod processor {
     /// GH#496: a PERMISSIONLESS terminal payout must never be routed to a key that
     /// cannot spend what lands there.
     ///
-    /// `CloseResolved` (tag 45) and `ClaimResolvedPayoutTopup` (tag 46) are
+    /// `CloseResolved` (tag 30) and `ClaimResolvedPayoutTopup` (tag 46) are
     /// deliberately permissionless: `accounts[0]` (`owner`) need not sign, and the
     /// payout destination is bound to its key, so an unaffiliated cranker can finish
     /// an owner-bound terminal payout and let a resolved market wind down. Upstream
