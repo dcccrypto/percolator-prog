@@ -20226,12 +20226,53 @@ fn seed_legacy_ledgerless_consumed_backing(
         );
     });
 
+    // The historical deposit was a provider's: all of it is provider principal
+    // (engine S10 mirror). Consumption leaves principal alone, so the mirror
+    // holds the whole deposit, fresh + consumed, the same figure the #433
+    // migration reconstructs as ledger principal. Every market created on the
+    // v2.2 layout records it on deposit; this fixture writes it directly
+    // because it bypasses the deposit path. Engine fix C caps every provider
+    // exit at this mirror (upstream 189ddaf1, whose fixtures seed it the same
+    // way). The runtime group read by `mutate_market` does not carry it, so
+    // it is written through the account view.
+    seed_legacy_provider_principal(env, domain, total_atoms);
+
     env.set_token_account_amount(
         env.vault,
         env.mint,
         env.vault_authority,
         u64::try_from(total_atoms).expect("legacy vault amount fits u64"),
     );
+}
+
+fn legacy_provider_principal_atoms(env: &V16CuEnv, domain: usize) -> u128 {
+    let mut data = env.svm.get_account(&env.market).unwrap().data;
+    let (_, g) = state::market_view_mut(&mut data).unwrap();
+    let slot = &g.markets[domain / 2].engine;
+    let num = if domain % 2 == 0 {
+        slot.provider_principal_long.get()
+    } else {
+        slot.provider_principal_short.get()
+    };
+    num / BOUND_SCALE
+}
+
+fn seed_legacy_provider_principal(env: &mut V16CuEnv, domain: usize, principal_atoms: u128) {
+    let num = principal_atoms
+        .checked_mul(BOUND_SCALE)
+        .expect("legacy principal scale");
+    let mut account = env.svm.get_account(&env.market).expect("market account");
+    {
+        let (_, g) = state::market_view_mut(&mut account.data).unwrap();
+        let slot = &mut g.markets[domain / 2].engine;
+        if domain % 2 == 0 {
+            slot.provider_principal_long = percolator::V16PodU128::new(num);
+        } else {
+            slot.provider_principal_short = percolator::V16PodU128::new(num);
+        }
+    }
+    env.svm.set_account(env.market, account).unwrap();
+    assert_eq!(legacy_provider_principal_atoms(env, domain), principal_atoms);
 }
 
 #[test]
@@ -20310,6 +20351,11 @@ fn v16_bpf_legacy_ledgerless_backing_zero_topup_reconciles_before_withdraw() {
         migrated.total_deposited_atoms, 0,
         "migration must not invent historical lifetime deposit flow"
     );
+    assert_eq!(
+        legacy_provider_principal_atoms(&env, DOMAIN as usize),
+        100,
+        "zero-amount TopUp must not mutate the engine principal mirror"
+    );
 
     // The 60 atoms that are actually fresh must remain withdrawable.
     env.svm.expire_blockhash();
@@ -20349,6 +20395,11 @@ fn v16_bpf_legacy_ledgerless_backing_zero_topup_reconciles_before_withdraw() {
     assert_eq!(ledger_after.total_principal_withdrawn_atoms, 60);
     assert_eq!(ledger_after.cumulative_loss_atoms, 40);
     assert_eq!(ledger_after.cumulative_recovery_atoms, 0);
+    assert_eq!(
+        legacy_provider_principal_atoms(&env, DOMAIN as usize),
+        40,
+        "the withdrawal debits the engine principal mirror like the ledger"
+    );
 }
 
 #[test]
@@ -20735,6 +20786,11 @@ fn v16_bpf_legacy_ledgerless_resolved_zero_topup_reconciles_without_reopening_de
         migrated.total_deposited_atoms, 0,
         "migration must not fabricate historical deposit flow"
     );
+    assert_eq!(
+        legacy_provider_principal_atoms(&env, DOMAIN as usize),
+        100,
+        "zero-amount TopUp must not mutate the engine principal mirror"
+    );
 
     // Existing resolved backing withdrawal must work after reconciliation.
     env.svm.expire_blockhash();
@@ -20773,6 +20829,11 @@ fn v16_bpf_legacy_ledgerless_resolved_zero_topup_reconciles_without_reopening_de
 
     assert_eq!(ledger_after.total_principal_atoms, 60);
     assert_eq!(ledger_after.total_principal_withdrawn_atoms, 40);
+    assert_eq!(
+        legacy_provider_principal_atoms(&env, DOMAIN as usize),
+        60,
+        "the withdrawal debits the engine principal mirror like the ledger"
+    );
 }
 
 // ════════════════════════════════════════════════════════════════════════════
