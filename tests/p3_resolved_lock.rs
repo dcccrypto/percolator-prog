@@ -4502,12 +4502,21 @@ fn anvil_probe_nocpi_in_p3() {
     eprintln!("pos u1 {:?}", w.env.portfolio_state(w.ports[1]).legs.iter().filter(|l| l.active).map(|l| l.basis_pos_q).collect::<Vec<_>>());
 }
 
+/// Atoms that every token account created for `u`'s owner holds (what `u` took out).
+fn g1_owner_out(w: &World, u: usize) -> u128 {
+    let o = w.owners[u].pubkey();
+    w.tokens.iter().filter_map(|k| w.env.svm.get_account(k)).filter_map(|a| TokenAccount::unpack(&a.data).ok()).filter(|t| t.owner == o).map(|t| t.amount as u128).sum()
+}
+
+/// Outcome of a G-1 bypass run.
+struct G1Out { c0: u128, senior_out: u128, haircuts: u64, winner_sole_long: bool, loser_out: u128, b_long_end: u128 }
+
 /// Security review of 592a77e2 (G-1 bypass PoC `sec_g1_postbind_trader_vs_trader_via_vault`,
 /// credit: security reviewer): after the bind two colluding traders build opposing positions
 /// THROUGH the vault LP (every fill faces it), leaving it near flat; a price run then bankrupts
 /// the short. The Resolved cover must not draw the Earn seniors for that trader default: the
-/// winner takes the engine's credit-rate haircut, exactly as in Live.
-fn g1_bypass_run(size: i32, rounds: usize) -> (u128, u128, u64) {
+/// default is borne by the winner (the long side), exactly as in Live.
+fn g1_bypass_run(size: i32, rounds: usize) -> G1Out {
     std::env::set_var("FUZZ_P3", "1");
     std::env::set_var("FUZZ_P3_PRECRANK", "0");
     std::env::set_var("FUZZ_LP_DOMAINS", "0");
@@ -4518,24 +4527,39 @@ fn g1_bypass_run(size: i32, rounds: usize) -> (u128, u128, u64) {
         let _ = w.apply(&Op::TradeCpi { u: 2, size_tenths: -size });
     }
     assert!(w.env.portfolio_state(w.ports[1]).legs.iter().any(|l| l.active) && w.env.portfolio_state(w.ports[2]).legs.iter().any(|l| l.active), "vacuity: both traders hold opposing positions via the vault LP");
+    // The winner's leg carries ALL of the long side's loss weight (the vault LP nets flat), so
+    // any residual booked onto the long side is booked onto the winner.
+    let winner_lw: u128 = w.env.portfolio_state(w.ports[1]).legs.iter().filter(|l| l.active && l.asset_index == 0).map(|l| l.loss_weight).sum();
+    let winner_sole_long = winner_lw > 0 && w.env.market_state().1.assets[0].loss_weight_sum_long == winner_lw;
     for d in [2000i32, 2000, 2000, 2000] {
         let _ = w.apply(&Op::Push { delta_bps: d });
         let _ = w.apply(&Op::Warp { n: 60 });
     }
     w.wind_down().expect("wind-down completes");
     let st = w.stats.clone();
+    let b_long_end = w.env.svm.get_account(&w.env.market).and_then(|a| state::read_market(&a.data).ok()).map(|(_, g)| g.assets[0].b_long_num).expect("market account still readable after the wind-down");
     let c = w.p3.as_ref().unwrap();
-    (c0, c.senior_out, st.soft.get("close_resolved_haircut_events").copied().unwrap_or(0))
+    G1Out { c0, senior_out: c.senior_out, haircuts: st.soft.get("close_resolved_haircut_events").copied().unwrap_or(0), winner_sole_long, loser_out: g1_owner_out(&w, 2), b_long_end }
 }
 
+/// Non-vacuity (restated 2026-12-05 for engine add1d027, "a resolved position keeps its loss
+/// weight until losses opposite are booked"): the trader default must really reach the winner.
+/// Before add1d027 the winner's leg detached first and the default showed up as a credit-rate
+/// haircut at its flat resolved payout (`close_resolved_haircut_events` >= 1). Now the winner's
+/// leg stays attached until the bankrupt short is booked, so the short's unpaid residual is booked
+/// onto the long side as a B charge (`b_long_num` > 0) BEFORE the winner's payout, and that payout
+/// is no longer "haircut" (events 0). The check is therefore: the loser is wiped out (took 0 out),
+/// a B charge was booked onto the long side, and the winner holds all of that side's loss weight.
 #[test]
 fn p3_g1_trader_vs_trader_via_vault_lp_never_draws_seniors() {
     let _g = ANVIL_ENV.lock().unwrap_or_else(|e| e.into_inner());
     for (size, rounds) in [(300i32, 12usize), (300, 25)] {
-        let (c0, out, haircuts) = g1_bypass_run(size, rounds);
-        eprintln!("G1-bypass size {size}x{rounds}: seniors paid {out} of C {c0}; winner haircut events {haircuts}");
-        assert!(haircuts >= 1, "vacuity: the trader default reached the winner (engine haircut)");
-        assert!(out + 2_000 >= c0, "G-1 bypass: seniors drawn for a trader default: paid {out} of {c0}");
+        let o = g1_bypass_run(size, rounds);
+        eprintln!("G1-bypass size {size}x{rounds}: seniors paid {} of C {}; loser out {}; long-side B index {}; winner sole long {}; winner haircut events {}", o.senior_out, o.c0, o.loser_out, o.b_long_end, o.winner_sole_long, o.haircuts);
+        assert!(o.winner_sole_long, "vacuity: the winner holds all of the long side's loss weight");
+        assert_eq!(o.loser_out, 0, "vacuity: the short defaulted (wiped out, took nothing out)");
+        assert!(o.b_long_end > 0, "vacuity: the trader default reached the winner (residual booked onto the long side)");
+        assert!(o.senior_out + 2_000 >= o.c0, "G-1 bypass: seniors drawn for a trader default: paid {} of {}", o.senior_out, o.c0);
     }
 }
 
@@ -4581,7 +4605,7 @@ fn p3_classb_vault_lp_winner_never_haircut_while_junior_paid() {
 #[test]
 fn sec_g1_postbind_trader_vs_trader_via_vault() {
     let _g = ANVIL_ENV.lock().unwrap_or_else(|e| e.into_inner());
-    let (c0, out, haircuts) = g1_bypass_run(300, 5);
+    let G1Out { c0, senior_out: out, haircuts, .. } = g1_bypass_run(300, 5);
     eprintln!("SECG1 300x5: seniors paid {out} of C {c0}; winner haircut events {haircuts}");
     assert!(out + 2_000 >= c0, "G-1: seniors drawn for a trader default: paid {out} of {c0}");
 }
