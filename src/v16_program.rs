@@ -38034,8 +38034,10 @@ pub mod processor {
             .resolved_payout_ledger
             .try_to_runtime()
             .map_err(map_v16_error)?;
+        // P2-1: a halted payout ledger fails closed, as the engine's `resolved_junior_payout_pool`
+        // does (RecoveryRequired), so no exit can move stray while payouts are halted.
         if ledger.payout_halted {
-            return Ok(0);
+            return Err(map_v16_error(percolator::V16Error::RecoveryRequired));
         }
         let bound_num = ledger
             .terminal_claim_exact_receipts_num
