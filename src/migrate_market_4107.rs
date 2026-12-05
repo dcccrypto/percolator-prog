@@ -47,6 +47,10 @@ const ASSET_A_LONG: usize = 49;
 const ASSET_A_SHORT: usize = 65;
 const ASSET_OI_EFF_LONG: usize = 289;
 const ASSET_OI_EFF_SHORT: usize = 305;
+const ASSET_STORED_POS_LONG: usize = 321;
+const ASSET_STORED_POS_SHORT: usize = 329;
+const ASSET_PENDING_OBL_LONG: usize = 353;
+const ASSET_PENDING_OBL_SHORT: usize = 361;
 const ASSET_INSERT: usize = 321; // after oi_eff_short_q; old stored_pos_count_long
 const OLD_ASSET_LEN: usize = 627;
 
@@ -186,6 +190,32 @@ pub fn raw_basis_sum_preserving_a(oi: u128, a: u128) -> Result<u128, MigrateErro
     Err(MigrateError::CannotPreserveAdlIndex)
 }
 
+/// Per-side raw-basis choice with the zero-OI guard (audit-1205 a/b).
+///
+/// `raw_basis_sum_preserving_a` returns 0 for any `oi == 0` side, whatever `A` is. But a
+/// side can reach `oi == 0` while still *holding legs* at `A < ADL_ONE` (haircut, then
+/// drained, with a pending obligation or a prior-epoch leg still stored). Engine 514e416d
+/// rejects any active leg with `a_basis != ADL_ONE` on decode and subtracts a leg raw basis
+/// from `raw_basis_sum` with `checked_sub`, so migrating such a side as raw = 0 strands
+/// those portfolios. Fail closed: a zero-OI side with `A != ADL_ONE` is migratable only
+/// when it holds no legs (`stored_pos_count == 0 && pending_obligation_count == 0`).
+/// Every live fixture has `A == ADL_ONE` on both sides, so the live rewrite is unchanged.
+pub fn raw_basis_sum_for_side(
+    oi: u128,
+    a: u128,
+    stored_pos_count: u64,
+    pending_obligation_count: u64,
+) -> Result<u128, MigrateError> {
+    if oi == 0 && a != ADL_ONE && (stored_pos_count != 0 || pending_obligation_count != 0) {
+        return Err(MigrateError::CannotPreserveAdlIndex);
+    }
+    raw_basis_sum_preserving_a(oi, a)
+}
+
+fn read_u64_le(bytes: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap())
+}
+
 /// Floor for one side from existing state.
 ///
 /// Fresh slots are 0. Observe is a no-op while the floor is 0, so a side with no principal
@@ -227,8 +257,18 @@ fn migrate_engine_slot(old: &[u8]) -> Result<Vec<u8>, MigrateError> {
     let oi_s = read_u128_le(asset, ASSET_OI_EFF_SHORT);
     let a_l = read_u128_le(asset, ASSET_A_LONG);
     let a_s = read_u128_le(asset, ASSET_A_SHORT);
-    let raw_l = raw_basis_sum_preserving_a(oi_l, a_l)?;
-    let raw_s = raw_basis_sum_preserving_a(oi_s, a_s)?;
+    let raw_l = raw_basis_sum_for_side(
+        oi_l,
+        a_l,
+        read_u64_le(asset, ASSET_STORED_POS_LONG),
+        read_u64_le(asset, ASSET_PENDING_OBL_LONG),
+    )?;
+    let raw_s = raw_basis_sum_for_side(
+        oi_s,
+        a_s,
+        read_u64_le(asset, ASSET_STORED_POS_SHORT),
+        read_u64_le(asset, ASSET_PENDING_OBL_SHORT),
+    )?;
 
     let p_l = read_u128_le(old, PRINCIPAL_LONG);
     let p_s = read_u128_le(old, PRINCIPAL_SHORT);
@@ -304,13 +344,17 @@ pub fn old_slot0_engine(data: &[u8]) -> Result<&[u8], MigrateError> {
 pub fn expected_raw_and_floors(old: &[u8]) -> Result<((u128, u128), (u128, u128)), MigrateError> {
     let eng = old_slot0_engine(old)?;
     let asset = &eng[..OLD_ASSET_LEN];
-    let raw_l = raw_basis_sum_preserving_a(
+    let raw_l = raw_basis_sum_for_side(
         read_u128_le(asset, ASSET_OI_EFF_LONG),
         read_u128_le(asset, ASSET_A_LONG),
+        read_u64_le(asset, ASSET_STORED_POS_LONG),
+        read_u64_le(asset, ASSET_PENDING_OBL_LONG),
     )?;
-    let raw_s = raw_basis_sum_preserving_a(
+    let raw_s = raw_basis_sum_for_side(
         read_u128_le(asset, ASSET_OI_EFF_SHORT),
         read_u128_le(asset, ASSET_A_SHORT),
+        read_u64_le(asset, ASSET_STORED_POS_SHORT),
+        read_u64_le(asset, ASSET_PENDING_OBL_SHORT),
     )?;
     let fl = floor_from_existing_state(
         read_u128_le(eng, PRINCIPAL_LONG),
@@ -371,6 +415,34 @@ mod unit {
         // Empty or unit-index sides still succeed.
         assert_eq!(raw_basis_sum_preserving_a(0, a), Ok(0));
         assert_eq!(raw_basis_sum_preserving_a(oi, ADL_ONE), Ok(oi));
+    }
+
+    #[test]
+    fn raw_basis_zero_oi_haircut_side_with_legs_is_refused() {
+        let a = ADL_ONE / 2;
+        // zero OI, haircut A, a stored leg or a pending obligation: refuse.
+        assert_eq!(
+            raw_basis_sum_for_side(0, a, 1, 0),
+            Err(MigrateError::CannotPreserveAdlIndex)
+        );
+        assert_eq!(
+            raw_basis_sum_for_side(0, a, 0, 1),
+            Err(MigrateError::CannotPreserveAdlIndex)
+        );
+        assert_eq!(
+            raw_basis_sum_for_side(0, 1, 2, 1),
+            Err(MigrateError::CannotPreserveAdlIndex)
+        );
+        // zero OI, haircut A, no legs: nothing to strand.
+        assert_eq!(raw_basis_sum_for_side(0, a, 0, 0), Ok(0));
+        // unit index is unaffected, with or without legs.
+        assert_eq!(raw_basis_sum_for_side(0, ADL_ONE, 3, 1), Ok(0));
+        assert_eq!(raw_basis_sum_for_side(7, ADL_ONE, 1, 0), Ok(7));
+        // haircut with OI still refuses.
+        assert_eq!(
+            raw_basis_sum_for_side(7, a, 0, 0),
+            Err(MigrateError::CannotPreserveAdlIndex)
+        );
     }
 
     #[test]
