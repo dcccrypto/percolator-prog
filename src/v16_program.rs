@@ -44736,10 +44736,37 @@ pub mod processor {
         program_id: &Pubkey,
     ) -> Result<(), ProgramError> {
         // ── Normal path: signer IS the portfolio owner. ──
+        // Sound only when `signer` is a REAL transaction signer (a PDA cannot sign), or when the
+        // caller never pays out to `signer`'s key. F-M5-G1: the unsigned escrowed terminal-payout
+        // guard must NOT use this short-circuit; it calls `authorize_nft_holder_only_raw`.
         if *portfolio_owner == signer.to_bytes() {
             return Ok(());
         }
+        authorize_nft_holder_only_raw(
+            portfolio_owner,
+            portfolio_key,
+            market_group,
+            portfolio_id,
+            signer,
+            nft,
+            program_id,
+        )
+    }
 
+    /// F-M5-G1: the NFT-holder path ONLY — no `portfolio_owner == <key>` short-circuit. `signer`
+    /// here is the claimed payee/holder key, which may be unsigned. Ok iff the trailing NFT trio
+    /// proves that this key owns a token account holding exactly one unit of THIS portfolio's
+    /// bound NFT (registry trust root, PositionNft PDA, incarnation binding), via the pure
+    /// Kani-proven `nft_holder_auth_decision`.
+    fn authorize_nft_holder_only_raw(
+        portfolio_owner: &[u8; 32],
+        portfolio_key: &Pubkey,
+        market_group: &[u8; 32],
+        portfolio_id: u64,
+        signer: &Pubkey,
+        nft: Option<NftHolderAccounts<'_, '_>>,
+        program_id: &Pubkey,
+    ) -> Result<(), ProgramError> {
         // ── NFT-holder path: requires the trailing accounts. ──
         let nft = nft.ok_or(PercolatorError::Unauthorized)?;
 
@@ -44837,6 +44864,15 @@ pub mod processor {
         } else {
             Err(PercolatorError::Unauthorized.into())
         }
+    }
+
+    /// F-M5-G1: PURE verdict of the escrowed terminal-payout guard (no I/O) — Lean
+    /// `terminalPayoutFixed` (NftMath.lean Part A′): `signed ∨ ¬escrowed ∨ holderProof`.
+    /// `holder_proof` is the holder-ONLY proof for the payee key (`accounts[0]`), never the
+    /// owner short-circuit. Proved in Lean: `terminalPayoutFixed_sound` (unsigned + escrowed ⇒
+    /// valid holder proof) and `terminalPayoutFixed_keeps` (only the PDA self-payee is removed).
+    pub fn escrowed_terminal_payout_decision(signed: bool, escrowed: bool, holder_proof: bool) -> bool {
+        signed || !escrowed || holder_proof
     }
 
     /// PURE NFT-holder authorization verdict (no I/O) — the load-bearing fund-safety
@@ -50813,7 +50849,7 @@ pub mod processor {
     /// GH#496: a PERMISSIONLESS terminal payout must never be routed to a key that
     /// cannot spend what lands there.
     ///
-    /// `CloseResolved` (tag 45) and `ClaimResolvedPayoutTopup` (tag 46) are
+    /// `CloseResolved` (tag 30) and `ClaimResolvedPayoutTopup` (tag 46) are
     /// deliberately permissionless: `accounts[0]` (`owner`) need not sign, and the
     /// payout destination is bound to its key, so an unaffiliated cranker can finish
     /// an owner-bound terminal payout and let a resolved market wind down. Upstream
@@ -50894,9 +50930,16 @@ pub mod processor {
             // unproven payee; here an escrow-PDA payee needs its own token account to hold the
             // bound NFT, which no third party can arrange (security, d1fb6023 review: a blanket
             // escrow-PDA refusal re-locked a portfolio whose NFT was parked there pre-close).
+            // F-M5-G1 fix (Lean `terminalPayoutFixed`, NftMath.lean Part A'): on this UNSIGNED
+            // path `owner.key` is an arbitrary account key, so the `portfolio_owner == signer`
+            // short-circuit inside `authorize_owner_or_nft_holder_raw` let anyone name the escrow
+            // PDA itself as `accounts[0]` and strand the payout in an escrow-owned token account.
+            // Use the holder-only verifier instead: the escrow-PDA payee is admitted ONLY if the
+            // trio proves the escrow PDA's own token account holds the bound NFT (the genuine
+            // parked-NFT case above), which no third party can arrange.
             let nft = optional_nft_holder_accounts(accounts, registry_index);
-            if nft.is_none()
-                || authorize_owner_or_nft_holder_raw(
+            let holder_proof = nft.is_some()
+                && authorize_nft_holder_only_raw(
                     portfolio_owner,
                     portfolio_key,
                     market_group,
@@ -50905,8 +50948,8 @@ pub mod processor {
                     nft,
                     program_id,
                 )
-                .is_err()
-            {
+                .is_ok();
+            if !escrowed_terminal_payout_decision(owner.is_signer, true, holder_proof) {
                 return Err(PercolatorError::ExpectedSigner.into());
             }
         }
