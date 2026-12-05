@@ -149,6 +149,7 @@ fn variant_name(ix: &Instruction) -> &'static str {
         Instruction::ExpireBackingBucket { .. } => "ExpireBackingBucket",
         Instruction::WithdrawCreatorFee { .. } => "WithdrawCreatorFee",
         Instruction::SetCreatorFeePayee { .. } => "SetCreatorFeePayee",
+        Instruction::MigrateMarketLayout => "MigrateMarketLayout",
         Instruction::SetAssetRiskLimits { .. }
         | Instruction::SetAssetRiskLimitsV19 { .. }
         | Instruction::SetAssetRiskLimitsV22Tiers { .. } => {

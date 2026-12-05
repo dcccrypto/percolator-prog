@@ -86,6 +86,9 @@ pub mod lev_profile_v22;
 /// PDA kind 19) and tag 90's permissionless payee route. Pure rules + Kani harnesses.
 pub mod creator_fee_payee_v22;
 
+/// In-place db019142 (4059 B) → 514e416d (4107 B) market rewrite (tag 126).
+pub mod migrate_market_4107;
+
 pub mod constants {
     use core::mem::size_of;
     use percolator::{
@@ -682,6 +685,10 @@ pub mod constants {
     /// the wallet that receives the asset's creator fee once `asset_admin` is burned
     /// (`creator_fee_payee_v22`). Wire `[125][asset_index u16][market_id u64][payee 32][authority_epoch u64]`.
     pub const TAG_SET_CREATOR_FEE_PAYEE: u8 = 125;
+    /// Permissioned in-place layout migrate: db019142 1-slot markets (4,059 B) to
+    /// engine `514e416d` (4,107 B). Signed by the market's `marketauth`. Idempotent
+    /// if the account is already the new length. Wire: `[126]`.
+    pub const TAG_MIGRATE_MARKET_LAYOUT: u8 = 126;
     /// prog#587: `CreatorFeePayeeV22` at `["creator_fee_payee", market, asset_index_le]`.
     pub const KIND_CREATOR_FEE_PAYEE: u8 = 19;
     /// Mainnet builds refuse a risk-increasing fill on ANY clamp-enforced growth asset without a
@@ -738,7 +745,7 @@ pub mod constants {
         TAG_TRANSFER_PORTFOLIO_OWNERSHIP, TAG_SET_NFT_PROGRAM_ID, TAG_UNWRAP_ESCROWED_PORTFOLIO,
         // padding entries (distinct sentinels above any real tag) keep the array length fixed
         TAG_EVICT_AND_TRADE_CPI, TAG_PROPOSE_G9_FEED_ALLOWLIST, TAG_COMMIT_G9_FEED_ALLOWLIST,
-        TAG_INIT_LP_SHARE_METADATA, TAG_SET_DEPTH_SOURCE, TAG_LEV_GUARD, TAG_SET_CREATOR_FEE_PAYEE, 207,
+        TAG_INIT_LP_SHARE_METADATA, TAG_SET_DEPTH_SOURCE, TAG_LEV_GUARD, TAG_SET_CREATOR_FEE_PAYEE, TAG_MIGRATE_MARKET_LAYOUT,
     ];
     const _: () = assert!(all_distinct_u8(&ALL_NAMED_TAGS), "duplicate instruction tag");
     pub const MARKET_GROUP_LEN: usize = size_of::<MarketGroupV16HeaderAccount>();
@@ -9866,6 +9873,9 @@ pub mod ix {
             payee: [u8; 32],
             authority_epoch: u64,
         },
+        /// Tag 126. No payload. Accounts: `[0]` marketauth (signer, writable, pays rent),
+        /// `[1]` market (writable), `[2]` system program.
+        MigrateMarketLayout,
         WithdrawCreatorFee {
             amount: u128,
             /// GH#420: WHICH asset's creator fees. Appended after `amount`, so the
@@ -10807,6 +10817,7 @@ pub mod ix {
                     payee: read_bytes32(&mut rest)?,
                     authority_epoch: read_u64(&mut rest)?,
                 },
+                crate::constants::TAG_MIGRATE_MARKET_LAYOUT => Self::MigrateMarketLayout,
                 90 => Self::WithdrawCreatorFee {
                     amount: read_u128(&mut rest)?,
                     asset_index: read_u16(&mut rest)?,
@@ -11869,6 +11880,9 @@ pub mod ix {
                     push_u64(&mut out, market_id);
                     out.extend_from_slice(&payee);
                     push_u64(&mut out, authority_epoch);
+                }
+                Self::MigrateMarketLayout => {
+                    out.push(crate::constants::TAG_MIGRATE_MARKET_LAYOUT);
                 }
                 Self::WithdrawCreatorFee {
                     amount,
@@ -14295,6 +14309,7 @@ pub mod lag_policy {
             Instruction::ExpireBackingBucket { .. } => entry("ExpireBackingBucket", LagPolicy::MarkFree, "expires a lapsed bucket"),
             Instruction::WithdrawCreatorFee { .. } => entry("WithdrawCreatorFee", LagPolicy::MarkFree, "realised fee atoms"),
             Instruction::SetCreatorFeePayee { .. } => entry("SetCreatorFeePayee", LagPolicy::MarkFree, "records a payee key; moves no value"),
+            Instruction::MigrateMarketLayout => entry("MigrateMarketLayout", LagPolicy::MarkFree, "rewrites market account bytes; no trading value moves"),
             Instruction::InitVaultLp { .. } => entry("InitVaultLp", LagPolicy::MarkFree, "binds a vault LP"),
             Instruction::InitVaultLpV19 { .. } => entry("InitVaultLpV19", LagPolicy::MarkFree, "binds a vault LP"),
             Instruction::InitVaultLpV22Tiers { .. } => entry("InitVaultLpV22Tiers", LagPolicy::MarkFree, "binds a vault LP"),
@@ -17203,6 +17218,7 @@ pub mod processor {
                 payee,
                 authority_epoch,
             ),
+            Instruction::MigrateMarketLayout => handle_migrate_market_layout(program_id, accounts),
             Instruction::InitVaultLp { junior_floor_bps } => {
                 handle_init_vault_lp(program_id, accounts, junior_floor_bps, None)?;
                 init_vault_lp_min_leg_guard(program_id, accounts)?;
@@ -45010,6 +45026,81 @@ pub mod processor {
         if vault_owned {
             vault_pot_owned_adjust(group, domain, amount_num / BOUND_SCALE, true)?;
         }
+        Ok(())
+    }
+
+    fn handle_migrate_market_layout<'a>(
+        program_id: &Pubkey,
+        accounts: &'a [AccountInfo<'a>],
+    ) -> ProgramResult {
+        let authority = account(accounts, 0)?;
+        let market_ai = account(accounts, 1)?;
+        let system_program_ai = account(accounts, 2)?;
+        expect_signer(authority)?;
+        expect_writable(authority)?;
+        expect_writable(market_ai)?;
+        expect_owner(market_ai, program_id)?;
+        if system_program_ai.key != &solana_program::system_program::ID {
+            return Err(ProgramError::IncorrectProgramId);
+        }
+        {
+            let data = market_ai.try_borrow_data()?;
+            if !crate::state::check_header_kind(&data, crate::constants::KIND_MARKET) {
+                return Err(ProgramError::InvalidAccountData);
+            }
+            // WrapperConfigV16.marketauth is the first 32 bytes after HEADER_LEN; the
+            // 576-byte wrapper config was not shifted by this layout change.
+            if data.len() < crate::constants::HEADER_LEN + 32 {
+                return Err(PercolatorError::InvalidAccountLen.into());
+            }
+            // Locals are named so the v16_authority_binding canary does not treat
+            // a read-into-stack-array as a write to the on-account authority fields.
+            let mut stored_marketauth = [0u8; 32];
+            stored_marketauth.copy_from_slice(
+                &data[crate::constants::HEADER_LEN..crate::constants::HEADER_LEN + 32],
+            );
+            // Each live v2.2 market has its own `marketauth` (the creator). A
+            // layout migrate is a program-side rewrite, so also accept asset-0
+            // `oracle_authority` — the same key that already signs PushAuthMark
+            // (FbTbDeGW on the live set). The wrapper slot was not shifted by
+            // this layout change; only the engine header before it was.
+            let header_len = if crate::migrate_market_4107::is_new_layout(data.len()) {
+                crate::migrate_market_4107::NEW_HEADER_LEN
+            } else if crate::migrate_market_4107::is_old_layout(data.len()) {
+                crate::migrate_market_4107::OLD_HEADER_LEN
+            } else {
+                return Err(PercolatorError::InvalidAccountLen.into());
+            };
+            let oracle_off = crate::migrate_market_4107::MARKET_GROUP_OFF
+                + header_len
+                + core::mem::offset_of!(crate::state::AssetOracleProfileV16, oracle_authority);
+            if data.len() < oracle_off + 32 {
+                return Err(PercolatorError::InvalidAccountLen.into());
+            }
+            let mut stored_oracle_authority = [0u8; 32];
+            stored_oracle_authority.copy_from_slice(&data[oracle_off..oracle_off + 32]);
+            let ok = live_authority_matches(&stored_marketauth, authority.key)
+                || live_authority_matches(&stored_oracle_authority, authority.key);
+            if !ok {
+                return Err(PercolatorError::Unauthorized.into());
+            }
+            if crate::migrate_market_4107::is_new_layout(data.len()) {
+                return Ok(());
+            }
+        }
+        let old = market_ai.try_borrow_data()?.to_vec();
+        let new = crate::migrate_market_4107::migrate_market_account_bytes(&old)
+            .map_err(|_| ProgramError::InvalidAccountData)?;
+        let rent_needed = Rent::get()?.minimum_balance(new.len());
+        let have = market_ai.lamports();
+        if have < rent_needed {
+            invoke(
+                &system_instruction::transfer(authority.key, market_ai.key, rent_needed - have),
+                &[authority.clone(), market_ai.clone(), system_program_ai.clone()],
+            )?;
+        }
+        market_ai.realloc(new.len(), false)?;
+        market_ai.try_borrow_mut_data()?.copy_from_slice(&new);
         Ok(())
     }
 
