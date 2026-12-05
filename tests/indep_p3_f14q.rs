@@ -1724,46 +1724,54 @@ struct C7Out { winner_paid: u128, per: Vec<u128>, r77s: Vec<Result<u64, Option<u
 /// The looped terminal wind-down of a Resolved C-7 world; `seniors` = (keypair, share ATA, domain).
 fn c7_finish(w: &mut P3, admin: &Keypair, t: &Keypair, tp: Pubkey, seed: &Keypair, seedp: Pubkey, lp: Pubkey, seniors: &[(&Keypair, Pubkey, u16)], v0: u128) -> C7Out {
     let mut w = w;
-    // Documented wind-down, in the rehearsal order -- each step is REPEATED until it is done
-    // (bounded 1,000). The drill called 101 once and CloseResolved 4x. The drill's market had a
-    // small public B chunk (1e6 on-chain) and needed ~332 calls of 101 and ~329 CloseResolved; with
-    // the engine-constant chunk (1e16 atoms) each step finishes in one call, so the loops below
-    // normally run once.
+    // Documented wind-down, in the rehearsal order -- the resolved closes are REPEATED
+    // round-robin until every account is done (bounded 64 rounds; see below). The drill called 101
+    // once and CloseResolved 4x. The drill's market had a small public B chunk (1e6 on-chain) and
+    // needed ~332 calls of 101 and ~329 CloseResolved; with the engine-constant chunk (1e16 atoms)
+    // each step finishes in one call, so the loop normally runs one or two rounds.
     let jo = admin.pubkey();
     let lp_flat = |w: &P3| w.env.svm.get_account(&lp).and_then(|a| state::read_portfolio(&a.data).ok()).map_or(true, |x| x.pnl >= 0 && x.legs.iter().all(|l| !l.active));
-    let mut n101 = 0u32;
-    while !lp_flat(&w) && n101 < 1_000 {
-        let (_, r101) = w.settle_resolved(jo, 0);
-        if n101 == 0 { eprintln!("C7 101 #1 -> {:?}", r101.as_ref().map_err(|e| code(e))); }
-        n101 += 1;
-        if r101.is_err() && n101 > 3 { break; }
-    }
-    let r8lp = w.close_portfolio_permissionless(lp, w.registry);
-    eprintln!("C7 101 x{n101} (vault LP flat {}); tag 8 vault LP -> {:?}", lp_flat(&w), r8lp.as_ref().map_err(|e| code(e)));
     let m = w.env.market;
     let nft = Pubkey::find_program_address(&[b"nft_registry", m.as_ref()], &w.env.program_id).0;
-    let paid = |w: &mut P3, k: &Keypair, p: Pubkey| -> (u128, u32) {
-        let mut tot = 0u128;
-        let mut n = 0u32;
-        while n < 1_000 {
-            let dest = w.token(k.pubkey(), 0);
-            // Owner-signed (the seeded markets set force_close_delay_slots, so a non-owner close of
-            // an open position waits for the delay; the owner can always close).
-            let r = w.send(ProgInstruction::CloseResolved { fee_rate_per_slot: 0 }, vec![
-                AccountMeta::new_readonly(k.pubkey(), true), AccountMeta::new(m, false), AccountMeta::new(p, false),
-                AccountMeta::new(dest, false), AccountMeta::new(w.env.vault, false), AccountMeta::new_readonly(w.env.vault_authority, false),
-                AccountMeta::new_readonly(spl_token::ID, false), AccountMeta::new_readonly(nft, false)], &[k]);
-            n += 1;
-            let got = w.tok(&dest) as u128;
-            tot += got;
-            if r.is_err() && n > 3 { eprintln!("C7 CloseResolved refused: {:?} {}", r.as_ref().map_err(|e| code(e)), r.as_ref().err().map(|e| e.chars().rev().take(200).collect::<String>().chars().rev().collect::<String>()).unwrap_or_default()); }
-            if got > 0 || (r.is_err() && n > 3) { break; }
-        }
-        (tot, n)
+    // A trader is done once its account holds nothing (flat, capital and PnL paid out) or is gone.
+    let done = |w: &P3, p: Pubkey| w.env.svm.get_account(&p).and_then(|a| state::read_portfolio(&a.data).ok())
+        .map_or(true, |x| x.legs.iter().all(|l| !l.active) && x.capital == 0 && x.pnl <= 0);
+    let close30 = |w: &mut P3, k: &Keypair, p: Pubkey| -> (Result<u64, String>, u128) {
+        let dest = w.token(k.pubkey(), 0);
+        // Owner-signed (the seeded markets set force_close_delay_slots, so a non-owner close of
+        // an open position waits for the delay; the owner can always close).
+        let r = w.send(ProgInstruction::CloseResolved { fee_rate_per_slot: 0 }, vec![
+            AccountMeta::new_readonly(k.pubkey(), true), AccountMeta::new(m, false), AccountMeta::new(p, false),
+            AccountMeta::new(dest, false), AccountMeta::new(w.env.vault, false), AccountMeta::new_readonly(w.env.vault_authority, false),
+            AccountMeta::new_readonly(spl_token::ID, false), AccountMeta::new_readonly(nft, false)], &[k]);
+        let got = w.tok(&dest) as u128;
+        (r, got)
     };
-    let (winner_paid, n30w) = paid(&mut w, &t, tp);
+    // Resolved closes ROUND-ROBIN (bounded): one 101 on the vault LP, one CloseResolved on the
+    // winner, one on the seed trader, repeated until every account is done. Since engine add1d027
+    // ("a resolved position keeps its loss weight until losses opposite are booked") a settled leg
+    // stays attached while a stored leg on the OTHER side of its asset has not settled its final
+    // K/F, so no account can be closed to completion before the accounts opposite it have been
+    // touched: the vault LP's short leg waits for the winner's first close, and the winner's
+    // payout waits for the vault LP (payout blocker). Closing one account to completion before
+    // the next (the pre-add1d027 driver) stalls; the engine re-staged 22 of its own tests the same way.
+    let (mut n101, mut n30w, mut n30s, mut winner_paid, mut seed_paid) = (0u32, 0u32, 0u32, 0u128, 0u128);
+    let (mut r101_first, mut r30w_last, mut r30s_last) = (None, None, None);
+    for _ in 0..64 {
+        let (lpd, wd, sd) = (lp_flat(&w), done(&w, tp), done(&w, seedp));
+        if lpd && wd && sd { break; }
+        if !lpd {
+            let (_, r101) = w.settle_resolved(jo, 0);
+            if n101 == 0 { r101_first = Some(r101.as_ref().map(|_| ()).map_err(|e| code(e))); }
+            n101 += 1;
+        }
+        if !wd { let (r, g) = close30(&mut w, t, tp); winner_paid += g; n30w += 1; r30w_last = Some(r.map(|_| ()).map_err(|e| code(&e))); }
+        if !sd { let (r, g) = close30(&mut w, seed, seedp); seed_paid += g; n30s += 1; r30s_last = Some(r.map(|_| ()).map_err(|e| code(&e))); }
+    }
+    eprintln!("C7 round-robin: 101 x{n101} (first {:?}; vault LP flat {}), winner 30 x{n30w} (last {:?}), seed 30 x{n30s} (last {:?})", r101_first, lp_flat(&w), r30w_last, r30s_last);
+    let r8lp = w.close_portfolio_permissionless(lp, w.registry);
+    eprintln!("C7 tag 8 vault LP -> {:?}", r8lp.as_ref().map_err(|e| code(e)));
     let r8t = w.close_portfolio_permissionless(tp, t.pubkey());
-    let (seed_paid, n30s) = paid(&mut w, &seed, seedp);
     let r8s = w.close_portfolio_permissionless(seedp, seed.pubkey());
     eprintln!("C7 winner paid {winner_paid} (CloseResolved x{n30w}), tag 8 winner -> {:?}; seed paid {seed_paid} (x{n30s}), tag 8 seed -> {:?}", r8t.as_ref().map_err(|e| code(e)), r8s.as_ref().map_err(|e| code(e)));
     let g = w.env.market_state().1;

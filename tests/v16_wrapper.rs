@@ -4558,8 +4558,14 @@ fn v16_wrapper_backing_fee_policy_does_not_floor_trades_without_new_backing_lien
     );
 }
 
-#[test]
-fn v16_wrapper_backing_fee_rejects_unsafe_charge_and_skips_without_new_lien_nocpi_and_cpi() {
+/// One fee-bearing domain-1 market: fee policy `fee_bps` (25% insurance share) installed
+/// before a 1_000-atom backing deposit, then A with `capital_a` capital and `pnl_a` of
+/// source-backed positive PnL on domain 1, and B with 2_000 capital.
+fn backing_fee_trade_fixture(
+    fee_bps: u16,
+    capital_a: u128,
+    pnl_a: u128,
+) -> (TestAccount, TestAccount, TestAccount, TestAccount, TestAccount, TestAccount) {
     let mut admin = signer();
     let mut market = market_account();
     init_market(&mut admin, &mut market);
@@ -4569,25 +4575,24 @@ fn v16_wrapper_backing_fee_rejects_unsafe_charge_and_skips_without_new_lien_nocp
     // policy first, matching upstream's own INV-014
     // `v16_program_backing_provider_exit_unfreezes_policy_change` ordering ("install
     // provider-approved fee terms" before "fund under provider-approved terms").
-    run_ix(
-        Instruction::UpdateBackingFeePolicy {
-            market_id: 1,
-            domain: 1,
-            fee_bps: 1_000,
-            // Fee-split floor enforcement (policy_v16::fee_split_floor_ok):
-            // see the sibling test above for why 0 -> 2_500 here doesn't
-            // change this test's behavior (total backing-fee rate is
-            // unaffected; only the insurance/LP split of any fee actually
-            // charged changes, and this scenario never charges one).
-            insurance_share_bps: 2_500,
-            policy_sequence: state::read_asset_control_sequences(&market.data, 0)
-                .unwrap()
-                .backing_fee_short
-                + 1,
-        },
-        &mut [&mut admin, &mut market],
-    )
-    .unwrap();
+    if fee_bps != 0 {
+        run_ix(
+            Instruction::UpdateBackingFeePolicy {
+                market_id: 1,
+                domain: 1,
+                fee_bps,
+                // Fee-split floor enforcement (policy_v16::fee_split_floor_ok): the split
+                // changes only where a charged fee goes, not the total backing-fee rate.
+                insurance_share_bps: 2_500,
+                policy_sequence: state::read_asset_control_sequences(&market.data, 0)
+                    .unwrap()
+                    .backing_fee_short
+                    + 1,
+            },
+            &mut [&mut admin, &mut market],
+        )
+        .unwrap();
+    }
     top_up_backing_bucket(&mut admin, &mut market, 1, 1_000, 10);
 
     let mut owner_a = signer();
@@ -4596,19 +4601,26 @@ fn v16_wrapper_backing_fee_rejects_unsafe_charge_and_skips_without_new_lien_nocp
     let mut account_b = portfolio_account();
     init_portfolio(&mut owner_a, &mut market, &mut account_a);
     init_portfolio(&mut owner_b, &mut market, &mut account_b);
-    deposit(&mut owner_a, &mut market, &mut account_a, 100);
+    deposit(&mut owner_a, &mut market, &mut account_a, capital_a);
     deposit(&mut owner_b, &mut market, &mut account_b, 2_000);
-    add_source_positive_pnl(&mut market, &mut account_a, 1, 1_000);
+    add_source_positive_pnl(&mut market, &mut account_a, 1, pnl_a);
+    (admin, market, owner_a, owner_b, account_a, account_b)
+}
 
-    let before_market = market.data.clone();
-    let before_a = account_a.data.clone();
-    let before_b = account_b.data.clone();
-    let too_expensive = run_ix(
+/// A buys 10 lots at 100 from B on asset 0 (IM = 10_000 bps, so 1_000 of initial margin).
+fn backing_fee_trade_10_lots(
+    owner_a: &mut TestAccount,
+    owner_b: &mut TestAccount,
+    market: &mut TestAccount,
+    account_a: &mut TestAccount,
+    account_b: &mut TestAccount,
+) -> Result<(), ProgramError> {
+    run_ix(
         Instruction::TradeNoCpi {
-            account_a_portfolio_id: portfolio_identity(&account_a).0,
-            account_a_position_epoch: portfolio_identity(&account_a).2,
-            account_b_portfolio_id: portfolio_identity(&account_b).0,
-            account_b_position_epoch: portfolio_identity(&account_b).2,
+            account_a_portfolio_id: portfolio_identity(account_a).0,
+            account_a_position_epoch: portfolio_identity(account_a).2,
+            account_b_portfolio_id: portfolio_identity(account_b).0,
+            account_b_position_epoch: portfolio_identity(account_b).2,
             market_id: 1,
             asset_index: 0,
             size_q: (10 * POS_SCALE) as i128,
@@ -4616,13 +4628,51 @@ fn v16_wrapper_backing_fee_rejects_unsafe_charge_and_skips_without_new_lien_nocp
             fee_bps: 0,
             backing_fee_cap_bps: 10_000,
         },
-        &mut [
-            &mut owner_a,
-            &mut owner_b,
-            &mut market,
-            &mut account_a,
-            &mut account_b,
-        ],
+        &mut [owner_a, owner_b, market, account_a, account_b],
+    )
+}
+
+#[test]
+fn v16_wrapper_backing_fee_rejects_unsafe_charge_and_skips_without_new_lien_nocpi_and_cpi() {
+    // Unsafe charge. A has 100 of capital and 950 of fully backed source PnL (1_000 of
+    // backing behind 950 of claims, so the credit rate is full and stays full under a lien).
+    // The 10-lot trade needs 1_000 of IM: equity 1_050 covers it without a fee (the no-fee
+    // control below is admitted with a 900-atom lien), and the 10% domain fee on that lien,
+    // 90, fits in A's capital (so the capital-covers-fee check passes) but leaves equity
+    // 10 + 950 = 960, below IM. The post-debit fee/IM guard must refuse it, atomically.
+    let (_admin0, mut control_market, mut control_owner_a, mut control_owner_b, mut control_a, mut control_b) =
+        backing_fee_trade_fixture(0, 100, 950);
+    backing_fee_trade_10_lots(
+        &mut control_owner_a,
+        &mut control_owner_b,
+        &mut control_market,
+        &mut control_a,
+        &mut control_b,
+    )
+    .expect("control: without a domain fee the same trade fits initial margin");
+    let control_account = state::read_portfolio(&control_a.data).unwrap();
+    assert!(
+        control_account.source_lien_counterparty_backing_num[1] > 0,
+        "control: the trade needs a new source-backed lien"
+    );
+    assert_eq!(control_account.capital, 100, "control: no fee without a fee policy");
+    assert_eq!(
+        control_account.source_lien_counterparty_backing_num[1],
+        900 * BOUND_SCALE,
+        "control: the lien covers the 900 of IM capital does not; with a 10% fee it would cost 90"
+    );
+
+    let (mut admin, mut market, mut owner_a, mut owner_b, mut account_a, mut account_b) =
+        backing_fee_trade_fixture(1_000, 100, 950);
+    let before_market = market.data.clone();
+    let before_a = account_a.data.clone();
+    let before_b = account_b.data.clone();
+    let too_expensive = backing_fee_trade_10_lots(
+        &mut owner_a,
+        &mut owner_b,
+        &mut market,
+        &mut account_a,
+        &mut account_b,
     );
     assert_eq!(
         too_expensive,
@@ -4632,6 +4682,44 @@ fn v16_wrapper_backing_fee_rejects_unsafe_charge_and_skips_without_new_lien_nocp
     assert_eq!(market.data, before_market);
     assert_eq!(account_a.data, before_a);
     assert_eq!(account_b.data, before_b);
+
+    // At the exact watermark (engine #250, upstream c7ae2256). With 1_000 of PnL on 1_000 of
+    // backing the lien leaves the rate full (unliened backing over the unliened claim
+    // bound), so the trade is admitted: the fee comes out of capital and equity after it
+    // still covers IM. Before #250 the lien cut the stored rate below full, which also cut
+    // A's credited PnL, so the wrapper's post-trade fee/IM check (it runs before the
+    // full-rate lien gate in the trade path) refused the trade with EngineLockActive: the
+    // refusal was real, but it came from the diluted rate, not from an unaffordable fee.
+    {
+        let (_wm_admin, mut wm_market, mut wm_owner_a, mut wm_owner_b, mut wm_a, mut wm_b) =
+            backing_fee_trade_fixture(1_000, 100, 1_000);
+        backing_fee_trade_10_lots(
+            &mut wm_owner_a,
+            &mut wm_owner_b,
+            &mut wm_market,
+            &mut wm_a,
+            &mut wm_b,
+        )
+        .expect("at the exact watermark the lien keeps the rate full and the fee fits IM");
+        let (_, group) = state::read_market(&wm_market.data).unwrap();
+        let account = state::read_portfolio(&wm_a.data).unwrap();
+        let lien_atoms = account.source_lien_counterparty_backing_num[1] / BOUND_SCALE;
+        let fee = 100 - account.capital;
+        assert_eq!(lien_atoms, 900, "the trade liens the 900 of IM that capital does not cover");
+        assert_eq!(fee, 90, "10% domain fee on the 900-atom lien");
+        assert_eq!(group.insurance, 22, "25% insurance share of the 90 fee, floored");
+        // equity after the fee: 10 capital + 1_000 fully credited PnL = 1_010 >= 1_000 IM
+        assert_eq!(
+            group.source_credit[1].credit_rate_num,
+            percolator::CREDIT_RATE_SCALE,
+            "the lien at the exact watermark must not dilute live positive claims"
+        );
+        assert!(
+            group.source_credit[1].fresh_reserved_backing_num
+                >= group.source_credit[1].positive_claim_bound_num,
+            "claims stay fully backed"
+        );
+    }
 
     // sync/w3b-backing-fee-consent: the fee rate can no longer be lowered here either -- the
     // bucket is still funded, so any rate change (including a reduction) is frozen by the same

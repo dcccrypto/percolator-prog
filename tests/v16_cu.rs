@@ -7346,9 +7346,15 @@ fn run_source_credit_watermark_trade_case(
             },
         );
     }
+    // Capital below the IM of the +1-lot increase but within it once the fully credited
+    // 100 of PnL counts, so in BOTH directions the increase needs a new source-credit lien on
+    // `winning_domain` and fits margin at the full rate: PositiveSize 260 vs IM 315
+    // (+11 lots asset 1 @95 plus 20 @105), NegativeSize 250 vs IM 306 (-20 @95, -11 @105).
+    // (NegativeSize was 100, which left it under margin at the watermark, so it never reached
+    // the #250 admission or the full-rate lien gate on domain 0.)
     let forced_capital = match direction {
         SourceCreditWatermarkDirection::PositiveSize => 260,
-        SourceCreditWatermarkDirection::NegativeSize => 100,
+        SourceCreditWatermarkDirection::NegativeSize => 250,
     };
     env.force_portfolio_capital_for_benchmark(cross_account, forced_capital);
 
@@ -7398,10 +7404,36 @@ fn run_source_credit_watermark_trade_case(
             Some((ctx, delegate))
         }
     };
-    let before_market = env.svm.get_account(&env.market).unwrap();
-    let before_cross = env.svm.get_account(&cross_account).unwrap();
-    let before_counterparty = env.svm.get_account(&counterparty_account).unwrap();
-    let over_watermark = try_source_credit_watermark_trade(
+    // Under-backed case: one atom of the domain's fresh backing short of its claims, the
+    // credit rate is below full and a trade that raises a lien on the domain must be refused
+    // by the wrapper's full-rate lien gate, atomically. The shortfall is written directly
+    // (backing, engine vault and token vault all down one atom, the stored rate recomputed).
+    // The trader also gets two more atoms of capital than in the exact-watermark case below,
+    // more than the one atom of credit the lower rate takes away, so its margin is strictly
+    // better than there; since both directions are admitted at the exact watermark, the
+    // refusal can only be the under-backed lien (EngineLockActive, Custom 21). The exact-watermark state is put back
+    // afterwards, so the case below runs on the untouched setup.
+    let watermark_market = env.svm.get_account(&env.market).unwrap();
+    let watermark_vault = env.svm.get_account(&env.vault).unwrap();
+    let watermark_cross = env.svm.get_account(&cross_account).unwrap();
+    env.mutate_market(|_cfg, group| {
+        let bucket = &mut group.source_backing_buckets[winning_domain];
+        bucket.fresh_unliened_backing_num -= BOUND_SCALE;
+        let source = &mut group.source_credit[winning_domain];
+        source.fresh_reserved_backing_num -= BOUND_SCALE;
+        assert_eq!(source.valid_liened_backing_num, 0, "no lien before the increase");
+        source.credit_rate_num = source.fresh_reserved_backing_num * percolator::CREDIT_RATE_SCALE
+            / source.positive_claim_bound_num;
+        assert!(source.credit_rate_num < percolator::CREDIT_RATE_SCALE);
+        group.vault -= 1;
+    });
+    env.force_portfolio_capital_for_benchmark(cross_account, forced_capital + 2);
+    let vault_tokens = env.token_amount(env.vault);
+    env.set_token_account_amount(env.vault, env.mint, env.vault_authority, vault_tokens + 1);
+    let under_market = env.svm.get_account(&env.market).unwrap();
+    let under_cross = env.svm.get_account(&cross_account).unwrap();
+    let under_counterparty = env.svm.get_account(&counterparty_account).unwrap();
+    let under_backed = try_source_credit_watermark_trade(
         &mut env,
         path,
         matcher_program,
@@ -7416,28 +7448,77 @@ fn run_source_credit_watermark_trade_case(
         0,
     );
     assert!(
-        over_watermark.is_err(),
-        "{path:?} {direction:?} risk increase must reject at the exact source-credit watermark"
+        matches!(&under_backed, Err(e) if e.contains("Custom(21)")),
+        "{path:?} {direction:?} risk increase on an under-backed source domain must hit the full-rate lien gate (EngineLockActive, Custom 21): {under_backed:?}"
     );
-    assert_eq!(
-        env.svm.get_account(&env.market).unwrap().data,
-        before_market.data
-    );
-    assert_eq!(
-        env.svm.get_account(&cross_account).unwrap().data,
-        before_cross.data
-    );
+    assert_eq!(env.svm.get_account(&env.market).unwrap().data, under_market.data);
+    assert_eq!(env.svm.get_account(&cross_account).unwrap().data, under_cross.data);
     assert_eq!(
         env.svm.get_account(&counterparty_account).unwrap().data,
-        before_counterparty.data
+        under_counterparty.data
     );
+    env.svm.set_account(env.market, watermark_market).unwrap();
+    env.svm.set_account(env.vault, watermark_vault).unwrap();
+    env.svm.set_account(cross_account, watermark_cross).unwrap();
+    env.svm.expire_blockhash();
+
+    // Engine #250 (upstream c7ae2256; prog restatement upstream ca2aaa11). At the exact
+    // watermark the domain is still fully backed, and the lien an increase needs pledges
+    // backing that already stands behind the trader's own face. The rate is unliened backing
+    // over the unliened claim bound, so the lien dilutes nobody and the watermark by itself
+    // no longer rejects the increase. (Before #250 the pledged face stayed in the
+    // denominator, the stored rate fell below full, and the wrapper's full-rate lien gate
+    // refused every direction.)
+    let before_market = env.svm.get_account(&env.market).unwrap();
+    let before_cross = env.svm.get_account(&cross_account).unwrap();
+    let before_counterparty = env.svm.get_account(&counterparty_account).unwrap();
+    let at_watermark = try_source_credit_watermark_trade(
+        &mut env,
+        path,
+        matcher_program,
+        pre_matcher,
+        &cross_owner,
+        cross_account,
+        &counterparty_owner,
+        counterparty_account,
+        1,
+        side_sign * SAFE_INCREASE_Q,
+        asset1_mark,
+        0,
+    );
+    // Admitted in both directions, so #250 is exercised on both winning domains: domain 1
+    // (PositiveSize) and domain 0 (NegativeSize).
+    let _ = (&before_market, &before_cross, &before_counterparty);
+    assert!(
+        at_watermark.is_ok(),
+        "{path:?} {direction:?} risk increase at the exact source-credit watermark failed: {at_watermark:?}"
+    );
+    let (_, at_watermark_group) = env.market_state();
+    let at_watermark_source = at_watermark_group.source_credit[winning_domain];
+    assert_eq!(
+        at_watermark_source.credit_rate_num,
+        percolator::CREDIT_RATE_SCALE,
+        "{path:?} {direction:?} lien at the exact watermark must not dilute live positive claims"
+    );
+    assert_eq!(
+        at_watermark_source.fresh_reserved_backing_num,
+        at_watermark_source.positive_claim_bound_num,
+        "{path:?} {direction:?} claims stay fully backed: the lien pledges existing backing, it neither adds nor removes any"
+    );
+    let lien_at_watermark = env.portfolio_state(cross_account).source_lien_effective_reserved[winning_domain];
+    assert!(
+        lien_at_watermark > 0,
+        "{path:?} {direction:?} the admitted increase must reserve a source-credit lien"
+    );
+    assert!(at_watermark_source.valid_liened_backing_num > 0);
 
     env.top_up_backing_bucket(winning_domain as u16, 5_000, 10);
+    // No new trader capital for the second increase: it must grow the lien (with a deposit
+    // the existing lien would cover it and the lien check below would be vacuous).
     let second_pass_deposit = match direction {
         SourceCreditWatermarkDirection::PositiveSize => 50,
         SourceCreditWatermarkDirection::NegativeSize => 200,
     };
-    env.deposit(&cross_owner, cross_account, second_pass_deposit);
     env.deposit(
         &counterparty_owner,
         counterparty_account,
@@ -7473,8 +7554,67 @@ fn run_source_credit_watermark_trade_case(
         "{path:?} {direction:?} must not dilute live positive claims"
     );
     assert!(
-        cross_after.source_lien_effective_reserved[winning_domain] > 0,
-        "{path:?} {direction:?} must reserve source credit once surplus backing exists"
+        cross_after.source_lien_effective_reserved[winning_domain] > lien_at_watermark,
+        "{path:?} {direction:?} the second increase must grow the source-credit lien (from {lien_at_watermark})"
+    );
+
+    // The watermark binds the provider. Measured here, where provider principal (ledger and
+    // engine mirror, 5_000 from the top-up) is far above the withdrawable surplus, so the
+    // wrapper ledger check and the fix C principal cap both pass and the refusal can only be
+    // the engine's claim watermark (available unliened backing >= claim bound): one atom past
+    // the surplus is refused with EngineLockActive (Custom 21) and writes nothing; exactly the
+    // surplus leaves and lands the domain on the watermark.
+    let (_, g) = env.market_state();
+    let unliened = g.source_backing_buckets[winning_domain].fresh_unliened_backing_num;
+    let claims = g.source_credit[winning_domain].positive_claim_bound_num;
+    assert!(unliened > claims, "{path:?} {direction:?} vacuity: surplus backing exists");
+    let surplus = (unliened - claims) / BOUND_SCALE;
+    let ledger_principal = state::read_backing_domain_ledger(
+        &env
+            .svm
+            .get_account(&state::derive_lp_backing_ledger(&env.program_id, &env.market, winning_domain as u16).0)
+            .unwrap()
+            .data,
+    )
+    .unwrap()
+    .total_principal_atoms;
+    let principal_num = {
+        let mut data = env.svm.get_account(&env.market).unwrap().data;
+        let (_, v) = state::market_view_mut(&mut data).unwrap();
+        let slot = &v.markets[winning_domain / 2].engine;
+        if winning_domain % 2 == 0 {
+            slot.provider_principal_long.get()
+        } else {
+            slot.provider_principal_short.get()
+        }
+    };
+    assert!(surplus + 1 <= ledger_principal, "{path:?} {direction:?} ledger principal covers the probe");
+    assert!((surplus + 1) * BOUND_SCALE <= principal_num, "{path:?} {direction:?} fix C cap covers the probe");
+    let market_before_probe = env.svm.get_account(&env.market).unwrap();
+    env.svm.expire_blockhash();
+    let over_watermark_withdraw = env.try_withdraw_backing_bucket_to_admin_token_with_cu(
+        watermark_withdraw_dest,
+        winning_domain as u16,
+        surplus + 1,
+    );
+    assert!(
+        matches!(&over_watermark_withdraw, Err(e) if e.contains("Custom(21)")),
+        "{path:?} {direction:?} provider withdrawal past the watermark must hit the claim watermark (EngineLockActive, Custom 21): {over_watermark_withdraw:?}"
+    );
+    assert_eq!(env.svm.get_account(&env.market).unwrap().data, market_before_probe.data);
+    env.svm.expire_blockhash();
+    env.try_withdraw_backing_bucket_to_admin_token_with_cu(
+        watermark_withdraw_dest,
+        winning_domain as u16,
+        surplus,
+    )
+    .unwrap_or_else(|e| panic!("{path:?} {direction:?} withdrawing exactly the surplus: {e}"));
+    let (_, g) = env.market_state();
+    assert!(
+        g.source_backing_buckets[winning_domain].fresh_unliened_backing_num
+            - g.source_credit[winning_domain].positive_claim_bound_num
+            < BOUND_SCALE,
+        "{path:?} {direction:?} the exact surplus lands the domain on the watermark"
     );
 }
 
@@ -20226,12 +20366,53 @@ fn seed_legacy_ledgerless_consumed_backing(
         );
     });
 
+    // The historical deposit was a provider's: all of it is provider principal
+    // (engine S10 mirror). Consumption leaves principal alone, so the mirror
+    // holds the whole deposit, fresh + consumed, the same figure the #433
+    // migration reconstructs as ledger principal. Every market created on the
+    // v2.2 layout records it on deposit; this fixture writes it directly
+    // because it bypasses the deposit path. Engine fix C caps every provider
+    // exit at this mirror (upstream 189ddaf1, whose fixtures seed it the same
+    // way). The runtime group read by `mutate_market` does not carry it, so
+    // it is written through the account view.
+    seed_legacy_provider_principal(env, domain, total_atoms);
+
     env.set_token_account_amount(
         env.vault,
         env.mint,
         env.vault_authority,
         u64::try_from(total_atoms).expect("legacy vault amount fits u64"),
     );
+}
+
+fn legacy_provider_principal_atoms(env: &V16CuEnv, domain: usize) -> u128 {
+    let mut data = env.svm.get_account(&env.market).unwrap().data;
+    let (_, g) = state::market_view_mut(&mut data).unwrap();
+    let slot = &g.markets[domain / 2].engine;
+    let num = if domain % 2 == 0 {
+        slot.provider_principal_long.get()
+    } else {
+        slot.provider_principal_short.get()
+    };
+    num / BOUND_SCALE
+}
+
+fn seed_legacy_provider_principal(env: &mut V16CuEnv, domain: usize, principal_atoms: u128) {
+    let num = principal_atoms
+        .checked_mul(BOUND_SCALE)
+        .expect("legacy principal scale");
+    let mut account = env.svm.get_account(&env.market).expect("market account");
+    {
+        let (_, g) = state::market_view_mut(&mut account.data).unwrap();
+        let slot = &mut g.markets[domain / 2].engine;
+        if domain % 2 == 0 {
+            slot.provider_principal_long = percolator::V16PodU128::new(num);
+        } else {
+            slot.provider_principal_short = percolator::V16PodU128::new(num);
+        }
+    }
+    env.svm.set_account(env.market, account).unwrap();
+    assert_eq!(legacy_provider_principal_atoms(env, domain), principal_atoms);
 }
 
 #[test]
@@ -20310,6 +20491,11 @@ fn v16_bpf_legacy_ledgerless_backing_zero_topup_reconciles_before_withdraw() {
         migrated.total_deposited_atoms, 0,
         "migration must not invent historical lifetime deposit flow"
     );
+    assert_eq!(
+        legacy_provider_principal_atoms(&env, DOMAIN as usize),
+        100,
+        "zero-amount TopUp must not mutate the engine principal mirror"
+    );
 
     // The 60 atoms that are actually fresh must remain withdrawable.
     env.svm.expire_blockhash();
@@ -20349,6 +20535,11 @@ fn v16_bpf_legacy_ledgerless_backing_zero_topup_reconciles_before_withdraw() {
     assert_eq!(ledger_after.total_principal_withdrawn_atoms, 60);
     assert_eq!(ledger_after.cumulative_loss_atoms, 40);
     assert_eq!(ledger_after.cumulative_recovery_atoms, 0);
+    assert_eq!(
+        legacy_provider_principal_atoms(&env, DOMAIN as usize),
+        40,
+        "the withdrawal debits the engine principal mirror like the ledger"
+    );
 }
 
 #[test]
@@ -20735,6 +20926,11 @@ fn v16_bpf_legacy_ledgerless_resolved_zero_topup_reconciles_without_reopening_de
         migrated.total_deposited_atoms, 0,
         "migration must not fabricate historical deposit flow"
     );
+    assert_eq!(
+        legacy_provider_principal_atoms(&env, DOMAIN as usize),
+        100,
+        "zero-amount TopUp must not mutate the engine principal mirror"
+    );
 
     // Existing resolved backing withdrawal must work after reconciliation.
     env.svm.expire_blockhash();
@@ -20773,6 +20969,11 @@ fn v16_bpf_legacy_ledgerless_resolved_zero_topup_reconciles_without_reopening_de
 
     assert_eq!(ledger_after.total_principal_atoms, 60);
     assert_eq!(ledger_after.total_principal_withdrawn_atoms, 40);
+    assert_eq!(
+        legacy_provider_principal_atoms(&env, DOMAIN as usize),
+        60,
+        "the withdrawal debits the engine principal mirror like the ledger"
+    );
 }
 
 // ════════════════════════════════════════════════════════════════════════════
