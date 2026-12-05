@@ -16089,7 +16089,11 @@ pub mod processor {
         // run beside open resolved receipts; they must never lower the claim-free residual that
         // is reserved for those receipts. Fail closed if they do.
         let reserve = match instruction_data.first() {
-            Some(77) | Some(78) | Some(102) | Some(110) => {
+            Some(77) | Some(78) | Some(91) | Some(102) | Some(110) => {
+                // Vault-pot guard (#249 short-paid winner): loser-paid stray owed to a short
+                // receipt leaves the pots for the residual before the exit can take it, or (91,
+                // P2-3) before a rebalance can move it between pots.
+                vault_release_terminal_stray_in_writable_markets(program_id, accounts)?;
                 Some(resolved_receipt_reserve_snapshot(program_id, accounts)?)
             }
             _ => None,
@@ -30607,6 +30611,9 @@ pub mod processor {
             // backing in the SIBLING pot covers a winner's claim pot before the engine realises
             // it at a sub-unit credit rate (the Resolved twin of the Live relabel / top-up).
             vault_cover_resolved_claim_shortfall(program_id, market_ai.key, &cfg, &mut group, &mut portfolio)?;
+            // Vault-pot guard P2-2: a short receipt's close takes the loser-paid stray owed to it
+            // (#249 need) without waiting for a 77/78/102/110 crank. No-op when the need is 0.
+            vault_release_terminal_stray_to_short_receipts(&mut group)?;
             let receipt_only_before = portfolio_is_receipt_only(&portfolio)?;
             let reserved_residual = receipt_reserve_bound(&group)?;
             let insurance_before = group.header.insurance.get();
@@ -30775,6 +30782,10 @@ pub mod processor {
             group
                 .advance_resolved_slot_not_atomic(authenticated_slot)
                 .map_err(map_v16_error)?;
+            // Vault-pot guard P2-2: release the stray owed to short receipts (#249 need) before the
+            // reserve bound is read, so the top-up pays at the raised rate. No-op when the need
+            // is 0. (No residual-snapshot reserve check here: 46 legitimately debits the residual.)
+            vault_release_terminal_stray_to_short_receipts(&mut group)?;
             let receipt_only_before = portfolio_is_receipt_only(&portfolio)?;
             let reserved_residual = receipt_reserve_bound(&group)?;
             let payout = group
@@ -33566,6 +33577,9 @@ pub mod processor {
             reject_permissionless_resolve_matured_live_view(&cfg_v, &group)?;
         }
 
+        // P2-3: vault-owned atoms that leave the source (set below; re-credited as owned at the
+        // destination).
+        let owned_moved: u128;
         // ── Source side: withdraw idle backing. Mirrors the withdrawability gate
         //    in percolator::v16::prepare_counterparty_backing_withdraw_delta plus
         //    the RESYNC 5ebd136 dual watermark gate from handle_execute_redemption,
@@ -33654,7 +33668,14 @@ pub mod processor {
                     .ok_or(PercolatorError::EngineCounterUnderflow)?,
             );
             from_ledger.total_principal_atoms -= amount;
+            // P2-3 (vault-pot guard review): only the vault-OWNED atoms that actually leave the
+            // source are re-credited as owned (and as Fix C provider principal) at the
+            // destination. Ledger principal can exceed the owned counter (A3 cross-pot netting
+            // relabels ledger principal only), and then `amount` includes loser-paid stray; it
+            // must arrive as stray, never as owned principal.
+            let owned_before = vault_pot_owned(&group, from_domain as usize)?;
             vault_pot_owned_adjust(&mut group, from_domain as usize, amount, false)?;
+            owned_moved = owned_before - vault_pot_owned(&group, from_domain as usize)?;
             write_or_init_backing_domain_ledger(
                 &mut from_ledger_data,
                 &from_ledger,
@@ -33704,12 +33725,14 @@ pub mod processor {
             if nonbound_pot_over_impaired_e3(&to_source_pre, &to_bucket_pre, &to_ledger) {
                 return Err(PercolatorError::LpVaultTargetPotImpaired.into());
             }
-            add_fresh_counterparty_backing_view(
+            add_fresh_counterparty_backing_view_owned(
                 &mut group,
                 to_domain as usize,
                 backing_num,
                 crate::constants::LP_VAULT_BACKING_EXPIRY_SLOT,
+                false,
             )?;
+            vault_pot_owned_adjust(&mut group, to_domain as usize, owned_moved, true)?;
             {
                 let (_, to_bucket_post) = backing_domain_parts_view(&group, to_domain as usize)?;
                 to_ledger.last_observed_unavailable_principal_atoms =
@@ -36328,13 +36351,50 @@ pub mod processor {
         if atoms == 0 {
             return Ok(());
         }
-        let num = atoms
-            .checked_mul(BOUND_SCALE)
-            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
         let vault_before = group.header.vault.get();
         if atoms > vault_before {
             return Err(PercolatorError::EngineLockActive.into());
         }
+        vault_pot_fresh_backing_decrement(group, domain, atoms)?;
+        group.header.vault = percolator::V16PodU128::new(vault_before - atoms);
+        vault_pot_owned_adjust(group, domain, atoms, false)?;
+        Ok(())
+    }
+
+    /// Info-1 (vault-pot guard review): decrement `atoms` of pot `domain`'s UNOWNED Fresh backing
+    /// (loser-paid stray, `fresh - vault-owned`) without touching `header.vault`, the vault-owned
+    /// counter or the engine's provider-principal mirror. The atoms stay in the vault as
+    /// claim-free residual. Refuses more than the pot's stray, so it can never reach owned
+    /// principal (and so never the Fix C mirror).
+    #[inline(never)]
+    fn vault_pot_unowned_decrement(
+        group: &mut state::MarketViewMutV16<'_>,
+        domain: usize,
+        atoms: u128,
+    ) -> ProgramResult {
+        if atoms == 0 {
+            return Ok(());
+        }
+        let (_, bucket) = backing_domain_parts_view(group, domain)?;
+        let stray = (bucket.fresh_unliened_backing_num / BOUND_SCALE).saturating_sub(vault_pot_owned(group, domain)?);
+        if atoms > stray {
+            return Err(PercolatorError::EngineLockActive.into());
+        }
+        vault_pot_fresh_backing_decrement(group, domain, atoms)
+    }
+
+    /// The engine-side half shared by the two decrements above: pot `domain`'s Fresh unliened
+    /// backing, its source's fresh reserve and the header aggregate drop by `atoms` (credit rate
+    /// recomputed; fails with NO mutation if the pot would be left under-backed against its
+    /// claims). `header.vault`, vault-owned and the principal mirror are the caller's.
+    fn vault_pot_fresh_backing_decrement(
+        group: &mut state::MarketViewMutV16<'_>,
+        domain: usize,
+        atoms: u128,
+    ) -> ProgramResult {
+        let num = atoms
+            .checked_mul(BOUND_SCALE)
+            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
         let asset_index = domain / 2;
         if asset_index >= group.markets.len() {
             return Err(PercolatorError::InvalidInstruction.into());
@@ -36398,8 +36458,6 @@ pub mod processor {
                 .checked_add(1)
                 .ok_or(PercolatorError::EngineArithmeticOverflow)?,
         );
-        group.header.vault = percolator::V16PodU128::new(vault_before - atoms);
-        vault_pot_owned_adjust(group, domain, atoms, false)?;
         Ok(())
     }
 
@@ -37996,6 +38054,123 @@ pub mod processor {
             group.validate_shape().map_err(map_v16_error)?;
         }
         Ok(credited)
+    }
+
+    /// Vault-pot guard for the short-paid winner (engine #249 / Fix C; Khubair 2026-12-05).
+    ///
+    /// At Resolved terminal-flat with receipts OPEN, if the engine's #249 junior payout need is
+    /// positive (the payout ledger's `snapshot_residual` is below `ceil(claim bound)`, so an open
+    /// receipt is paid at a rate below one), the loser-paid STRAY of the bound asset's pots (Fresh,
+    /// claim-free backing beyond the vault-owned counter, `vault_terminal_stray_atoms`) is not the
+    /// vault's: in the engine it lapses with the bucket into the junior pool and raises the
+    /// receipts (`resolved_counterparty_backing_surplus` keeps the need back; Fix C never lets the
+    /// provider take backing beyond its principal). The wrapper's bound pots never lapse (sentinel
+    /// restamp), so do the lapse's work for exactly that part here, BEFORE 77/78/102/110 can absorb
+    /// or price it: release `min(stray, need)` from the pots into the claim-free residual
+    /// (`header.vault` unchanged, the pot's UNOWNED fresh backing down through
+    /// `vault_pot_unowned_decrement`; vault-owned counter and principal mirror never touched) and
+    /// credit it to the payout
+    /// ledger exactly as the engine credits post-snapshot residual released by an expiry
+    /// (`credit_post_snapshot_residual_not_atomic`: snapshot residual and legacy snapshot up, rate
+    /// recomputed). The short receipts are then paid from the residual (P3 option (b)) at the
+    /// raised rate; stray above the need stays where it was (F-14). No-op when the need is 0.
+    /// Returns the atoms released.
+    #[inline(never)]
+    fn vault_release_terminal_stray_to_short_receipts(
+        group: &mut state::MarketViewMutV16<'_>,
+    ) -> Result<u128, ProgramError> {
+        if group.header.payout_snapshot_captured == 0 || !resolved_terminal_flat(group)?.1 {
+            return Ok(0);
+        }
+        let Some(a) = market_bound_vault_asset(group)? else {
+            return Ok(0);
+        };
+        let mut ledger = group
+            .header
+            .resolved_payout_ledger
+            .try_to_runtime()
+            .map_err(map_v16_error)?;
+        // P2-1: a halted payout ledger fails closed, as the engine's `resolved_junior_payout_pool`
+        // does (RecoveryRequired), so no exit can move stray while payouts are halted.
+        if ledger.payout_halted {
+            return Err(map_v16_error(percolator::V16Error::RecoveryRequired));
+        }
+        let bound_num = ledger
+            .terminal_claim_exact_receipts_num
+            .checked_add(ledger.terminal_claim_bound_unreceipted_num)
+            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+        // `kernel_resolved_junior_backing_need_num`, in atoms.
+        let need = bound_num.div_ceil(BOUND_SCALE).saturating_sub(ledger.snapshot_residual);
+        if need == 0 {
+            return Ok(0);
+        }
+        let stray = vault_terminal_stray_atoms(group, a)?;
+        let mut released = 0u128;
+        for (i, d) in [a * 2, a * 2 + 1].into_iter().enumerate() {
+            let x = stray[i].min(need - released);
+            if x == 0 {
+                continue;
+            }
+            // Info-1: unowned backing only; `header.vault`, vault-owned and the principal mirror
+            // are never touched (no decrement-and-restore round trip).
+            vault_pot_unowned_decrement(group, d, x)?;
+            released += x;
+            solana_program::log::sol_log(&alloc::format!(
+                "p3_terminal_stray_to_short_receipts from={} atoms={} need={}",
+                d, x, need
+            ));
+        }
+        if released == 0 {
+            return Ok(0);
+        }
+        ledger.snapshot_residual = ledger
+            .snapshot_residual
+            .checked_add(released)
+            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+        // `kernel_recompute_resolved_payout_rate` (bound_num > 0 here: the need is positive).
+        ledger.current_payout_rate_num = ledger
+            .snapshot_residual
+            .checked_mul(BOUND_SCALE)
+            .ok_or(PercolatorError::EngineArithmeticOverflow)?
+            .min(bound_num);
+        ledger.current_payout_rate_den = bound_num;
+        group.header.payout_snapshot = percolator::V16PodU128::new(
+            group
+                .header
+                .payout_snapshot
+                .get()
+                .checked_add(released)
+                .ok_or(PercolatorError::EngineArithmeticOverflow)?,
+        );
+        group.header.resolved_payout_ledger =
+            percolator::ResolvedPayoutLedgerV16Account::from_runtime(&ledger);
+        group.validate_shape().map_err(map_v16_error)?;
+        Ok(released)
+    }
+
+    /// Runs `vault_release_terminal_stray_to_short_receipts` on every writable market account in
+    /// `accounts`, before a Resolved vault-pot exit (77/78/102/110) can absorb or price the stray.
+    #[inline(never)]
+    fn vault_release_terminal_stray_in_writable_markets(
+        program_id: &Pubkey,
+        accounts: &[AccountInfo],
+    ) -> ProgramResult {
+        for ai in accounts.iter() {
+            if !ai.is_writable || ai.owner != program_id {
+                continue;
+            }
+            let Ok(mut data) = ai.try_borrow_mut_data() else {
+                continue;
+            };
+            if data.len() < crate::constants::MIN_MARKET_ACCOUNT_LEN {
+                continue;
+            }
+            let Ok((_, mut group)) = state::market_view_mut(&mut data) else {
+                continue;
+            };
+            vault_release_terminal_stray_to_short_receipts(&mut group)?;
+        }
+        Ok(())
     }
 
     /// F-1 (security review of E1, 2026-10-04): before ANY slab-global Residual is absorbed into
