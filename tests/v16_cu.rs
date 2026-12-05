@@ -7398,10 +7398,36 @@ fn run_source_credit_watermark_trade_case(
             Some((ctx, delegate))
         }
     };
-    let before_market = env.svm.get_account(&env.market).unwrap();
-    let before_cross = env.svm.get_account(&cross_account).unwrap();
-    let before_counterparty = env.svm.get_account(&counterparty_account).unwrap();
-    let over_watermark = try_source_credit_watermark_trade(
+    // Under-backed case: one atom of the domain's fresh backing short of its claims, the
+    // credit rate is below full and a trade that raises a lien on the domain must be refused
+    // by the wrapper's full-rate lien gate, atomically. The shortfall is written directly
+    // (backing, engine vault and token vault all down one atom, the stored rate recomputed).
+    // The trader also gets two more atoms of capital than in the exact-watermark case below,
+    // more than the one atom of credit the lower rate takes away, so its margin is strictly
+    // better than there; for PositiveSize (admitted at the exact watermark) the refusal can
+    // therefore only be the under-backed lien. The exact-watermark state is put back
+    // afterwards, so the case below runs on the untouched setup.
+    let watermark_market = env.svm.get_account(&env.market).unwrap();
+    let watermark_vault = env.svm.get_account(&env.vault).unwrap();
+    let watermark_cross = env.svm.get_account(&cross_account).unwrap();
+    env.mutate_market(|_cfg, group| {
+        let bucket = &mut group.source_backing_buckets[winning_domain];
+        bucket.fresh_unliened_backing_num -= BOUND_SCALE;
+        let source = &mut group.source_credit[winning_domain];
+        source.fresh_reserved_backing_num -= BOUND_SCALE;
+        assert_eq!(source.valid_liened_backing_num, 0, "no lien before the increase");
+        source.credit_rate_num = source.fresh_reserved_backing_num * percolator::CREDIT_RATE_SCALE
+            / source.positive_claim_bound_num;
+        assert!(source.credit_rate_num < percolator::CREDIT_RATE_SCALE);
+        group.vault -= 1;
+    });
+    env.force_portfolio_capital_for_benchmark(cross_account, forced_capital + 2);
+    let vault_tokens = env.token_amount(env.vault);
+    env.set_token_account_amount(env.vault, env.mint, env.vault_authority, vault_tokens + 1);
+    let under_market = env.svm.get_account(&env.market).unwrap();
+    let under_cross = env.svm.get_account(&cross_account).unwrap();
+    let under_counterparty = env.svm.get_account(&counterparty_account).unwrap();
+    let under_backed = try_source_credit_watermark_trade(
         &mut env,
         path,
         matcher_program,
@@ -7416,20 +7442,108 @@ fn run_source_credit_watermark_trade_case(
         0,
     );
     assert!(
-        over_watermark.is_err(),
-        "{path:?} {direction:?} risk increase must reject at the exact source-credit watermark"
+        under_backed.is_err(),
+        "{path:?} {direction:?} risk increase on an under-backed source domain must reject"
+    );
+    assert_eq!(env.svm.get_account(&env.market).unwrap().data, under_market.data);
+    assert_eq!(env.svm.get_account(&cross_account).unwrap().data, under_cross.data);
+    assert_eq!(
+        env.svm.get_account(&counterparty_account).unwrap().data,
+        under_counterparty.data
+    );
+    env.svm.set_account(env.market, watermark_market).unwrap();
+    env.svm.set_account(env.vault, watermark_vault).unwrap();
+    env.svm.set_account(cross_account, watermark_cross).unwrap();
+    env.svm.expire_blockhash();
+
+    // Engine #250 (upstream c7ae2256; prog restatement upstream ca2aaa11). At the exact
+    // watermark the domain is still fully backed, and the lien an increase needs pledges
+    // backing that already stands behind the trader's own face. The rate is unliened backing
+    // over the unliened claim bound, so the lien dilutes nobody and the watermark by itself
+    // no longer rejects the increase. (Before #250 the pledged face stayed in the
+    // denominator, the stored rate fell below full, and the wrapper's full-rate lien gate
+    // refused every direction.)
+    let before_market = env.svm.get_account(&env.market).unwrap();
+    let before_cross = env.svm.get_account(&cross_account).unwrap();
+    let before_counterparty = env.svm.get_account(&counterparty_account).unwrap();
+    let at_watermark = try_source_credit_watermark_trade(
+        &mut env,
+        path,
+        matcher_program,
+        pre_matcher,
+        &cross_owner,
+        cross_account,
+        &counterparty_owner,
+        counterparty_account,
+        1,
+        side_sign * SAFE_INCREASE_Q,
+        asset1_mark,
+        0,
+    );
+    match direction {
+        SourceCreditWatermarkDirection::PositiveSize => {
+            assert!(
+                at_watermark.is_ok(),
+                "{path:?} {direction:?} risk increase at the exact source-credit watermark failed: {at_watermark:?}"
+            );
+            let (_, at_watermark_group) = env.market_state();
+            let at_watermark_source = at_watermark_group.source_credit[winning_domain];
+            assert_eq!(
+                at_watermark_source.credit_rate_num,
+                percolator::CREDIT_RATE_SCALE,
+                "{path:?} {direction:?} lien at the exact watermark must not dilute live positive claims"
+            );
+            assert_eq!(
+                at_watermark_source.fresh_reserved_backing_num,
+                at_watermark_source.positive_claim_bound_num,
+                "{path:?} {direction:?} claims stay fully backed: the lien pledges existing backing, it neither adds nor removes any"
+            );
+            let cross_at = env.portfolio_state(cross_account);
+            assert!(
+                cross_at.source_lien_effective_reserved[winning_domain] > 0,
+                "{path:?} {direction:?} the admitted increase must reserve a source-credit lien"
+            );
+            assert!(at_watermark_source.valid_liened_backing_num > 0);
+        }
+        SourceCreditWatermarkDirection::NegativeSize => {
+            // This direction needs more margin than the trader's capital and fully credited
+            // gain provide (it is funded with a larger second-pass deposit below), so it is
+            // still rejected, and atomically. The reject cause is margin, not the watermark.
+            assert!(
+                at_watermark.is_err(),
+                "{path:?} {direction:?} under-margined risk increase must reject at the exact source-credit watermark"
+            );
+            assert_eq!(
+                env.svm.get_account(&env.market).unwrap().data,
+                before_market.data
+            );
+            assert_eq!(
+                env.svm.get_account(&cross_account).unwrap().data,
+                before_cross.data
+            );
+            assert_eq!(
+                env.svm.get_account(&counterparty_account).unwrap().data,
+                before_counterparty.data
+            );
+        }
+    }
+
+    // The watermark still binds the provider: with every atom of backing behind a claim,
+    // not one more atom may leave.
+    let market_at_watermark = env.svm.get_account(&env.market).unwrap();
+    env.svm.expire_blockhash();
+    let over_watermark_withdraw = env.try_withdraw_backing_bucket_to_admin_token_with_cu(
+        watermark_withdraw_dest,
+        winning_domain as u16,
+        1,
+    );
+    assert!(
+        over_watermark_withdraw.is_err(),
+        "{path:?} {direction:?} provider withdrawal past the exact watermark must reject"
     );
     assert_eq!(
         env.svm.get_account(&env.market).unwrap().data,
-        before_market.data
-    );
-    assert_eq!(
-        env.svm.get_account(&cross_account).unwrap().data,
-        before_cross.data
-    );
-    assert_eq!(
-        env.svm.get_account(&counterparty_account).unwrap().data,
-        before_counterparty.data
+        market_at_watermark.data
     );
 
     env.top_up_backing_bucket(winning_domain as u16, 5_000, 10);
