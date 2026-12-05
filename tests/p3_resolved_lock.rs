@@ -4982,3 +4982,390 @@ fn p3_escrowed_dust_winner_negative_controls() {
         assert_eq!(owner_got, 0, "{mode:?}: the owner of record is never paid for an escrowed portfolio");
     }
 }
+
+// ═══════════════════════════════════════════════════════════════════════════════════════
+// Fix C / #249 adjudication (2026-12-05): the Resolved vault-pot exits (77 senior, 102 junior,
+// 78 stray absorption) write the bound pots directly (`vault_pot_principal_withdraw` and the
+// inline 77 edit), so the engine's provider-exit cap (fix C, upstream 189ddaf1) and the #249
+// resolved-surplus reserve do not run there. These probes drive the REAL wrapper (no state
+// surgery) into the two shapes a reviewer raised and measure, against the engine's own
+// `resolved_counterparty_backing_surplus` evaluated on the live market account, what the exits
+// take and who is left short.
+// ═══════════════════════════════════════════════════════════════════════════════════════
+
+#[derive(Debug, Clone, Default)]
+struct FixcPot {
+    is_fresh: bool,
+    fresh: u128,
+    principal: u128,
+    owned: u128,
+    claim: u128,
+    engine_surplus: u128,
+}
+
+impl World {
+    /// Per pot of asset 0: (status, fresh, engine provider-principal mirror, wrapper vault-owned,
+    /// claim bound, engine Fix C + #249 resolved surplus), atoms.
+    fn fixc_pots(&self) -> [FixcPot; 2] {
+        let mut data = self.env.svm.get_account(&self.env.market).unwrap().data;
+        let (_, g) = state::market_view_mut(&mut data).unwrap();
+        let mut out: [FixcPot; 2] = Default::default();
+        for d in 0..2usize {
+            let slot = &g.markets[0].engine;
+            let (b, s, p) = if d == 0 {
+                (slot.backing_long.try_to_runtime().unwrap(), slot.source_credit_long.try_to_runtime().unwrap(), slot.provider_principal_long.get())
+            } else {
+                (slot.backing_short.try_to_runtime().unwrap(), slot.source_credit_short.try_to_runtime().unwrap(), slot.provider_principal_short.get())
+            };
+            out[d] = FixcPot {
+                is_fresh: b.status == percolator::BackingBucketStatusV16::Fresh,
+                fresh: b.fresh_unliened_backing_num / BOUND_SCALE,
+                principal: p / BOUND_SCALE,
+                owned: state::vault_pot_owned_from_wrapper_bytes(&g.markets[0].wrapper[..], d).unwrap(),
+                claim: s.positive_claim_bound_num / BOUND_SCALE,
+                engine_surplus: g.resolved_counterparty_backing_surplus(d).unwrap_or(0),
+            };
+        }
+        out
+    }
+
+    /// The engine's #249 junior payout need in atoms (`kernel_resolved_junior_backing_need_num`
+    /// on `resolved_junior_payout_pool`, recomputed from the live ledger): what every Fresh pot
+    /// keeps back for the receipts on top of its claims.
+    fn fixc_249_need(&self) -> u128 {
+        let mut data = self.env.svm.get_account(&self.env.market).unwrap().data;
+        let (_, g) = state::market_view_mut(&mut data).unwrap();
+        let (r, b) = if g.header.payout_snapshot_captured != 0 {
+            let l = g.header.resolved_payout_ledger.try_to_runtime().unwrap();
+            (l.snapshot_residual, l.terminal_claim_exact_receipts_num + l.terminal_claim_bound_unreceipted_num)
+        } else {
+            (self.claim_free_residual(), g.header.pnl_pos_bound_tot_num.get())
+        };
+        b.div_ceil(BOUND_SCALE).saturating_sub(r)
+    }
+
+    /// Open (present, unfinalised) receipts: (u, face, paid).
+    fn fixc_open_receipts(&self) -> Vec<(usize, u128, u128)> {
+        (0..=N_USERS)
+            .filter_map(|u| {
+                let pf = self.env.svm.get_account(&self.ports[u]).and_then(|a| state::read_portfolio(&a.data).ok())?;
+                let rc = pf.resolved_payout_receipt;
+                (rc.present && !rc.finalized).then_some((u, rc.terminal_positive_claim_face, rc.paid_effective))
+            })
+            .collect()
+    }
+
+    /// `wind_down` up to (not including) any Earn exit: resolve, every resolved close, tag-46
+    /// top-ups, the vault LP's settle (101) with retries, and the post-101 top-up sweep. No 77,
+    /// 102 or 110 has run when this returns.
+    fn fixc_resolve_to_terminal(&mut self) {
+        self.fixc_resolve_to_terminal_opts(false, true)
+    }
+
+    /// `inject_orphan`: the suite's legacy-#175 fixture at the last Live moment (as
+    /// `legacy_orphan_at_resolve`). `topup_after_101`: run the post-101 tag-46 sweep (false = the
+    /// gate's ordering, `ANVIL_NO_KEEPER_TOPUP`, which leaves a diluted receipt open).
+    fn fixc_resolve_to_terminal_opts(&mut self, inject_orphan: bool, topup_after_101: bool) {
+        for _ in 0..40 {
+            let s = self.slot() + 5;
+            self.env.svm.warp_to_slot(s);
+            let _ = self.do_push(self.mark);
+            let _ = self.do_crank(N_USERS);
+            let (_, g) = self.env.market_state();
+            if g.assets[0].effective_price == g.assets[0].raw_oracle_target_price {
+                break;
+            }
+        }
+        if std::env::var("FUZZ_P3_PRECRANK").map_or(true, |v| v != "0") {
+            self.p3_prep();
+        }
+        if inject_orphan {
+            self.legacy_orphan_moved = Some(inject_legacy_175_orphan(self));
+        }
+        self.do_resolve().expect("resolve");
+        for round in 0..20u64 {
+            for u in 0..=N_USERS {
+                if self.closed[u] {
+                    continue;
+                }
+                let _ = self.do_close_resolved(u);
+            }
+            let s = self.slot() + 10 * (round + 1);
+            self.env.svm.warp_to_slot(s);
+        }
+        for _ in 0..3 {
+            for (u, _, _) in self.fixc_open_receipts() {
+                let _ = self.do_claim_topup(u);
+            }
+        }
+        for round in 0..8u64 {
+            for topup in [0u8, 0, 1, 1] {
+                let _ = self.p3_settle(topup);
+            }
+            // Close what is still open, but never re-touch a receipt holder here: a resolved close
+            // tops up its receipt (that is the post-101 sweep, gated by `topup_after_101`).
+            for u in 0..=N_USERS {
+                let holds_receipt = self.env.svm.get_account(&self.ports[u]).and_then(|a| state::read_portfolio(&a.data).ok()).map_or(false, |p| p.resolved_payout_receipt.present);
+                if !self.closed[u] && !holds_receipt {
+                    let _ = self.do_close_resolved(u);
+                }
+            }
+            let s = self.slot() + 10 * (round + 1);
+            self.env.svm.warp_to_slot(s);
+        }
+        if topup_after_101 {
+            for (u, _, _) in self.fixc_open_receipts() {
+                let _ = self.do_claim_topup(u);
+            }
+        }
+        self.check().expect("invariants at terminal");
+    }
+
+    /// Permissionlessly free every empty portfolio (strict terminal-flat needs none left).
+    fn fixc_free_empty_portfolios(&mut self) {
+        for u in 0..=N_USERS {
+            if let Some(pf) = self.env.svm.get_account(&self.ports[u]).and_then(|a| state::read_portfolio(&a.data).ok()) {
+                let (pid, seq, ep) = self.env.portfolio_identity(self.ports[u]);
+                let (m, p, owner) = (self.env.market, self.ports[u], Pubkey::new_from_array(pf.owner));
+                let payer = self.env.payer.pubkey();
+                let _ = self.send(
+                    ProgInstruction::ClosePortfolio { portfolio_id: pid, expected_sequence: seq, position_epoch: ep },
+                    vec![AccountMeta::new(payer, true), AccountMeta::new(m, false), AccountMeta::new(p, false), AccountMeta::new(owner, false)],
+                    &[],
+                );
+            }
+        }
+        let lp = self.p3.as_ref().unwrap().lp;
+        let (reg, _, _) = self.lp_vault.unwrap();
+        if self.env.svm.get_account(&lp).map_or(false, |a| a.lamports > 0) {
+            let (pid, seq, ep) = self.env.portfolio_identity(lp);
+            let (m, payer) = (self.env.market, self.env.payer.pubkey());
+            let _ = self.send(
+                ProgInstruction::ClosePortfolio { portfolio_id: pid, expected_sequence: seq, position_epoch: ep },
+                vec![AccountMeta::new(payer, true), AccountMeta::new(m, false), AccountMeta::new(lp, false), AccountMeta::new(reg, false)],
+                &[],
+            );
+        }
+        self.check().expect("invariants after frees");
+    }
+
+    /// Every Earn exit a real user can take: seniors redeem (77, with the 78 pre-crank inside
+    /// `do_lp_redeem`), then the junior sweeps (102 Resolved), largest accepted amount first.
+    /// Returns (senior SPL paid, junior SPL paid).
+    fn fixc_earn_exits(&mut self) -> (u128, u128) {
+        let jr = self.p3.as_ref().unwrap().junior.pubkey();
+        let holders: Vec<usize> = self.lp_atas.keys().copied().collect();
+        let senior_before: u128 = holders.iter().map(|u| self.holdings_of(&self.owners[*u].pubkey())).sum();
+        let junior_before = self.holdings_of(&jr);
+        for _ in 0..2 {
+            for &u in &holders {
+                let _ = self.do_lp_execute(u);
+                let _ = self.do_lp_redeem(u, 10_000);
+                self.check().expect("invariants after a senior exit");
+            }
+        }
+        let mut amt = self.token_amount(&self.env.vault);
+        while amt > 0 {
+            if self.p3_release(amt, true).is_ok() {
+                self.check().expect("invariants after 102");
+                amt = self.token_amount(&self.env.vault);
+                continue;
+            }
+            amt /= 2;
+        }
+        let senior_after: u128 = holders.iter().map(|u| self.holdings_of(&self.owners[*u].pubkey())).sum();
+        (senior_after - senior_before, self.holdings_of(&jr) - junior_before)
+    }
+}
+
+/// CE1 (open resolved receipt, `resolved_terminal_flat` with receipts_open, engine #249
+/// need > 0). Real wrapper, the suite's open-receipt fixture (`diluted_receipt_cases` "eedb", the
+/// legacy-#175 orphan at the last Live moment, gate ordering without the post-101 sweep, as in
+/// `p3_diluted_receipts_without_post_101_topup_stay_reserved`): the winner's receipt is open at
+/// terminal-flat and the engine's snapshot rate is below one, so `resolved_counterparty_backing_
+/// surplus` keeps pot backing back for it.
+///
+/// Measured and pinned:
+/// 1. at terminal-flat the engine's #249 need is 0: terminal-flat requires the vault LP settled
+///    (101), whose release raises the snapshot residual to the receipts' bound (a positive need
+///    there needs a true default haircut; none was reachable here, see RESULT.md);
+/// 2. reachable: the Earn exits (77 seniors with the 78 pre-crank, 102 junior) run beside the
+///    open receipt and pay beyond the engine's Fix C cap, by the pots' loser-paid backing (F-14);
+/// 3. no one is harmed: every atom they take goes to the vault's own layers, the claim-free
+///    residual (from which receipts are paid, P3 option (b)) is untouched, and the winner's late
+///    claim is paid IN FULL afterwards. The bound pots never lapse (sentinel restamp), so their
+///    backing was never on the receipt's road; the residual is.
+#[test]
+fn fixc_adj_ce1_open_receipt_pot_exits_beside_receipt_leave_its_reserve_and_pay_it_in_full() {
+    let _g = ANVIL_ENV.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var("FUZZ_P3", "1");
+    std::env::remove_var("FUZZ_LP_DOMAINS");
+    std::env::set_var("FUZZ_P3_PRECRANK", "1");
+    let (label, fee, _, ops) = diluted_receipt_cases().into_iter().next().unwrap();
+    let mut w = World::new(fee);
+    for op in &ops {
+        let _ = w.apply(op);
+        w.check().expect("invariants");
+    }
+    w.fixc_resolve_to_terminal_opts(true, false);
+    let moved = w.legacy_orphan_moved.expect("resolve step reached");
+    eprintln!("CE1 fixture {label}: legacy orphan moved {moved}");
+    w.fixc_free_empty_portfolios();
+    let (_, g) = w.env.market_state();
+    let receipts = w.fixc_open_receipts();
+    let resid0 = w.claim_free_residual();
+    let pots0 = w.fixc_pots();
+    eprintln!("CE1 terminal: materialized {} c_tot {} receipts {:?} residual {resid0} pots {:?} soft {:?}", g.materialized_portfolio_count, g.c_tot, receipts, pots0, w.stats.soft);
+    for u in 0..=N_USERS {
+        if let Some(pf) = w.env.svm.get_account(&w.ports[u]).and_then(|a| state::read_portfolio(&a.data).ok()) {
+            let r = pf.resolved_payout_receipt;
+            eprintln!("  CE1 u{u}: cap {} pnl {} legs {} receipt present {} fin {} face {} paid {} net {}", pf.capital, pf.pnl, pf.legs.iter().filter(|l| l.active).count(), r.present, r.finalized, r.terminal_positive_claim_face, r.paid_effective, w.net_of(&w.owners[u].pubkey()));
+        }
+    }
+    assert_eq!(g.mode, MarketModeV16::Resolved);
+    assert_eq!(g.c_tot, 0, "terminal-flat");
+    assert!(!receipts.is_empty(), "vacuity: an open resolved receipt");
+    let owed0: u128 = receipts.iter().map(|(_, f, p)| f - p).sum();
+    assert!(owed0 > 0, "vacuity: a real remainder is owed");
+    let fresh0: u128 = pots0.iter().map(|p| p.fresh).sum();
+    let surplus0: u128 = pots0.iter().map(|p| p.engine_surplus).sum();
+    let need = w.fixc_249_need();
+    // What the engine's #249 rule alone (before the Fix C principal cap) would let leave.
+    let beyond_249: u128 = pots0.iter().filter(|p| p.is_fresh).map(|p| p.fresh.saturating_sub(p.claim + need)).sum();
+    eprintln!("CE1 engine #249 need {need}; withdrawable under #249 alone {beyond_249}; under #249 + Fix C {surplus0}; materialized {}", w.env.market_state().1.materialized_portfolio_count);
+    // Measured: terminal-flat needs the vault LP settled (101), and 101 releases the vault LP's
+    // claim into the residual, which raises the snapshot residual R to the receipts' bound B.
+    // So on this reachable shape the engine's #249 need is ZERO: #249 keeps nothing back here.
+    assert_eq!(need, 0, "measured: at terminal-flat the open receipt is fully covered by the snapshot residual");
+    assert!(fresh0 > surplus0, "vacuity: Fix C's principal cap binds (loser-paid backing beyond principal in a pot)");
+
+    // (1) The Earn exits run beside the open receipt and take pot backing #249 would reserve.
+    let (senior_paid, junior_paid) = w.fixc_earn_exits();
+    let pots1 = w.fixc_pots();
+    let fresh1: u128 = pots1.iter().map(|p| p.fresh).sum();
+    let taken = fresh0 - fresh1;
+    let resid1 = w.claim_free_residual();
+    let still_open = w.fixc_open_receipts();
+    eprintln!("CE1 exits: seniors {senior_paid} junior {junior_paid}; pot backing taken {taken} (engine #249 surplus {surplus0}); residual {resid0} -> {resid1}; open {:?}; pots {:?}", still_open, pots1);
+    assert!(taken > surplus0, "reachable: the exits run beside the open receipt and pay beyond the engine's #249 + Fix C surplus ({taken} > {surplus0}), by the pots' loser-paid backing");
+    assert!(taken <= beyond_249, "nothing the #249 reserve keeps ({taken} <= {beyond_249})");
+    assert_eq!(senior_paid + junior_paid, taken, "every atom taken from the pots went to the vault's own layers");
+    assert!(resid1 >= resid0, "the claim-free residual reserved for receipts is untouched ({resid0} -> {resid1})");
+    assert_eq!(still_open, receipts, "the exits did not touch the receipt");
+    assert!(resid1 >= owed0, "the open remainder stays reserved in the residual ({resid1} >= {owed0})");
+
+    // (2) ...and the winner is paid in full afterwards: the exits took nothing the receipt
+    // could receive.
+    for (u, face, paid) in receipts.clone() {
+        let owner = w.owners[u].pubkey();
+        let before = w.holdings_of(&owner);
+        let _ = w.do_claim_topup(u);
+        let _ = w.do_close_resolved(u);
+        let got = w.holdings_of(&owner) - before;
+        let rc = w.env.portfolio_state(w.ports[u]).resolved_payout_receipt;
+        eprintln!("CE1 u{u} late claim paid {got} of owed {} (finalized {})", face - paid, rc.finalized || !rc.present);
+        assert!(got + 2 >= face - paid, "u{u}: the receipt is paid in full after the exits: {got} of {}", face - paid);
+        assert!(rc.finalized || !rc.present, "u{u}: finalised");
+    }
+    w.check().expect("conservation after the late claim");
+}
+
+/// CE2 (strict terminal-flat, loser-paid backing far above the provider-principal mirror). Real
+/// wrapper, gate repro `p3_terminal_stray_pot_backing_is_recovered`: Earn deposits only in d0;
+/// the vault LP's settled loss lands in d1 as loss backing whose winner then exits paid from
+/// elsewhere. At strict terminal-flat (no portfolio left, no receipt) d1 holds Fresh backing
+/// with NO provider principal and no claim: engine fix C would let nobody withdraw it (it lapses
+/// into the junior pool and, with no receipt short, is retired at the terminal close).
+///
+/// Measured and pinned: the wrapper's exits pay it to the vault's own layers (78 absorbs it as
+/// vault principal, F-14; then 77/102), beyond the engine's Fix C cap by exactly the stray, and
+/// nothing else: every trader closed and was paid in full (no haircut, no receipt), and every
+/// atom taken from the pots went to the seniors/junior.
+#[test]
+fn fixc_adj_ce2_strict_terminal_stray_paid_to_vault_layers_only_beyond_fixc_cap() {
+    let _g = ANVIL_ENV.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var("FUZZ_P3", "1");
+    std::env::set_var("FUZZ_P3_PRECRANK", "0");
+    std::env::set_var("FUZZ_LP_DOMAINS", "0");
+    std::env::remove_var("ANVIL_NO_KEEPER_TOPUP");
+    let ops = vec![Op::TradeCpi { u: 175, size_tenths: 175 }, Op::Push { delta_bps: 1603 }, Op::Warp { n: 55 }, Op::TradeCpi { u: 162, size_tenths: -212 },
+        Op::TradeCpi { u: 201, size_tenths: -162 }, Op::Push { delta_bps: -2020 }, Op::LpDeposit { u: 212, amt: 3_862_642 }];
+    let mut w = World::new(0);
+    for op in &ops {
+        let _ = w.apply(op);
+        w.check().expect("invariants");
+    }
+    w.fixc_resolve_to_terminal();
+    w.fixc_free_empty_portfolios();
+    let (_, g) = w.env.market_state();
+    let pots0 = w.fixc_pots();
+    eprintln!("CE2 terminal: materialized {} c_tot {} receipts {:?} residual {} pots {:?}", g.materialized_portfolio_count, g.c_tot, w.fixc_open_receipts(), w.claim_free_residual(), pots0);
+    assert_eq!(g.materialized_portfolio_count, 0, "strict terminal-flat: no portfolio left");
+    assert!(w.fixc_open_receipts().is_empty());
+    assert_eq!(w.stats.soft.get("close_resolved_haircut_events").copied().unwrap_or(0), 0, "every winner was paid in full");
+    let stray: u128 = pots0.iter().filter(|p| p.is_fresh && p.claim == 0).map(|p| p.fresh.saturating_sub(p.owned)).sum();
+    let beyond_principal: u128 = pots0.iter().map(|p| p.fresh.saturating_sub(p.principal)).sum();
+    assert!(beyond_principal > 0, "vacuity: a pot holds loser-paid backing beyond provider principal");
+    let fresh0: u128 = pots0.iter().map(|p| p.fresh).sum();
+    let surplus0: u128 = pots0.iter().map(|p| p.engine_surplus).sum();
+    let resid0 = w.claim_free_residual();
+
+    let (senior_paid, junior_paid) = w.fixc_earn_exits();
+    let pots1 = w.fixc_pots();
+    let fresh1: u128 = pots1.iter().map(|p| p.fresh).sum();
+    let taken = fresh0 - fresh1;
+    eprintln!("CE2 exits: seniors {senior_paid} junior {junior_paid}; pot backing taken {taken}; engine Fix C surplus {surplus0}; stray {stray}; beyond principal {beyond_principal}; pots {:?}", pots1);
+    let resid1 = w.claim_free_residual();
+    assert_eq!(senior_paid + junior_paid, taken + (resid0 - resid1), "every atom taken from the pots (and the claim-free residual dust 78 absorbs) went to the vault's own layers");
+    assert!(taken > surplus0, "reachable: the exits pay beyond the engine Fix C cap ({taken} > {surplus0})");
+    assert!(taken <= surplus0 + beyond_principal, "beyond the cap by at most the loser-paid backing ({taken} <= {surplus0} + {beyond_principal})");
+    assert_eq!(w.stats.soft.get("close_resolved_haircut_events").copied().unwrap_or(0), 0, "no trader was haircut");
+    assert_eq!(w.shortfall, 0);
+}
+
+/// Search helper (ignored): random real-wrapper sequences that reach Resolved terminal-flat with
+/// an open receipt owed beyond the claim-free residual (engine #249 need > 0) while the pots
+/// hold backing. FIXC_SEARCH_N seeds (default 200), FIXC_SEARCH_SEED base.
+#[test]
+#[ignore]
+fn fixc_adj_search_open_haircut_receipt() {
+    let _g = ANVIL_ENV.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var("FUZZ_P3", "1");
+    std::env::remove_var("ANVIL_NO_KEEPER_TOPUP");
+    let n: u64 = std::env::var("FIXC_SEARCH_N").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
+    let base: u64 = std::env::var("FIXC_SEARCH_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(0xf1c0);
+    let mut hits = 0;
+    for i in 0..n {
+        let seed = base.wrapping_add(i);
+        let mut rng = XorShiftRng::seed_from_u64(seed);
+        let dom = ["0", "2"][(i % 2) as usize];
+        std::env::set_var("FUZZ_LP_DOMAINS", dom);
+        std::env::set_var("FUZZ_P3_PRECRANK", if i % 4 < 2 { "0" } else { "1" });
+        let len = 6 + (seed % 10) as usize;
+        let ops: Vec<Op> = (0..len).map(|_| gen_op(&mut rng)).collect();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut w = World::new(0);
+            for op in &ops {
+                let _ = w.apply(op);
+            }
+            w.fixc_resolve_to_terminal();
+            let (_, g) = w.env.market_state();
+            let receipts = w.fixc_open_receipts();
+            let owed: u128 = receipts.iter().map(|(_, f, p)| f - p).sum();
+            let resid = w.claim_free_residual();
+            let pots = w.fixc_pots();
+            let fresh: u128 = pots.iter().map(|p| p.fresh).sum();
+            let surplus: u128 = pots.iter().map(|p| p.engine_surplus).sum();
+            (g.c_tot, receipts.len(), owed, resid, fresh, surplus)
+        }));
+        if let Ok((c_tot, nrec, owed, resid, fresh, surplus)) = r {
+            if nrec > 0 && owed > resid {
+                hits += 1;
+                eprintln!("FIXC-HIT seed {seed:#x} dom {dom} precrank {} c_tot {c_tot} receipts {nrec} owed {owed} resid {resid} fresh {fresh} surplus {surplus} ops {:?}", std::env::var("FUZZ_P3_PRECRANK").unwrap(), ops);
+                if hits >= 5 { break; }
+            }
+        }
+    }
+    eprintln!("FIXC-SEARCH done hits {hits}");
+}
+
