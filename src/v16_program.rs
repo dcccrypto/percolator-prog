@@ -30610,6 +30610,9 @@ pub mod processor {
             // backing in the SIBLING pot covers a winner's claim pot before the engine realises
             // it at a sub-unit credit rate (the Resolved twin of the Live relabel / top-up).
             vault_cover_resolved_claim_shortfall(program_id, market_ai.key, &cfg, &mut group, &mut portfolio)?;
+            // Vault-pot guard P2-2: a short receipt's close takes the loser-paid stray owed to it
+            // (#249 need) without waiting for a 77/78/102/110 crank. No-op when the need is 0.
+            vault_release_terminal_stray_to_short_receipts(&mut group)?;
             let receipt_only_before = portfolio_is_receipt_only(&portfolio)?;
             let reserved_residual = receipt_reserve_bound(&group)?;
             let insurance_before = group.header.insurance.get();
@@ -30778,6 +30781,10 @@ pub mod processor {
             group
                 .advance_resolved_slot_not_atomic(authenticated_slot)
                 .map_err(map_v16_error)?;
+            // Vault-pot guard P2-2: release the stray owed to short receipts (#249 need) before the
+            // reserve bound is read, so the top-up pays at the raised rate. No-op when the need
+            // is 0. (No residual-snapshot reserve check here: 46 legitimately debits the residual.)
+            vault_release_terminal_stray_to_short_receipts(&mut group)?;
             let receipt_only_before = portfolio_is_receipt_only(&portfolio)?;
             let reserved_residual = receipt_reserve_bound(&group)?;
             let payout = group
