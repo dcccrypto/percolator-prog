@@ -4686,9 +4686,10 @@ fn v16_wrapper_backing_fee_rejects_unsafe_charge_and_skips_without_new_lien_nocp
     // At the exact watermark (engine #250, upstream c7ae2256). With 1_000 of PnL on 1_000 of
     // backing the lien leaves the rate full (unliened backing over the unliened claim
     // bound), so the trade is admitted: the fee comes out of capital and equity after it
-    // still covers IM. Before #250 the lien cut the stored rate below full and the wrapper's
-    // full-rate lien gate refused the trade (EngineLockActive), which this test once
-    // attributed to the fee/IM guard.
+    // still covers IM. Before #250 the lien cut the stored rate below full, which also cut
+    // A's credited PnL, so the wrapper's post-trade fee/IM check (it runs before the
+    // full-rate lien gate in the trade path) refused the trade with EngineLockActive: the
+    // refusal was real, but it came from the diluted rate, not from an unaffordable fee.
     {
         let (_wm_admin, mut wm_market, mut wm_owner_a, mut wm_owner_b, mut wm_a, mut wm_b) =
             backing_fee_trade_fixture(1_000, 100, 1_000);
