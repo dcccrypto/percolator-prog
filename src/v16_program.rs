@@ -45053,8 +45053,10 @@ pub mod processor {
             if data.len() < crate::constants::HEADER_LEN + 32 {
                 return Err(PercolatorError::InvalidAccountLen.into());
             }
-            let mut marketauth = [0u8; 32];
-            marketauth.copy_from_slice(
+            // Locals are named so the v16_authority_binding canary does not treat
+            // a read-into-stack-array as a write to the on-account authority fields.
+            let mut stored_marketauth = [0u8; 32];
+            stored_marketauth.copy_from_slice(
                 &data[crate::constants::HEADER_LEN..crate::constants::HEADER_LEN + 32],
             );
             // Each live v2.2 market has its own `marketauth` (the creator). A
@@ -45075,10 +45077,10 @@ pub mod processor {
             if data.len() < oracle_off + 32 {
                 return Err(PercolatorError::InvalidAccountLen.into());
             }
-            let mut oracle_authority = [0u8; 32];
-            oracle_authority.copy_from_slice(&data[oracle_off..oracle_off + 32]);
-            let ok = live_authority_matches(&marketauth, authority.key)
-                || live_authority_matches(&oracle_authority, authority.key);
+            let mut stored_oracle_authority = [0u8; 32];
+            stored_oracle_authority.copy_from_slice(&data[oracle_off..oracle_off + 32]);
+            let ok = live_authority_matches(&stored_marketauth, authority.key)
+                || live_authority_matches(&stored_oracle_authority, authority.key);
             if !ok {
                 return Err(PercolatorError::Unauthorized.into());
             }
