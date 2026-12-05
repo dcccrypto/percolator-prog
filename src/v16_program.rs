@@ -33577,6 +33577,9 @@ pub mod processor {
             reject_permissionless_resolve_matured_live_view(&cfg_v, &group)?;
         }
 
+        // P2-3: vault-owned atoms that leave the source (set below; re-credited as owned at the
+        // destination).
+        let owned_moved: u128;
         // ── Source side: withdraw idle backing. Mirrors the withdrawability gate
         //    in percolator::v16::prepare_counterparty_backing_withdraw_delta plus
         //    the RESYNC 5ebd136 dual watermark gate from handle_execute_redemption,
@@ -33672,7 +33675,7 @@ pub mod processor {
             // must arrive as stray, never as owned principal.
             let owned_before = vault_pot_owned(&group, from_domain as usize)?;
             vault_pot_owned_adjust(&mut group, from_domain as usize, amount, false)?;
-            let owned_moved = owned_before - vault_pot_owned(&group, from_domain as usize)?;
+            owned_moved = owned_before - vault_pot_owned(&group, from_domain as usize)?;
             write_or_init_backing_domain_ledger(
                 &mut from_ledger_data,
                 &from_ledger,
