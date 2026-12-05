@@ -6280,3 +6280,28 @@ impl World {
         Ok(self.token_amount(&dest))
     }
 }
+
+/// P2-1: a HALTED payout ledger fails the vault-pot exits closed (the engine's
+/// `resolved_junior_payout_pool` returns RecoveryRequired). The engine rolls back the only write
+/// of `payout_halted = true`, so the halted state is set by STATE SURGERY here. Pre-fix: 78
+/// succeeded and absorbed the receipts' stray into vault principal.
+#[test]
+fn vpg_p2_1_halted_payout_ledger_fails_the_exits_closed() {
+    let _g = ANVIL_ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = vpg_eedb_world(600);
+    let mut acct = w.env.svm.get_account(&w.env.market).unwrap();
+    {
+        let (_, mut g) = state::market_view_mut(&mut acct.data).unwrap();
+        let mut l = g.header.resolved_payout_ledger.try_to_runtime().unwrap();
+        l.payout_halted = true;
+        g.header.resolved_payout_ledger = percolator::ResolvedPayoutLedgerV16Account::from_runtime(&l);
+    }
+    w.env.svm.set_account(w.env.market, acct).unwrap();
+    let before = w.env.svm.get_account(&w.env.market).unwrap().data;
+    let r78 = w.do_lp_crank(0);
+    let r102 = w.p3_release(1_000, true);
+    eprintln!("VPG-P2-1 halted: 78 {:?} 102 {:?}", r78.as_ref().map_err(|e| custom_code(e)), r102.as_ref().map_err(|e| custom_code(e)));
+    assert!(r78.is_err(), "78 fails closed on a halted payout ledger");
+    assert!(r102.is_err(), "102 fails closed on a halted payout ledger");
+    assert_eq!(w.env.svm.get_account(&w.env.market).unwrap().data, before, "nothing moved");
+}
