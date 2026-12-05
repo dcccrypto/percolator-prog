@@ -130,3 +130,38 @@ fn write_expected_4107() {
         std::fs::write(dest.join(format!("{name}.bin")), &new).unwrap();
     }
 }
+
+
+/// audit-1205 a/b: a zero-OI side at A < ADL_ONE that still holds a leg / pending
+/// obligation must be refused (not migrated as raw_basis_sum = 0). The old-layout asset
+/// offsets used here: a_long 49, oi_eff_long 289, stored_pos_count_long 321,
+/// pending_obligation_count_long 353 (slot-0 engine at MARKET_GROUP_OFF + OLD_HEADER_LEN + 1024).
+#[test]
+fn zero_oi_haircut_side_with_legs_is_refused_on_real_bytes() {
+    let eng = MARKET_GROUP_OFF + OLD_HEADER_LEN + WRAPPER_SLOT_LEN;
+    let put128 = |d: &mut [u8], o: usize, v: u128| d[o..o + 16].copy_from_slice(&v.to_le_bytes());
+    let put64 = |d: &mut [u8], o: usize, v: u64| d[o..o + 8].copy_from_slice(&v.to_le_bytes());
+    for (stored, pending) in [(1u64, 0u64), (0, 1), (2, 1)] {
+        let mut d = load("sol");
+        put128(&mut d, eng + 49, 800_000_000_000_000); // a_long < ADL_ONE
+        put128(&mut d, eng + 289, 0); // oi_eff_long_q
+        put64(&mut d, eng + 321, stored);
+        put64(&mut d, eng + 353, pending);
+        assert!(
+            migrate_market_account_bytes(&d).is_err(),
+            "stored={stored} pending={pending} must fail closed"
+        );
+    }
+    // no legs at all: migrates, raw = 0, A preserved.
+    let mut d = load("sol");
+    put128(&mut d, eng + 49, 800_000_000_000_000);
+    put128(&mut d, eng + 289, 0);
+    put64(&mut d, eng + 321, 0);
+    put64(&mut d, eng + 353, 0);
+    let new = migrate_market_account_bytes(&d).expect("empty haircut side migrates");
+    assert_eq!(new.len(), NEW_ONE_SLOT_LEN);
+    // the six live fixtures are unaffected
+    for name in NAMES {
+        assert!(migrate_market_account_bytes(&load(name)).is_ok(), "{name}");
+    }
+}
