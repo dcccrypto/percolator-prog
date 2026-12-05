@@ -616,3 +616,165 @@ fn c04_nonbound_already_lapsed_pot_is_not_rescued() {
     r89.expect("a lapsed pot is expirable");
     assert_ne!(pot_status(&mut market.data, 0).0, BackingBucketStatusV16::Fresh);
 }
+
+/// C-01 (netting part): Resolved terminal-flat with ONE open short receipt on a NON-bound vault
+/// (the auditor's repro 1 state). Ledger principal 1_000_000 / 1_000_000; pot 0 physically holds
+/// 600_000 (consumed), pot 1 holds 1_400_000 (400_000 of loser-paid stray beyond its principal,
+/// owed to the short receipt: need = 500_000 - 100_000 residual). A senior redeems 1_999_000 of
+/// 2_000_000 shares from pot 1. Before the fix tag 77's A3 cross-pot netting relabelled pot 0's
+/// unbacked principal onto pot 1, E3 then priced the stray as redeemable and the exit took
+/// 1_999_000 (leaving 1_000 in the pots). With receipts open the netting is skipped: the vault's
+/// exit reading is per-pot E3 (min(P, phys) = 600_000 + 1_000_000), and the stray stays put.
+#[test]
+fn c01_nonbound_77_netting_skipped_while_receipts_open() {
+    let pid = program_id();
+    let mut admin = TestAccount::new(Pubkey::new_unique(), solana_program::system_program::id(), 0)
+        .signer()
+        .writable();
+    let market_key = Pubkey::new_unique();
+    let mut market = TestAccount::new(market_key, pid, MARKET_ACCOUNT_LEN).writable();
+    let mint_key = Pubkey::new_unique();
+    let mut mint = make_mint(mint_key, 100_000_000, admin.key);
+    let (vault_auth_key, _) = Pubkey::find_program_address(&[b"vault", market_key.as_ref()], &pid);
+    let mut vault_auth = TestAccount::new(vault_auth_key, solana_program::system_program::id(), 0);
+    let mut vault_token = make_token_account(canonical_vault_key(vault_auth_key, mint_key), mint_key, vault_auth_key, 2_100_000).writable();
+    let mut token_program = TestAccount::new(spl_token::id(), solana_program::bpf_loader::id(), 0).executable();
+
+    init_single_slot_market(
+        &mut admin,
+        &mut market,
+        &mut mint,
+        &mut vault_token,
+        &mut vault_auth,
+        &mut token_program,
+    );
+
+    // Create a winner portfolio that holds a short open resolved receipt.
+    let mut winner_owner = TestAccount::new(Pubkey::new_unique(), solana_program::system_program::id(), 0).signer();
+    let mut winner_pf = TestAccount::new(Pubkey::new_unique(), pid, PORTFOLIO_ACCOUNT_LEN).writable();
+    init_portfolio(&mut winner_owner, &mut market, &mut winner_pf);
+    let mut winner_dest = make_token_account(Pubkey::new_unique(), mint_key, winner_owner.key, 0).writable();
+
+    // Configure non-bound LP vault registry (bound flag = 0).
+    let (reg_pda, reg_bump) = state::derive_lp_vault_registry(&pid, &market_key);
+    let (lp_mint_key, lp_mint_bump) =
+        Pubkey::find_program_address(&[b"lp_mint", market_key.as_ref()], &pid);
+    let (escrow_pda, _) = state::derive_lp_escrow(&pid, &market_key);
+    let mut reg_acc = TestAccount::new(reg_pda, pid, state::lp_vault_registry_account_len()).writable();
+    let reg = state::LpVaultRegistryV16 {
+        market_group: market_key.to_bytes(),
+        lp_mint: lp_mint_key.to_bytes(),
+        total_lp_shares_outstanding: 2_000_000,
+        redemption_cooldown_slots: 0,
+        fee_share_bps: 10_000,
+        oi_reservation_threshold_bps: 0,
+        domain: 0,
+        paused: 0,
+        version: LP_VAULT_VERSION,
+        bump: reg_bump,
+        mint_bump: lp_mint_bump,
+        ..Default::default()
+    };
+    state::init_lp_vault_registry(&mut reg_acc.data, &reg).unwrap();
+    set_asset0_backing_auth(&mut market.data, reg_pda);
+
+    // Put market in Resolved terminal-flat with 1 short open receipt (need = 400_000):
+    // Pot 0: owned = 1_000_000, fresh = 600_000 (400_000 loss)
+    // Pot 1: owned = 1_000_000, fresh = 1_400_000 (400_000 loser-paid STRAY with sentinel expiry!)
+    // Residual = 100_000 (vault = 2_100_000, fresh_total = 2_000_000).
+    set_pot_fresh(&mut market.data, 0, 600_000, 1_000_000, LP_VAULT_BACKING_EXPIRY_SLOT);
+    set_pot_fresh(&mut market.data, 1, 1_400_000, 1_000_000, LP_VAULT_BACKING_EXPIRY_SLOT);
+    {
+        let (_, mut g) = state::market_view_mut(&mut market.data).unwrap();
+        g.header.mode = 1; // Resolved
+        g.header.resolved_slot = V16PodU64::new(1_000);
+        g.header.current_slot = V16PodU64::new(1_000);
+        g.header.vault = V16PodU128::new(2_100_000);
+        g.header.payout_snapshot_captured = 1;
+        g.header.payout_snapshot = V16PodU128::new(100_000);
+        let ledger = ResolvedPayoutLedgerV16 {
+            snapshot_residual: 100_000,
+            terminal_claim_exact_receipts_num: 500_000 * BOUND_SCALE,
+            terminal_claim_bound_unreceipted_num: 0,
+            current_payout_rate_num: 100_000 * BOUND_SCALE,
+            current_payout_rate_den: 500_000 * BOUND_SCALE,
+            payout_halted: false,
+            ..Default::default()
+        };
+        g.header.resolved_payout_ledger = ResolvedPayoutLedgerV16Account::from_runtime(&ledger);
+        g.validate_shape().expect("valid market shape");
+    }
+    set_receipt_only_count(&mut market.data, 1);
+    {
+        let mut pf = state::portfolio_view_mut_for_market_slots(&mut winner_pf.data, 1).unwrap();
+        let rc = ResolvedPayoutReceiptV16 {
+            present: true,
+            finalized: false,
+            terminal_positive_claim_face: 500_000,
+            prior_bound_contribution_num: 500_000 * BOUND_SCALE,
+            paid_effective: 100_000,
+            ..Default::default()
+        };
+        pf.header.resolved_payout_receipt = ResolvedPayoutReceiptV16Account::from_runtime(&rc);
+    }
+
+    // (b) LP redeems 1_999_000 / 2_000_000 shares via Tag 77 (source_domain = 1):
+    let mut redeemer = TestAccount::new(Pubkey::new_unique(), solana_program::system_program::id(), 0)
+        .signer()
+        .writable();
+    let (red_pda, red_bump) = state::derive_lp_redemption(&pid, &reg_pda, &redeemer.key);
+    let mut red_acc = TestAccount::new(red_pda, pid, state::lp_redemption_account_len()).writable();
+    state::init_lp_redemption(
+        &mut red_acc.data,
+        &state::LpRedemptionV16 {
+            registry: reg_pda.to_bytes(),
+            redeemer: redeemer.key.to_bytes(),
+            shares: 1_999_000,
+            request_slot: 100,
+            version: LP_VAULT_VERSION,
+            bump: red_bump,
+            _padding: [0u8; 6],
+        },
+    )
+    .unwrap();
+    let mut lp_mint = make_mint(lp_mint_key, 2_000_000, reg_pda).writable();
+    let mut escrow = make_token_account(escrow_pda, lp_mint_key, reg_pda, 1_999_000).writable();
+    let mut redeemer_dest = make_token_account(Pubkey::new_unique(), mint_key, redeemer.key, 0).writable();
+    let mut ledger0 = make_ledger(market_key, reg_pda, 0, 1_000_000);
+    let mut ledger1 = make_ledger(market_key, reg_pda, 1, 1_000_000);
+
+    let vault_before_77 = state::market_view_mut(&mut market.data).unwrap().1.header.vault.get();
+    let r77 = run_ix(
+        Instruction::ExecuteRedemption { domain: 1 },
+        &mut [
+            &mut admin,
+            &mut market,
+            &mut reg_acc,
+            &mut red_acc,
+            &mut lp_mint,
+            &mut escrow,
+            &mut vault_token,
+            &mut vault_auth,
+            &mut ledger0,
+            &mut redeemer_dest,
+            &mut token_program,
+            &mut ledger1,
+            &mut redeemer,
+        ],
+    );
+    let vault_after_77 = state::market_view_mut(&mut market.data).unwrap().1.header.vault.get();
+    let withdrawn = vault_before_77 - vault_after_77;
+    let (f0, o0, _) = read_pot_state(&mut market.data, 0);
+    let (f1, o1, _) = read_pot_state(&mut market.data, 1);
+    eprintln!(
+        "C-01 tag77={:?} withdrawn={} pots after: d0=(fresh {}, owned {}) d1=(fresh {}, owned {})",
+        r77, withdrawn, f0, o0, f1, o1
+    );
+    // Either outcome is acceptable for the exit itself; what it may never do is take the stray
+    // owed to the open short receipt: at most the per-pot E3 total (600_000 + 1_000_000) leaves,
+    // and at least the 400_000 stray stays in the pots.
+    assert!(withdrawn <= 1_600_000, "exit took {} > per-pot E3 1_600_000 (short receipt's stray)", withdrawn);
+    assert!(f0 + f1 >= 400_000, "pots hold {} < the 400_000 stray owed to the short receipt", f0 + f1);
+    r77.expect("the exit itself (per-pot E3, sibling top-up) still pays");
+    assert!(withdrawn > 0);
+}

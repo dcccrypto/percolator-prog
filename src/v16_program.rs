@@ -33402,6 +33402,15 @@ pub mod processor {
         let market_key = market_ai.key.to_bytes();
         let mut market_data = market_ai.try_borrow_mut_data()?;
         let (_, group) = state::market_view_mut(&mut market_data)?;
+        // C-01 (audit-1205, verify-1205-1): never net while Resolved terminal-flat receipts are
+        // OPEN. A pot's physical backing beyond its ledger principal is then loser-paid stray owed
+        // to a short receipt (`nonbound_terminal_absorb` leaves it in place for the same reason,
+        // F-2); relabelling the sibling's unbacked principal onto it would let E3 price that stray
+        // as redeemable and the exit pay it to the LP. The per-pot reading (sum of min(P, phys))
+        // is the conservative one; netting resumes once the receipts are settled.
+        if resolved_terminal_flat(&group)?.1 {
+            return Ok(());
+        }
         let now = authenticated_market_slot_or_fallback_view(&group);
         let sib_domain = sibling_domain(domain);
         let (s_own, b_own) = backing_domain_parts_view(&group, domain as usize)?;
