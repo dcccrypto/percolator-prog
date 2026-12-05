@@ -16089,9 +16089,10 @@ pub mod processor {
         // run beside open resolved receipts; they must never lower the claim-free residual that
         // is reserved for those receipts. Fail closed if they do.
         let reserve = match instruction_data.first() {
-            Some(77) | Some(78) | Some(102) | Some(110) => {
+            Some(77) | Some(78) | Some(91) | Some(102) | Some(110) => {
                 // Vault-pot guard (#249 short-paid winner): loser-paid stray owed to a short
-                // receipt leaves the pots for the residual before the exit can take it.
+                // receipt leaves the pots for the residual before the exit can take it, or (91,
+                // P2-3) before a rebalance can move it between pots.
                 vault_release_terminal_stray_in_writable_markets(program_id, accounts)?;
                 Some(resolved_receipt_reserve_snapshot(program_id, accounts)?)
             }
@@ -33664,7 +33665,14 @@ pub mod processor {
                     .ok_or(PercolatorError::EngineCounterUnderflow)?,
             );
             from_ledger.total_principal_atoms -= amount;
+            // P2-3 (vault-pot guard review): only the vault-OWNED atoms that actually leave the
+            // source are re-credited as owned (and as Fix C provider principal) at the
+            // destination. Ledger principal can exceed the owned counter (A3 cross-pot netting
+            // relabels ledger principal only), and then `amount` includes loser-paid stray; it
+            // must arrive as stray, never as owned principal.
+            let owned_before = vault_pot_owned(&group, from_domain as usize)?;
             vault_pot_owned_adjust(&mut group, from_domain as usize, amount, false)?;
+            let owned_moved = owned_before - vault_pot_owned(&group, from_domain as usize)?;
             write_or_init_backing_domain_ledger(
                 &mut from_ledger_data,
                 &from_ledger,
@@ -33714,12 +33722,14 @@ pub mod processor {
             if nonbound_pot_over_impaired_e3(&to_source_pre, &to_bucket_pre, &to_ledger) {
                 return Err(PercolatorError::LpVaultTargetPotImpaired.into());
             }
-            add_fresh_counterparty_backing_view(
+            add_fresh_counterparty_backing_view_owned(
                 &mut group,
                 to_domain as usize,
                 backing_num,
                 crate::constants::LP_VAULT_BACKING_EXPIRY_SLOT,
+                false,
             )?;
+            vault_pot_owned_adjust(&mut group, to_domain as usize, owned_moved, true)?;
             {
                 let (_, to_bucket_post) = backing_domain_parts_view(&group, to_domain as usize)?;
                 to_ledger.last_observed_unavailable_principal_atoms =
