@@ -36331,13 +36331,50 @@ pub mod processor {
         if atoms == 0 {
             return Ok(());
         }
-        let num = atoms
-            .checked_mul(BOUND_SCALE)
-            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
         let vault_before = group.header.vault.get();
         if atoms > vault_before {
             return Err(PercolatorError::EngineLockActive.into());
         }
+        vault_pot_fresh_backing_decrement(group, domain, atoms)?;
+        group.header.vault = percolator::V16PodU128::new(vault_before - atoms);
+        vault_pot_owned_adjust(group, domain, atoms, false)?;
+        Ok(())
+    }
+
+    /// Info-1 (vault-pot guard review): decrement `atoms` of pot `domain`'s UNOWNED Fresh backing
+    /// (loser-paid stray, `fresh - vault-owned`) without touching `header.vault`, the vault-owned
+    /// counter or the engine's provider-principal mirror. The atoms stay in the vault as
+    /// claim-free residual. Refuses more than the pot's stray, so it can never reach owned
+    /// principal (and so never the Fix C mirror).
+    #[inline(never)]
+    fn vault_pot_unowned_decrement(
+        group: &mut state::MarketViewMutV16<'_>,
+        domain: usize,
+        atoms: u128,
+    ) -> ProgramResult {
+        if atoms == 0 {
+            return Ok(());
+        }
+        let (_, bucket) = backing_domain_parts_view(group, domain)?;
+        let stray = (bucket.fresh_unliened_backing_num / BOUND_SCALE).saturating_sub(vault_pot_owned(group, domain)?);
+        if atoms > stray {
+            return Err(PercolatorError::EngineLockActive.into());
+        }
+        vault_pot_fresh_backing_decrement(group, domain, atoms)
+    }
+
+    /// The engine-side half shared by the two decrements above: pot `domain`'s Fresh unliened
+    /// backing, its source's fresh reserve and the header aggregate drop by `atoms` (credit rate
+    /// recomputed; fails with NO mutation if the pot would be left under-backed against its
+    /// claims). `header.vault`, vault-owned and the principal mirror are the caller's.
+    fn vault_pot_fresh_backing_decrement(
+        group: &mut state::MarketViewMutV16<'_>,
+        domain: usize,
+        atoms: u128,
+    ) -> ProgramResult {
+        let num = atoms
+            .checked_mul(BOUND_SCALE)
+            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
         let asset_index = domain / 2;
         if asset_index >= group.markets.len() {
             return Err(PercolatorError::InvalidInstruction.into());
@@ -36401,8 +36438,6 @@ pub mod processor {
                 .checked_add(1)
                 .ok_or(PercolatorError::EngineArithmeticOverflow)?,
         );
-        group.header.vault = percolator::V16PodU128::new(vault_before - atoms);
-        vault_pot_owned_adjust(group, domain, atoms, false)?;
         Ok(())
     }
 
@@ -38012,8 +38047,9 @@ pub mod processor {
     /// provider take backing beyond its principal). The wrapper's bound pots never lapse (sentinel
     /// restamp), so do the lapse's work for exactly that part here, BEFORE 77/78/102/110 can absorb
     /// or price it: release `min(stray, need)` from the pots into the claim-free residual
-    /// (`header.vault` unchanged, the pot's fresh backing down; the same mechanics as tag 78's
-    /// sibling move, vault-owned counter and principal mirror restored) and credit it to the payout
+    /// (`header.vault` unchanged, the pot's UNOWNED fresh backing down through
+    /// `vault_pot_unowned_decrement`; vault-owned counter and principal mirror never touched) and
+    /// credit it to the payout
     /// ledger exactly as the engine credits post-snapshot residual released by an expiry
     /// (`credit_post_snapshot_residual_not_atomic`: snapshot residual and legacy snapshot up, rate
     /// recomputed). The short receipts are then paid from the residual (P3 option (b)) at the
@@ -38055,18 +38091,9 @@ pub mod processor {
             if x == 0 {
                 continue;
             }
-            let owned_before = vault_pot_owned(group, d)?;
-            vault_pot_principal_decrement(group, d, x)?; // vault -x, owned(d) -min(owned, x)
-            let owned_after = vault_pot_owned(group, d)?;
-            vault_pot_owned_adjust(group, d, owned_before - owned_after, true)?;
-            group.header.vault = percolator::V16PodU128::new(
-                group
-                    .header
-                    .vault
-                    .get()
-                    .checked_add(x)
-                    .ok_or(PercolatorError::EngineArithmeticOverflow)?,
-            );
+            // Info-1: unowned backing only; `header.vault`, vault-owned and the principal mirror
+            // are never touched (no decrement-and-restore round trip).
+            vault_pot_unowned_decrement(group, d, x)?;
             released += x;
             solana_program::log::sol_log(&alloc::format!(
                 "p3_terminal_stray_to_short_receipts from={} atoms={} need={}",
