@@ -3961,13 +3961,10 @@ fn sec_d1_rescue_refused_on_a_solvent_vault() {
     eprintln!("SEC-D1 pots after {:?}; E3 NAV after {} (principal {})", r.sec_pots(), s2.earn_nav, s2.earn_principal);
 }
 
-/// SEC-D1b regression (W-3): the exact Wave-A-review A3 seed (E3 per-pot cap wedge: the per-pot
-/// E3 reads 0.87% below par although the pots' physical nets sum to par). The rescue is now priced
-/// and admitted on the combined-pot reading `min(ΣP, Σphys)` = par, so it is refused (114).
-/// Control (non-vacuity): the wedge is present (E3 < par while Σphys >= par), i.e. the old per-pot
-/// reading would have admitted it (the reviewer's GREEN run).
-#[test]
-fn sec_d1b_rescue_refused_on_the_a3_wedge_seed() {
+/// The Wave-A-review A3 seed (a hedged A1/A2 pair against the vault LP, A1 converts, price
+/// reverses): before the #402 netting chain it left 26.08 of consumed backing in a pot, so the
+/// per-pot E3 read 0.87% below par although the pots' physical nets summed to par.
+fn sec_d1b_seed() -> (Replay, u64) {
     let mut r = Replay::new(r2_market());
     let q: i128 = 1_000 * percolator::POS_SCALE as i128;
     let h = Keypair::new();
@@ -3989,12 +3986,77 @@ fn sec_d1b_rescue_refused_on_the_a3_wedge_seed() {
     for p in [a1, a2, lp] {
         r.crank_pf(p);
     }
+    (r, h_shares)
+}
+
+/// The A3 wedge size on the old engine pin (e474de3d): 26.08 of 3,000 below par.
+const SEC_D1B_WEDGE_ATOMS: u128 = 26_080_000;
+
+impl Replay {
+    /// Test-only surgery: move `atoms` of idle (fresh, unliened) backing from pot `from` to pot
+    /// `to`. Physical totals are unchanged (bucket fresh + per-domain fresh reservation move
+    /// together; the header fresh total is untouched), so the vault stays exactly solvent while
+    /// one pot sits above its principal and the other below it: the A3 cross-pot wedge.
+    fn sec_move_idle_backing(&mut self, from: usize, to: usize, atoms: u128) {
+        let n = atoms * BOUND_SCALE;
+        mutate_market_surgical(self, |g| {
+            assert!(g.source_backing_buckets[from].fresh_unliened_backing_num >= n, "surgery: pot {from} holds {atoms}");
+            g.source_backing_buckets[from].fresh_unliened_backing_num -= n;
+            g.source_backing_buckets[to].fresh_unliened_backing_num += n;
+            g.source_credit[from].fresh_reserved_backing_num -= n;
+            g.source_credit[to].fresh_reserved_backing_num += n;
+        });
+    }
+
+    /// Test-only surgery: a REAL impairment of pot `d` by `atoms` (fresh backing paid a winner who
+    /// withdrew it: fresh -> consumed lien + provider receivable, as `nonbound_nav_floor`'s
+    /// `consume_pot_backing`). Positive control for the rescue admission.
+    fn sec_consume_pot_backing(&mut self, d: usize, atoms: u128) {
+        let n = atoms * BOUND_SCALE;
+        mutate_market_surgical(self, |g| {
+            g.source_backing_buckets[d].fresh_unliened_backing_num -= n;
+            g.source_backing_buckets[d].consumed_liened_backing_num += n;
+            g.source_credit[d].fresh_reserved_backing_num -= n;
+            g.source_credit[d].spent_backing_num += n;
+            g.source_credit[d].provider_receivable_num += n;
+            g.source_fresh_backing_total_num -= n;
+        });
+    }
+}
+
+/// SEC-D1b regression (W-3): a per-pot E3 cross-pot wedge (one pot above its principal, the other
+/// below, the pots' physical nets summing to par) must not make a SOLVENT vault look impaired: the
+/// rescue is priced and admitted on the combined-pot reading `min(ΣP, Σphys)` = par, so it is
+/// refused (114).
+///
+/// Restated 2026-12-05 for engine 514e416d: the #402 netting chain (S1) nets the A3 seed's hedged
+/// pair at the source, so the seed no longer leaves a wedge (NAV = par, consumed 0; the rescue is
+/// still refused). The wedge is therefore re-created by test-only surgery on that same seed (26.08
+/// of idle backing moved from d1 to d0, physical totals unchanged), and a positive control (the same
+/// seed with a REAL 26.08 impairment) shows the rescue is admitted there, so the 114 on the wedge is
+/// the W-3 combined reading and not an unrelated gate.
+#[test]
+fn sec_d1b_rescue_refused_on_the_a3_wedge_seed() {
+    // (0) The seed itself on this engine: no wedge, rescue refused.
+    let (mut r0, _) = sec_d1b_seed();
+    let s0 = r0.snap();
+    eprintln!("SEC-D1b seed (no surgery): principal {} E3 NAV {} pots {:?}", s0.earn_principal, s0.earn_nav, r0.sec_pots());
+    assert_eq!(s0.earn_nav, s0.earn_principal, "#402 netting: the A3 seed no longer leaves a per-pot wedge");
+    let (_, res0) = r0.sec_rescue(&Keypair::new(), ((10 * s0.earn_nav) / 11) as u64, 1);
+    assert_eq!(res0.as_ref().err().and_then(|e| custom_code(e)), Some(114), "seed at par: rescue refused: {res0:?}");
+
+    // (1) The wedge (surgery): per-pot E3 < par while the pots physically hold par.
+    let (mut r, h_shares) = sec_d1b_seed();
+    r.sec_move_idle_backing(1, 0, SEC_D1B_WEDGE_ATOMS);
     let s = r.snap();
-    s.print("SEC-D1b pre-rescue");
+    s.print("SEC-D1b pre-rescue (wedge)");
     let pots = r.sec_pots();
     eprintln!("SEC-D1b pots (ledger principal, physical net of claims) {:?}; principal {} E3 NAV {}; stale {}", pots, s.earn_principal, s.earn_nav, r.stale_total());
     let (par, v) = (s.earn_principal, s.earn_nav);
     eprintln!("SEC-D1b par {par} v {v} => {:.4}% below par; sum of physical nets {}", (par as f64 - v as f64) / par as f64 * 100.0, pots.iter().map(|p| p.1).sum::<i128>());
+    assert!(v < par, "control: the per-pot E3 wedge reads below par");
+    assert_eq!(par - v, SEC_D1B_WEDGE_ATOMS, "control: the wedge is exactly the moved backing");
+    assert!(pots.iter().map(|p| p.1).sum::<i128>() >= par as i128, "control: the pots physically hold par");
     let rr = Keypair::new();
     let x = ((10 * v) / 11).min(u64::MAX as u128) as u64;
     let (r_ata, res) = r.sec_rescue(&rr, x, 1);
@@ -4004,11 +4066,23 @@ fn sec_d1b_rescue_refused_on_the_a3_wedge_seed() {
     eprintln!("SEC-D1b minted {minted}; par-priced entry would mint {}; S before {s_before}", (x as u128) * s_before / par);
     let s2 = r.snap();
     eprintln!("SEC-D1b after: principal {} E3 NAV {} pots {:?}", s2.earn_principal, s2.earn_nav, r.sec_pots());
-    assert!(v < par, "control: the per-pot E3 wedge reads below par");
-    assert!(pots.iter().map(|p| p.1).sum::<i128>() >= par as i128, "control: the pots physically hold par");
     assert_eq!(res.as_ref().err().and_then(|e| custom_code(e)), Some(114), "W-3: rescue on the wedge refused: {res:?}");
     assert_eq!(minted, 0, "no shares minted");
     assert_eq!((s2.earn_principal, s2.earn_nav), (s.earn_principal, s.earn_nav), "nothing moved");
+
+    // (2) Positive control: the same seed REALLY impaired by the same amount -> admitted.
+    let (mut rc, _) = sec_d1b_seed();
+    rc.sec_consume_pot_backing(1, SEC_D1B_WEDGE_ATOMS);
+    let sc = rc.snap();
+    let pc = rc.sec_pots();
+    eprintln!("SEC-D1b control (real impairment): principal {} E3 NAV {} pots {:?}", sc.earn_principal, sc.earn_nav, pc);
+    assert!(pc.iter().map(|p| p.1).sum::<i128>() < sc.earn_principal as i128, "control: the pots really hold less than par");
+    let xc = ((10 * sc.earn_nav) / 11) as u64;
+    let rrc = Keypair::new();
+    let (rc_ata, resc) = rc.sec_rescue(&rrc, xc, 1);
+    let mintedc = rc.env.token_amount(rc_ata);
+    eprintln!("SEC-D1b control rescue x={xc} -> {:?}; minted {mintedc}", resc.as_ref().map_err(|e| e.chars().take(120).collect::<String>()));
+    assert!(resc.is_ok() && mintedc > 0, "control: a really impaired vault admits the rescue (else the 114 above is vacuous): {resc:?}");
 }
 
 impl Replay {
