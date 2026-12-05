@@ -5369,3 +5369,283 @@ fn fixc_adj_search_open_haircut_receipt() {
     eprintln!("FIXC-SEARCH done hits {hits}");
 }
 
+
+// ---------------------------------------------------------------------------------------------
+// Vault-pot guard for the short-paid winner (engine #249 need > 0 with receipts open).
+// ---------------------------------------------------------------------------------------------
+
+impl World {
+    /// Payout ledger (snapshot residual, claim bound num, rate num, rate den, captured).
+    fn vpg_ledger(&self) -> (u128, u128, u128, u128, bool) {
+        let mut data = self.env.svm.get_account(&self.env.market).unwrap().data;
+        let (_, g) = state::market_view_mut(&mut data).unwrap();
+        let l = g.header.resolved_payout_ledger.try_to_runtime().unwrap();
+        (l.snapshot_residual, l.terminal_claim_exact_receipts_num + l.terminal_claim_bound_unreceipted_num, l.current_payout_rate_num, l.current_payout_rate_den, g.header.payout_snapshot_captured != 0)
+    }
+
+    /// Loser-paid stray of the bound pots (Fresh, claim-free, beyond the vault-owned counter).
+    fn vpg_stray(&self) -> u128 {
+        self.fixc_pots().iter().filter(|p| p.is_fresh && p.claim == 0).map(|p| p.fresh.saturating_sub(p.owned)).sum()
+    }
+
+    /// STATE SURGERY (the one step these tests take outside real instructions): model a trader
+    /// default of `k` atoms that nothing covered, i.e. `k` atoms of the claim-free residual the
+    /// losers never paid in. `header.vault` and the SPL vault both drop by `k`; the tokens go to
+    /// an outside account (token conservation holds). Nothing else is touched: the engine then
+    /// captures its own payout snapshot from the lowered residual at the first CloseResolved.
+    fn vpg_divert_residual(&mut self, k: u128) -> Pubkey {
+        let mut acct = self.env.svm.get_account(&self.env.market).unwrap();
+        {
+            let (_, mut g) = state::market_view_mut(&mut acct.data).unwrap();
+            assert_eq!(g.header.payout_snapshot_captured, 0, "divert before the snapshot is captured");
+            g.header.vault = percolator::V16PodU128::new(g.header.vault.get() - k);
+        }
+        self.env.svm.set_account(self.env.market, acct).unwrap();
+        let sink = self.new_token(Pubkey::new_unique(), 0);
+        for (key, delta) in [(self.env.vault, -(k as i128)), (sink, k as i128)] {
+            let mut a = self.env.svm.get_account(&key).unwrap();
+            let amt = u64::from_le_bytes(a.data[64..72].try_into().unwrap()) as i128 + delta;
+            a.data[64..72].copy_from_slice(&(amt as u64).to_le_bytes());
+            self.env.svm.set_account(key, a).unwrap();
+        }
+        sink
+    }
+
+    /// `fixc_resolve_to_terminal_opts(inject_orphan, topup_after_101)` plus the default surgery
+    /// (`vpg_divert_residual`, `divert_atoms` capped at the claim-free residual) right after the
+    /// resolve and before any CloseResolved; `divert_atoms = 0` is the unmodified path. Returns the
+    /// atoms diverted.
+    fn vpg_resolve_to_terminal(&mut self, inject_orphan: bool, divert_atoms: u128, topup_after_101: bool) -> u128 {
+        for _ in 0..40 {
+            let s = self.slot() + 5;
+            self.env.svm.warp_to_slot(s);
+            let _ = self.do_push(self.mark);
+            let _ = self.do_crank(N_USERS);
+            let (_, g) = self.env.market_state();
+            if g.assets[0].effective_price == g.assets[0].raw_oracle_target_price {
+                break;
+            }
+        }
+        if std::env::var("FUZZ_P3_PRECRANK").map_or(true, |v| v != "0") {
+            self.p3_prep();
+        }
+        if inject_orphan {
+            self.legacy_orphan_moved = Some(inject_legacy_175_orphan(self));
+        }
+        self.do_resolve().expect("resolve");
+        let k = divert_atoms.min(self.claim_free_residual());
+        if k != 0 {
+            self.vpg_divert_residual(k);
+        }
+        for round in 0..20u64 {
+            for u in 0..=N_USERS {
+                if self.closed[u] {
+                    continue;
+                }
+                let _ = self.do_close_resolved(u);
+            }
+            let s = self.slot() + 10 * (round + 1);
+            self.env.svm.warp_to_slot(s);
+        }
+        for _ in 0..3 {
+            for (u, _, _) in self.fixc_open_receipts() {
+                let _ = self.do_claim_topup(u);
+            }
+        }
+        for round in 0..8u64 {
+            for topup in [0u8, 0, 1, 1] {
+                let _ = self.p3_settle(topup);
+            }
+            for u in 0..=N_USERS {
+                let holds_receipt = self.env.svm.get_account(&self.ports[u]).and_then(|a| state::read_portfolio(&a.data).ok()).map_or(false, |p| p.resolved_payout_receipt.present);
+                if !self.closed[u] && !holds_receipt {
+                    let _ = self.do_close_resolved(u);
+                }
+            }
+            let s = self.slot() + 10 * (round + 1);
+            self.env.svm.warp_to_slot(s);
+        }
+        if topup_after_101 {
+            for (u, _, _) in self.fixc_open_receipts() {
+                let _ = self.do_claim_topup(u);
+            }
+        }
+        self.check().expect("invariants at terminal");
+        k
+    }
+
+    /// (terminal-flat with receipts open, #249 need, stray, open receipts) after freeing empties.
+    fn vpg_state(&self) -> (bool, u128, u128, Vec<(usize, u128, u128)>) {
+        let (_, g) = self.env.market_state();
+        let receipts = self.fixc_open_receipts();
+        let flat = g.mode == MarketModeV16::Resolved && g.c_tot == 0 && !receipts.is_empty() && g.materialized_portfolio_count as usize == receipts.len();
+        (flat, self.fixc_249_need(), self.vpg_stray(), receipts)
+    }
+}
+
+/// Search (ignored): random real-wrapper sequences, NO state surgery, that reach terminal-flat
+/// with receipts open, a positive #249 need and loser-paid stray in the pots (the guard's case).
+/// VPG_SEARCH_N seeds (default 200), VPG_SEARCH_SEED base, VPG_DIVERT (atoms, default 0 = no surgery).
+#[test]
+#[ignore]
+fn vpg_search_short_receipt_with_stray() {
+    let _g = ANVIL_ENV.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var("FUZZ_P3", "1");
+    std::env::remove_var("ANVIL_NO_KEEPER_TOPUP");
+    let n: u64 = std::env::var("VPG_SEARCH_N").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
+    let base: u64 = std::env::var("VPG_SEARCH_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(0x7a90);
+    let divert: u128 = std::env::var("VPG_DIVERT").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let (mut hits, mut need_only, mut flat_n) = (0, 0, 0);
+    for i in 0..n {
+        let seed = base.wrapping_add(i);
+        let mut rng = XorShiftRng::seed_from_u64(seed);
+        let dom = ["0", "2"][(i % 2) as usize];
+        std::env::set_var("FUZZ_LP_DOMAINS", dom);
+        std::env::set_var("FUZZ_P3_PRECRANK", if i % 4 < 2 { "0" } else { "1" });
+        let topup = i % 3 != 0;
+        let len = 6 + (seed % 10) as usize;
+        let ops: Vec<Op> = (0..len).map(|_| gen_op(&mut rng)).collect();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut w = World::new(0);
+            for op in &ops {
+                let _ = w.apply(op);
+            }
+            w.vpg_resolve_to_terminal(false, divert, topup);
+            w.fixc_free_empty_portfolios();
+            w.vpg_state()
+        }));
+        if let Ok((flat, need, stray, receipts)) = r {
+            if flat { flat_n += 1; }
+            if flat && need > 0 && stray == 0 { need_only += 1; }
+            if flat && need > 0 && stray > 0 {
+                hits += 1;
+                eprintln!("VPG-HIT seed {seed:#x} dom {dom} precrank {} topup {topup} need {need} stray {stray} receipts {receipts:?} ops {:?}", std::env::var("FUZZ_P3_PRECRANK").unwrap(), ops);
+                if hits >= 5 { break; }
+            }
+        }
+    }
+    eprintln!("VPG-SEARCH done n {n} divert {divert}: terminal-flat-with-receipts {flat_n}, need>0 without stray {need_only}, hits {hits}");
+}
+
+/// The Earn exits a real user can take, in either order: seniors redeem (77, with the 78
+/// pre-crank inside `do_lp_redeem`) and the junior sweeps (102 Resolved, largest accepted amount
+/// first). `junior_first` runs one junior sweep before the seniors. Returns (senior, junior) SPL.
+fn vpg_earn_exits(w: &mut World, junior_first: bool) -> (u128, u128) {
+    let jr = w.p3.as_ref().unwrap().junior.pubkey();
+    let holders: Vec<usize> = w.lp_atas.keys().copied().collect();
+    let senior_before: u128 = holders.iter().map(|u| w.holdings_of(&w.owners[*u].pubkey())).sum();
+    let junior_before = w.holdings_of(&jr);
+    let sweep = |w: &mut World| {
+        let mut amt = w.token_amount(&w.env.vault);
+        while amt > 0 {
+            if w.p3_release(amt, true).is_ok() {
+                w.check().expect("invariants after 102");
+                amt = w.token_amount(&w.env.vault);
+                continue;
+            }
+            amt /= 2;
+        }
+    };
+    if junior_first {
+        sweep(w);
+    }
+    for _ in 0..2 {
+        for &u in &holders {
+            let _ = w.do_lp_execute(u);
+            let _ = w.do_lp_redeem(u, 10_000);
+            w.check().expect("invariants after a senior exit");
+        }
+    }
+    sweep(w);
+    let senior_after: u128 = holders.iter().map(|u| w.holdings_of(&w.owners[*u].pubkey())).sum();
+    (senior_after - senior_before, w.holdings_of(&jr) - junior_before)
+}
+
+/// Vault-pot guard (engine #249 need > 0 with receipts open; Khubair 2026-12-05).
+///
+/// Fixture: the CE1 open-receipt fixture (`diluted_receipt_cases` "eedb", the suite's legacy-#175
+/// orphan at the last Live moment, no post-101 sweep), real instructions throughout, plus ONE new
+/// state-surgery step (`vpg_divert_residual`): right after the resolve, before any CloseResolved,
+/// `k` atoms of the claim-free residual leave the vault (header and SPL, to an outside account),
+/// modelling an uncovered trader default of `k`. The engine then captures its own snapshot from the
+/// lowered residual. (No real-wrapper sequence reached this precondition: the CE1 analysis and
+/// `vpg_search_short_receipt_with_stray` found none in 200 + 200 random sequences.)
+///
+/// At terminal-flat the winner's receipt is open, the engine's #249 need is positive, and the pots
+/// hold 1,852 atoms of loser-paid stray (d0 beyond the vault-owned counter, d1 with none). Before
+/// the guard, 78 absorbed that stray into vault principal and 77/102 paid it to the seniors/junior
+/// while the receipt stayed short. With the guard the first vault-pot exit releases
+/// `min(stray, need)` into the residual and the ledger (the lapse's work), the receipt is paid at
+/// the raised rate, and the vault layers take only the stray above the need.
+/// k = 600: need 599 < stray, the receipt is paid IN FULL. k = 2,000: need 1,999 > stray, the
+/// receipt gets the whole stray and stays short by the rest (senior principal is never released:
+/// G-1, a trader default is the winner's haircut).
+#[test]
+fn vpg_short_receipt_takes_loser_paid_stray_before_vault_pot_exits() {
+    let _g = ANVIL_ENV.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var("FUZZ_P3", "1");
+    std::env::remove_var("FUZZ_LP_DOMAINS");
+    std::env::set_var("FUZZ_P3_PRECRANK", "1");
+    for (k, junior_first) in [(600u128, false), (600, true), (2_000, false), (2_000, true)] {
+        let (label, fee, _, ops) = diluted_receipt_cases().into_iter().next().unwrap();
+        let mut w = World::new(fee);
+        for op in &ops {
+            let _ = w.apply(op);
+            w.check().expect("invariants");
+        }
+        let diverted = w.vpg_resolve_to_terminal(true, k, false);
+        assert!(w.legacy_orphan_moved.unwrap_or(0) > 0, "vacuity: the legacy-#175 fixture applied");
+        assert_eq!(diverted, k, "vacuity: the default surgery applied");
+        w.fixc_free_empty_portfolios();
+        let (flat, need, stray, receipts) = w.vpg_state();
+        let (r0, b0, _, _, captured) = w.vpg_ledger();
+        let resid0 = w.claim_free_residual();
+        let pots0 = w.fixc_pots();
+        let fresh0: u128 = pots0.iter().map(|p| p.fresh).sum();
+        let owned0: u128 = pots0.iter().map(|p| p.owned).sum();
+        eprintln!("VPG {label} k {k} junior_first {junior_first}: need {need} stray {stray} receipts {receipts:?} ledger R {r0} B {b0} residual {resid0} pots {pots0:?}");
+        assert!(flat && captured, "vacuity: Resolved terminal-flat with the receipt open");
+        assert_eq!(receipts.len(), 1, "vacuity: one open receipt");
+        assert!(need > 0, "vacuity: the engine's #249 need is positive (the receipt is short beyond the residual)");
+        assert!(stray > 0, "vacuity: loser-paid stray in the pots");
+        let (u, face, paid) = receipts[0];
+        let released = stray.min(need);
+
+        let (senior_paid, junior_paid) = vpg_earn_exits(&mut w, junior_first);
+        let pots1 = w.fixc_pots();
+        let fresh1: u128 = pots1.iter().map(|p| p.fresh).sum();
+        let taken = fresh0 - fresh1;
+        let resid1 = w.claim_free_residual();
+        let (r1, b1, _, _, _) = w.vpg_ledger();
+        let open_after_exits = w.fixc_open_receipts();
+        let owner = w.owners[u].pubkey();
+        let before = w.holdings_of(&owner);
+        let _ = w.do_claim_topup(u);
+        let _ = w.do_close_resolved(u);
+        let got = w.holdings_of(&owner) - before;
+        // What the engine's own rate pays the receipt from the raised snapshot residual, and what
+        // it paid at the unguarded rate.
+        let bound = b0 / BOUND_SCALE;
+        let target = face * (r0 + released).min(bound) / bound - paid;
+        let unguarded = face * r0 / bound - paid;
+        eprintln!("VPG exits: seniors {senior_paid} junior {junior_paid} taken {taken} residual {resid0} -> {resid1} ledger R {r0} -> {r1} pots {pots1:?}");
+        eprintln!("VPG u{u}: claim paid {got} (face {face}, paid before {paid}); guarded target {target}, unguarded {unguarded}; released {released}");
+        // Outcome: the short receipt gets the released stray; the vault layers do not.
+        assert!(got + 1 >= target && got <= target, "the receipt is paid at the raised rate: {got} vs {target} (unguarded {unguarded})");
+        assert!(got >= unguarded + released - 1, "the receipt gets the released stray on top of its unguarded payout: {got} vs {unguarded} + {released}");
+        if need <= stray {
+            assert!(got + 1 >= face - paid, "need <= stray: the receipt is paid in full ({got} of {})", face - paid);
+        } else {
+            assert!(got < face - paid, "need > stray: only the stray is released, senior principal never is");
+        }
+        assert_eq!(senior_paid + junior_paid, taken - released, "the vault layers took only pot backing beyond what was released for the receipt");
+        assert!(senior_paid + junior_paid >= owned0, "the vault's own principal still left with its layers");
+        // Mechanism: the exits did not pay the receipt themselves; the ledger and the residual carry
+        // exactly the released stray.
+        assert_eq!(open_after_exits, receipts, "the exits do not pay the receipt themselves");
+        assert_eq!(b1, b0, "the claim bound is unchanged");
+        assert_eq!(r1, r0 + released, "the ledger is credited exactly min(stray, need) (post-snapshot residual)");
+        assert_eq!(resid1, resid0 + released, "the released stray is in the claim-free residual the receipt is paid from");
+        w.check().expect("conservation after the claim");
+    }
+}
