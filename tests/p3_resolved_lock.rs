@@ -184,6 +184,11 @@ pub struct EscrowSweep {
     pub sweep: bool,
     /// Sweep calls allowed (None = unlimited): models a holder who claims once and walks away.
     pub budget: Option<u32>,
+    /// F-M5-G1: a stranger names THIS key (the escrow PDA) as `accounts[0]` instead of the
+    /// current holder, with the holder's real NFT trio attached. None = name the holder.
+    pub payee_override: Option<Pubkey>,
+    /// F-M5-G1 control: drop the NFT trio (indices 8..9), leaving only the registry at 7.
+    pub omit_trio: bool,
 }
 
 impl World {
@@ -1029,10 +1034,12 @@ impl World {
                 if let Some(b) = e.budget.as_mut() {
                     *b -= 1;
                 }
-                (
-                    e.holder,
-                    vec![AccountMeta::new_readonly(e.nft_pda, false), AccountMeta::new_readonly(e.holder_nft_ata, false)],
-                )
+                let trio = if e.omit_trio {
+                    vec![]
+                } else {
+                    vec![AccountMeta::new_readonly(e.nft_pda, false), AccountMeta::new_readonly(e.holder_nft_ata, false)]
+                };
+                (e.payee_override.unwrap_or(e.holder), trio)
             }
             _ => (self.owners[u].pubkey(), vec![]),
         }
@@ -4773,6 +4780,13 @@ enum EscrowMode {
     /// The NFT was parked PRE-CLOSE in a token account owned by the escrow PDA itself: the
     /// proven holder is the escrow PDA, and the stranger's sweep pays it (holder's own choice).
     SweepEscrowPdaParked,
+    /// F-M5-G1: the NFT is held by a third-party wallet, but a stranger names the ESCROW PDA as
+    /// `accounts[0]` (unsigned) and attaches the holder's real trio. Must be refused (6
+    /// ExpectedSigner): otherwise the payout lands in an escrow-owned token account nobody can
+    /// move it out of.
+    StrangerNamesEscrowPda,
+    /// F-M5-G1 control: same, but the stranger attaches NO NFT trio (registry only).
+    StrangerNamesEscrowPdaNoTrio,
     /// The holder claims ONCE (the diluted first close leaves an open receipt) and walks away:
     /// option (b) lets the seniors and junior exit while that remainder stays reserved.
     SweepOnceThenIdle,
@@ -4832,7 +4846,7 @@ impl World {
         self.env.svm.set_account(nft_pda, Account { lamports: 1_000_000_000, data: nd, owner: nft_prog, executable: false, rent_epoch: 0 }).unwrap();
         let holder_nft_ata = Pubkey::new_unique();
         self.env.svm.set_account(holder_nft_ata, Account { lamports: 1_000_000_000, data: make_token_data(nft_mint, holder, nft_amount), owner: spl_token::ID, executable: false, rent_epoch: 0 }).unwrap();
-        self.escrow = Some(EscrowSweep { u, holder, nft_pda, holder_nft_ata, sweep, budget: None });
+        self.escrow = Some(EscrowSweep { u, holder, nft_pda, holder_nft_ata, sweep, budget: None, payee_override: None, omit_trio: false });
         holder
     }
 }
@@ -4867,6 +4881,14 @@ fn escrow_winner_run(mode: EscrowMode) -> (Result<(), String>, u128, u128, u128,
     }
     let amount = if mode == EscrowMode::SweepUnproven { 0 } else { 1 };
     let holder = w.escrow_portfolio(u, holder, amount, mode != EscrowMode::NoSweep);
+    if matches!(mode, EscrowMode::StrangerNamesEscrowPda | EscrowMode::StrangerNamesEscrowPdaNoTrio) {
+        let nft_prog = Pubkey::new_from_array(percolator_prog::constants::NFT_PROGRAM_ID.to_bytes());
+        let escrow_pda = state::derive_nft_mint_authority(&nft_prog).0;
+        assert_ne!(escrow_pda, holder, "vacuity: the named payee is the escrow PDA, not the holder");
+        let e = w.escrow.as_mut().unwrap();
+        e.payee_override = Some(escrow_pda);
+        e.omit_trio = mode == EscrowMode::StrangerNamesEscrowPdaNoTrio;
+    }
     if mode == EscrowMode::SweepOnceThenIdle {
         w.escrow.as_mut().unwrap().budget = Some(1);
     }
@@ -5649,4 +5671,135 @@ fn vpg_short_receipt_takes_loser_paid_stray_before_vault_pot_exits() {
         assert_eq!(resid1, resid0 + released, "the released stray is in the claim-free residual the receipt is paid from");
         w.check().expect("conservation after the claim");
     }
+}
+
+/// F-M5-G1 (HIGH, our V2.2 code, introduced by 65068843 / bd4fe5f8): an unsigned terminal payout
+/// of an NFT-escrowed portfolio must pay only the PROVEN current holder. Before the fix, the
+/// unsigned escrowed branch called `authorize_owner_or_nft_holder_raw`, whose first line is the
+/// `portfolio_owner == signer` short-circuit, so a stranger naming the escrow PDA itself as
+/// `accounts[0]` passed and the payout landed in an escrow-owned token account that no
+/// instruction can move out of. The fix (Lean `terminalPayoutFixed`) uses the holder-only
+/// verifier, so the escrow-PDA payee passes only when the escrow PDA's own token account holds
+/// the bound NFT (`SweepEscrowPdaParked`, covered by the positive test above).
+#[test]
+fn fm5_g1_stranger_naming_escrow_pda_cannot_strand_escrowed_payout() {
+    let _g = ANVIL_ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let nft_prog = Pubkey::new_from_array(percolator_prog::constants::NFT_PROGRAM_ID.to_bytes());
+    let escrow_pda = state::derive_nft_mint_authority(&nft_prog).0;
+    for mode in [EscrowMode::StrangerNamesEscrowPda, EscrowMode::StrangerNamesEscrowPdaNoTrio] {
+        let (r, value, holder_got, _, _) = escrow_winner_run(mode);
+        let escrow_got = LAST_ESCROW_WORLD.with(|x| x.borrow().as_ref().unwrap().holdings_of(&escrow_pda));
+        eprintln!("{mode:?}: {:?} value {value} holder {holder_got} escrow-PDA-owned {escrow_got}", r.as_ref().err().map(|e| e.chars().take(160).collect::<String>()));
+        assert_eq!(escrow_got, 0, "{mode:?}: nothing may land in an escrow-PDA-owned token account");
+        assert_eq!(holder_got, 0, "{mode:?}: the stranger's misdirected sweep pays nobody");
+        // Direct probe: the unsigned CloseResolved (tag 30; tag 45 is FinalizeResetSide)
+        // naming the escrow PDA is refused with 6 ExpectedSigner (the GH#496 error).
+        // Tag 46 is probed below, after a pending receipt is actually open — calling it
+        // here would exit earlier with 21 EngineLockActive and never reach the payout guard.
+        LAST_ESCROW_WORLD.with(|x| {
+            let mut b = x.borrow_mut();
+            let w = b.as_mut().unwrap();
+            let u = w.escrow.as_ref().unwrap().u;
+            let rc = w.do_close_resolved(u);
+            let cc = rc.as_ref().err().and_then(|e| custom_code(e));
+            eprintln!("{mode:?}: direct unsigned escrow-PDA-payee probe: CloseResolved (tag 30) {:?} (code {:?})", rc.is_ok(), cc);
+            assert_eq!(cc, Some(6), "{mode:?}: CloseResolved naming the escrow PDA must be refused with 6 ExpectedSigner: {:?}", rc.as_ref().err().map(|e| e.chars().take(200).collect::<String>()));
+        });
+        // Liveness: once the stranger names the real holder, the proven holder is paid in full.
+        LAST_ESCROW_WORLD.with(|x| {
+            let mut b = x.borrow_mut();
+            let w = b.as_mut().unwrap();
+            {
+                let e = w.escrow.as_mut().unwrap();
+                e.payee_override = None;
+                e.omit_trio = false;
+            }
+            let holder = w.escrow.as_ref().unwrap().holder;
+            let before = w.holdings_of(&holder);
+            let u = w.escrow.as_ref().unwrap().u;
+            let _ = w.do_close_resolved(u);
+            let _ = w.do_claim_topup(u);
+            let got = w.holdings_of(&holder) - before;
+            let escrow_after = w.holdings_of(&escrow_pda);
+            eprintln!("{mode:?}: genuine holder sweep paid {got} of {value}; escrow-PDA-owned {escrow_after}");
+            assert!(got + 2 >= value, "{mode:?}: the proven holder is still paid in full: {got} of {value}");
+            assert_eq!(escrow_after, 0, "{mode:?}: escrow PDA still receives nothing");
+        });
+    }
+
+    // Tag 46 (ClaimResolvedPayoutTopup) only reaches the payout guard when a top-up is
+    // really pending. SweepOnceThenIdle does one genuine holder close (budget 1), leaves
+    // an open receipt, and lets the seniors exit; then a stranger naming the escrow PDA
+    // must be refused with 6 ExpectedSigner (not 21 EngineLockActive).
+    let (r, value, holder_got, _, _) = escrow_winner_run(EscrowMode::SweepOnceThenIdle);
+    r.expect("seniors and junior exit beside an open receipt (tag-46 fixture)");
+    LAST_ESCROW_WORLD.with(|x| {
+        let mut b = x.borrow_mut();
+        let w = b.as_mut().unwrap();
+        let u = w.escrow.as_ref().unwrap().u;
+        let holder = w.escrow.as_ref().unwrap().holder;
+        let rcpt = w.env.portfolio_state(w.ports[u]).resolved_payout_receipt;
+        assert!(rcpt.present && !rcpt.finalized, "vacuity: an open receipt is pending");
+        let owed = rcpt.terminal_positive_claim_face - rcpt.paid_effective;
+        assert!(owed > 0, "vacuity: a real remainder is owed ({owed})");
+        assert_eq!(w.holdings_of(&escrow_pda), 0, "pre-probe: escrow PDA owns nothing");
+
+        for omit_trio in [false, true] {
+            {
+                let e = w.escrow.as_mut().unwrap();
+                // budget is Some(0) after the first close; None re-enables the escrow payee path.
+                e.budget = None;
+                e.payee_override = Some(escrow_pda);
+                e.omit_trio = omit_trio;
+            }
+            let vault_before = w.token_amount(&w.env.vault);
+            let escrow_before = w.holdings_of(&escrow_pda);
+            let owed_before = {
+                let rc = w.env.portfolio_state(w.ports[u]).resolved_payout_receipt;
+                rc.terminal_positive_claim_face - rc.paid_effective
+            };
+            let rt = w.do_claim_topup(u);
+            let ct = rt.as_ref().err().and_then(|e| custom_code(e));
+            eprintln!(
+                "tag46 pending-topup omit_trio={omit_trio}: {:?} code {:?}; escrow {} vault {}",
+                rt.is_ok(),
+                ct,
+                w.holdings_of(&escrow_pda),
+                w.token_amount(&w.env.vault)
+            );
+            assert_eq!(
+                ct,
+                Some(6),
+                "tag 46 naming the escrow PDA must be refused with 6 ExpectedSigner (not 21 EngineLockActive): {:?}",
+                rt.as_ref().err().map(|e| e.chars().take(200).collect::<String>())
+            );
+            assert_eq!(w.holdings_of(&escrow_pda), escrow_before, "tag 46 must not move tokens to the escrow PDA");
+            assert_eq!(w.token_amount(&w.env.vault), vault_before, "tag 46 refusal must not drain the vault");
+            let rc = w.env.portfolio_state(w.ports[u]).resolved_payout_receipt;
+            assert!(rc.present && !rc.finalized, "refusal must not finalize the receipt");
+            let owed_after = rc.terminal_positive_claim_face - rc.paid_effective;
+            assert_eq!(owed_after, owed_before, "refusal must leave the remainder owed");
+        }
+
+        // Liveness: the proven holder still claims the remainder in full.
+        {
+            let e = w.escrow.as_mut().unwrap();
+            e.budget = None;
+            e.payee_override = None;
+            e.omit_trio = false;
+        }
+        let before = w.holdings_of(&holder);
+        let _ = w.do_claim_topup(u);
+        let got = w.holdings_of(&holder) - before;
+        let escrow_after = w.holdings_of(&escrow_pda);
+        let rc = w.env.portfolio_state(w.ports[u]).resolved_payout_receipt;
+        eprintln!(
+            "tag46 pending-topup: genuine holder late claim paid {got} of {owed}; escrow-PDA-owned {escrow_after}; finalized {}",
+            rc.finalized || !rc.present
+        );
+        assert!(got + 2 >= owed, "the proven holder is still paid the remainder in full: {got} of {owed}");
+        assert_eq!(escrow_after, 0, "escrow PDA still receives nothing");
+        assert!(rc.finalized || !rc.present, "the receipt is finalised by the late claim");
+        assert!(holder_got + got + 2 >= value, "partial {holder_got} + late {got} covers value {value}");
+    });
 }
