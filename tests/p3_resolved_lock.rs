@@ -499,6 +499,7 @@ impl World {
             ]
             .into_iter()
             .chain(self.p3.as_ref().map(|c| vec![AccountMeta::new(c.state_pda, false)]).unwrap_or_default())
+            .chain(self.vpg_bond_tail_78())
             .collect(),
             &[],
         )
@@ -3211,8 +3212,14 @@ impl World {
         pd[13..45].copy_from_slice(upgrade.pubkey().as_ref());
         self.env.svm.set_account(program_data, Account { lamports: 1_000_000_000, data: pd, owner: solana_sdk::bpf_loader_upgradeable::id(), executable: false, rent_epoch: 0 }).unwrap();
         // 75 genesis senior deposit (unbound) by Earn wallet = user 1.
-        self.do_lp_deposit(1, 10_000_000).expect("75 genesis senior deposit");
-        let genesis = 10_000_000u128;
+        // VPG_BONDS=1 (vault-pot guard P2-4, tag 110): the bond tranche must exist before the
+        // first Earn deposit (tag 107 refuses once shares exist), so the genesis deposit then runs
+        // after the bind and 107, through the bound path.
+        let bonds = vpg_bonds();
+        if !bonds {
+            self.do_lp_deposit(1, 10_000_000).expect("75 genesis senior deposit");
+        }
+        let genesis = if bonds { 0 } else { 10_000_000u128 };
         // 94 path B. #684: the LP portfolio signs tag 94 (D26).
         let lp_kp = Keypair::new();
         let lp = lp_kp.pubkey();
@@ -3311,6 +3318,9 @@ impl World {
             lp, state_pda, junior, upgrade, program_data, ctx, delegate,
             senior_in: genesis, senior_out: 0, n_redeem: 0, c_last: 0, c_may_drop: false, fees_credited0: 0,
         });
+        if bonds {
+            self.vpg_bond_setup();
+        }
         // 96 junior deposit (creator first loss).
         self.p3_junior_deposit(3_000_000).unwrap_or_else(|e| panic!("96 junior deposit: {}", &e[..e.len().min(400)]));
         let c0 = self.p3_c();
@@ -3406,6 +3416,12 @@ impl World {
             AccountMeta::new_readonly(va, false),
             AccountMeta::new_readonly(spl_token::ID, false),
         ];
+        let mut metas = metas;
+        if vpg_bonds() {
+            // Phase 2b ext [11] + Phase 4 tranche [12] once the tranche exists.
+            metas.push(AccountMeta::new(state::derive_vault_lp_ext(&self.env.program_id, &self.env.market).0, false));
+            metas.push(AccountMeta::new(state::derive_bond_tranche(&self.env.program_id, &self.env.market).0, false));
+        }
         self.p3_send_raw(p3_raw(97, &amt.to_le_bytes()), metas, &[&jr])
     }
 
@@ -3467,6 +3483,10 @@ impl World {
                 AccountMeta::new_readonly(va, false),
                 AccountMeta::new_readonly(spl_token::ID, false),
             ]);
+        }
+        if resolved && vpg_bonds() {
+            // Phase 4 tranche [11] once the tranche exists.
+            metas.push(AccountMeta::new_readonly(state::derive_bond_tranche(&self.env.program_id, &self.env.market).0, false));
         }
         let mut b = amt.to_le_bytes().to_vec();
         b.extend_from_slice(&domain.to_le_bytes());
@@ -5802,4 +5822,461 @@ fn fm5_g1_stranger_naming_escrow_pda_cannot_strand_escrowed_payout() {
         assert!(rc.finalized || !rc.present, "the receipt is finalised by the late claim");
         assert!(holder_got + got + 2 >= value, "partial {holder_got} + late {got} covers value {value}");
     });
+}
+
+impl World {
+    /// Per-pot stray [d0, d1] (Fresh, claim-free, beyond vault-owned).
+    fn vpg_stray_pots(&self) -> [u128; 2] {
+        let p = self.fixc_pots();
+        [0, 1].map(|d| if p[d].is_fresh && p[d].claim == 0 { p[d].fresh.saturating_sub(p[d].owned) } else { 0 })
+    }
+    /// Pending senior-draw record of asset 0: (pending_moved, out_even, out_odd).
+    fn vpg_pending_draw(&self) -> (u128, u128, u128) {
+        let mut data = self.env.svm.get_account(&self.env.market).unwrap().data;
+        let (_, g) = state::market_view_mut(&mut data).unwrap();
+        let d = state::asset_vault_lp_draw_from_wrapper_bytes(&g.markets[0].wrapper[..]).unwrap();
+        (d.pending_moved_atoms, d.pending_out_even_atoms, d.pending_out_odd_atoms)
+    }
+}
+
+impl World {
+    /// STATE SURGERY (P2-4 c/d only): land `atoms` of claim-free loser-paid backing (stray) in Fresh
+    /// pot `d`: bucket fresh + source fresh reserve + header aggregate + `header.vault` + SPL vault
+    /// all rise by `atoms` (minted, token conservation holds); vault-owned and the principal mirror
+    /// are untouched, so it is stray exactly as engine loss routing leaves it.
+    fn vpg_land_stray(&mut self, d: usize, atoms: u128) {
+        let num = atoms * BOUND_SCALE;
+        let mut acct = self.env.svm.get_account(&self.env.market).unwrap();
+        {
+            let (_, mut g) = state::market_view_mut(&mut acct.data).unwrap();
+            let slot = &mut g.markets[0].engine;
+            let (b_acc, s_acc) = if d == 0 { (&mut slot.backing_long, &mut slot.source_credit_long) } else { (&mut slot.backing_short, &mut slot.source_credit_short) };
+            let mut b = b_acc.try_to_runtime().unwrap();
+            let mut sc = s_acc.try_to_runtime().unwrap();
+            assert_eq!(b.status, percolator::BackingBucketStatusV16::Fresh, "land stray in a Fresh pot");
+            assert_eq!(sc.positive_claim_bound_num, 0, "claim-free pot");
+            b.fresh_unliened_backing_num += num;
+            sc.fresh_reserved_backing_num += num;
+            *b_acc = percolator::BackingBucketV16Account::from_runtime(&b);
+            *s_acc = percolator::SourceCreditStateV16Account::from_runtime(&sc);
+            g.header.source_fresh_backing_total_num = percolator::V16PodU128::new(g.header.source_fresh_backing_total_num.get() + num);
+            g.header.vault = percolator::V16PodU128::new(g.header.vault.get() + atoms);
+        }
+        self.env.svm.set_account(self.env.market, acct).unwrap();
+        let mut a = self.env.svm.get_account(&self.env.vault).unwrap();
+        let amt = u64::from_le_bytes(a.data[64..72].try_into().unwrap()) + atoms as u64;
+        a.data[64..72].copy_from_slice(&amt.to_le_bytes());
+        self.env.svm.set_account(self.env.vault, a).unwrap();
+        self.minted += atoms;
+    }
+
+    /// Tag 91 RebalanceLpVaultBacking (cranker = payer).
+    fn vpg_rebalance(&mut self, from: u16, to: u16, amount: u128) -> Result<u64, String> {
+        let (reg, _, _) = self.lp_vault.unwrap();
+        let (m, payer) = (self.env.market, self.env.payer.pubkey());
+        let (lf, lt) = (self.lp_ledger(from), self.lp_ledger(to));
+        self.send(
+            ProgInstruction::RebalanceLpVaultBacking { from_domain: from, to_domain: to, amount },
+            vec![
+                AccountMeta::new(payer, true),
+                AccountMeta::new(m, false),
+                AccountMeta::new_readonly(reg, false),
+                AccountMeta::new(lf, false),
+                AccountMeta::new(lt, false),
+                AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
+            ],
+            &[],
+        )
+    }
+
+    /// Ledger total principal of pot `d`.
+    fn vpg_ledger_principal(&self, d: u16) -> u128 {
+        self.env.svm.get_account(&self.lp_ledger(d)).and_then(|a| state::read_backing_domain_ledger(&a.data).ok()).map_or(0, |l| l.total_principal_atoms)
+    }
+
+    /// The receipt holder's own claim (46 then 30); SPL received.
+    fn vpg_claim(&mut self, u: usize, via_close_only: bool) -> u128 {
+        let owner = self.owners[u].pubkey();
+        let before = self.holdings_of(&owner);
+        if !via_close_only {
+            let _ = self.do_claim_topup(u);
+        }
+        let _ = self.do_close_resolved(u);
+        self.holdings_of(&owner) - before
+    }
+}
+
+/// The eedb open-receipt fixture (CE1: legacy-#175 orphan, no post-101 sweep) with `k` residual
+/// atoms diverted after the resolve (`vpg_divert_residual`), freed to terminal-flat.
+fn vpg_eedb_world(k: u128) -> World {
+    std::env::set_var("FUZZ_P3", "1");
+    std::env::remove_var("FUZZ_LP_DOMAINS");
+    std::env::set_var("FUZZ_P3_PRECRANK", "1");
+    let (_, fee, _, ops) = diluted_receipt_cases().into_iter().next().unwrap();
+    vpg_world(fee, &ops, k)
+}
+
+fn vpg_world(fee: u64, ops: &[Op], k: u128) -> World {
+    let mut w = World::new(fee);
+    for op in ops {
+        let _ = w.apply(op);
+        w.check().expect("invariants");
+    }
+    assert_eq!(w.vpg_resolve_to_terminal(true, k, false), k, "vacuity: the divert applied");
+    assert!(w.legacy_orphan_moved.unwrap_or(0) > 0, "vacuity: the legacy-#175 fixture applied");
+    w.fixc_free_empty_portfolios();
+    let (flat, need, _, receipts) = w.vpg_state();
+    assert!(flat && need > 0 && !receipts.is_empty(), "vacuity: terminal-flat, receipts open, #249 need > 0 (need {need}, receipts {receipts:?})");
+    w
+}
+
+/// Engine payout of receipt (face, paid) at snapshot residual `r` over bound `b_num`.
+fn vpg_target(face: u128, paid: u128, r: u128, b_num: u128) -> u128 {
+    (face * (r * BOUND_SCALE).min(b_num) / b_num).saturating_sub(paid)
+}
+
+/// P2-2: a short receipt's holder is paid the stray by their OWN 46 or 30, with no 77/78/102/110
+/// first (k = 600: need 599 < stray 1,852, so in full). Pre-guard: paid at the unguarded rate.
+#[test]
+fn vpg_p2_2_short_receipt_self_serves_the_stray_on_46_and_on_30() {
+    let _g = ANVIL_ENV.lock().unwrap_or_else(|e| e.into_inner());
+    for via_close_only in [false, true] {
+        let mut w = vpg_eedb_world(600);
+        let (need, receipts) = (w.fixc_249_need(), w.fixc_open_receipts());
+        let (r0, b0, _, _, _) = w.vpg_ledger();
+        let stray0 = w.vpg_stray();
+        let (u, face, paid) = receipts[0];
+        let got = w.vpg_claim(u, via_close_only);
+        let (r1, _, _, _, _) = w.vpg_ledger();
+        eprintln!("VPG-P2-2 via {}: need {need} stray {stray0} R {r0} -> {r1}; paid {got} (unguarded {})", if via_close_only { "30" } else { "46+30" }, vpg_target(face, paid, r0, b0));
+        assert_eq!(r1, r0 + need.min(stray0), "the holder's own instruction released min(stray, need)");
+        assert_eq!(got, face - paid, "the short receipt is paid in full by its own claim");
+        assert_eq!(w.vpg_stray(), stray0 - need.min(stray0), "only the need left the pots");
+        w.check().expect("conservation");
+    }
+}
+
+/// P2-3 (hook): at terminal-flat with need > 0 a permissionless 91 releases the stray to the
+/// receipts BEFORE it moves anything. Pre-guard: R unchanged.
+#[test]
+fn vpg_p2_3_rebalance_91_releases_the_receipts_stray_first() {
+    let _g = ANVIL_ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = vpg_eedb_world(600);
+    let (need, receipts) = (w.fixc_249_need(), w.fixc_open_receipts());
+    let (r0, b0, _, _, _) = w.vpg_ledger();
+    let stray0 = w.vpg_stray();
+    let r = w.vpg_rebalance(0, 1, 1_000);
+    let (r1, _, _, _, _) = w.vpg_ledger();
+    eprintln!("VPG-P2-3 91: {:?}; R {r0} -> {r1}; stray {stray0} -> {}", r.as_ref().map(|_| ()).map_err(|e| e.chars().rev().take(160).collect::<String>()), w.vpg_stray());
+    assert!(r.is_ok(), "91 at Resolved terminal-flat succeeds");
+    assert_eq!(r1, r0 + need.min(stray0), "91 released min(stray, need) to the receipts first");
+    assert_eq!(w.vpg_stray(), stray0 - need.min(stray0), "the rest of the stray moved as stray, not as owned");
+    let (u, face, paid) = receipts[0];
+    let got = w.vpg_claim(u, false);
+    assert_eq!(got, face - paid, "the receipt is then paid in full (unguarded {})", vpg_target(face, paid, r0, b0));
+    w.check().expect("conservation");
+}
+
+/// P2-3 (source): 91 is ownership-preserving. A bound vault pot whose LEDGER principal exceeds its
+/// vault-owned counter (the shape A3 cross-pot netting leaves on a vault traded before its bind;
+/// not reachable in this harness, which binds at creation, so set by STATE SURGERY: `m` atoms of
+/// stray landed in d0 and d0's ledger principal raised by `m`). Moving `owned + m` from d0 to d1
+/// must credit d1 with only the owned atoms; the `m` arrives as stray. Pre-fix: d1's owned counter
+/// (and Fix C principal mirror) rose by `owned + m`, turning loser-paid stray into principal.
+#[test]
+fn vpg_p2_3_rebalance_91_never_turns_stray_into_owned_principal() {
+    let _g = ANVIL_ENV.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var("FUZZ_P3", "1");
+    std::env::set_var("FUZZ_LP_DOMAINS", "0");
+    std::env::set_var("FUZZ_P3_PRECRANK", "0");
+    let mut w = World::new(0);
+    let m = 50_000u128;
+    let pots0 = w.fixc_pots();
+    assert_eq!(pots0[0].fresh, pots0[0].owned, "vacuity: d0 holds only vault-owned backing");
+    w.vpg_land_stray(0, m);
+    let lk = w.lp_ledger(0);
+    let mut a = w.env.svm.get_account(&lk).unwrap();
+    let mut l = state::read_backing_domain_ledger(&a.data).unwrap();
+    l.total_principal_atoms += m;
+    state::write_backing_domain_ledger(&mut a.data, &l).unwrap();
+    w.env.svm.set_account(lk, a).unwrap();
+    let owned0 = pots0[0].owned;
+    let stray_before: u128 = w.vpg_stray_pots().iter().sum();
+    let amount = owned0 + m;
+    let r = w.vpg_rebalance(0, 1, amount);
+    let pots1 = w.fixc_pots();
+    let stray_after: u128 = w.vpg_stray_pots().iter().sum();
+    eprintln!("VPG-P2-3 clamp: 91 {} amount {amount}: owned {:?} -> {:?}; principal {:?} -> {:?}; stray {stray_before} -> {stray_after}", r.is_ok(), [pots0[0].owned, pots0[1].owned], [pots1[0].owned, pots1[1].owned], [pots0[0].principal, pots0[1].principal], [pots1[0].principal, pots1[1].principal]);
+    r.expect("91 moves owned + m (within ledger principal and the pot's fresh backing)");
+    assert_eq!(stray_before, m, "vacuity: m atoms of stray before");
+    assert_eq!(pots1[1].owned, pots0[1].owned + owned0, "d1 is credited as owned only what left d0's owned counter");
+    assert_eq!(pots1[0].owned + pots1[1].owned, pots0[0].owned + pots0[1].owned, "total vault-owned unchanged");
+    assert_eq!(pots1[0].principal + pots1[1].principal, pots0[0].principal + pots0[1].principal, "total Fix C principal mirror unchanged");
+    assert_eq!(stray_after, m, "the loser-paid atoms are still stray (now in d1)");
+    w.check().expect("conservation");
+}
+
+/// P2-4 (a): tag 110 (Resolved bond exit) as the FIRST vault-pot instruction beside a short
+/// receipt (VPG_BONDS: a 500,000-atom bond tranche on the bound vault). k = 2,000: need 1,999 >
+/// stray 1,852, so 110 releases all of the stray first and the bond is paid its claim.
+/// Pre-guard: 110 refuses while the stray is in the pots (84 VaultLpHarvestPending) and R is
+/// unchanged.
+#[test]
+fn vpg_p2_4a_bond_exit_110_beside_short_receipt() {
+    let _g = ANVIL_ENV.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var("VPG_BONDS", "1");
+    let r = std::panic::catch_unwind(|| {
+        let mut w = vpg_eedb_world(2_000);
+        let (need, receipts) = (w.fixc_249_need(), w.fixc_open_receipts());
+        let (r0, b0, _, _, _) = w.vpg_ledger();
+        let stray0 = w.vpg_stray();
+        assert!(need > stray0 && stray0 > 0, "vacuity: need {need} > stray {stray0} > 0");
+        let s = w.slot() + 9_100;
+        w.env.svm.warp_to_slot(s);
+        let bond = w.vpg_bond_execute();
+        let (r1, _, _, _, _) = w.vpg_ledger();
+        eprintln!("VPG-P2-4a 110: {:?}; R {r0} -> {r1}; stray {stray0} -> {}", bond.as_ref().map_err(|e| e.chars().rev().take(160).collect::<String>()), w.vpg_stray());
+        assert_eq!(bond.expect("110 Resolved succeeds as the first vault-pot exit"), VPG_BOND_ATOMS as u128, "the bond is paid its claim, nothing more");
+        assert_eq!(r1, r0 + stray0, "110 released the whole stray (need > stray) to the receipts first");
+        assert_eq!(w.vpg_stray(), 0);
+        let (u, face, paid) = receipts[0];
+        let got = w.vpg_claim(u, false);
+        assert_eq!(got, vpg_target(face, paid, r0 + stray0, b0), "the receipt is paid at the raised rate (unguarded {})", vpg_target(face, paid, r0, b0));
+        w.check().expect("conservation");
+    });
+    std::env::remove_var("VPG_BONDS");
+    if let Err(e) = r {
+        std::panic::resume_unwind(e);
+    }
+}
+
+/// P2-4 (b): two-pot stray split. k = 1,853: need 1,852, stray d0 1,851 + d1 1, so the release
+/// runs past d0 into d1 (`stray[0] < need <= stray[0] + stray[1]`). The first exit (78) takes all
+/// of it for the receipt, which is then paid in full. Pre-guard: 78 absorbs it into the vault.
+#[test]
+fn vpg_p2_4b_two_pot_stray_split() {
+    let _g = ANVIL_ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = vpg_eedb_world(1_853);
+    let (need, receipts) = (w.fixc_249_need(), w.fixc_open_receipts());
+    let (r0, _, _, _, _) = w.vpg_ledger();
+    let sp = w.vpg_stray_pots();
+    let fresh0 = w.fixc_pots().map(|p| p.fresh);
+    eprintln!("VPG-P2-4b need {need} stray {sp:?}");
+    assert!(sp[0] > 0 && sp[1] > 0 && sp[0] < need && need <= sp[0] + sp[1], "vacuity: need {need} between the pots' stray {sp:?}");
+    let _ = w.do_lp_crank(0);
+    let (r1, _, _, _, _) = w.vpg_ledger();
+    let fresh1 = w.fixc_pots().map(|p| p.fresh);
+    eprintln!("VPG-P2-4b after 78: R {r0} -> {r1}; fresh {fresh0:?} -> {fresh1:?}; stray {:?}", w.vpg_stray_pots());
+    assert_eq!(r1, r0 + need, "the full need was released");
+    assert_eq!(fresh1[0], fresh0[0] - sp[0], "d0 gave all its stray");
+    assert_eq!(fresh1[1], fresh0[1] - (need - sp[0]), "d1 gave the rest of the need");
+    let (u, face, paid) = receipts[0];
+    assert_eq!(w.vpg_claim(u, false), face - paid, "paid in full");
+    w.check().expect("conservation");
+}
+
+/// Shared body for P2-4 (c) and (d): two open short receipts, `land` atoms of stray landed in d0
+/// (STATE SURGERY, documented on `vpg_land_stray`: these fixtures leave only 1 atom of stray), the
+/// Earn exits (seniors first, 78 inside), then every receipt claims.
+fn vpg_shared_stray_run(ops: &[Op], k: u128, land: u128, expect_pending: bool) {
+    std::env::set_var("FUZZ_P3", "1");
+    std::env::remove_var("FUZZ_LP_DOMAINS");
+    std::env::set_var("FUZZ_P3_PRECRANK", "1");
+    let (_, fee, _, _) = diluted_receipt_cases().into_iter().next().unwrap();
+    let mut w = vpg_world(fee, ops, k);
+    w.vpg_land_stray(0, land);
+    let (need, receipts) = (w.fixc_249_need(), w.fixc_open_receipts());
+    let (r0, b0, _, _, _) = w.vpg_ledger();
+    let stray0 = w.vpg_stray();
+    let pending0 = w.vpg_pending_draw();
+    let released = need.min(stray0);
+    let fresh0: u128 = w.fixc_pots().iter().map(|p| p.fresh).sum();
+    eprintln!("VPG-P2-4cd need {need} stray {stray0} receipts {receipts:?} pending {pending0:?} R {r0}");
+    assert!(receipts.len() >= 2, "vacuity: several open short receipts");
+    assert!(released > 1, "vacuity: real stray to share");
+    assert_eq!(pending0.0 > 0, expect_pending, "pending senior draw at terminal-flat");
+    let _ = w.do_lp_crank(0);
+    let (r1, _, _, _, _) = w.vpg_ledger();
+    eprintln!("VPG-P2-4cd after first exit (78): R {r0} -> {r1}; pending {:?}; stray {}", w.vpg_pending_draw(), w.vpg_stray());
+    assert_eq!(r1, r0 + released, "the first exit released min(stray, need) to the receipts");
+    if expect_pending {
+        assert_eq!(w.vpg_pending_draw().0, 0, "the pending draw was booked by that exit, after the release");
+    }
+    let (senior, junior) = vpg_earn_exits(&mut w, false);
+    let fresh1: u128 = w.fixc_pots().iter().map(|p| p.fresh).sum();
+    assert_eq!(senior + junior, fresh0 - fresh1 - released, "the vault layers took nothing released to the receipts");
+    let (mut got_sum, mut unguarded_sum) = (0u128, 0u128);
+    for (u, face, paid) in receipts.clone() {
+        let got = w.vpg_claim(u, false);
+        let (t, ug) = (vpg_target(face, paid, r0 + released, b0), vpg_target(face, paid, r0, b0));
+        eprintln!("VPG-P2-4cd u{u}: face {face} paid {paid}: got {got}, target {t}, unguarded {ug}");
+        assert!(got + 1 >= t && got <= t, "u{u} paid at the raised rate: {got} vs {t}");
+        assert!(got >= ug, "u{u} never worse off");
+        got_sum += got;
+        unguarded_sum += ug;
+    }
+    assert!(got_sum + receipts.len() as u128 >= unguarded_sum + released, "the receipts shared the released stray: {got_sum} vs {unguarded_sum} + {released}");
+    w.check().expect("conservation");
+}
+
+fn vpg_two_receipt_ops(pushes: usize) -> Vec<Op> {
+    let (_, _, _, mut ops) = diluted_receipt_cases().into_iter().next().unwrap();
+    ops.push(Op::TradeCpi { u: 110, size_tenths: 300 });
+    for _ in 0..pushes {
+        ops.extend([Op::Push { delta_bps: 2500 }, Op::Warp { n: 30 }, Op::Crank { u: 0 }]);
+    }
+    ops
+}
+
+/// P2-4 (c): multiple short receipts share the released stray pro rata (through the common rate).
+#[test]
+fn vpg_p2_4c_multiple_short_receipts_share_the_stray() {
+    let _g = ANVIL_ENV.lock().unwrap_or_else(|e| e.into_inner());
+    vpg_shared_stray_run(&vpg_two_receipt_ops(2), 2_000, 1_500, false);
+}
+
+/// P2-4 (d): a pending Resolved senior draw at terminal-flat. The release runs before the exit
+/// books it (`vault_lp_book_pending_draw` counts only the post-release stray as junior cover).
+#[test]
+fn vpg_p2_4d_pending_senior_draw_at_terminal_flat() {
+    let _g = ANVIL_ENV.lock().unwrap_or_else(|e| e.into_inner());
+    vpg_shared_stray_run(&vpg_two_receipt_ops(6), 2_000, 1_500, true);
+}
+
+// ---------------------------------------------------------------------------------------------
+// VPG_BONDS=1: a bond tranche on the bound vault (vault-pot guard P2-4, tag 110).
+// ---------------------------------------------------------------------------------------------
+
+fn vpg_bonds() -> bool {
+    std::env::var("VPG_BONDS").map_or(false, |v| v == "1")
+}
+
+/// Bond holder: keypair + position PDA.
+const VPG_BOND_ATOMS: u64 = 500_000;
+
+impl World {
+    fn vpg_bond_holder(&self) -> Keypair {
+        // Deterministic per world: the payer-derived holder is stored in a fixed seed account.
+        Keypair::from_bytes(&self.vpg_bond_holder_bytes()).unwrap()
+    }
+    fn vpg_bond_holder_bytes(&self) -> Vec<u8> {
+        let k = Pubkey::find_program_address(&[b"vpg-bond-holder", self.env.market.as_ref()], &self.env.program_id).0;
+        self.env.svm.get_account(&k).expect("bond holder stored").data
+    }
+
+    /// Tag 78 Phase 2b/4 tail ([7] ext, [8] vault LP writable, [9] tranche) once bonds exist.
+    fn vpg_bond_tail_78(&self) -> Vec<AccountMeta> {
+        if !vpg_bonds() || self.p3.is_none() {
+            return vec![];
+        }
+        let (pid, m) = (self.env.program_id, self.env.market);
+        vec![
+            AccountMeta::new(state::derive_vault_lp_ext(&pid, &m).0, false),
+            AccountMeta::new(self.p3.as_ref().unwrap().lp, false),
+            AccountMeta::new(state::derive_bond_tranche(&pid, &m).0, false),
+        ]
+    }
+
+    /// 107 InitBondTranche (market authority), the genesis Earn deposit (bound path), then a
+    /// VPG_BOND_ATOMS bond deposit (108) and its full withdraw request (109).
+    fn vpg_bond_setup(&mut self) {
+        let (pid, m) = (self.env.program_id, self.env.market);
+        let (reg, _, _) = self.lp_vault.unwrap();
+        let (st, lp, pd) = { let c = self.p3.as_ref().unwrap(); (c.state_pda, c.lp, c.program_data) };
+        let (ext, tranche, lev) = (state::derive_vault_lp_ext(&pid, &m).0, state::derive_bond_tranche(&pid, &m).0, state::derive_lev_guard(&pid, &m).0);
+        let admin = self.env.admin.insecure_clone();
+        let payer = self.env.payer.insecure_clone();
+        self.send(
+            ProgInstruction::InitBondTranche { coupon_bps: 0, util_bonus_bps: 0, cooldown_slots: 9_000, cap_bps: 5_000 },
+            vec![
+                AccountMeta::new_readonly(admin.pubkey(), true),
+                AccountMeta::new_readonly(m, false),
+                AccountMeta::new(reg, false),
+                AccountMeta::new_readonly(st, false),
+                AccountMeta::new(ext, false),
+                AccountMeta::new(tranche, false),
+                AccountMeta::new(payer.pubkey(), true),
+                AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
+                AccountMeta::new_readonly(pd, false),
+            ],
+            &[&admin],
+        )
+        .unwrap_or_else(|e| panic!("107 InitBondTranche: {}", &e[..e.len().min(400)]));
+        self.do_lp_deposit(1, 10_000_000).expect("75 genesis senior deposit (bound, after 107)");
+        let holder = Keypair::new();
+        self.env.svm.airdrop(&holder.pubkey(), 10_000_000_000).unwrap();
+        let hk = Pubkey::find_program_address(&[b"vpg-bond-holder", m.as_ref()], &pid).0;
+        self.env.svm.set_account(hk, Account { lamports: 1_000_000_000, data: holder.to_bytes().to_vec(), owner: solana_sdk::system_program::ID, executable: false, rent_epoch: 0 }).unwrap();
+        let src = self.new_token(holder.pubkey(), VPG_BOND_ATOMS);
+        let position = state::derive_bond_position(&pid, &m, &holder.pubkey()).0;
+        let (l0, l1) = (self.lp_ledger(0), self.lp_ledger(1));
+        let v = self.env.vault;
+        self.send(
+            ProgInstruction::BondDeposit { amount: VPG_BOND_ATOMS, min_shares: 1 },
+            vec![
+                AccountMeta::new(holder.pubkey(), true),
+                AccountMeta::new(m, false),
+                AccountMeta::new_readonly(reg, false),
+                AccountMeta::new(st, false),
+                AccountMeta::new(lp, false),
+                AccountMeta::new(l0, false),
+                AccountMeta::new(l1, false),
+                AccountMeta::new(tranche, false),
+                AccountMeta::new(position, false),
+                AccountMeta::new(src, false),
+                AccountMeta::new(v, false),
+                AccountMeta::new_readonly(spl_token::ID, false),
+                AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
+                AccountMeta::new(ext, false),
+                AccountMeta::new(lev, false),
+            ],
+            &[&holder],
+        )
+        .unwrap_or_else(|e| panic!("108 BondDeposit: {}", &e[..e.len().min(400)]));
+        let shares = state::read_bond_position(&self.env.svm.get_account(&position).unwrap().data).unwrap().shares;
+        self.send(
+            ProgInstruction::BondRequestWithdraw { shares },
+            vec![
+                AccountMeta::new_readonly(holder.pubkey(), true),
+                AccountMeta::new_readonly(m, false),
+                AccountMeta::new_readonly(tranche, false),
+                AccountMeta::new(position, false),
+            ],
+            &[&holder],
+        )
+        .unwrap_or_else(|e| panic!("109 BondRequestWithdraw: {}", &e[..e.len().min(400)]));
+    }
+
+    /// Tag 110 BondExecuteWithdraw (source domain 0); returns the SPL paid to the holder.
+    fn vpg_bond_execute(&mut self) -> Result<u128, String> {
+        let (pid, m) = (self.env.program_id, self.env.market);
+        let (reg, _, _) = self.lp_vault.unwrap();
+        let (st, lp) = { let c = self.p3.as_ref().unwrap(); (c.state_pda, c.lp) };
+        let holder = self.vpg_bond_holder();
+        let dest = self.new_token(holder.pubkey(), 0);
+        let (l0, l1) = (self.lp_ledger(0), self.lp_ledger(1));
+        let (v, va) = (self.env.vault, self.env.vault_authority);
+        self.send(
+            ProgInstruction::BondExecuteWithdraw { min_out: 0, source_domain: 0 },
+            vec![
+                AccountMeta::new_readonly(holder.pubkey(), true),
+                AccountMeta::new(m, false),
+                AccountMeta::new_readonly(reg, false),
+                AccountMeta::new(st, false),
+                AccountMeta::new(lp, false),
+                AccountMeta::new(l0, false),
+                AccountMeta::new(l1, false),
+                AccountMeta::new(state::derive_bond_tranche(&pid, &m).0, false),
+                AccountMeta::new(state::derive_bond_position(&pid, &m, &holder.pubkey()).0, false),
+                AccountMeta::new(dest, false),
+                AccountMeta::new(v, false),
+                AccountMeta::new_readonly(va, false),
+                AccountMeta::new_readonly(spl_token::ID, false),
+                AccountMeta::new(state::derive_vault_lp_ext(&pid, &m).0, false),
+                AccountMeta::new(state::derive_lev_guard(&pid, &m).0, false),
+            ],
+            &[&holder],
+        )?;
+        Ok(self.token_amount(&dest))
+    }
 }
