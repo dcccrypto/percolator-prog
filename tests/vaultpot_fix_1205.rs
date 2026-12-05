@@ -539,3 +539,80 @@ fn c03_bound_sibling_top_up_within_owned_still_pays() {
     assert_eq!(pp0 + pp1, 900_000);
     assert_eq!((f1, o1), (1_000_000, 0), "only pot 1's owned 500_000 moved; its 1_000_000 unowned stayed");
 }
+
+/// `(status, expiry_slot)` of pot `domain` on asset 0.
+fn pot_status(market_data: &mut [u8], domain: usize) -> (BackingBucketStatusV16, u64) {
+    let (_, g) = state::market_view_mut(market_data).unwrap();
+    let e = &g.markets[0].engine;
+    let b = if domain == 0 { e.backing_long.try_to_runtime().unwrap() } else { e.backing_short.try_to_runtime().unwrap() };
+    (b.status, b.expiry_slot)
+}
+
+/// C-04 world: single-slot market, asset 0 backing authority = this market's LP-vault registry
+/// PDA, NO bound vault LP (tag 94 never ran). Pot 0 is a non-bound vault pot holding 1_000_000 of
+/// vault-owned principal at `pot0_expiry` (the engine horizon a loser refill stamps on a pot it
+/// re-opens after full consumption, `fresh_counterparty_backing_expiry_slot`). Pot 1 is a
+/// registry-authority pot with 200_000 of loss backing and NO vault-owned atoms, lapsed at slot
+/// 500. Clock (host stub) and market slot are 1_000.
+fn c04_market(pot0_expiry: u64) -> TestAccount {
+    let pid = program_id();
+    let mut admin = TestAccount::new(Pubkey::new_unique(), solana_program::system_program::id(), 0)
+        .signer()
+        .writable();
+    let market_key = Pubkey::new_unique();
+    let mut market = TestAccount::new(market_key, pid, MARKET_ACCOUNT_LEN).writable();
+    let mint_key = Pubkey::new_unique();
+    let mut mint = make_mint(mint_key, 100_000_000, admin.key);
+    let (vault_auth_key, _) = Pubkey::find_program_address(&[b"vault", market_key.as_ref()], &pid);
+    let mut vault_auth = TestAccount::new(vault_auth_key, solana_program::system_program::id(), 0);
+    let mut vault_token = make_token_account(canonical_vault_key(vault_auth_key, mint_key), mint_key, vault_auth_key, 1_200_000).writable();
+    let mut token_program = TestAccount::new(spl_token::id(), solana_program::bpf_loader::id(), 0).executable();
+    init_single_slot_market(&mut admin, &mut market, &mut mint, &mut vault_token, &mut vault_auth, &mut token_program);
+    let (reg_pda, _) = state::derive_lp_vault_registry(&pid, &market_key);
+    set_asset0_backing_auth(&mut market.data, reg_pda);
+    set_pot_fresh(&mut market.data, 0, 1_000_000, 1_000_000, pot0_expiry);
+    set_pot_fresh(&mut market.data, 1, 200_000, 0, 500);
+    {
+        let (_, mut g) = state::market_view_mut(&mut market.data).unwrap();
+        g.header.vault = V16PodU128::new(1_200_000);
+        g.header.current_slot = V16PodU64::new(1_000);
+        g.validate_shape().expect("valid shape");
+    }
+    market
+}
+
+/// C-04: a non-bound vault pot re-opened at an engine horizon is re-stamped to the sentinel by the
+/// first instruction that is handed the market writable, exactly like a bound vault pot, so it can
+/// never lapse and be forfeited by permissionless tag 89. Here that instruction is tag 89 itself
+/// on the OTHER pot (pot 1: registry authority but no vault-owned atoms, already lapsed), which is
+/// still expired as before: a pot with no vault principal keeps the pre-bind tag-89 behaviour.
+/// Before the fix pot 0 kept expiry 1_500 and tag 89 could forfeit its 1_000_000 at slot 1_500.
+#[test]
+fn c04_nonbound_reopened_vault_pot_is_restamped_to_sentinel() {
+    let mut market = c04_market(1_500);
+    let r89 = run_ix(Instruction::ExpireBackingBucket { domain: 1 }, &mut [&mut market]);
+    let p0 = pot_status(&mut market.data, 0);
+    let p1 = pot_status(&mut market.data, 1);
+    let s0 = read_pot_state(&mut market.data, 0);
+    eprintln!("C-04 tag89(domain 1)={:?} pot0={:?} {:?} pot1={:?}", r89, p0, s0, p1);
+    r89.expect("tag 89 on the lapsed loss-only pot 1");
+    assert_ne!(p1.0, BackingBucketStatusV16::Fresh, "pot 1 (no vault-owned atoms) still lapses and expires");
+    assert_eq!(p0, (BackingBucketStatusV16::Fresh, LP_VAULT_BACKING_EXPIRY_SLOT), "pot 0 re-stamped to the sentinel");
+    assert_eq!(s0, (1_000_000, 1_000_000, 1_000_000), "pot 0 principal untouched");
+    // And tag 89 on pot 0 now has nothing to forfeit.
+    let again = run_ix(Instruction::ExpireBackingBucket { domain: 0 }, &mut [&mut market]);
+    assert!(again.is_err(), "a sentinel pot is not expirable");
+    assert_eq!(read_pot_state(&mut market.data, 0), (1_000_000, 1_000_000, 1_000_000));
+}
+
+/// C-04 boundary (unchanged behaviour): a non-bound pot that has ALREADY lapsed (by the same W-21
+/// predicate tag 50 / 77 / 91 use) is not re-stamped; its principal is tag 89's to forfeit, so
+/// expire-first and exit-first keep converging (`nonbound_77_refuses_a_lapsed_source_pot`).
+#[test]
+fn c04_nonbound_already_lapsed_pot_is_not_rescued() {
+    let mut market = c04_market(1_000);
+    let r89 = run_ix(Instruction::ExpireBackingBucket { domain: 0 }, &mut [&mut market]);
+    eprintln!("C-04 boundary tag89(domain 0)={:?} pot0={:?}", r89, pot_status(&mut market.data, 0));
+    r89.expect("a lapsed pot is expirable");
+    assert_ne!(pot_status(&mut market.data, 0).0, BackingBucketStatusV16::Fresh);
+}
