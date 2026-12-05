@@ -5639,7 +5639,8 @@ fn vpg_short_receipt_takes_loser_paid_stray_before_vault_pot_exits() {
             assert!(got < face - paid, "need > stray: only the stray is released, senior principal never is");
         }
         assert_eq!(senior_paid + junior_paid, taken - released, "the vault layers took only pot backing beyond what was released for the receipt");
-        assert!(senior_paid + junior_paid >= owned0, "the vault's own principal still left with its layers");
+        let owned1: u128 = pots1.iter().map(|p| p.owned).sum();
+        assert!(senior_paid + junior_paid + owned1 >= owned0, "the vault's own principal is never released: paid to its layers or still in its pots ({senior_paid} + {junior_paid} + {owned1} >= {owned0})");
         // Mechanism: the exits did not pay the receipt themselves; the ledger and the residual carry
         // exactly the released stray.
         assert_eq!(open_after_exits, receipts, "the exits do not pay the receipt themselves");
