@@ -77,7 +77,7 @@ impl MigrateError {
             Self::UnknownLen => "length is not a db019142 or 514e416d market size",
             Self::AlreadyNew => "already the 514e416d layout",
             Self::BadSlotCount => "slot count does not divide the account",
-            Self::CannotPreserveAdlIndex => "cannot choose raw_basis_sum that reproduces stored A",
+            Self::CannotPreserveAdlIndex => "haircut side (oi!=0 and A!=ADL_ONE): refuse to invent raw_basis_sum; needs a leg-sum rebuild",
         }
     }
 }
@@ -162,53 +162,26 @@ pub fn kernel_side_adl_index(
     Some(derived.max(1))
 }
 
-/// Choose `raw_basis_sum` so `kernel_side_adl_index(oi, raw, a)` returns the stored `a`.
+/// Choose `raw_basis_sum` for the migrated slot.
 ///
 /// - Empty side (`oi == 0`): 0, matching `AssetStateV16::default` and leaving `A` as stored
 ///   (`raw == 0` returns `current_a`).
-/// - Unit index (`a == ADL_ONE`): `raw == oi`, the no-division arm.
-/// - Haircut side: the unique range of `raw` that satisfies `floor(ADL_ONE * oi / raw) == a`
-///   and `raw >= oi`. We pick the smallest such `raw`.
+/// - Unit index (`a == ADL_ONE`): `raw == oi`, the no-division arm. This is the only
+///   reconstructable value that is also the literal sum of `abs(basis_pos_q)` when no
+///   haircut has run (every current-epoch leg still has `a_basis == ADL_ONE`).
+/// - Haircut side (`oi != 0 && a != ADL_ONE`): **fail closed**. Inverting
+///   `kernel_side_adl_index` cannot recover the true sum of current-epoch
+///   `abs(basis_pos_q)`. A too-small sum underflows on the last close
+///   (`checked_sub`); a too-large sum leaves residue that blocks empty/reset
+///   checks. Engine 514e416d also refuses legs with `a_basis < ADL_ONE`. The
+///   operator needs a separate portfolio-leg rebuild (as in the engine #449
+///   upgrader) before migrating a haircut market.
 pub fn raw_basis_sum_preserving_a(oi: u128, a: u128) -> Result<u128, MigrateError> {
     if oi == 0 {
         return Ok(0);
     }
-    if a == 0 {
-        return Err(MigrateError::CannotPreserveAdlIndex);
-    }
     if a == ADL_ONE {
         return Ok(oi);
-    }
-    // raw ≈ ADL_ONE * oi / a, then walk until the kernel reproduces `a`.
-    let prod = ADL_ONE
-        .checked_mul(oi)
-        .ok_or(MigrateError::CannotPreserveAdlIndex)?;
-    let mut raw = prod / a;
-    if raw < oi {
-        raw = oi;
-    }
-    if raw == 0 {
-        raw = oi;
-    }
-    // Grow raw if the derived index is still above `a`; shrink (not below oi) if below.
-    for _ in 0..64 {
-        let derived = kernel_side_adl_index(oi, raw, a).ok_or(MigrateError::CannotPreserveAdlIndex)?;
-        if derived == a {
-            return Ok(raw);
-        }
-        if derived > a {
-            // Need a larger raw to lower the quotient.
-            let next = raw.saturating_add(1);
-            if next == raw {
-                break;
-            }
-            raw = next;
-        } else {
-            if raw <= oi {
-                break;
-            }
-            raw -= 1;
-        }
     }
     Err(MigrateError::CannotPreserveAdlIndex)
 }
@@ -380,12 +353,24 @@ mod unit {
     }
 
     #[test]
-    fn raw_basis_reproduces_haircut_a() {
+    fn raw_basis_refuses_haircut_side() {
         let oi = 1_000_000u128;
         let a = ADL_ONE / 2;
-        let raw = raw_basis_sum_preserving_a(oi, a).unwrap();
-        assert!(raw >= oi);
-        assert_eq!(kernel_side_adl_index(oi, raw, a), Some(a));
+        assert_eq!(
+            raw_basis_sum_preserving_a(oi, a),
+            Err(MigrateError::CannotPreserveAdlIndex)
+        );
+        assert_eq!(
+            raw_basis_sum_preserving_a(oi, 0),
+            Err(MigrateError::CannotPreserveAdlIndex)
+        );
+        assert_eq!(
+            raw_basis_sum_preserving_a(oi, ADL_ONE - 1),
+            Err(MigrateError::CannotPreserveAdlIndex)
+        );
+        // Empty or unit-index sides still succeed.
+        assert_eq!(raw_basis_sum_preserving_a(0, a), Ok(0));
+        assert_eq!(raw_basis_sum_preserving_a(oi, ADL_ONE), Ok(oi));
     }
 
     #[test]
