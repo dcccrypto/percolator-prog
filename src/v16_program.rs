@@ -37486,7 +37486,16 @@ pub mod processor {
             return Ok(());
         }
         let mut from_free = vault_pot_free_backing_num(&from_source, &from_bucket) / BOUND_SCALE;
-        if nonbound_need_ledger.is_some() {
+        if nonbound_need_ledger.is_none() {
+            // C-03 (audit-1205, verify-1205-1): on a BOUND vault only the sibling's VAULT-OWNED
+            // atoms may move. Claim-free backing beyond the owned counter is loss backing the
+            // engine routed there for winners whose claims are not registered yet (untouched;
+            // the same reason `vault_pot_drawable_atoms` caps at owned), and the move below
+            // credits every atom as owned principal (and Fix C provider principal) at the
+            // destination. Uncapped, a senior exit laundered that stray into owned principal and
+            // left the untouched winners' pot under-backed. Tag 91's P2-3 fix, applied here.
+            from_free = from_free.min(vault_pot_owned(group, from_domain)?);
+        } else {
             if !from_init
                 || !policy_v16::backing_principal_withdrawal_is_fresh(
                     from_bucket.expiry_slot,
