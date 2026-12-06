@@ -48804,7 +48804,8 @@ pub mod processor {
 
     /// Per-leg output of `p1_cpi_preflight_before_matcher`.
     struct P1CpiLegPreflight {
-        /// The request only reduces the taker (`position_change_reduce_only`): attested to the
+        /// The request only reduces the taker's ADL-EFFECTIVE position (`position_change_reduce_only`
+        /// on every asset; `growth_leg_reduce_class` on a growth asset): attested to the
         /// matcher as P2 `TAKER_REDUCING` and exempts a same-owner / creator taker from 67. It
         /// does NOT exempt the fill from the LP halt / cap (finding F-7).
         taker_reducing: bool,
@@ -48921,7 +48922,13 @@ pub mod processor {
                 .ok_or(PercolatorError::InvalidAccountLen)?;
             let taker_is_creator =
                 asset_admin != [0u8; 32].as_slice() && asset_admin == taker_owner.as_slice();
-            let taker_before = signed_position_for_asset_view(&group, &account_a, asset_index)?;
+            // sync(1ec11db) W1 (Toly #16-1 analogue): the taker's ADL-EFFECTIVE position on
+            // every asset, as the growth path below always did. The engine trades the effective
+            // position (`plan_delta`); on the raw basis a request that over-closes |eff| < |raw|
+            // into a flip was classed reducing: exempt from 67 and sent to the matcher as
+            // TAKER_REDUCING, stopped only by the engine's ADL flip revert after the matcher ran.
+            let (_, taker_before) =
+                raw_and_effective_signed_position_for_asset_view(&group, &account_a, asset_index)?;
             let taker_after = taker_before
                 .checked_add(size_q)
                 .ok_or(PercolatorError::EngineArithmeticOverflow)?;
@@ -48964,11 +48971,7 @@ pub mod processor {
             // taker's ADL-effective position before (N-1 OI room below).
             let (taker_reducing, close_room, growth_open) = match growth_rec {
                 Some(_) => {
-                    let (_, taker_eff) = raw_and_effective_signed_position_for_asset_view(
-                        &group,
-                        &account_a,
-                        asset_index,
-                    )?;
+                    let taker_eff = taker_before;
                     match growth_v19::growth_leg_reduce_class(
                         taker_eff,
                         size_q,
