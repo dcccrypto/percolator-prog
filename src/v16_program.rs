@@ -16056,8 +16056,10 @@ pub mod processor {
         // F14-Q2) — never an unbound registry pot (pre-bind tag-89 expiry, CloseSlab's terminal
         // scan and CreateLpVault's empty-pot guard keep their own view of those), and never a
         // bucket whose backing authority is not this market's LP-vault registry PDA.
-        let Ok(Some(a)) = market_bound_vault_asset(group) else {
-            return Ok(());
+        let a = match market_bound_vault_asset(group) {
+            Ok(Some(a)) => a,
+            Ok(None) => return restamp_nonbound_vault_pots_view(program_id, market_key, cfg, group),
+            Err(_) => return Ok(()),
         };
         let mut registry: Option<[u8; 32]> = None;
         for d in [a * 2, a * 2 + 1] {
@@ -16081,6 +16083,65 @@ pub mod processor {
             *bucket_acc = percolator::BackingBucketV16Account::from_runtime(&b);
             solana_program::log::sol_log(&alloc::format!(
                 "p3_vault_pot_restamp domain={} expiry {}->sentinel",
+                d, was
+            ));
+        }
+        Ok(())
+    }
+
+    /// C-04 (audit-1205, verify-1205-1): the same re-stamp for a NON-bound LP vault (no asset of
+    /// this market has a bound vault LP). Its deposits carry the sentinel too, but a pot fully
+    /// consumed by winners goes Fresh -> Expired in the engine and a later loser refill re-opens
+    /// it at the engine horizon (`current_slot + horizon`); once that lapsed, permissionless tag 89
+    /// forfeited the vault principal still booked there (and 77 / 91 / deposits into the pot got
+    /// 21 on the expiry mismatch). Re-stamped here: a Fresh pot whose backing authority is this
+    /// market's LP-vault registry PDA and that still holds VAULT-OWNED atoms (so a pot carrying only
+    /// foreign loss backing keeps the pre-bind tag-89 / Earn-seed behaviour), and only while it has
+    /// NOT lapsed by the W-21 predicate the non-bound exits use
+    /// (`backing_principal_withdrawal_is_fresh` on the authenticated slot): a lapsed pot stays tag
+    /// 89's to forfeit, so expire-first and exit-first keep converging.
+    #[inline(never)]
+    fn restamp_nonbound_vault_pots_view(
+        program_id: &Pubkey,
+        market_key: &Pubkey,
+        cfg: &WrapperConfigV16,
+        group: &mut state::MarketViewMutV16<'_>,
+    ) -> ProgramResult {
+        let n = (group.header.config.max_market_slots.get() as usize).min(group.markets.len());
+        let mut registry: Option<[u8; 32]> = None;
+        let mut now: Option<u64> = None;
+        // Fail-open on any decode error (skip that pot): this is pure normalisation that runs on
+        // every instruction, and before C-04 a non-bound market never decoded here, so it must
+        // never turn an unreadable slot into a refusal of every instruction on the market.
+        for d in 0..n * 2 {
+            let Ok((_, bucket)) = backing_domain_parts_view(group, d) else {
+                continue;
+            };
+            if bucket.status != BackingBucketStatusV16::Fresh
+                || bucket.expiry_slot == crate::constants::LP_VAULT_BACKING_EXPIRY_SLOT
+                || vault_pot_owned(group, d).unwrap_or(0) == 0
+            {
+                continue;
+            }
+            let slot_now = *now.get_or_insert_with(|| authenticated_market_slot_or_fallback_view(group));
+            if !policy_v16::backing_principal_withdrawal_is_fresh(bucket.expiry_slot, slot_now) {
+                continue;
+            }
+            let reg = *registry.get_or_insert_with(|| {
+                state::derive_lp_vault_registry(program_id, market_key).0.to_bytes()
+            });
+            match domain_authorities_from_view(group, cfg, d) {
+                Ok(a) if a.backing_bucket_authority == reg => {}
+                _ => continue,
+            }
+            let slot = &mut group.markets[d / 2].engine;
+            let bucket_acc = if d % 2 == 0 { &mut slot.backing_long } else { &mut slot.backing_short };
+            let mut b = bucket_acc.try_to_runtime().map_err(map_v16_error)?;
+            let was = b.expiry_slot;
+            b.expiry_slot = crate::constants::LP_VAULT_BACKING_EXPIRY_SLOT;
+            *bucket_acc = percolator::BackingBucketV16Account::from_runtime(&b);
+            solana_program::log::sol_log(&alloc::format!(
+                "p3_nonbound_vault_pot_restamp domain={} expiry {}->sentinel",
                 d, was
             ));
         }
@@ -33341,6 +33402,15 @@ pub mod processor {
         let market_key = market_ai.key.to_bytes();
         let mut market_data = market_ai.try_borrow_mut_data()?;
         let (_, group) = state::market_view_mut(&mut market_data)?;
+        // C-01 (audit-1205, verify-1205-1): never net while Resolved terminal-flat receipts are
+        // OPEN. A pot's physical backing beyond its ledger principal is then loser-paid stray owed
+        // to a short receipt (`nonbound_terminal_absorb` leaves it in place for the same reason,
+        // F-2); relabelling the sibling's unbacked principal onto it would let E3 price that stray
+        // as redeemable and the exit pay it to the LP. The per-pot reading (sum of min(P, phys))
+        // is the conservative one; netting resumes once the receipts are settled.
+        if resolved_terminal_flat(&group)?.1 {
+            return Ok(());
+        }
         let now = authenticated_market_slot_or_fallback_view(&group);
         let sib_domain = sibling_domain(domain);
         let (s_own, b_own) = backing_domain_parts_view(&group, domain as usize)?;
@@ -37486,7 +37556,16 @@ pub mod processor {
             return Ok(());
         }
         let mut from_free = vault_pot_free_backing_num(&from_source, &from_bucket) / BOUND_SCALE;
-        if nonbound_need_ledger.is_some() {
+        if nonbound_need_ledger.is_none() {
+            // C-03 (audit-1205, verify-1205-1): on a BOUND vault only the sibling's VAULT-OWNED
+            // atoms may move. Claim-free backing beyond the owned counter is loss backing the
+            // engine routed there for winners whose claims are not registered yet (untouched;
+            // the same reason `vault_pot_drawable_atoms` caps at owned), and the move below
+            // credits every atom as owned principal (and Fix C provider principal) at the
+            // destination. Uncapped, a senior exit laundered that stray into owned principal and
+            // left the untouched winners' pot under-backed. Tag 91's P2-3 fix, applied here.
+            from_free = from_free.min(vault_pot_owned(group, from_domain)?);
+        } else {
             if !from_init
                 || !policy_v16::backing_principal_withdrawal_is_fresh(
                     from_bucket.expiry_slot,
