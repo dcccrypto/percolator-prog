@@ -2040,7 +2040,14 @@ VaultLpMultiAssetMarket,
         /// `asset_admin`), zero or unchanged payee, a payee account that is not this asset's PDA or
         /// does not validate, or a destination that is not the payee's canonical ATA. Custom(136).
         CreatorFeePayeeInvalid = 136,
+        /// sync-1ec11db F1: CloseSlab (tag 13) refused because the market's aux-rent marker
+        /// (asset-0 profile `_padding2`, see `state::AuxRentMarker`) still records an open
+        /// InsuranceUnits PDA, LP-vault registry PDA or CreatorFeePayee PDA that was not passed
+        /// in CloseSlab's trailing accounts (after `[6]`, any order). Pass them and CloseSlab
+        /// closes each to `admin_dest`. Custom(137). SDK agent: add `CloseSlabAuxRentOpen = 137`.
+        CloseSlabAuxRentOpen = 137,
     }
+    const _: () = assert!(PercolatorError::CloseSlabAuxRentOpen as u32 == 137);
     const _: () = assert!(PercolatorError::CreatorFeePayeeInvalid as u32 == 136);
     const _: () = assert!(PercolatorError::DepthInputInvalid as u32 == 128);
     const _: () = assert!(PercolatorError::DepthSourceInvalid as u32 == 129);
@@ -3050,9 +3057,12 @@ pub mod state {
         pub next_portfolio_id: u64,
         /// Explicit padding keeping `size_of::<AssetOracleProfileV16>()` a
         /// multiple of 16 after `next_portfolio_id`'s 8-byte append (see that
-        /// field's doc comment). Always-zero, checked in
-        /// `validate_asset_oracle_profile`, same convention as `_padding0`/
-        /// `_padding1` above.
+        /// field's doc comment). Zero except on ASSET 0, where sync-1ec11db F1
+        /// stores the aux-rent marker (`state::aux_rent_marker`: bits 0..1 of
+        /// byte 0 = InsuranceUnits / LP-vault registry open, bytes 1..5 = open
+        /// CreatorFeePayee count). `validate_asset_oracle_profile` allows only
+        /// those bits/bytes (`aux_rent_marker_bytes_ok`); every asset-0 profile
+        /// rebuild carries it across.
         pub _padding2: [u8; 8],
 
         /// sync/w2-tb3 (ADOPT upstream `20f0b9b1`, "make retained top-ups
@@ -4893,6 +4903,79 @@ pub mod state {
         Ok(out)
     }
 
+    /// sync-1ec11db F1 (Toly 1ec11db #17-6 spirit: a close must never strand rent): the
+    /// market's aux-rent marker, kept in ASSET 0's `AssetOracleProfileV16::_padding2` (was
+    /// always-zero; deployed / fresh markets read "nothing open"). Only asset 0's copy is read
+    /// or written; every asset-0 profile rebuild carries it like `next_portfolio_id`.
+    ///   * `_padding2[0]` bit 0: an InsuranceUnits PDA (`["ins_units", market]`, tag 116) exists;
+    ///     bit 1: an LP-vault registry PDA (`["lp_vault", market]`, tag 74) exists (tag 80 clears
+    ///     it when it is given the market writable);
+    ///   * `_padding2[1..5]`: u32 LE count of CreatorFeePayee PDAs (tag 125) created;
+    ///   * `_padding2[5..8]`: zero.
+    /// CloseSlab refuses (`CloseSlabAuxRentOpen`, 137) unless every recorded PDA is passed in
+    /// its trailing accounts, and closes each one to `admin_dest` (no PDA outlives the market).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct AuxRentMarker {
+        pub ins_units_open: bool,
+        pub lp_vault_registry_open: bool,
+        pub creator_fee_payee_open: u32,
+    }
+    pub const AUX_RENT_INS_UNITS_BIT: u8 = 1 << 0;
+    pub const AUX_RENT_LP_VAULT_REGISTRY_BIT: u8 = 1 << 1;
+
+    impl AuxRentMarker {
+        pub fn is_empty(&self) -> bool {
+            !self.ins_units_open && !self.lp_vault_registry_open && self.creator_fee_payee_open == 0
+        }
+    }
+
+    #[inline]
+    pub fn aux_rent_marker_bytes_ok(b: &[u8; 8]) -> bool {
+        b[0] & !(AUX_RENT_INS_UNITS_BIT | AUX_RENT_LP_VAULT_REGISTRY_BIT) == 0 && b[5..] == [0u8; 3]
+    }
+
+    pub fn aux_rent_marker(profile: &AssetOracleProfileV16) -> AuxRentMarker {
+        let b = &profile._padding2;
+        AuxRentMarker {
+            ins_units_open: b[0] & AUX_RENT_INS_UNITS_BIT != 0,
+            lp_vault_registry_open: b[0] & AUX_RENT_LP_VAULT_REGISTRY_BIT != 0,
+            creator_fee_payee_open: u32::from_le_bytes([b[1], b[2], b[3], b[4]]),
+        }
+    }
+
+    /// Off-chain reference (SDK / keeper / tests): the accounts a CloseSlab caller appends after
+    /// `[6]` so the final step can close every aux PDA the marker may record. Derived only, so
+    /// it is safe to pass all of them: InsuranceUnits, the LP-vault registry, and the
+    /// CreatorFeePayee PDA of every configured asset (nonexistent ones are ignored on chain).
+    #[cfg(not(target_os = "solana"))]
+    pub fn close_slab_aux_accounts(
+        program_id: &solana_program::pubkey::Pubkey,
+        market: &solana_program::pubkey::Pubkey,
+        market_data: &[u8],
+    ) -> Result<alloc::vec::Vec<solana_program::pubkey::Pubkey>, ProgramError> {
+        let (_, _, configured_slots, _) = read_market_config_mode_and_capacity(market_data)?;
+        let mut out = alloc::vec![
+            derive_insurance_units(program_id, market).0,
+            derive_lp_vault_registry(program_id, market).0,
+        ];
+        for i in 0..configured_slots.min(u16::MAX as usize) {
+            out.push(derive_creator_fee_payee(program_id, market, i as u16).0);
+        }
+        Ok(out)
+    }
+
+    pub fn set_aux_rent_marker(profile: &mut AssetOracleProfileV16, m: &AuxRentMarker) {
+        let mut b = [0u8; 8];
+        if m.ins_units_open {
+            b[0] |= AUX_RENT_INS_UNITS_BIT;
+        }
+        if m.lp_vault_registry_open {
+            b[0] |= AUX_RENT_LP_VAULT_REGISTRY_BIT;
+        }
+        b[1..5].copy_from_slice(&m.creator_fee_payee_open.to_le_bytes());
+        profile._padding2 = b;
+    }
+
     #[inline]
     pub fn validate_asset_oracle_profile(
         profile: &AssetOracleProfileV16,
@@ -4931,7 +5014,7 @@ pub mod state {
             // is the only writer and enforces this at the source; this is
             // defence-in-depth against a directly-deserialized malformed value.
             || profile.price_move_remainder_bps_num >= 10_000
-            || profile._padding2 != [0u8; 8]
+            || !aux_rent_marker_bytes_ok(&profile._padding2)
             || profile.oracle_leg_count as usize > ORACLE_LEG_CAP
             || (profile.oracle_leg_flags & !ORACLE_LEG_FLAGS_MASK) != 0
             // FIX (ADOPT upstream 06192caa, adapted): shape guard for the
@@ -24867,6 +24950,27 @@ pub mod processor {
             advance_authority_epoch_view(&mut group, idx, authority_epoch)?;
             profile._padding0[crate::constants::PROFILE_P4_FLAGS_IDX] =
                 crate::creator_fee_payee_v22::with_payee_bit(state::profile_p4_flags(&profile), true);
+            // sync-1ec11db F1: count every PDA this creates (asset 0's marker) so CloseSlab
+            // cannot strand its rent. The PDA outlives a slot re-activation (which only clears
+            // the payee bit), so the count, not the bit, is what CloseSlab trusts.
+            if fresh {
+                let mut profile0 = if idx == 0 {
+                    profile
+                } else {
+                    read_oracle_profile_from_view(&group, &cfg, 0)?
+                };
+                let mut aux = state::aux_rent_marker(&profile0);
+                aux.creator_fee_payee_open = aux
+                    .creator_fee_payee_open
+                    .checked_add(1)
+                    .ok_or(PercolatorError::EngineCounterOverflow)?;
+                state::set_aux_rent_marker(&mut profile0, &aux);
+                if idx == 0 {
+                    profile = profile0;
+                } else {
+                    write_oracle_profile_to_view(&mut group, 0, &profile0)?;
+                }
+            }
             write_oracle_profile_to_view(&mut group, idx, &profile)?;
             group.validate_shape().map_err(map_v16_error)?;
         }
@@ -26527,6 +26631,10 @@ pub mod processor {
         // every other KIND_* accessor via `check_header`'s kind check) but
         // never eligible for reclaim, so the address itself can never be
         // reused for a different market.
+        // sync-1ec11db F1: no aux PDA may outlive the market (its rent would be stranded for
+        // good). Refuses (137) unless every PDA asset 0's marker records is passed after `[6]`,
+        // and closes each to `admin_dest`. Reads the market, so it runs before the realloc.
+        close_slab_close_aux_pdas(program_id, accounts)?;
         market_ai.realloc(constants::HEADER_LEN, false)?;
         state::write_closed_market_tombstone(&mut market_ai.try_borrow_mut_data()?)?;
         let market_lamports = market_ai.lamports();
@@ -26768,6 +26876,150 @@ pub mod processor {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// sync-1ec11db F1 (spec: Toly 1ec11db #17-6 closes his InsReceipt rent path; a close must
+    /// not strand rent). CloseSlab's final step, after `ReadyToClose` and the sweeps, before the
+    /// market shrinks to its tombstone. Asset 0's `state::AuxRentMarker` records which aux PDAs
+    /// this market created; each must appear in `accounts[6..]` (any order, mixed with the
+    /// existing optional mint / secondary / residue accounts):
+    ///   * InsuranceUnits `["ins_units", market]` (NOT on a stake-bound market, see below) and
+    ///     the LP-vault registry `["lp_vault", market]`: matched by their DERIVED address.
+    ///     Program-owned => drained to `admin_dest`, data zeroed (already empty => left alone).
+    ///     NOT program-owned (closed, e.g. registry by tag 80 with a read-only market, possibly
+    ///     re-funded by a third party since) => accepted as closed, no lamports moved.
+    ///   * CreatorFeePayee: any program-owned kind-19 record bound to this market, re-derived
+    ///     from its own `asset_index` + stored bump (`create_program_address`), counts once and
+    ///     is drained the same way (a drained duplicate meta is then empty and skipped).
+    /// Anything still recorded afterwards => `CloseSlabAuxRentOpen` (137) and the whole close
+    /// rolls back. Only the `marketauth` signer reaches here (`expect_live_authority` in the
+    /// scan step), on a Resolved, terminal-empty market, so no one can close a PDA early; the
+    /// rent goes to that signer (`admin_dest`), as the market's own rent does. A registry that
+    /// still carries shares or a bound vault LP is refused like tag 80 refuses it (defensive:
+    /// the dead-share-floor gate already blocks any funded vault before this point).
+    #[inline(never)]
+    fn close_slab_close_aux_pdas<'a>(
+        program_id: &Pubkey,
+        accounts: &'a [AccountInfo<'a>],
+    ) -> ProgramResult {
+        // Same `[0]` / `[1]` the handler already checked (signer + writable admin_dest,
+        // program-owned market); re-read here so the handler's frame does not grow.
+        let admin_dest = account(accounts, 0)?;
+        let market_ai = account(accounts, 1)?;
+        let (mut aux, insurance_authority) = {
+            let data = market_ai.try_borrow_data()?;
+            let profile0 = state::read_asset_oracle_profile(&data, 0)?;
+            (state::aux_rent_marker(&profile0), profile0.insurance_authority)
+        };
+        // A stake-bound market (asset-0 `insurance_authority` = this market's stake-pool
+        // `vault_auth`) keeps its InsuranceUnits ledger: percolator-stake reads it AFTER CloseSlab
+        // (`v5_read_units_closed`, GH#309) to book the closeout, so closing it here would break
+        // that flow. Its rent stays with the ledger until a stake-signalled close exists
+        // (departure recorded in the F1 report). Every other market's ledger has no reader left.
+        if aux.ins_units_open
+            && insurance_authority_bound_to_stake_pool(market_ai.key, &insurance_authority)
+        {
+            aux.ins_units_open = false;
+        }
+        if aux.is_empty() {
+            return Ok(());
+        }
+        let ins_key = aux
+            .ins_units_open
+            .then(|| state::derive_insurance_units(program_id, market_ai.key).0);
+        let registry_key = aux
+            .lp_vault_registry_open
+            .then(|| state::derive_lp_vault_registry(program_id, market_ai.key).0);
+        let market_bytes = market_ai.key.to_bytes();
+        for ai in accounts.iter().skip(6) {
+            // An account at a DERIVED aux address that this program does not own was already
+            // closed: a PDA is program-owned only while this program keeps it alive (no one else
+            // can sign for it to `assign`), so a foreign owner (a system account someone funded
+            // after tag 80 drained the registry) proves it. It satisfies the marker and its
+            // lamports are not ours, so nothing moves. Refusing it instead let any third party
+            // block CloseSlab forever (f1blind review, blocker).
+            if aux.ins_units_open && Some(*ai.key) == ins_key {
+                if ai.owner == program_id {
+                    close_slab_drain_aux_pda(program_id, ai, admin_dest)?;
+                }
+                aux.ins_units_open = false;
+            } else if aux.lp_vault_registry_open && Some(*ai.key) == registry_key {
+                if ai.owner != program_id {
+                    aux.lp_vault_registry_open = false;
+                    continue;
+                }
+                if ai.lamports() != 0 {
+                    let registry = state::read_lp_vault_registry(&ai.try_borrow_data()?)?;
+                    if registry.total_lp_shares_outstanding
+                        > crate::constants::LP_VAULT_MINIMUM_LIQUIDITY
+                    {
+                        return Err(PercolatorError::LpVaultSharesOutstanding.into());
+                    }
+                    if state::registry_vault_lp_bound(&registry)? {
+                        return Err(PercolatorError::VaultLpBoundCannotClose.into());
+                    }
+                }
+                close_slab_drain_aux_pda(program_id, ai, admin_dest)?;
+                aux.lp_vault_registry_open = false;
+            } else if aux.creator_fee_payee_open != 0
+                && ai.owner == program_id
+                && ai.lamports() != 0
+            {
+                let rec = {
+                    let data = ai.try_borrow_data()?;
+                    if !state::check_header_kind(&data, constants::KIND_CREATOR_FEE_PAYEE) {
+                        continue;
+                    }
+                    state::read_creator_fee_payee(&data)?
+                };
+                if rec.market != market_bytes {
+                    continue;
+                }
+                let idx_bytes = rec.asset_index.to_le_bytes();
+                let bump_bytes = [rec.bump];
+                let pda = Pubkey::create_program_address(
+                    &[
+                        crate::creator_fee_payee_v22::CREATOR_FEE_PAYEE_SEED,
+                        market_ai.key.as_ref(),
+                        idx_bytes.as_ref(),
+                        bump_bytes.as_ref(),
+                    ],
+                    program_id,
+                )
+                .map_err(|_| PercolatorError::CreatorFeePayeeInvalid)?;
+                if pda != *ai.key {
+                    return Err(PercolatorError::CreatorFeePayeeInvalid.into());
+                }
+                close_slab_drain_aux_pda(program_id, ai, admin_dest)?;
+                aux.creator_fee_payee_open -= 1;
+            }
+        }
+        if !aux.is_empty() {
+            return Err(PercolatorError::CloseSlabAuxRentOpen.into());
+        }
+        Ok(())
+    }
+
+    /// Drains one aux PDA to `admin_dest` (zero data, move every lamport), as tag 80 closes the
+    /// registry. An already-empty account is left alone.
+    fn close_slab_drain_aux_pda(
+        program_id: &Pubkey,
+        ai: &AccountInfo<'_>,
+        admin_dest: &AccountInfo<'_>,
+    ) -> ProgramResult {
+        let reclaim = ai.lamports();
+        if reclaim == 0 {
+            return Ok(());
+        }
+        expect_owner(ai, program_id)?;
+        expect_writable(ai)?;
+        ai.try_borrow_mut_data()?.fill(0);
+        **ai.try_borrow_mut_lamports()? = 0;
+        **admin_dest.try_borrow_mut_lamports()? = admin_dest
+            .lamports()
+            .checked_add(reclaim)
+            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+        Ok(())
     }
 
     /// CloseSlab's LP-vault dead-share-floor scan, moved out of `handle_close_slab` unchanged
@@ -28236,6 +28488,8 @@ pub mod processor {
             // S1 A-3/A-2 (2026-10-17): a restart keeps the permanent portfolio-id allocator (ids are
             // never reused: replay binding), the creator-fee claim and the fee checkpoint.
             profile.next_portfolio_id = existing_profile.next_portfolio_id;
+            // sync-1ec11db F1: the aux-rent marker is carried like the allocator.
+            profile._padding2 = existing_profile._padding2;
             profile.creator_fee_claimable_atoms = existing_profile.creator_fee_claimable_atoms;
             profile.maintenance_fee_checkpoint_slot = existing_profile.maintenance_fee_checkpoint_slot;
             profile.maintenance_fee_previous_rate = existing_profile.maintenance_fee_previous_rate;
@@ -28899,6 +29153,9 @@ pub mod processor {
                         &existing_profile,
                         constants::ORACLE_MODE_MANUAL,
                     )?;
+                    // sync-1ec11db F1: the market-wide aux-rent marker lives in asset 0's
+                    // profile only and outlives an oracle reset (a retired slot >0 reads zero).
+                    profile._padding2 = existing_profile._padding2;
                     profile.insurance_authority = insurance_authority;
                     profile.insurance_operator = insurance_operator;
                     profile.backing_bucket_authority = backing_bucket_authority;
@@ -29779,7 +30036,8 @@ pub mod processor {
                 // already-live portfolio_ids. Carried over exactly like
                 // `backing_bucket_authority`/`oracle_authority` below.
                 next_portfolio_id: existing_profile.next_portfolio_id,
-                _padding2: [0u8; 8],
+                // sync-1ec11db F1: the aux-rent marker is carried like the allocator.
+                _padding2: existing_profile._padding2,
                 // sync/w2-tb3: PRESERVE, do not reset -- these are one-shot
                 // replay-nonces (see the field's own doc comment), unrelated
                 // to oracle configuration. Resetting to 0 here would reopen
@@ -29956,7 +30214,8 @@ pub mod processor {
                 // already-live portfolio_ids. Carried over exactly like
                 // `backing_bucket_authority`/`oracle_authority` below.
                 next_portfolio_id: existing_profile.next_portfolio_id,
-                _padding2: [0u8; 8],
+                // sync-1ec11db F1: the aux-rent marker is carried like the allocator.
+                _padding2: existing_profile._padding2,
                 // sync/w2-tb3: PRESERVE, do not reset -- see the Hybrid
                 // reconfiguration handler's identical comment above.
                 insurance_top_up: existing_profile.insurance_top_up,
@@ -30102,7 +30361,8 @@ pub mod processor {
                 // already-live portfolio_ids. Carried over exactly like
                 // `backing_bucket_authority`/`oracle_authority` below.
                 next_portfolio_id: existing_profile.next_portfolio_id,
-                _padding2: [0u8; 8],
+                // sync-1ec11db F1: the aux-rent marker is carried like the allocator.
+                _padding2: existing_profile._padding2,
                 // sync/w2-tb3: PRESERVE, do not reset -- see the Hybrid
                 // reconfiguration handler's identical comment above.
                 insurance_top_up: existing_profile.insurance_top_up,
@@ -32413,6 +32673,13 @@ pub mod processor {
             let mut profile = state::read_asset_oracle_profile(&market_data, asset_index)?;
             profile.backing_bucket_authority = registry_pda.to_bytes();
             state::write_asset_oracle_profile(&mut market_data, asset_index, &profile)?;
+            // sync-1ec11db F1: record the registry PDA (asset 0's marker) so CloseSlab cannot
+            // strand its rent; tag 80 clears it when it gets the market writable.
+            let mut profile0 = state::read_asset_oracle_profile(&market_data, 0)?;
+            let mut aux = state::aux_rent_marker(&profile0);
+            aux.lp_vault_registry_open = true;
+            state::set_aux_rent_marker(&mut profile0, &aux);
+            state::write_asset_oracle_profile(&mut market_data, 0, &profile0)?;
         }
 
         let market_bytes = market_ai.key.to_bytes();
@@ -36253,6 +36520,20 @@ pub mod processor {
             let mint = spl_token::state::Mint::unpack(&mint_data)?;
             if mint.supply != 0 {
                 return Err(PercolatorError::LpVaultSharesOutstanding.into());
+            }
+        }
+        // sync-1ec11db F1: with the market writable (optional, so the 4-account wire is
+        // unchanged), clear asset 0's registry marker; CloseSlab then no longer needs the
+        // (now empty) registry PDA. A read-only market leaves the marker set and CloseSlab
+        // accepts the empty PDA in its trailing accounts instead.
+        if market_ai.is_writable {
+            let mut market_data = market_ai.try_borrow_mut_data()?;
+            let mut profile0 = state::read_asset_oracle_profile(&market_data, 0)?;
+            let mut aux = state::aux_rent_marker(&profile0);
+            if aux.lp_vault_registry_open {
+                aux.lp_vault_registry_open = false;
+                state::set_aux_rent_marker(&mut profile0, &aux);
+                state::write_asset_oracle_profile(&mut market_data, 0, &profile0)?;
             }
         }
         // Close the registry PDA: zero data + reclaim rent to admin.
@@ -40978,6 +41259,10 @@ pub mod processor {
             let mut profile0 = read_oracle_profile_from_view(&group, &cfg, 0)?;
             profile0._padding0[crate::constants::PROFILE_P4_FLAGS_IDX] |=
                 crate::constants::P4_FLAG_INS_UNITS_REQUIRED;
+            // sync-1ec11db F1: record the PDA so CloseSlab cannot strand its rent.
+            let mut aux = state::aux_rent_marker(&profile0);
+            aux.ins_units_open = true;
+            state::set_aux_rent_marker(&mut profile0, &aux);
             write_oracle_profile_to_view(&mut group, 0, &profile0)?;
             group.validate_shape().map_err(map_v16_error)?;
             u
