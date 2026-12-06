@@ -38260,12 +38260,172 @@ pub mod processor {
             if data.len() < crate::constants::MIN_MARKET_ACCOUNT_LEN {
                 continue;
             }
-            let Ok((_, mut group)) = state::market_view_mut(&mut data) else {
+            let Ok((cfg, mut group)) = state::market_view_mut(&mut data) else {
                 continue;
             };
             vault_release_terminal_stray_to_short_receipts(&mut group)?;
+            nonbound_release_terminal_stray_to_short_receipts(program_id, ai.key, &cfg, &mut group, accounts)?;
         }
         Ok(())
+    }
+
+    /// C-01 (audit-1205, verify-1205-1; follow-up to #809): the NON-bound sibling of
+    /// `vault_release_terminal_stray_to_short_receipts`. On a market with no bound vault LP, the
+    /// LP-vault registry's pots are stamped with the sentinel too (deposits, the C-04 re-stamp), so
+    /// the loser-paid stray left in them never lapses into the junior pool either, and an open
+    /// short receipt stayed short (`source_fresh_backing_total_num > 0`, rate below one) until the
+    /// pots drained. Same gates, same conservation and the same payout-ledger credit as the bound
+    /// path; only the stray measure differs. For a non-bound pot the vault's claim is BOTH the
+    /// vault-owned counter and the LP-vault ledger principal (which can exceed the counter: A3
+    /// relabel, fee-crank principal), so the stray is `fresh - max(owned, ledger principal)`. The
+    /// ledger is read from the canonical `lp_backing_ledger` PDA when it is among the instruction's
+    /// accounts (every 77/78/91/102/110 that exits a pot is handed that pot's ledger); a pot whose
+    /// ledger is not passed, or does not decode, releases nothing (its stray stays protected: the
+    /// per-pot E3 reading never prices it and 78 leaves it alone while receipts are open, F-2).
+    /// A halted payout ledger fails closed (P2-1) whenever a registry pot holds stray.
+    #[inline(never)]
+    fn nonbound_release_terminal_stray_to_short_receipts(
+        program_id: &Pubkey,
+        market_key: &Pubkey,
+        cfg: &WrapperConfigV16,
+        group: &mut state::MarketViewMutV16<'_>,
+        accounts: &[AccountInfo],
+    ) -> Result<u128, ProgramError> {
+        if group.header.payout_snapshot_captured == 0 || !resolved_terminal_flat(group)?.1 {
+            return Ok(0);
+        }
+        if !matches!(market_bound_vault_asset(group)?, None) {
+            return Ok(0);
+        }
+        let n = (group.header.config.max_market_slots.get() as usize).min(group.markets.len());
+        let registry = state::derive_lp_vault_registry(program_id, market_key).0.to_bytes();
+        let mut any = false;
+        for d in 0..n * 2 {
+            if nonbound_pot_unowned_stray_atoms(group, cfg, &registry, d)? != 0 {
+                any = true;
+                break;
+            }
+        }
+        if !any {
+            return Ok(0);
+        }
+        let mut ledger = group
+            .header
+            .resolved_payout_ledger
+            .try_to_runtime()
+            .map_err(map_v16_error)?;
+        // P2-1: fail closed, as the bound path and the engine's `resolved_junior_payout_pool` do.
+        if ledger.payout_halted {
+            return Err(map_v16_error(percolator::V16Error::RecoveryRequired));
+        }
+        let bound_num = ledger
+            .terminal_claim_exact_receipts_num
+            .checked_add(ledger.terminal_claim_bound_unreceipted_num)
+            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+        let need = bound_num.div_ceil(BOUND_SCALE).saturating_sub(ledger.snapshot_residual);
+        if need == 0 {
+            return Ok(0);
+        }
+        let mut released = 0u128;
+        for d in 0..n * 2 {
+            if released == need {
+                break;
+            }
+            if nonbound_pot_unowned_stray_atoms(group, cfg, &registry, d)? == 0 {
+                continue;
+            }
+            let Some(principal) = nonbound_pot_ledger_principal(program_id, market_key, &registry, group, d, accounts)
+            else {
+                continue;
+            };
+            let (_, bucket) = backing_domain_parts_view(group, d)?;
+            let stray = (bucket.fresh_unliened_backing_num / BOUND_SCALE)
+                .saturating_sub(vault_pot_owned(group, d)?.max(principal));
+            let x = stray.min(need - released);
+            if x == 0 {
+                continue;
+            }
+            // Unowned backing only (never more than `fresh - owned`); `header.vault`, vault-owned,
+            // the principal mirror and the LP ledger principal are never touched.
+            vault_pot_unowned_decrement(group, d, x)?;
+            released += x;
+            solana_program::log::sol_log(&alloc::format!(
+                "p3_nonbound_terminal_stray_to_short_receipts from={} atoms={} need={}",
+                d, x, need
+            ));
+        }
+        if released == 0 {
+            return Ok(0);
+        }
+        ledger.snapshot_residual = ledger
+            .snapshot_residual
+            .checked_add(released)
+            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+        ledger.current_payout_rate_num = ledger
+            .snapshot_residual
+            .checked_mul(BOUND_SCALE)
+            .ok_or(PercolatorError::EngineArithmeticOverflow)?
+            .min(bound_num);
+        ledger.current_payout_rate_den = bound_num;
+        group.header.payout_snapshot = percolator::V16PodU128::new(
+            group
+                .header
+                .payout_snapshot
+                .get()
+                .checked_add(released)
+                .ok_or(PercolatorError::EngineArithmeticOverflow)?,
+        );
+        group.header.resolved_payout_ledger =
+            percolator::ResolvedPayoutLedgerV16Account::from_runtime(&ledger);
+        group.validate_shape().map_err(map_v16_error)?;
+        Ok(released)
+    }
+
+    /// Fresh, claim-free backing of pot `d` beyond its vault-owned counter, when the pot's backing
+    /// authority is this market's LP-vault registry PDA; 0 otherwise.
+    fn nonbound_pot_unowned_stray_atoms(
+        group: &state::MarketViewMutV16<'_>,
+        cfg: &WrapperConfigV16,
+        registry: &[u8; 32],
+        d: usize,
+    ) -> Result<u128, ProgramError> {
+        let (source, bucket) = backing_domain_parts_view(group, d)?;
+        if bucket.status != BackingBucketStatusV16::Fresh || source.positive_claim_bound_num != 0 {
+            return Ok(0);
+        }
+        let unowned = (bucket.fresh_unliened_backing_num / BOUND_SCALE).saturating_sub(vault_pot_owned(group, d)?);
+        if unowned == 0 || domain_authorities_from_view(group, cfg, d)?.backing_bucket_authority != *registry {
+            return Ok(0);
+        }
+        Ok(unowned)
+    }
+
+    /// LP-vault ledger principal of pot `d`, read from the canonical `lp_backing_ledger` PDA if it
+    /// is among `accounts`. An empty account at the PDA is a ledger that was never created
+    /// (principal 0: only this program can allocate it). `None` (release nothing) when the PDA is
+    /// not passed, is owned by another program, or does not decode for this market / registry.
+    #[inline(never)]
+    fn nonbound_pot_ledger_principal(
+        program_id: &Pubkey,
+        market_key: &Pubkey,
+        registry: &[u8; 32],
+        group: &state::MarketViewMutV16<'_>,
+        d: usize,
+        accounts: &[AccountInfo],
+    ) -> Option<u128> {
+        let (pda, _) = state::derive_lp_backing_ledger(program_id, market_key, d as u16);
+        let ai = accounts.iter().find(|a| *a.key == pda)?;
+        if ai.data_is_empty() {
+            return Some(0);
+        }
+        if ai.owner != program_id {
+            return None;
+        }
+        let (_, bucket) = backing_domain_parts_view(group, d).ok()?;
+        let data = ai.try_borrow_data().ok()?;
+        let (l, _) =
+            read_or_new_backing_domain_ledger(&data, market_key.to_bytes(), *registry, d as u16, &bucket).ok()?;
+        Some(l.total_principal_atoms)
     }
 
     /// F-1 (security review of E1, 2026-10-04): before ANY slab-global Residual is absorbed into
