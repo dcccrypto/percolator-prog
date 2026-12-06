@@ -858,6 +858,13 @@ pub mod constants {
     pub const LOT_PRICE_FLOOR_E6: u64 = 10_000_000;
     /// Phase 4: `AssetOracleProfileV16::_padding0[1]` (profile byte +20) holds `p4_flags`.
     pub const PROFILE_P4_FLAGS_IDX: usize = 1;
+    /// v22(d5d3ee7) insurance fronting: `AssetOracleProfileV16::_padding0[2..4]` (profile bytes
+    /// +21..+23, u16 LE) of asset 0 hold the market's birth-frozen `max_front_bps` (Toly
+    /// `Market.maxFrontBps`, Layout.lean:130). Written once by InitMarket, carried by every
+    /// profile rebuild, never rewritten. 0 = fronting off (the default).
+    pub const PROFILE_MAX_FRONT_BPS_IDX: usize = 2;
+    /// Toly `maxFrontBps <= BPS_DEN` (Program.lean:906).
+    pub const MAX_FRONT_BPS_MAX: u16 = 10_000;
     /// p4_flags bit0 = INS_UNITS_REQUIRED (item 6, Wave D, set only by tag 116) and bit1 =
     /// ORACLE_GRAD_ARMED (item 4) is reserved for its builder and stays refused by the
     /// validator until it lands.
@@ -2040,8 +2047,12 @@ VaultLpMultiAssetMarket,
         /// `asset_admin`), zero or unchanged payee, a payee account that is not this asset's PDA or
         /// does not validate, or a destination that is not the payee's canonical ATA. Custom(136).
         CreatorFeePayeeInvalid = 136,
+        /// v22(d5d3ee7): InitMarket's insurance-fronting cap `max_front_bps` is above 10_000
+        /// (Toly `invalidParams`, Program.lean:906). Custom(137).
+        MaxFrontBpsInvalid = 137,
     }
     const _: () = assert!(PercolatorError::CreatorFeePayeeInvalid as u32 == 136);
+    const _: () = assert!(PercolatorError::MaxFrontBpsInvalid as u32 == 137);
     const _: () = assert!(PercolatorError::DepthInputInvalid as u32 == 128);
     const _: () = assert!(PercolatorError::DepthSourceInvalid as u32 == 129);
     const _: () = assert!(PercolatorError::GrowthTierConfigInvalid as u32 == 130);
@@ -3207,11 +3218,13 @@ pub mod state {
         /// sound and don't carry the single-incarnation claim this lane
         /// does.
         pub authority_epoch: u64,
-        /// Explicit, asserted-zero headroom (see `validate_asset_control_
-        /// sequences`), shrunk from `ef3b1a55`'s original 16B by exactly the
-        /// 8B `authority_epoch` carved out above. Total struct size is
-        /// unchanged (88B / `ASSET_CONTROL_SEQUENCES_LEN`).
-        pub _reserved: [u8; 8],
+        /// v22(d5d3ee7) insurance fronting: last slot at which the program observed the asset
+        /// mid-ramp (effective price != raw target) or a bankruptcy hlock (Toly
+        /// `Market.lastRampSlot`, Layout.lean:139). A new front waits until
+        /// `now > front_pause_slot + FRONT_RAMP_COOLDOWN_SLOTS`. Carved from the former 8B
+        /// asserted-zero `_reserved` tail (fresh accounts read 0 = never paused). Total struct
+        /// size is unchanged (88B / `ASSET_CONTROL_SEQUENCES_LEN`).
+        pub front_pause_slot: u64,
     }
 
     const _: () = assert!(
@@ -3282,9 +3295,8 @@ pub mod state {
     pub fn validate_asset_control_sequences(
         sequences: &AssetControlSequencesV16,
     ) -> Result<(), ProgramError> {
-        if sequences._reserved != [0u8; 8] {
-            return Err(ProgramError::InvalidAccountData);
-        }
+        // v22(d5d3ee7): the former `_reserved` tail is `front_pause_slot` (any value is valid).
+        let _ = sequences.front_pause_slot;
         Ok(())
     }
 
@@ -4862,7 +4874,17 @@ pub mod state {
         lot_exp <= crate::constants::LOT_EXP_MAX
             && lot_mode_ok
             && profile_p4_flags(profile) & !crate::constants::P4_FLAGS_KNOWN_MASK == 0
-            && profile._padding0[2..] == [0u8; 3]
+            && profile_max_front_bps(profile) <= crate::constants::MAX_FRONT_BPS_MAX
+            && profile._padding0[4] == 0
+    }
+
+    const _: () = assert!(core::mem::offset_of!(AssetOracleProfileV16, _padding0) == 19);
+
+    /// v22(d5d3ee7): the market's birth-frozen insurance-fronting cap (asset 0's profile).
+    #[inline]
+    pub fn profile_max_front_bps(profile: &AssetOracleProfileV16) -> u16 {
+        let i = crate::constants::PROFILE_MAX_FRONT_BPS_IDX;
+        u16::from_le_bytes([profile._padding0[i], profile._padding0[i + 1]])
     }
 
     /// Phase 4 profile bytes every NEW profile starts with: lot 0, EXIT_REQUIRES_LOSS_CURRENT
@@ -4890,6 +4912,10 @@ pub mod state {
         let mut out = [0u8; 5];
         out[crate::constants::PROFILE_LOT_EXP_IDX] = lot_exp;
         out[crate::constants::PROFILE_P4_FLAGS_IDX] = profile_p4_flags(existing);
+        // v22(d5d3ee7): max_front_bps is birth-frozen; a rebuild carries it unchanged.
+        let i = crate::constants::PROFILE_MAX_FRONT_BPS_IDX;
+        out[i] = existing._padding0[i];
+        out[i + 1] = existing._padding0[i + 1];
         Ok(out)
     }
 
@@ -9005,6 +9031,9 @@ pub mod ix {
         pub band_max_epoch_slots: u32,
         pub band_max_pin_slots: u32,
         pub band_min_leg_notional: u64,
+        /// v22(d5d3ee7): optional trailing 2-byte insurance-fronting cap (Toly CreateMarket
+        /// optional bytes 121..123, Program.lean:903). 0 = absent (canonical).
+        pub max_front_bps: u16,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -10233,12 +10262,22 @@ pub mod ix {
                                     rent_kink_bps: read_u16(&mut rest)?,
                                     ..Default::default()
                                 };
-                                if !rest.is_empty() {
+                                // v22(d5d3ee7): a trailing 2-byte `max_front_bps` may follow rent
+                                // or rent+band; a band block is 18 B, so a 2-byte remainder here
+                                // is the front block alone.
+                                if rest.len() > 2 {
                                     phase4.band_bps = read_u16(&mut rest)?;
                                     phase4.band_max_epoch_slots = read_u32(&mut rest)?;
                                     phase4.band_max_pin_slots = read_u32(&mut rest)?;
                                     phase4.band_min_leg_notional = read_u64(&mut rest)?;
                                     if phase4.band_bps == 0 {
+                                        return Err(ProgramError::InvalidInstructionData);
+                                    }
+                                }
+                                if rest.len() == 2 {
+                                    phase4.max_front_bps = read_u16(&mut rest)?;
+                                    // canonical: an all-zero front block is the form without it.
+                                    if phase4.max_front_bps == 0 {
                                         return Err(ProgramError::InvalidInstructionData);
                                     }
                                 }
@@ -12021,6 +12060,9 @@ pub mod ix {
                         push_u32(&mut out, phase4.band_max_epoch_slots);
                         push_u32(&mut out, phase4.band_max_pin_slots);
                         push_u64(&mut out, phase4.band_min_leg_notional);
+                    }
+                    if phase4.max_front_bps != 0 {
+                        push_u16(&mut out, phase4.max_front_bps);
                     }
                 }
                 Self::SweepBandDustLeg { asset_index } => {
@@ -15354,6 +15396,62 @@ pub mod processor {
         Ok(())
     }
 
+    /// v22(d5d3ee7) insurance fronting: stamp asset 0's fronting cooldown when the program sees
+    /// the market inside Toly's ramp/bankruptcy window (`lastRampSlot := cur`, Program.lean:684,
+    /// :1047): the asset is mid-ramp (effective price != raw target) or a bankruptcy hlock is
+    /// active. Called by the crank (tag 5) after its engine work and by the conversion paths.
+    fn observe_front_pause_view(
+        group: &mut state::MarketViewMutV16<'_>,
+        now_slot: u64,
+    ) -> ProgramResult {
+        let Some(m0) = group.markets.first() else {
+            return Ok(());
+        };
+        // Cheap pre-check (no profile copy): asset 0's profile `_padding0[2..4]` is wrapper-slot
+        // bytes +21..+23 (profile at slot +0, `_padding0` at profile +19). Off markets never stamp.
+        let i = 19 + constants::PROFILE_MAX_FRONT_BPS_IDX;
+        match m0.wrapper.get(i..i + 2) {
+            Some(b) if b != [0u8, 0u8] => {}
+            _ => return Ok(()),
+        }
+        let asset = &m0.engine.asset;
+        let ramping = asset.effective_price.get() != asset.raw_oracle_target_price.get();
+        if ramping || group.header.bankruptcy_hlock_active != 0 {
+            let mut seq = read_control_sequences_from_view(group, 0)?;
+            if seq.front_pause_slot != now_slot {
+                seq.front_pause_slot = now_slot;
+                write_control_sequences_to_view(group, 0, &seq)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// v22(d5d3ee7): the engine fronting policy for this market: asset 0's birth-frozen
+    /// `max_front_bps`, the G9 receivable (the fill-time halt mirror, a conservative upper bound
+    /// of the backstop outstanding) sharing the cap, and the 150-slot cooldown after the last
+    /// observed ramp/bankruptcy (Toly RAMP_FRONT_COOLDOWN, Layout.lean:27).
+    fn front_policy_view(
+        group: &state::MarketViewMutV16<'_>,
+        cfg: &WrapperConfigV16,
+        now_slot: u64,
+    ) -> Result<percolator::FrontPolicyV16, ProgramError> {
+        let profile = read_oracle_profile_from_view(group, cfg, 0)?;
+        let bps = state::profile_max_front_bps(&profile);
+        if bps == 0 {
+            return Ok(percolator::FrontPolicyV16::OFF);
+        }
+        let seq = read_control_sequences_from_view(group, 0)?;
+        let cooldown_clear = seq.front_pause_slot == 0
+            || now_slot > seq.front_pause_slot.saturating_add(percolator::FRONT_RAMP_COOLDOWN_SLOTS);
+        let m0 = group.markets.first().ok_or(PercolatorError::InvalidInstruction)?;
+        let draw = state::asset_vault_lp_draw_from_wrapper_bytes(&m0.wrapper)?;
+        Ok(percolator::FrontPolicyV16 {
+            max_front_bps: bps,
+            external_receivable_atoms: draw.outstanding_mirror_atoms,
+            cooldown_clear,
+        })
+    }
+
     fn advance_control_sequence_view(
         group: &mut state::MarketViewMutV16<'_>,
         asset_index: usize,
@@ -17736,7 +17834,29 @@ pub mod processor {
         if lot_exp != 0 {
             init_market_lot_exp(market_ai, lot_exp)?;
         }
+        if let Some(p) = phase4 {
+            if p.max_front_bps != 0 {
+                init_market_max_front_bps(market_ai, p.max_front_bps)?;
+            }
+        }
         Ok(())
+    }
+
+    /// v22(d5d3ee7): write asset 0's birth-frozen insurance-fronting cap once, at InitMarket
+    /// (Toly CreateMarket, Program.lean:903-935). Never rewritten afterwards.
+    #[inline(never)]
+    fn init_market_max_front_bps(market_ai: &AccountInfo<'_>, bps: u16) -> ProgramResult {
+        if bps > constants::MAX_FRONT_BPS_MAX {
+            return Err(PercolatorError::MaxFrontBpsInvalid.into());
+        }
+        let mut market_data = market_ai.try_borrow_mut_data()?;
+        let (cfg, mut group) = state::market_view_mut(&mut market_data)?;
+        let mut profile = read_oracle_profile_from_view(&group, &cfg, 0)?;
+        let i = constants::PROFILE_MAX_FRONT_BPS_IDX;
+        let b = bps.to_le_bytes();
+        profile._padding0[i] = b[0];
+        profile._padding0[i + 1] = b[1];
+        write_oracle_profile_to_view(&mut group, 0, &profile)
     }
 
     /// v2.2 Wave A item 7: write asset 0's lot exponent (profile byte +19) once, at InitMarket.
@@ -26584,6 +26704,16 @@ pub mod processor {
         {
             return Err(PercolatorError::EngineLockActive.into());
         }
+        // v22(d5d3ee7): Toly TombstoneMarket requires `insFronted == 0` (Program.lean:2044). The
+        // engine writes every outstanding front off at payout-snapshot capture, so this holds on
+        // every reachable terminal state; asserted, not assumed.
+        if group
+            .market_fronted_insurance_total_atoms()
+            .map_err(map_v16_error)?
+            != 0
+        {
+            return Err(PercolatorError::EngineLockActive.into());
+        }
         // P1 F4: never burn an owed fee leg. The terminal retirement below SPL-burns (or
         // escheats) ALL unbudgeted insurance, and the four fee legs live exactly there.
         // Refuse until each is claimed: protocol (tag 84) and creator (tag 90) are
@@ -26835,7 +26965,17 @@ pub mod processor {
             {
                 return Err(V16Error::LockActive);
             }
-            let converted = group.convert_released_pnl_to_capital_not_atomic(portfolio)?;
+            // v22(d5d3ee7): optional bounded insurance fronting (off unless the market was
+            // created with max_front_bps > 0; then exactly the plain conversion whenever the
+            // engine's gate / all-or-nothing / cap test does not hold).
+            let now_slot = Clock::get()
+                .map(|c| c.slot)
+                .unwrap_or(group.header.current_slot.get());
+            observe_front_pause_view(group, now_slot).map_err(|_| V16Error::InvalidConfig)?;
+            let policy =
+                front_policy_view(group, cfg, now_slot).map_err(|_| V16Error::InvalidConfig)?;
+            let converted =
+                group.convert_released_pnl_to_capital_with_front_not_atomic(portfolio, policy)?;
             if converted == 0 || converted > amount {
                 return Err(V16Error::LockActive);
             }
@@ -31663,6 +31803,9 @@ pub mod processor {
                     group.validate_shape().map_err(map_v16_error)?;
                 }
             }
+            // v22(d5d3ee7): the crank is where ramps and bankruptcies are observed; stamp the
+            // fronting cooldown (no-op unless the market enabled fronting).
+            observe_front_pause_view(&mut group, now_slot)?;
             cfg_after = cfg;
         }
         state::write_wrapper_config(&mut market_ai.try_borrow_mut_data()?, &cfg_after)?;
@@ -41870,11 +42013,16 @@ pub mod processor {
                     }
                     let gross = market_insurance_remaining_view(&group, 0)?;
                     let free = market_insurance_withdraw_capacity_view(&group, 0)?.min(gross);
+                    // v22(d5d3ee7): insurance fronted to winners is a receivable of the same pool;
+                    // G9 and fronting share one origination cap (DESIGN §3 precedence 4).
+                    let fronted = group
+                        .asset_fronted_insurance_atoms(0)
+                        .map_err(map_v16_error)?;
                     let mut amt = crate::p4_rescue_ins::backstop_draw_amount(
                         deficit,
                         free,
                         gross,
-                        outstanding,
+                        outstanding.saturating_add(fronted),
                         crate::p4_rescue_ins::BACKSTOP_CAP_BPS,
                     );
                     // R-1 (2): never more in total than the seniors have already lost to booked
@@ -43579,8 +43727,14 @@ pub mod processor {
         if portfolio_has_lagged_asset_view(&group, &lp)? {
             return Err(PercolatorError::EngineLockActive.into());
         }
+        // v22(d5d3ee7): optional bounded insurance fronting, as tag 28.
+        let now_slot = Clock::get()
+            .map(|c| c.slot)
+            .unwrap_or(group.header.current_slot.get());
+        observe_front_pause_view(&mut group, now_slot)?;
+        let policy = front_policy_view(&group, &cfg, now_slot)?;
         let converted = group
-            .convert_released_pnl_to_capital_not_atomic(&mut lp)
+            .convert_released_pnl_to_capital_with_front_not_atomic(&mut lp, policy)
             .map_err(map_v16_error)?;
         if converted == 0 || converted > amount {
             return Err(PercolatorError::EngineLockActive.into());
@@ -52264,7 +52418,7 @@ pub mod processor {
                 permissionless_resolve: 99,
                 // TB-2b: carved from TB-2a's 16B `_reserved` tail.
                 authority_epoch: 111,
-                _reserved: [0u8; 8],
+                front_pause_slot: 0,
             }
         }
 
@@ -52327,7 +52481,7 @@ pub mod processor {
             assert_eq!(seq.market_init_fee, 0);
             assert_eq!(seq.permissionless_resolve, 0);
             assert_eq!(seq.authority_epoch, 0);
-            assert_eq!(seq._reserved, [0u8; 8]);
+            assert_eq!(seq.front_pause_slot, 0);
             assert!(state::validate_asset_control_sequences(&seq).is_ok());
 
             // bytemuck::Zeroable's all-zero bit pattern must agree with
@@ -52337,10 +52491,12 @@ pub mod processor {
         }
 
         #[test]
-        fn asset_control_sequences_rejects_nonzero_reserved() {
+        fn asset_control_sequences_accepts_front_pause_slot() {
+            // v22(d5d3ee7): the former asserted-zero `_reserved` tail now carries the fronting
+            // cooldown stamp; every value is valid.
             let mut seq = populated_control_sequences();
-            seq._reserved[0] = 1;
-            assert!(state::validate_asset_control_sequences(&seq).is_err());
+            seq.front_pause_slot = u64::MAX;
+            assert!(state::validate_asset_control_sequences(&seq).is_ok());
         }
 
         // "advance/replay-reject via the shared require_newer_control_sequence
