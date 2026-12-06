@@ -86,6 +86,11 @@ pub mod lev_profile_v22;
 /// PDA kind 19) and tag 90's permissionless payee route. Pure rules + Kani harnesses.
 pub mod creator_fee_payee_v22;
 
+/// authfreeze-d5d3ee7 (Khubair decision 3): asset 0's insurance authority/operator move only to the
+/// market's stake `vault_auth` and are then FROZEN (Toly `Market.insuranceAuth` birth-frozen). Pure
+/// rule + Kani harnesses.
+pub mod insurance_auth_freeze_v22;
+
 /// In-place db019142 (4059 B) → 514e416d (4107 B) market rewrite (tag 126).
 pub mod migrate_market_4107;
 
@@ -874,8 +879,24 @@ pub mod constants {
     /// is (re-)activated for a new creator. With `asset_admin` burned it makes tag 90
     /// permissionless to the payee's ATA and keeps CloseSlab from re-booking the pot.
     pub const P4_FLAG_CREATOR_FEE_PAYEE: u8 = crate::creator_fee_payee_v22::P4_FLAG_CREATOR_FEE_PAYEE;
-    pub const P4_FLAGS_KNOWN_MASK: u8 =
-        P4_FLAG_INS_UNITS_REQUIRED | P4_FLAG_EXIT_REQUIRES_LOSS_CURRENT | P4_FLAG_CREATOR_FEE_PAYEE;
+    /// authfreeze-d5d3ee7: bit4 = asset 0's insurance authority + operator are FROZEN. Set only by tag
+    /// 65 (both keys bound to the stake `vault_auth`, or kind 5 freeze in place), on asset 0 only,
+    /// never cleared (carried by every profile rebuild). See `insurance_auth_freeze_v22`.
+    pub const P4_FLAG_INSURANCE_AUTH_FROZEN: u8 =
+        crate::insurance_auth_freeze_v22::P4_FLAG_INSURANCE_AUTH_FROZEN;
+    pub const P4_FLAGS_KNOWN_MASK: u8 = P4_FLAG_INS_UNITS_REQUIRED
+        | P4_FLAG_EXIT_REQUIRES_LOSS_CURRENT
+        | P4_FLAG_CREATOR_FEE_PAYEE
+        | P4_FLAG_INSURANCE_AUTH_FROZEN;
+    const _: () = assert!(
+        P4_FLAG_INSURANCE_AUTH_FROZEN.count_ones() == 1
+            && P4_FLAG_INSURANCE_AUTH_FROZEN
+                & (P4_FLAG_INS_UNITS_REQUIRED
+                    | (1 << 1)
+                    | P4_FLAG_EXIT_REQUIRES_LOSS_CURRENT
+                    | P4_FLAG_CREATOR_FEE_PAYEE)
+                == 0
+    );
     // prog#587: bit 3 is one bit, disjoint from bit0 (INS_UNITS_REQUIRED), bit1 (reserved for
     // item 4) and bit2 (EXIT_REQUIRES_LOSS_CURRENT).
     const _: () = assert!(
@@ -2040,7 +2061,15 @@ VaultLpMultiAssetMarket,
         /// `asset_admin`), zero or unchanged payee, a payee account that is not this asset's PDA or
         /// does not validate, or a destination that is not the payee's canonical ATA. Custom(136).
         CreatorFeePayeeInvalid = 136,
+        /// authfreeze-d5d3ee7 (Toly `Market.insuranceAuth` @368 is birth-frozen): tag 65 kind 1/2/5
+        /// on asset 0 refused because its insurance authority/operator are FROZEN (p4_flags bit 4:
+        /// bound to the stake `vault_auth`, or the birth wallet frozen in place by kind 5), or because
+        /// the proposed key is not this market's stake `vault_auth` (the only move a birth key may
+        /// make). Custom(138); 137 is prog#816's `CloseSlabAuxRentOpen`. SDK agent: add
+        /// `InsuranceAuthorityFrozen = 138`.
+        InsuranceAuthorityFrozen = 138,
     }
+    const _: () = assert!(PercolatorError::InsuranceAuthorityFrozen as u32 == 138);
     const _: () = assert!(PercolatorError::CreatorFeePayeeInvalid as u32 == 136);
     const _: () = assert!(PercolatorError::DepthInputInvalid as u32 == 128);
     const _: () = assert!(PercolatorError::DepthSourceInvalid as u32 == 129);
@@ -14376,6 +14405,10 @@ pub mod processor {
     pub const ASSET_AUTH_INSURANCE_OPERATOR: u8 = 2;
     pub const ASSET_AUTH_BACKING_BUCKET: u8 = 3;
     pub const ASSET_AUTH_ORACLE: u8 = 4;
+    /// authfreeze-d5d3ee7: asset 0 only, `new_pubkey` = 0, signed by the insurance authority (which
+    /// must equal the operator): freeze both in place (Toly `wallet` mode). See
+    /// `insurance_auth_freeze_v22`.
+    pub const ASSET_AUTH_INSURANCE_FREEZE: u8 = crate::insurance_auth_freeze_v22::KIND_INSURANCE_FREEZE;
 
     pub const ASSET_ACTION_ACTIVATE: u8 = 0;
     pub const ASSET_ACTION_DRAIN_ONLY: u8 = 1;
@@ -27785,6 +27818,47 @@ pub mod processor {
         require_asset_generation_view(&group, asset_index, expected_market_id)?;
         let mut profile = read_oracle_profile_from_view(&group, &cfg, asset_index)?;
 
+        // authfreeze-d5d3ee7 (Toly `Market.insuranceAuth` @368 is birth-frozen, Program.lean:958-959):
+        // asset 0's insurance authority (kind 1) and operator (kind 2) may move ONLY to this market's
+        // stake `vault_auth` (stake Bind, tag 19), and are FROZEN once both are there; kind 5 freezes
+        // the birth wallet in place. Decided BEFORE the holder / asset_admin logic below, so no
+        // signer (holder or `asset_admin`) can get around it. Signature checks still follow.
+        let insurance_freeze_next = if asset_index == 0 {
+            let module = if kind == ASSET_AUTH_INSURANCE || kind == ASSET_AUTH_INSURANCE_OPERATOR {
+                module_insurance_authority(market_ai.key).map(|k| k.to_bytes())
+            } else {
+                None
+            };
+            match crate::insurance_auth_freeze_v22::transition(
+                state::profile_p4_flags(&profile),
+                profile.insurance_authority,
+                profile.insurance_operator,
+                kind,
+                new_pubkey,
+                module,
+            ) {
+                Ok(next) => next,
+                Err(crate::insurance_auth_freeze_v22::Refusal::Frozen) => {
+                    return Err(PercolatorError::InsuranceAuthorityFrozen.into())
+                }
+                Err(crate::insurance_auth_freeze_v22::Refusal::Malformed) => {
+                    return Err(PercolatorError::InvalidInstruction.into())
+                }
+            }
+        } else {
+            None
+        };
+        if kind == ASSET_AUTH_INSURANCE_FREEZE {
+            // Asset 0 only (assets 1..N: `None` above). Signed by the insurance authority itself:
+            // no `asset_admin` bypass, no operator-only freeze.
+            let next = insurance_freeze_next.ok_or(PercolatorError::InvalidInstruction)?;
+            expect_live_authority(&profile.insurance_authority, current.key)?;
+            advance_authority_epoch_view(&mut group, asset_index, authority_epoch)?;
+            profile._padding0[constants::PROFILE_P4_FLAGS_IDX] = next.p4_flags;
+            write_oracle_profile_to_view(&mut group, asset_index, &profile)?;
+            return Ok(());
+        }
+
         // The asset's own cold-storage admin may rotate ANY of its authorities, and only the admin
         // authority itself may be burned to 0; otherwise the current holder of THIS authority
         // self-rotates. Scoped to this asset's profile only — it can never act on another asset.
@@ -27918,8 +27992,36 @@ pub mod processor {
             ASSET_AUTH_ORACLE => profile.oracle_authority = new_pubkey,
             _ => return Err(PercolatorError::InvalidInstruction.into()),
         }
+        // authfreeze-d5d3ee7: an allowed asset-0 kind 1/2 move is to the stake `vault_auth`; the
+        // second key arriving there sets FROZEN (`insurance_auth_freeze_v22::transition`).
+        if let Some(next) = insurance_freeze_next {
+            debug_assert!(
+                next.authority == profile.insurance_authority
+                    && next.operator == profile.insurance_operator
+            );
+            profile._padding0[constants::PROFILE_P4_FLAGS_IDX] = next.p4_flags;
+        }
         write_oracle_profile_to_view(&mut group, asset_index, &profile)?;
         Ok(())
+    }
+
+    /// authfreeze-d5d3ee7: this market's stake-module insurance key, i.e. the pinned stake program's
+    /// `vault_auth = PDA(["vault_auth", PDA(["stake_pool", market])])` (Toly's InsuranceModule pool PDA
+    /// analogue). `None` when this build pins no stake program: then no bind is possible and a
+    /// market's birth insurance key can only be frozen in place.
+    fn module_insurance_authority(market: &Pubkey) -> Option<Pubkey> {
+        #[cfg(any(feature = "devnet", feature = "mainnet-ids"))]
+        {
+            let stake = crate::constants::STAKE_PROGRAM_ID;
+            let (pool, _) =
+                Pubkey::find_program_address(&[crate::constants::STAKE_POOL_SEED, market.as_ref()], &stake);
+            Some(Pubkey::find_program_address(&[crate::constants::STAKE_VAULT_AUTHORITY_SEED, pool.as_ref()], &stake).0)
+        }
+        #[cfg(not(any(feature = "devnet", feature = "mainnet-ids")))]
+        {
+            let _ = market;
+            None
+        }
     }
 
     #[inline(never)]
