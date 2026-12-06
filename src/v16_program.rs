@@ -16114,12 +16114,17 @@ pub mod processor {
         // every instruction, and before C-04 a non-bound market never decoded here, so it must
         // never turn an unreadable slot into a refusal of every instruction on the market.
         for d in 0..n * 2 {
+            // cu-1206: the raw owned-counter read (16 wrapper bytes) runs before the source/bucket
+            // decode. Every skip here is a silent `continue` with no write or log, and both
+            // reads are pure, so testing the cheap one first skips exactly the same pots.
+            if vault_pot_owned(group, d).unwrap_or(0) == 0 {
+                continue;
+            }
             let Ok((_, bucket)) = backing_domain_parts_view(group, d) else {
                 continue;
             };
             if bucket.status != BackingBucketStatusV16::Fresh
                 || bucket.expiry_slot == crate::constants::LP_VAULT_BACKING_EXPIRY_SLOT
-                || vault_pot_owned(group, d).unwrap_or(0) == 0
             {
                 continue;
             }
