@@ -4940,6 +4940,27 @@ pub mod state {
         }
     }
 
+    /// Off-chain reference (SDK / keeper / tests): the accounts a CloseSlab caller appends after
+    /// `[6]` so the final step can close every aux PDA the marker may record. Derived only, so
+    /// it is safe to pass all of them: InsuranceUnits, the LP-vault registry, and the
+    /// CreatorFeePayee PDA of every configured asset (nonexistent ones are ignored on chain).
+    #[cfg(not(target_os = "solana"))]
+    pub fn close_slab_aux_accounts(
+        program_id: &solana_program::pubkey::Pubkey,
+        market: &solana_program::pubkey::Pubkey,
+        market_data: &[u8],
+    ) -> Result<alloc::vec::Vec<solana_program::pubkey::Pubkey>, ProgramError> {
+        let (_, _, configured_slots, _) = read_market_config_mode_and_capacity(market_data)?;
+        let mut out = alloc::vec![
+            derive_insurance_units(program_id, market).0,
+            derive_lp_vault_registry(program_id, market).0,
+        ];
+        for i in 0..configured_slots.min(u16::MAX as usize) {
+            out.push(derive_creator_fee_payee(program_id, market, i as u16).0);
+        }
+        Ok(out)
+    }
+
     pub fn set_aux_rent_marker(profile: &mut AssetOracleProfileV16, m: &AuxRentMarker) {
         let mut b = [0u8; 8];
         if m.ins_units_open {

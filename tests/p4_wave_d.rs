@@ -3877,6 +3877,15 @@ fn close_slab(w: &mut P3) -> Result<u64, String> {
         AccountMeta::new_readonly(spl_token::ID, false),
         AccountMeta::new(w.env.mint, false),
     ];
+    // sync-1ec11db F1: the aux PDAs CloseSlab closes (refuses 137 without them).
+    let mut metas = metas;
+    let data = w.env.svm.get_account(&w.env.market).unwrap().data;
+    metas.extend(
+        percolator_prog::state::close_slab_aux_accounts(&w.env.program_id, &w.env.market, &data)
+            .unwrap()
+            .into_iter()
+            .map(|k| AccountMeta::new(k, false)),
+    );
     w.send(ProgInstruction::CloseSlab { authority_epoch }, metas, &[&admin])
 }
 fn closed(w: &P3) -> bool {
