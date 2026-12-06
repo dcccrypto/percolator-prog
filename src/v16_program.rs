@@ -15404,16 +15404,12 @@ pub mod processor {
         group: &mut state::MarketViewMutV16<'_>,
         now_slot: u64,
     ) -> ProgramResult {
+        if front_bps_raw_view(group) == 0 {
+            return Ok(()); // off markets never stamp
+        }
         let Some(m0) = group.markets.first() else {
             return Ok(());
         };
-        // Cheap pre-check (no profile copy): asset 0's profile `_padding0[2..4]` is wrapper-slot
-        // bytes +21..+23 (profile at slot +0, `_padding0` at profile +19). Off markets never stamp.
-        let i = 19 + constants::PROFILE_MAX_FRONT_BPS_IDX;
-        match m0.wrapper.get(i..i + 2) {
-            Some(b) if b != [0u8, 0u8] => {}
-            _ => return Ok(()),
-        }
         let asset = &m0.engine.asset;
         let ramping = asset.effective_price.get() != asset.raw_oracle_target_price.get();
         if ramping || group.header.bankruptcy_hlock_active != 0 {
@@ -15430,11 +15426,27 @@ pub mod processor {
     /// `max_front_bps`, the G9 receivable (the fill-time halt mirror, a conservative upper bound
     /// of the backstop outstanding) sharing the cap, and the 150-slot cooldown after the last
     /// observed ramp/bankruptcy (Toly RAMP_FRONT_COOLDOWN, Layout.lean:27).
+    /// Cheap read (no profile copy) of asset 0's `max_front_bps`: profile `_padding0[2..4]` is
+    /// wrapper-slot bytes +21..+23 (profile at slot +0, `_padding0` at profile +19, const-asserted).
+    #[inline]
+    fn front_bps_raw_view(group: &state::MarketViewMutV16<'_>) -> u16 {
+        let i = 19 + constants::PROFILE_MAX_FRONT_BPS_IDX;
+        group
+            .markets
+            .first()
+            .and_then(|m| m.wrapper.get(i..i + 2))
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .unwrap_or(0)
+    }
+
     fn front_policy_view(
         group: &state::MarketViewMutV16<'_>,
         cfg: &WrapperConfigV16,
         now_slot: u64,
     ) -> Result<percolator::FrontPolicyV16, ProgramError> {
+        if front_bps_raw_view(group) == 0 {
+            return Ok(percolator::FrontPolicyV16::OFF);
+        }
         let profile = read_oracle_profile_from_view(group, cfg, 0)?;
         let bps = state::profile_max_front_bps(&profile);
         if bps == 0 {
