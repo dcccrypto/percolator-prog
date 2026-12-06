@@ -3915,3 +3915,198 @@ fn r12_stale_trade(kind: CpiKind) {
 fn r12_tradecpi_stale_nft_refused() { r12_stale_trade(CpiKind::Single); }
 #[test]
 fn r12_batchtradecpi_stale_nft_refused() { r12_stale_trade(CpiKind::Batch); }
+
+// ════════════════════════════════════════════════════════════════════════════
+// authfreeze-d5d3ee7 (Khubair decision 3; Toly percolator-lean d5d3ee75 `Market.insuranceAuth` @368 is
+// birth-frozen: written only by CreateMarket, Program.lean:958-959, never rotated). Asset 0's insurance
+// authority/operator may move ONLY from the birth key to the market's derived stake `vault_auth` (the module,
+// CLI 0bad0b62 `INSURANCE_AUTH=module` default), and are FROZEN once both are bound (asset-0 p4_flags bit 4) or
+// when the creator freezes the birth wallet in place (tag 65 kind 5). Codes/bits are literals so these tests
+// compile, and are red, on the pre-freeze base.
+// ════════════════════════════════════════════════════════════════════════════
+
+const AF_INSURANCE_AUTH_FROZEN: u32 = 138; // wrapper PercolatorError::InsuranceAuthorityFrozen
+const AF_STAKE_INSURANCE_AUTH_FROZEN: u32 = 50; // stake StakeError::InsuranceAuthorityFrozen
+const AF_P4_FLAG_FROZEN: u8 = 1 << 4; // asset-0 profile p4_flags (byte +20) bit 4
+const AF_KIND_INSURANCE: u8 = 1;
+const AF_KIND_OPERATOR: u8 = 2;
+const AF_KIND_FREEZE: u8 = 5;
+const AF_STAKE_RISK_MODE_FEE_ONLY: u8 = 2;
+
+impl CrosscutEnv {
+    fn af_profile0(&self) -> state::AssetOracleProfileV16 {
+        state::read_asset_oracle_profile(&self.svm.get_account(&self.market).unwrap().data, 0).unwrap()
+    }
+    fn af_frozen(&self) -> bool {
+        self.af_profile0()._padding0[1] & AF_P4_FLAG_FROZEN != 0
+    }
+    /// tag 65 on asset 0: `current` signs as the holder, `incoming` (if any) co-signs as the new key.
+    fn af_tag65(
+        &mut self,
+        current: &Keypair,
+        incoming: Option<&Keypair>,
+        kind: u8,
+        new_pubkey: [u8; 32],
+    ) -> Result<(), TransactionError> {
+        let data = self.svm.get_account(&self.market).unwrap().data;
+        let authority_epoch = state::read_asset_control_sequences(&data, 0).unwrap().authority_epoch;
+        let market_id = state::read_market_trade_preflight(&data, 0).unwrap().3;
+        let new_meta = incoming.map(|k| k.pubkey()).unwrap_or(current.pubkey());
+        let mut signers: Vec<&Keypair> = vec![current];
+        if let Some(k) = incoming {
+            signers.push(k);
+        }
+        let current_key = current.pubkey();
+        let wix = Instruction {
+            program_id: self.program_id,
+            accounts: vec![
+                AccountMeta::new_readonly(current_key, true),
+                AccountMeta::new_readonly(new_meta, incoming.is_some()),
+                AccountMeta::new(self.market, false),
+            ],
+            data: ProgInstruction::UpdateAssetAuthority {
+                asset_index: 0,
+                market_id,
+                kind,
+                new_pubkey,
+                authority_epoch,
+            }
+            .encode(),
+        };
+        send_ixs(&mut self.svm, &self.payer, vec![wix], &signers)
+    }
+    fn af_set_pool_risk_mode(&mut self, ctx: &StakeCtx, risk_mode: u8) {
+        let mut acct = self.svm.get_account(&ctx.pool_pda).unwrap();
+        acct.data[408] = risk_mode;
+        self.svm.set_account(ctx.pool_pda, acct).unwrap();
+    }
+    /// stake 20 (RotateInsuranceAuthority) / 22 (RotateInsuranceOperator), v5 pool writable.
+    fn af_stake_rotate(&mut self, ctx: &StakeCtx, tag: u8, new_target: &Keypair) -> Result<(), TransactionError> {
+        let admin = self.admin.insecure_clone();
+        let ix = Instruction {
+            program_id: STAKE_ID,
+            accounts: vec![
+                AccountMeta::new(admin.pubkey(), true),
+                AccountMeta::new(ctx.pool_pda, false),
+                AccountMeta::new_readonly(ctx.vault_auth, false),
+                AccountMeta::new_readonly(new_target.pubkey(), true),
+                AccountMeta::new(self.market, false),
+                AccountMeta::new_readonly(self.program_id, false),
+            ],
+            data: vec![tag],
+        };
+        send_ixs(&mut self.svm, &self.payer, vec![ix], &[&admin, new_target])
+    }
+}
+
+/// The birth key cannot hand the insurance authority (kind 1) to an arbitrary wallet.
+#[test]
+fn authfreeze_tag65_insurance_authority_to_wallet_refused() {
+    let mut env = CrosscutEnv::new_single_asset();
+    let admin = env.admin.insecure_clone();
+    let other = Keypair::new();
+    let before = env.af_profile0();
+    assert_custom(
+        env.af_tag65(&admin, Some(&other), AF_KIND_INSURANCE, other.pubkey().to_bytes()),
+        AF_INSURANCE_AUTH_FROZEN,
+        "kind 1 -> a wallet that is not the stake vault_auth",
+    );
+    assert_eq!(env.af_profile0().insurance_authority, before.insurance_authority, "authority unchanged");
+}
+
+/// Same for the insurance operator (kind 2, the tag-57 withdraw key).
+#[test]
+fn authfreeze_tag65_insurance_operator_to_wallet_refused() {
+    let mut env = CrosscutEnv::new_single_asset();
+    let admin = env.admin.insecure_clone();
+    let other = Keypair::new();
+    assert_custom(
+        env.af_tag65(&admin, Some(&other), AF_KIND_OPERATOR, other.pubkey().to_bytes()),
+        AF_INSURANCE_AUTH_FROZEN,
+        "kind 2 -> a wallet that is not the stake vault_auth",
+    );
+    assert_eq!(env.af_profile0().insurance_operator, admin.pubkey().to_bytes(), "operator unchanged");
+}
+
+/// The default (module) path: stake Bind moves both keys to vault_auth and the market is frozen at the end
+/// of that same instruction.
+#[test]
+fn authfreeze_stake_bind_binds_vault_auth_and_freezes() {
+    let mut env = CrosscutEnv::new_single_asset();
+    assert!(!env.af_frozen(), "a newborn market is not frozen yet");
+    let ctx = env.setup_stake_pool(1_000_000);
+    env.stake_bind(&ctx).expect("bind");
+    let p = env.af_profile0();
+    assert_eq!(p.insurance_authority, ctx.vault_auth.to_bytes());
+    assert_eq!(p.insurance_operator, ctx.vault_auth.to_bytes());
+    assert!(env.af_frozen(), "bound to the module => frozen");
+}
+
+/// After the bind, the stake Rotate escapes (20 authority, 22 operator) are refused, even on a FEE_ONLY pool
+/// (which the pre-freeze stake allowed to rotate back to the admin).
+#[test]
+fn authfreeze_fee_only_rotate_after_bind_refused() {
+    let mut env = CrosscutEnv::new_single_asset();
+    let ctx = env.setup_stake_pool(1_000_000);
+    env.af_set_pool_risk_mode(&ctx, AF_STAKE_RISK_MODE_FEE_ONLY);
+    env.stake_bind(&ctx).expect("bind");
+    let target = Keypair::new();
+    env.svm.airdrop(&target.pubkey(), 1_000_000_000).unwrap();
+    assert_custom(env.af_stake_rotate(&ctx, 20, &target), AF_STAKE_INSURANCE_AUTH_FROZEN, "stake 20 after bind");
+    assert_custom(
+        env.af_stake_rotate(&ctx, 22, &target),
+        AF_STAKE_INSURANCE_AUTH_FROZEN,
+        "stake 22 after bind",
+    );
+    let p = env.af_profile0();
+    assert_eq!(p.insurance_authority, ctx.vault_auth.to_bytes());
+    assert_eq!(p.insurance_operator, ctx.vault_auth.to_bytes());
+}
+
+/// Explicit wallet choice: kind 5 freezes the birth wallet in place. Afterwards neither a wallet rotation
+/// nor the stake bind can move it.
+#[test]
+fn authfreeze_kind5_freezes_birth_wallet() {
+    let mut env = CrosscutEnv::new_single_asset();
+    let admin = env.admin.insecure_clone();
+    env.af_tag65(&admin, None, AF_KIND_FREEZE, [0u8; 32]).expect("kind 5 freeze in place");
+    assert!(env.af_frozen(), "wallet frozen");
+    let p = env.af_profile0();
+    assert_eq!(p.insurance_authority, admin.pubkey().to_bytes());
+    assert_eq!(p.insurance_operator, admin.pubkey().to_bytes());
+    let ctx = env.setup_stake_pool(1_000_000);
+    assert_custom(env.stake_bind(&ctx), AF_STAKE_INSURANCE_AUTH_FROZEN, "bind after a wallet freeze");
+    assert_custom(
+        env.af_tag65(&admin, None, AF_KIND_FREEZE, [0u8; 32]),
+        AF_INSURANCE_AUTH_FROZEN,
+        "a second freeze",
+    );
+    assert_eq!(env.af_profile0().insurance_authority, admin.pubkey().to_bytes());
+}
+
+/// Kind 5 must be signed by the insurance authority itself: a stranger (or the operator alone) cannot freeze.
+#[test]
+fn authfreeze_kind5_requires_the_insurance_authority() {
+    let mut env = CrosscutEnv::new_single_asset();
+    let stranger = Keypair::new();
+    env.svm.airdrop(&stranger.pubkey(), 1_000_000_000).unwrap();
+    assert!(env.af_tag65(&stranger, None, AF_KIND_FREEZE, [0u8; 32]).is_err(), "stranger cannot freeze");
+    assert!(!env.af_frozen());
+}
+
+/// A frozen market's flag survives an asset-0 profile rebuild (the p4 byte is carried), and the wrapper
+/// refuses kind 1/2 itself (not only the stake pre-check): the asset_admin path cannot bypass it.
+#[test]
+fn authfreeze_frozen_wallet_refuses_rotation_by_holder_and_admin() {
+    let mut env = CrosscutEnv::new_single_asset();
+    let admin = env.admin.insecure_clone(); // creator = asset_admin = insurance authority/operator
+    env.af_tag65(&admin, None, AF_KIND_FREEZE, [0u8; 32]).expect("freeze");
+    let other = Keypair::new();
+    for kind in [AF_KIND_INSURANCE, AF_KIND_OPERATOR] {
+        assert_custom(
+            env.af_tag65(&admin, Some(&other), kind, other.pubkey().to_bytes()),
+            AF_INSURANCE_AUTH_FROZEN,
+            "frozen: holder/asset_admin rotation",
+        );
+    }
+}
