@@ -113,6 +113,7 @@ fn variant_name(ix: &Instruction) -> &'static str {
         // G8: the 44-byte depth form is the same tag 63, same name.
         Instruction::PushAuthMark { .. } | Instruction::PushAuthMarkDepth { .. } => "PushAuthMark",
         Instruction::ForceCloseAbandonedAsset { .. } => "ForceCloseAbandonedAsset",
+        Instruction::CloseRecoveryLegAtMark { .. } => "CloseRecoveryLegAtMark",
         Instruction::RestartAssetOracle { .. } => "RestartAssetOracle",
         Instruction::UpdateAssetLifecycle { .. } => "UpdateAssetLifecycle",
         Instruction::WithdrawInsurance { .. } => "WithdrawInsurance",

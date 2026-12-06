@@ -30,8 +30,11 @@
 //!   no change; tag 104 21; FinalizeResetSide Ok no-op; ResolveStalePermissionless 27 OracleStale;
 //!   tag 43 on L by a stranger 8 Unauthorized. Asset/leg state byte-for-byte unchanged. S (owner
 //!   PRESENT) cannot withdraw even 1 atom: 19 EngineStale. => strands.
-//! * `recovery_one_sided_residue_exits_without_owner`: the property we would want. #[ignore]d as
-//!   FINDING K3''.
+//! * `recovery_one_sided_residue_exits_without_owner`: the property we would want. Was #[ignore]d
+//!   as FINDING K3''; FIXED by sync d5d3ee7 (Khubair decision 4): tag 130
+//!   `CloseRecoveryLegAtMark`, Toly d5d3ee75's Op 13 single-leg close, closes L without its owner
+//!   after the force-close delay; S's obligation then clears by crank, the asset empties and S
+//!   withdraws. The facts test below still records what the OTHER paths do on this state.
 //! * `t3_facts_owner_tag43_and_admin_resolve_are_the_exits`: L's owner tag 43 detaches L; one
 //!   permissionless crank of S then clears S's obligation and S withdraws in full. Or the market
 //!   authority's ResolveMarket -> Resolved; then L is closed UNSIGNED after the force-close delay
@@ -664,6 +667,26 @@ impl Env {
         )
     }
 
+    /// Tag 130 `CloseRecoveryLegAtMark` (sync d5d3ee7 K3''): permissionless single-leg close at
+    /// the frozen mark; a fresh cranker signs only as fee payer.
+    fn tag130(&mut self, p: Pubkey) -> Result<u64, String> {
+        let cranker = Keypair::new();
+        let now_slot = self.slot();
+        let m = self.market;
+        self.send(
+            ProgInstruction::CloseRecoveryLegAtMark {
+                asset_index: RA,
+                now_slot,
+            },
+            vec![
+                AccountMeta::new(cranker.pubkey(), true),
+                AccountMeta::new(m, false),
+                AccountMeta::new(p, false),
+            ],
+            &[&cranker],
+        )
+    }
+
     /// Tag 104, permissionless (no signer).
     fn tag104(&mut self, target: Pubkey) -> Result<u64, String> {
         let (pid, _, pep) = self.identity(target);
@@ -1088,20 +1111,52 @@ fn t3_facts_one_sided_residue_with_fresh_keeper() {
 /// otherwise alive (asset 0 fresh), the asset reaches an exit and every party's funds can leave
 /// with no owner-L signature. FINDING if this does not hold.
 #[test]
-#[ignore = "FINDING K3'' (sync a29033c T3): a Recovery asset with one long real leg (owner absent) and the short side retired to a pending obligation makes no permissionless progress while asset 0's oracle stays fresh: tag 64 needs a live pair, tag 104/crank/finalize do nothing, stale resolve never matures, tag 43 is owner-only; the asset stays in Recovery and S cannot withdraw. Exit today = owner tag 43, admin ResolveMarket, or letting asset 0 go stale for permissionless_resolve_stale_slots. Design decision for Khubair (PLAN-delta K3''); no fix here."]
 fn recovery_one_sided_residue_exits_without_owner() {
     let (mut env, _lo, l, so, s) = one_sided_residue();
+    let l_equity_before = {
+        let ll = env.leg(l);
+        ll.capital as i128 + ll.pnl
+    };
+    let mut closed_at = None;
     for by in [1u64, 10, 100, STALE_SLOTS, 2 * STALE_SLOTS] {
         env.warp(by);
         env.push(0).expect("keeper pushes asset 0");
+        // sync d5d3ee7 K3'' (Toly d5d3ee75 Op 13): anyone closes L's single leg at the frozen
+        // mark once the force-close delay has passed. Before it, refused (21).
+        if env.leg(l).active && env.leg(l).basis != 0 {
+            let r = env.tag130(l);
+            eprintln!("[t3 want] tag130 L at slot {} -> {}", env.slot(), code(&r));
+            if r.is_ok() {
+                closed_at.get_or_insert(env.slot());
+            } else {
+                assert!(code(&r).contains("Custom(21)"), "only the delay refuses: {}", code(&r));
+            }
+        }
+        // S's leg is a zero-basis obligation: tag 130 refuses it (InvalidLeg), the crank clears it.
         let _ = sweep(&mut env, l, s, "want");
     }
+    assert!(closed_at.is_some(), "tag 130 closed L without L's owner");
+    let ll = env.leg(l);
+    assert!(
+        ll.capital as i128 + ll.pnl >= l_equity_before,
+        "L keeps its result at the frozen mark (flat price: nothing lost, nothing forfeited)"
+    );
     let a = env.asset();
-    let exited =
-        env.mode() == MarketModeV16::Resolved || a.lifecycle != AssetLifecycleV16::Recovery;
+    // "Exit" for one asset of a Live multi-asset market: the asset holds no position on either
+    // side (Toly's resolve precondition, Program.lean:1988-1991). Retiring the empty slot is
+    // market-authority housekeeping (slot reuse) and moves nobody's funds.
+    let empty = a.oi_long == 0
+        && a.oi_short == 0
+        && a.stored_long == 0
+        && a.stored_short == 0
+        && a.pending_long == 0
+        && a.pending_short == 0;
+    let exited = env.mode() == MarketModeV16::Resolved
+        || a.lifecycle != AssetLifecycleV16::Recovery
+        || empty;
     assert!(
         exited,
-        "asset 1 left Recovery or the market resolved without the long owner: {a:?} {:?}",
+        "asset 1 emptied / left Recovery or the market resolved without the long owner: {a:?} {:?}",
         env.mode()
     );
     let dest = env.token_account(so.pubkey());

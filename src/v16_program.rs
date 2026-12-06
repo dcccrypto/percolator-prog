@@ -689,6 +689,11 @@ pub mod constants {
     /// engine `514e416d` (4,107 B). Signed by the market's `marketauth`. Idempotent
     /// if the account is already the new length. Wire: `[126]`.
     pub const TAG_MIGRATE_MARKET_LAYOUT: u8 = 126;
+    /// sync d5d3ee7 K3'' (Khubair decision 4): permissionless single-leg Recovery close at the
+    /// frozen mark after the force-close delay -- Toly percolator-lean d5d3ee75 Op 13 in WINDDOWN.
+    /// Wire `[130, asset_index:u16, now_slot:u64]`; accounts `[0] cranker (signer, pays only)`,
+    /// `[1] market (w)`, `[2] portfolio (w)`. No owner signature, no counterparty.
+    pub const TAG_CLOSE_RECOVERY_LEG_AT_MARK: u8 = 130;
     /// prog#587: `CreatorFeePayeeV22` at `["creator_fee_payee", market, asset_index_le]`.
     pub const KIND_CREATOR_FEE_PAYEE: u8 = 19;
     /// Mainnet builds refuse a risk-increasing fill on ANY clamp-enforced growth asset without a
@@ -731,7 +736,7 @@ pub mod constants {
         }
         true
     }
-    pub const ALL_NAMED_TAGS: [u8; 41] = [
+    pub const ALL_NAMED_TAGS: [u8; 42] = [
         TAG_SET_ASSET_RISK_LIMITS, TAG_INIT_VAULT_LP, TAG_VAULT_LP_SET_MATCHER,
         TAG_DEPOSIT_JUNIOR_TRANCHE, TAG_WITHDRAW_JUNIOR_TRANCHE, TAG_VAULT_LP_RECALL,
         TAG_SET_VAULT_LP_RISK, TAG_VAULT_LP_CONVERT_PNL, TAG_VAULT_LP_SETTLE_RESOLVED,
@@ -746,6 +751,7 @@ pub mod constants {
         // padding entries (distinct sentinels above any real tag) keep the array length fixed
         TAG_EVICT_AND_TRADE_CPI, TAG_PROPOSE_G9_FEED_ALLOWLIST, TAG_COMMIT_G9_FEED_ALLOWLIST,
         TAG_INIT_LP_SHARE_METADATA, TAG_SET_DEPTH_SOURCE, TAG_LEV_GUARD, TAG_SET_CREATOR_FEE_PAYEE, TAG_MIGRATE_MARKET_LAYOUT,
+        TAG_CLOSE_RECOVERY_LEG_AT_MARK,
     ];
     const _: () = assert!(all_distinct_u8(&ALL_NAMED_TAGS), "duplicate instruction tag");
     pub const MARKET_GROUP_LEN: usize = size_of::<MarketGroupV16HeaderAccount>();
@@ -9443,6 +9449,10 @@ pub mod ix {
             now_slot: u64,
             close_q: u128,
         },
+        /// sync d5d3ee7 K3'' tag 130: permissionless single-leg close of a Recovery asset's leg at
+        /// the frozen mark after `force_close_delay_slots` (Toly d5d3ee75 Op 13 in WINDDOWN).
+        /// Gain kept as a claim, loss paid by the holder; only the leg's side loses OI.
+        CloseRecoveryLegAtMark { asset_index: u16, now_slot: u64 },
         RestartAssetOracle {
             asset_index: u16,
             market_id: u64,
@@ -10978,6 +10988,10 @@ pub mod ix {
                 crate::constants::TAG_SWEEP_BAND_DUST_LEG => Self::SweepBandDustLeg {
                     asset_index: read_u16(&mut rest)?,
                 },
+                crate::constants::TAG_CLOSE_RECOVERY_LEG_AT_MARK => Self::CloseRecoveryLegAtMark {
+                    asset_index: read_u16(&mut rest)?,
+                    now_slot: read_u64(&mut rest)?,
+                },
                 crate::constants::TAG_EVICT_AND_TRADE_CPI => {
                     // The body is exactly a TradeCpi body: decode it as one.
                     let mut inner = alloc::vec::Vec::with_capacity(rest.len() + 1);
@@ -12026,6 +12040,14 @@ pub mod ix {
                 Self::SweepBandDustLeg { asset_index } => {
                     out.push(crate::constants::TAG_SWEEP_BAND_DUST_LEG);
                     push_u16(&mut out, asset_index);
+                }
+                Self::CloseRecoveryLegAtMark {
+                    asset_index,
+                    now_slot,
+                } => {
+                    out.push(crate::constants::TAG_CLOSE_RECOVERY_LEG_AT_MARK);
+                    push_u16(&mut out, asset_index);
+                    push_u64(&mut out, now_slot);
                 }
                 Self::EvictAndTradeCpi { ref trade } => {
                     out = trade.encode();
@@ -14272,6 +14294,7 @@ pub mod lag_policy {
             Instruction::PushAuthMark { .. } => entry("PushAuthMark", LagPolicy::MarkFree, "moves the TARGET, never a payout"),
             Instruction::PushAuthMarkDepth { .. } => entry("PushAuthMarkDepth", LagPolicy::MarkFree, "moves the TARGET and the G8 depth, never a payout"),
             Instruction::ForceCloseAbandonedAsset { .. } => entry("ForceCloseAbandonedAsset", LagPolicy::MarkDriven, "abandoned-asset close at P_last by design"),
+            Instruction::CloseRecoveryLegAtMark { .. } => entry("CloseRecoveryLegAtMark", LagPolicy::MarkDriven, "K3'' single-leg Recovery close at the frozen P_last by design"),
             Instruction::RestartAssetOracle { .. } => entry("RestartAssetOracle", LagPolicy::MarkDriven, "re-arms the oracle (the band re-initialises at the restart price)"),
             Instruction::UpdateAssetLifecycle { .. } => entry("UpdateAssetLifecycle", LagPolicy::MarkFree, "lifecycle dial"),
             Instruction::WithdrawInsurance { .. } => entry("WithdrawInsurance", LagPolicy::Gated, "insurance is the loss absorber: refused while any asset lags (band markets only; re-review N-3 / N-7)"),
@@ -16968,6 +16991,13 @@ pub mod processor {
                 observation_sequence,
                 Some((depth_mode, depth_e6)),
             ),
+            // K3'' tag 130: a cranker closed this portfolio's leg without its owner (AUD-S1-23).
+            Instruction::CloseRecoveryLegAtMark {
+                asset_index,
+                now_slot,
+            } => with_position_epoch_bumps(accounts, &[2], || {
+                handle_close_recovery_leg_at_mark(program_id, accounts, asset_index, now_slot)
+            }),
             Instruction::ForceCloseAbandonedAsset {
                 asset_index,
                 now_slot,
@@ -20150,6 +20180,116 @@ pub mod processor {
                     price,
                 );
             }
+        }
+        Ok(())
+    }
+
+    /// sync d5d3ee7 K3'' (Khubair decision 4, 6 Dec 2026): tag 130 `CloseRecoveryLegAtMark`, the
+    /// copy of Toly percolator-lean d5d3ee75 Op 13 in WINDDOWN (`handleClearDeadLeg`
+    /// Program.lean:1918-1960): after the exit window ANYONE closes ONE open leg of a Recovery
+    /// asset at the frozen mark, with no counterparty and no owner signature.
+    ///
+    /// Gates are tag 64's (same mapping of Toly's `windDownSlot + exitWindow` to our
+    /// `last_good_oracle_slot + force_close_delay_slots`, Toly :1933-1935): market Live and not
+    /// matured into a permissionless resolve, `force_close_delay_slots != 0`, asset lifecycle
+    /// Recovery, delay elapsed (else `EngineLockActive`, Toly `exitWindowActive` 117), frozen mark
+    /// valid. The engine (`close_recovery_leg_at_mark_not_atomic`) settles the leg's K/F the
+    /// ordinary way -- a GAIN is credited and kept as a claim (Toly `creditSatGain` :679,
+    /// `freeLegIfEmpty` :395), never forfeited -- and the holder pays its own LOSS (B chunk at the
+    /// engine's `PUBLIC_B_CHUNK_ATOMS`, principal, domain insurance, residual). Only the leg's side
+    /// loses OI (Toly `closeSingleLegSide` :1899-1916).
+    ///
+    /// C-W-02 reversal (recorded in spec.md K3''): this path spends an absent owner's principal on
+    /// the leg's own mark-to-market loss at the frozen mark, which our C-W-02 decision used to
+    /// refuse; Khubair chose Toly's rule (21:28). The forfeit (positive PnL dropped) and the
+    /// caller-sized B budget of upstream's Rust wrapper (`upstream/main:9771-9811`) are still NOT
+    /// copied.
+    #[inline(never)]
+    fn handle_close_recovery_leg_at_mark<'a>(
+        program_id: &Pubkey,
+        accounts: &'a [AccountInfo<'a>],
+        asset_index: u16,
+        now_slot: u64,
+    ) -> ProgramResult {
+        let cranker = account(accounts, 0)?;
+        let market_ai = account(accounts, 1)?;
+        let portfolio_ai = account(accounts, 2)?;
+        expect_signer(cranker)?;
+        expect_writable(market_ai)?;
+        expect_writable(portfolio_ai)?;
+        expect_owner(market_ai, program_id)?;
+        expect_owner(portfolio_ai, program_id)?;
+        if market_ai.key == portfolio_ai.key {
+            return Err(PercolatorError::InvalidInstruction.into());
+        }
+        let asset_index_usize = asset_index as usize;
+        let authenticated_slot = authenticated_slot_or_fallback(now_slot);
+        let (_, mode_pre, max_market_slots, _) =
+            state::read_market_config_mode_and_capacity(&market_ai.try_borrow_data()?)?;
+        if mode_pre != MarketModeV16::Live {
+            return Err(PercolatorError::EngineLockActive.into());
+        }
+        ensure_portfolio_storage_for_market_slots(portfolio_ai, max_market_slots)?;
+
+        let mut market_data = market_ai.try_borrow_mut_data()?;
+        let (cfg, mut group) = state::market_view_mut(&mut market_data)?;
+        if group.header.mode != 0
+            || asset_index_usize >= group.header.config.max_market_slots.get() as usize
+            || asset_index_usize >= group.markets.len()
+            || cfg.force_close_delay_slots == 0
+        {
+            return Err(PercolatorError::EngineLockActive.into());
+        }
+        reject_permissionless_resolve_matured_live_view(&cfg, &group)?;
+        let asset = group.markets[asset_index_usize].engine.asset;
+        if asset.lifecycle != ASSET_LIFECYCLE_RECOVERY {
+            return Err(PercolatorError::EngineLockActive.into());
+        }
+        let profile = read_oracle_profile_from_view(&group, &cfg, asset_index_usize)?;
+        let shutdown_slot = profile.last_good_oracle_slot;
+        if shutdown_slot == 0
+            || authenticated_slot < shutdown_slot
+            || authenticated_slot.saturating_sub(shutdown_slot) < cfg.force_close_delay_slots
+        {
+            return Err(PercolatorError::EngineLockActive.into());
+        }
+        let frozen_mark = asset.effective_price.get();
+        if frozen_mark == 0 || frozen_mark > percolator::MAX_ORACLE_PRICE {
+            return Err(PercolatorError::OracleInvalid.into());
+        }
+
+        let mut portfolio_data = portfolio_ai.try_borrow_mut_data()?;
+        let mut portfolio =
+            state::portfolio_view_mut_for_market_slots(&mut portfolio_data, max_market_slots)?;
+        expect_portfolio_view_account_key(&portfolio, portfolio_ai.key)?;
+        portfolio
+            .validate_with_market(&group.as_view())
+            .map_err(map_v16_error)?;
+        // As tag 64: crystallize the accrued maintenance fee before any value debit.
+        collect_maintenance_fee_before_value_debit_view(&cfg, &mut group, &mut portfolio)?;
+        let before = snapshot_effective_legs_view(&group, &portfolio);
+        group
+            .close_recovery_leg_at_mark_not_atomic(&mut portfolio, asset_index_usize)
+            .map_err(map_v16_error)?;
+        group.validate_shape().map_err(map_v16_error)?;
+        portfolio
+            .validate_with_market(&group.as_view())
+            .map_err(map_v16_error)?;
+        // REDUCE event (log only): reason 9, no counterparty (zero key), ADL-effective units.
+        if let Some((asset, asset_gen, delta, price)) =
+            liquidation_event_view(&group, &portfolio, &before, asset_index_usize)
+        {
+            fill_events_v22::emit_reduce(
+                fill_events_v22::TAG_CLOSE_RECOVERY_LEG_AT_MARK,
+                &market_ai.key.to_bytes(),
+                &portfolio_ai.key.to_bytes(),
+                &[0u8; 32],
+                asset,
+                asset_gen,
+                fill_events_v22::REASON_CLOSE_RECOVERY_LEG,
+                delta,
+                price,
+            );
         }
         Ok(())
     }
