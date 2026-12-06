@@ -150,76 +150,15 @@ p2_fee_channel_refuses_without_taker_consent_or_above_protocol_max
 # same 11 suites, run locally against the pre-split and the split .so, give 633 ok / 27 failed both ways,
 # test by test. Each group says why it cannot pass in this checkout and what removes it.
 #
-# (1) 63 tests: the DEPLOYED stake sibling (STAKE_DEPLOYED 53f54803) reads the wrapper market slab at
-# hard-coded offsets (percolator-stake src/wrapper_layout.rs: MARKET_GROUP_LEN 806, the engine-header and
-# asset offsets). This pin moves them: the config loses the 16 B chunk (#395) and every asset gains the
-# 32 B raw-basis sums (#386). Every stake Bind / BindInsuranceAuthority then refuses (stake Custom 65
-# AssetGenerationMismatch, Custom 32 UnsupportedWrapperLayout) before the behaviour under test runs. The
-# same flag-day class as the layout-18 nft pin. Removed by a stake wrapper-layout update deployed with
-# this wrapper (or a STAKE_CI_SIBLING pin to it, as NFT_CI_SIBLING did).
-burning_asset_admin_does_not_stop_the_creator_rotating_insurance_authority
-tag86_marketauth_sets_a_valid_non_default_split_and_it_persists
-tag86_rejects_a_floor_violation_with_custom_51
-tag86_rejects_a_non_marketauth_signer_with_unauthorized
-tag86_rejects_an_invalid_sum_with_custom_52
-tag87_blocks_the_creator_forged_stake_pool_exploit
-tag87_end_to_end_from_a_real_trade_fee_with_no_seeding
-tag87_moves_real_tokens_into_the_stake_vault_and_conserves_value
-tag87_on_a_resolved_market_is_rejected_without_marking_the_claim_paid
-tag87_owner_pin_fires_before_any_pool_byte_is_read
-tag87_partial_fill_marks_only_what_was_transferred
-tag87_pool_content_failures_have_distinct_codes
-tag87_rejects_a_caller_supplied_destination
-tag87_rejects_a_market_with_no_bound_stake_pool
-tag87_rejects_a_vault_auth_owned_impostor_at_the_wrong_address
-tag87_succeeds_with_asset_admin_live_proving_the_burn_gate_is_gone
-tag87_with_nothing_accrued_returns_custom_53
-tag88_accepts_a_rate_above_u64_max_proving_the_payload_is_u128
-tag88_marketauth_sets_maintenance_fee_per_slot_and_it_persists
-tag88_rejects_a_non_marketauth_signer_with_unauthorized
-tag88_rejects_a_rate_above_max_protocol_fee_abs
-unbound_market_has_creator_key_as_insurance_authority_not_zero
-f587_burned_market_creator_fee_reaches_recorded_payee_permissionlessly
-f587_live_admin_market_unchanged_payee_route_inactive
-f587_no_payee_burned_market_unchanged_close_rebooks_to_protocol
-f587_nobody_can_redirect_a_burned_creator_fee
-f587_payee_record_and_destination_spoofs_refused
-f587_payee_rotation_before_burn_is_admin_only_and_replay_safe
-f587_profile_rebuild_keeps_payee
-f587_resolve_close_path_pays_payee_not_protocol
-f587_vault_authority_payee_refused_at_set_time
-fallback587_encumbered_payee_ata_close_refused_until_grace_end_then_rebooked
-fallback587_frozen_payee_ata_close_refused_until_grace_end_then_rebooked
-fallback587_live_or_nonterminal_market_never_rebooks
-fallback587_paid_payee_closes_without_waiting
-fallback587_payee_paid_during_and_after_grace_until_rebook_no_double_pay
-gh_654_bad_debt_recredit_is_shared_pro_rata_in_either_order
-gh_654_fee_income_with_no_units_reaches_the_bound_stake_pool
-gh_654_first_loss_sync_with_no_units_keeps_the_fees_creator_class
-s6_protocol_raise_not_overwritable_and_consent_binds_pending
-sec2_inflated_price_mint_bound
-sec_d2_zero_mint_donation_refused
-sec_d2b_stake_sync_zero_unit_deployment_refused
-sec_d4_deposit_and_sync_refused_while_readings_diverge
-w5_sync_refused_while_readings_diverge
-xprog_consent_sync_recover_and_no_admin_flush
-xprog_fee_leg_refuses_fee_only_pool
-xprog_insurance_loss_spreads_pro_rata_over_stakers_and_classes
-p1_f4_claim_all_legs_then_close_slab_conserves_every_fee_atom
-p1_f4_close_slab_refuses_with_custom_71_while_fee_legs_outstanding
-p1_f4_tag87_on_resolved_market_with_live_portfolio_is_engine_lock_active
-p1_f4_tag87_terminal_does_not_fold_lp_leg_when_lp_vault_domain_present
-p1_w1_burned_asset_admin_creator_pot_rebooked_to_protocol
-s2_burned_creator_pot_rebooks_to_protocol_even_with_an_earn_vault_floor
-s2_fee_only_staker_leg_rebooks_to_protocol_even_with_an_earn_vault_floor
-ws1_fee_only_bound_pool_staker_leg_rebooks_to_protocol_then_closes
-ws1_first_loss_or_forged_pool_is_not_rebooked
-x0_stake_flush_to_insurance_at_mainnet_v5
-x2_flush_race_liquidation_crank_order_independent
-x2_flush_race_resolved_market_reverts_mode_not_live_v5
-x5_terminal_reclaim_liveness_via_rotate_no_lockout_v5
-sec_d2_zero_mint_donation_inflation_takes_the_stake_pools_deployment
-sec_d4_entry_exit_gap_with_receivable_taxes_new_stakers
+# (1) REMOVED 2026-12-06 (stakepin-1206): all 63 entries pass. They failed because the stake sibling read the
+# wrapper market slab at hard-coded offsets this pin moves (MARKET_GROUP_LEN 806 for the deployed 53f54803; the
+# 3ce4cbd1 asset slot, MARKET_ASSET_SLOT_LEN 2661, for the previous STAKE_CI_SIBLING c83fc2de), so every stake
+# Bind / BindInsuranceAuthority refused (stake Custom 32 UnsupportedWrapperLayout / Custom 65) before the
+# behaviour under test ran. STAKE_CI_SIBLING moved c83fc2de -> d297af46 (percolator-stake #355, the 4107-byte
+# market of engine 514e416d). Measured locally on rc23 3a204a1b, the 6 suites that hold them (v16_fee_split 22,
+# v22_587_creator_fee_payee 14, p4_wave_d 12, p1_close_fees 9, v16_five_program_crosscut 4, sec_v22d_adv 2):
+# stake c83fc2de 98 passed / 63 failed (all 63 = this group, Custom(32)); stake d297af46 161 passed / 0 failed.
+# No test was edited. STAKE_DEPLOYED is unchanged (devnet still runs 53f54803).
 #
 # (2) REMOVED 2026-12-04 (refresh onto rc23 28470922, engine e474de3d): the 3 earn_drain_replay bust tests
 # pass. rc23 #794 (0a630f3b) re-stated them for the 1e16 constant chunk (big_bust world, 30% walk), so the
