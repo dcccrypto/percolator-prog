@@ -19076,10 +19076,14 @@ pub mod processor {
                     .ok_or(PercolatorError::EngineArithmeticOverflow)?;
                 // w1-s3: this leg's PRE-trade signed position on each account, and whether its
                 // signed delta could newly touch either account's source-domain table.
-                let account_a_position =
-                    signed_position_for_asset_view(&group, &account_a, asset_index)?;
-                let account_b_position =
-                    signed_position_for_asset_view(&group, &account_b, asset_index)?;
+                // cu-1206: the same values read above for the accrual decision. Between the two
+                // reads only `group`'s asset/funding state changed (zero-move accrual); neither
+                // portfolio account nor this asset's `market_id` (written only by activate /
+                // restart / retire) can change, and `signed_position_for_asset_view` is a pure
+                // read of exactly those, so a re-read would return the same value (and could not
+                // error where the first read succeeded).
+                let account_a_position = account_a_position_for_accrual;
+                let account_b_position = account_b_position_for_accrual;
                 needs_source_domain_capacity |=
                     trade_delta_may_require_source_domain_capacity(account_a_position, leg.size_q)?
                         || trade_delta_may_require_source_domain_capacity(
