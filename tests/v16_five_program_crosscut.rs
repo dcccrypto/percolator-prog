@@ -4110,3 +4110,70 @@ fn authfreeze_frozen_wallet_refuses_rotation_by_holder_and_admin() {
         );
     }
 }
+
+/// authfreeze-d5d3ee7 CU probe (diagnostic, run explicitly with `--ignored --nocapture`): compute units of a tag 65
+/// kind 4 rotation on asset 0 (path untouched by the freeze apart from the rule's early exit), the stake Bind (two tag
+/// 65 CPIs, each now deriving the market's stake vault_auth: 2 x find_program_address) and, on a freeze-aware build, a
+/// kind 5 freeze. Prints `AF_CU <what> <units>`.
+#[test]
+#[ignore]
+fn authfreeze_cu_probe() {
+    fn cu(env: &mut CrosscutEnv, ixs: Vec<Instruction>, signers: &[&Keypair]) -> Option<u64> {
+        env.svm.expire_blockhash();
+        let mut all = vec![heap_ix(), cu_ix()];
+        all.extend(ixs);
+        let mut s: Vec<&Keypair> = vec![&env.payer];
+        s.extend_from_slice(signers);
+        let tx = solana_sdk::transaction::Transaction::new_signed_with_payer(
+            &all,
+            Some(&env.payer.pubkey()),
+            &s,
+            env.svm.latest_blockhash(),
+        );
+        env.svm.send_transaction(tx).ok().map(|m| m.compute_units_consumed)
+    }
+    let tag65 = |env: &CrosscutEnv, current: &Keypair, incoming: &Keypair, kind: u8, new_pubkey: [u8; 32], signed: bool| {
+        let data = env.svm.get_account(&env.market).unwrap().data;
+        Instruction {
+            program_id: env.program_id,
+            accounts: vec![
+                AccountMeta::new_readonly(current.pubkey(), true),
+                AccountMeta::new_readonly(incoming.pubkey(), signed),
+                AccountMeta::new(env.market, false),
+            ],
+            data: ProgInstruction::UpdateAssetAuthority {
+                asset_index: 0,
+                market_id: state::read_market_trade_preflight(&data, 0).unwrap().3,
+                kind,
+                new_pubkey,
+                authority_epoch: state::read_asset_control_sequences(&data, 0).unwrap().authority_epoch,
+            }
+            .encode(),
+        }
+    };
+    // kind 4 (oracle) rotation
+    let mut env = CrosscutEnv::new_single_asset();
+    let admin = env.admin.insecure_clone();
+    let k = Keypair::new();
+    let ix = tag65(&env, &admin, &k, 4, k.pubkey().to_bytes(), true);
+    println!("AF_CU tag65_kind4_rotate {:?}", cu(&mut env, vec![ix], &[&admin, &k]));
+    // stake Bind (kinds 1 + 2 via CPI)
+    let ctx = env.setup_stake_pool(1_000_000);
+    let bind = Instruction {
+        program_id: STAKE_ID,
+        accounts: vec![
+            AccountMeta::new(admin.pubkey(), true),
+            AccountMeta::new(ctx.pool_pda, false),
+            AccountMeta::new_readonly(ctx.vault_auth, false),
+            AccountMeta::new(env.market, false),
+            AccountMeta::new_readonly(env.program_id, false),
+        ],
+        data: vec![19u8],
+    };
+    println!("AF_CU stake_bind {:?}", cu(&mut env, vec![bind], &[&admin]));
+    // kind 5 freeze (fresh market)
+    let mut env2 = CrosscutEnv::new_single_asset();
+    let admin2 = env2.admin.insecure_clone();
+    let ix = tag65(&env2, &admin2, &admin2, 5, [0u8; 32], false);
+    println!("AF_CU tag65_kind5_freeze {:?}", cu(&mut env2, vec![ix], &[&admin2]));
+}
