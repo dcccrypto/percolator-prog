@@ -259,7 +259,9 @@ jobs:
         with: { repository: dcccrypto/percolator, path: growth-base/percolator, ref: '${{ steps.refs.outputs.GROWTH_BASE_ENGINE }}', token: '${{ secrets.GITHUB_TOKEN }}' }
       # STAKE_CI_SIBLING, not STAKE_DEPLOYED, for the 083a0d08 header flag day (engine header 806 -> 790):
       # the deployed stake reads the old offsets. Revert to STAKE_DEPLOYED once they deploy together.
-      - name: checkout stake (CI sibling for the 790-byte engine header)
+      # 2026-12-06: the pin is now the stake that reads the whole 4107-byte market (790-byte header + 2725-byte
+      # engine asset slot, percolator-stake #355), see ci/deployed-refs.env.
+      - name: checkout stake (CI sibling for the 4107-byte engine 514e416d market)
         uses: actions/checkout@v4
         with: { repository: dcccrypto/percolator-stake, path: percolator-stake, ref: '${{ steps.refs.outputs.STAKE_CI_SIBLING }}', token: '${{ secrets.GITHUB_TOKEN }}' }
 
