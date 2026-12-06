@@ -772,9 +772,19 @@ fn c01_nonbound_77_netting_skipped_while_receipts_open() {
     );
     // Either outcome is acceptable for the exit itself; what it may never do is take the stray
     // owed to the open short receipt: at most the per-pot E3 total (600_000 + 1_000_000) leaves,
-    // and at least the 400_000 stray stays in the pots.
+    // and the 400_000 stray is still in the vault, either in the pots or (vaultpot-fu-1206, the
+    // non-bound C-01 release) released into the claim-free residual reserved for the receipt.
     assert!(withdrawn <= 1_600_000, "exit took {} > per-pot E3 1_600_000 (short receipt's stray)", withdrawn);
-    assert!(f0 + f1 >= 400_000, "pots hold {} < the 400_000 stray owed to the short receipt", f0 + f1);
+    let residual_after = {
+        let (_, g) = state::market_view_mut(&mut market.data).unwrap();
+        g.header.vault.get() - g.header.source_fresh_backing_total_num.get() / BOUND_SCALE
+    };
+    assert!(
+        f0 + f1 + (residual_after - 100_000) >= 400_000,
+        "pots {} + released residual {} < the 400_000 stray owed to the short receipt",
+        f0 + f1,
+        residual_after - 100_000
+    );
     r77.expect("the exit itself (per-pot E3, sibling top-up) still pays");
     assert!(withdrawn > 0);
 }
