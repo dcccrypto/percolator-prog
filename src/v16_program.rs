@@ -26980,12 +26980,16 @@ pub mod processor {
             // v22(d5d3ee7): optional bounded insurance fronting (off unless the market was
             // created with max_front_bps > 0; then exactly the plain conversion whenever the
             // engine's gate / all-or-nothing / cap test does not hold).
-            let now_slot = Clock::get()
-                .map(|c| c.slot)
-                .unwrap_or(group.header.current_slot.get());
-            observe_front_pause_view(group, now_slot).map_err(|_| V16Error::InvalidConfig)?;
-            let policy =
-                front_policy_view(group, cfg, now_slot).map_err(|_| V16Error::InvalidConfig)?;
+            // Default markets (bps 0) read two bytes and nothing else: no Clock, no profile copy.
+            let policy = if front_bps_raw_view(group) == 0 {
+                percolator::FrontPolicyV16::OFF
+            } else {
+                let now_slot = Clock::get()
+                    .map(|c| c.slot)
+                    .unwrap_or(group.header.current_slot.get());
+                observe_front_pause_view(group, now_slot).map_err(|_| V16Error::InvalidConfig)?;
+                front_policy_view(group, cfg, now_slot).map_err(|_| V16Error::InvalidConfig)?
+            };
             let converted =
                 group.convert_released_pnl_to_capital_with_front_not_atomic(portfolio, policy)?;
             if converted == 0 || converted > amount {
@@ -43740,11 +43744,15 @@ pub mod processor {
             return Err(PercolatorError::EngineLockActive.into());
         }
         // v22(d5d3ee7): optional bounded insurance fronting, as tag 28.
-        let now_slot = Clock::get()
-            .map(|c| c.slot)
-            .unwrap_or(group.header.current_slot.get());
-        observe_front_pause_view(&mut group, now_slot)?;
-        let policy = front_policy_view(&group, &cfg, now_slot)?;
+        let policy = if front_bps_raw_view(&group) == 0 {
+            percolator::FrontPolicyV16::OFF
+        } else {
+            let now_slot = Clock::get()
+                .map(|c| c.slot)
+                .unwrap_or(group.header.current_slot.get());
+            observe_front_pause_view(&mut group, now_slot)?;
+            front_policy_view(&group, &cfg, now_slot)?
+        };
         let converted = group
             .convert_released_pnl_to_capital_with_front_not_atomic(&mut lp, policy)
             .map_err(map_v16_error)?;
