@@ -3057,9 +3057,12 @@ pub mod state {
         pub next_portfolio_id: u64,
         /// Explicit padding keeping `size_of::<AssetOracleProfileV16>()` a
         /// multiple of 16 after `next_portfolio_id`'s 8-byte append (see that
-        /// field's doc comment). Always-zero, checked in
-        /// `validate_asset_oracle_profile`, same convention as `_padding0`/
-        /// `_padding1` above.
+        /// field's doc comment). Zero except on ASSET 0, where sync-1ec11db F1
+        /// stores the aux-rent marker (`state::aux_rent_marker`: bits 0..1 of
+        /// byte 0 = InsuranceUnits / LP-vault registry open, bytes 1..5 = open
+        /// CreatorFeePayee count). `validate_asset_oracle_profile` allows only
+        /// those bits/bytes (`aux_rent_marker_bytes_ok`); every asset-0 profile
+        /// rebuild carries it across.
         pub _padding2: [u8; 8],
 
         /// sync/w2-tb3 (ADOPT upstream `20f0b9b1`, "make retained top-ups
@@ -26881,9 +26884,10 @@ pub mod processor {
     /// this market created; each must appear in `accounts[6..]` (any order, mixed with the
     /// existing optional mint / secondary / residue accounts):
     ///   * InsuranceUnits `["ins_units", market]` (NOT on a stake-bound market, see below) and
-    ///     the LP-vault registry `["lp_vault", market]`: matched by their DERIVED address. Non-empty => must be program-owned; drained to
-    ///     `admin_dest`, data zeroed. Already empty (registry closed by tag 80 with a read-only
-    ///     market) => accepted as is.
+    ///     the LP-vault registry `["lp_vault", market]`: matched by their DERIVED address.
+    ///     Program-owned => drained to `admin_dest`, data zeroed (already empty => left alone).
+    ///     NOT program-owned (closed, e.g. registry by tag 80 with a read-only market, possibly
+    ///     re-funded by a third party since) => accepted as closed, no lamports moved.
     ///   * CreatorFeePayee: any program-owned kind-19 record bound to this market, re-derived
     ///     from its own `asset_index` + stored bump (`create_program_address`), counts once and
     ///     is drained the same way (a drained duplicate meta is then empty and skipped).
@@ -26928,12 +26932,23 @@ pub mod processor {
             .then(|| state::derive_lp_vault_registry(program_id, market_ai.key).0);
         let market_bytes = market_ai.key.to_bytes();
         for ai in accounts.iter().skip(6) {
+            // An account at a DERIVED aux address that this program does not own was already
+            // closed: a PDA is program-owned only while this program keeps it alive (no one else
+            // can sign for it to `assign`), so a foreign owner (a system account someone funded
+            // after tag 80 drained the registry) proves it. It satisfies the marker and its
+            // lamports are not ours, so nothing moves. Refusing it instead let any third party
+            // block CloseSlab forever (f1blind review, blocker).
             if aux.ins_units_open && Some(*ai.key) == ins_key {
-                close_slab_drain_aux_pda(program_id, ai, admin_dest)?;
+                if ai.owner == program_id {
+                    close_slab_drain_aux_pda(program_id, ai, admin_dest)?;
+                }
                 aux.ins_units_open = false;
             } else if aux.lp_vault_registry_open && Some(*ai.key) == registry_key {
+                if ai.owner != program_id {
+                    aux.lp_vault_registry_open = false;
+                    continue;
+                }
                 if ai.lamports() != 0 {
-                    expect_owner(ai, program_id)?;
                     let registry = state::read_lp_vault_registry(&ai.try_borrow_data()?)?;
                     if registry.total_lp_shares_outstanding
                         > crate::constants::LP_VAULT_MINIMUM_LIQUIDITY

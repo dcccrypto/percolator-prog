@@ -255,13 +255,10 @@ fn run_kinds(kinds: &[Kind]) -> Vec<(Kind, Result<String, String>)> {
     let close = w.close_slab_metas(&tail);
     eprintln!("CloseSlab with {kinds:?} open (aux PDAs passed): {close:?}");
     let mut out = Vec::new();
-    if close.is_err() {
-        // (a) CloseSlab refuses while the aux PDAs are open: acceptable (rent not orphaned).
-        assert!(!w.market_is_tombstone(), "refused CloseSlab must leave the market live");
-        for (k, _, lam) in created {
-            out.push((k, Ok(format!("CloseSlab refused ({:?}); {lam} lamports still reclaimable pre-close", close))));
-        }
-        return out;
+    // Every recorded aux PDA is passed, so CloseSlab MUST succeed (f1blind review: a refused
+    // close here used to count as a pass, which would hide a regression).
+    if let Err(e) = &close {
+        panic!("CloseSlab with every recorded aux PDA passed must succeed for {kinds:?}: {e}");
     }
     assert!(w.market_is_tombstone(), "CloseSlab succeeded => tombstone");
     let aux_total: u64 = created.iter().map(|(_, _, lam)| *lam).sum();
@@ -522,4 +519,191 @@ fn f1_cu_probe_close_slab() {
         let cu = w.resolve_and_close_slab_with(&tail).expect("CloseSlab with aux tail");
         eprintln!("CUF1 {name} {cu}");
     }
+}
+
+// ── f1blind review fixes (f1r2) ─────────────────────────────────────────────────────────────────
+
+/// GRIEF pin (f1blind BLOCKER; red on 227505f1): after tag 80 with the read-only market the
+/// registry marker stays set and the registry address is an empty system account. A third party
+/// funds it. CloseSlab must still close: an account at the derived registry address that this
+/// program does not own was already closed (a PDA is program-owned only while this program keeps
+/// it alive), so it satisfies the marker and its lamports are NOT moved (they are not ours).
+#[test]
+fn f1r2_registry_refunded_by_third_party_does_not_block_close_slab() {
+    let mut w = W::new();
+    w.create(Kind::LpVaultRegistry).unwrap();
+    w.close_lp_vault(false).expect("tag 80, read-only market");
+    let pda = w.pda(Kind::LpVaultRegistry);
+    assert_eq!(lamports(&w.env, &pda), 0);
+    assert!(w.aux_marker().lp_vault_registry_open, "read-only market: marker unchanged");
+    w.env.svm.airdrop(&pda, 1_000_000).unwrap();
+    let a = w.env.svm.get_account(&pda).unwrap();
+    assert_eq!(a.owner, solana_sdk::system_program::ID, "third-party funded => system-owned");
+    w.resolve();
+    // The address must still be shown: omitting it is the plain 137 refusal.
+    assert_custom(&w.close_slab_metas(&[]), 137, "CloseSlab without the registry address");
+    assert!(!w.market_is_tombstone());
+    let admin_key = w.env.admin.pubkey();
+    let admin_before = lamports(&w.env, &admin_key);
+    let market_refund = lamports(&w.env, &w.env.market)
+        - percolator_prog::constants::CLOSED_MARKET_TOMBSTONE_RENT_LAMPORTS;
+    let vault_rent = lamports(&w.env, &w.env.vault);
+    w.close_slab_metas(&[AccountMeta::new(pda, false)])
+        .expect("CloseSlab with the third-party-funded (system-owned) registry address");
+    assert!(w.market_is_tombstone());
+    assert_eq!(lamports(&w.env, &pda), 1_000_000, "foreign-owned lamports are not moved");
+    assert_eq!(
+        lamports(&w.env, &admin_key) - admin_before,
+        market_refund + vault_rent,
+        "admin_dest gets the market refund and vault rent only"
+    );
+    // Read-only meta of the foreign account also works (nothing is written to it).
+    let mut w2 = W::new();
+    w2.create(Kind::LpVaultRegistry).unwrap();
+    w2.close_lp_vault(false).unwrap();
+    let pda2 = w2.pda(Kind::LpVaultRegistry);
+    w2.env.svm.airdrop(&pda2, 1_000_000).unwrap();
+    w2.resolve();
+    w2.close_slab_metas(&[AccountMeta::new_readonly(pda2, false)])
+        .expect("read-only foreign-owned registry address");
+    assert!(w2.market_is_tombstone());
+}
+
+/// Defensive twin for InsuranceUnits: an account at the derived ledger address that this program
+/// does not own counts as closed (no lamports moved). A program-owned ledger is still drained.
+#[test]
+fn f1r2_foreign_owned_ins_units_address_counts_as_closed() {
+    let mut w = W::new();
+    w.create(Kind::InsuranceUnits).unwrap();
+    let pda = w.pda(Kind::InsuranceUnits);
+    // Simulate the address being system-owned with lamports (closed + re-funded).
+    w.env
+        .svm
+        .set_account(
+            pda,
+            solana_sdk::account::Account {
+                lamports: 2_000_000,
+                data: vec![],
+                owner: solana_sdk::system_program::ID,
+                executable: false,
+                rent_epoch: 0,
+            },
+        )
+        .unwrap();
+    assert!(w.aux_marker().ins_units_open);
+    w.resolve();
+    assert_custom(&w.close_slab_metas(&[]), 137, "CloseSlab without the ledger address");
+    w.close_slab_metas(&[AccountMeta::new(pda, false)]).expect("foreign-owned ledger address");
+    assert!(w.market_is_tombstone());
+    assert_eq!(lamports(&w.env, &pda), 2_000_000, "foreign-owned lamports are not moved");
+}
+
+/// CFP branch on asset index > 0: tag 125 for asset 1 bumps ASSET 0's marker (written through
+/// `write_oracle_profile_to_view(.., 0, ..)`), CloseSlab refuses without it and drains it with it.
+#[test]
+fn f1r2_creator_fee_payee_on_asset1_recorded_and_closed() {
+    let mut w = W::new();
+    w.env.activate_asset(1, 2, PRICE);
+    let admin = w.env.admin.insecure_clone();
+    let market = w.env.market;
+    let pda = state::derive_creator_fee_payee(&w.env.program_id, &market, 1).0;
+    let market_id = state::read_asset_lifecycle_generation_preflight(
+        &w.env.svm.get_account(&market).unwrap().data,
+        1,
+        false,
+    )
+    .unwrap()
+    .0;
+    let authority_epoch = w.env.control_sequences(1).authority_epoch;
+    w.env.svm.expire_blockhash();
+    w.env
+        .send(
+            ProgInstruction::SetCreatorFeePayee {
+                asset_index: 1,
+                market_id,
+                payee: Pubkey::new_unique().to_bytes(),
+                authority_epoch,
+            },
+            vec![
+                AccountMeta::new(admin.pubkey(), true),
+                AccountMeta::new(market, false),
+                AccountMeta::new(pda, false),
+                AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
+            ],
+            &[&admin],
+        )
+        .expect("tag 125 for asset 1");
+    assert!(program_owned_nonempty(&w.env, &pda));
+    assert_eq!(
+        w.aux_marker(),
+        state::AuxRentMarker { ins_units_open: false, lp_vault_registry_open: false, creator_fee_payee_open: 1 },
+        "asset-1 payee recorded in asset 0's marker"
+    );
+    let d = w.env.svm.get_account(&market).unwrap().data;
+    let p1 = state::read_asset_oracle_profile(&d, 1).unwrap();
+    assert!(state::aux_rent_marker(&p1).is_empty(), "asset 1's own bytes stay zero");
+    let lam = lamports(&w.env, &pda);
+    w.resolve();
+    assert_custom(&w.close_slab_metas(&[]), 137, "CloseSlab without the asset-1 payee");
+    let admin_before = lamports(&w.env, &admin.pubkey());
+    let market_refund = lamports(&w.env, &market)
+        - percolator_prog::constants::CLOSED_MARKET_TOMBSTONE_RENT_LAMPORTS;
+    let vault_rent = lamports(&w.env, &w.env.vault);
+    w.close_slab_metas(&[AccountMeta::new(pda, false)]).expect("CloseSlab with the asset-1 payee");
+    assert!(w.market_is_tombstone());
+    assert_eq!(lamports(&w.env, &pda), 0);
+    assert_eq!(lamports(&w.env, &admin.pubkey()) - admin_before, market_refund + vault_rent + lam);
+}
+
+/// The marker lives in asset 0's `_padding2`; the oracle reconfigure / restart paths rebuild the
+/// whole profile and must carry it across.
+#[test]
+fn f1r2_marker_survives_asset0_oracle_rebuilds() {
+    let mut w = W::new();
+    for k in [Kind::InsuranceUnits, Kind::CreatorFeePayee, Kind::LpVaultRegistry] {
+        w.create(k).unwrap();
+    }
+    let m = w.aux_marker();
+    assert!(!m.is_empty());
+    w.env.svm.expire_blockhash();
+    w.env.configure_auth_mark_for_asset_as_admin(0, 3, PRICE);
+    assert_eq!(w.aux_marker(), m, "ConfigureAuthMark rebuild");
+    w.env.svm.expire_blockhash();
+    w.env.configure_ewma_mark_with_cu(4, PRICE, 10, 0);
+    assert_eq!(w.aux_marker(), m, "ConfigureEwmaMark rebuild");
+    // RestartAssetOracle (tag 69) from Recovery.
+    {
+        let mut a = w.env.svm.get_account(&w.env.market).unwrap();
+        let profile = state::read_asset_oracle_profile(&a.data, 0).unwrap();
+        let (cfg, mut group) = state::read_market(&a.data).unwrap();
+        group.assets[0].lifecycle = percolator::AssetLifecycleV16::Recovery;
+        state::write_market(&mut a.data, &cfg, &group).unwrap();
+        state::write_asset_oracle_profile(&mut a.data, 0, &profile).unwrap();
+        w.env.svm.set_account(w.env.market, a).unwrap();
+    }
+    w.env.svm.warp_to_slot(6);
+    w.env.svm.expire_blockhash();
+    let seq = w.env.control_sequences(0).oracle_observation + 1;
+    let admin = w.env.admin.insecure_clone();
+    let market_id = state::read_asset_lifecycle_generation_preflight(
+        &w.env.svm.get_account(&w.env.market).unwrap().data,
+        0,
+        false,
+    )
+    .unwrap()
+    .0;
+    w.env
+        .send(
+            ProgInstruction::RestartAssetOracle {
+                asset_index: 0,
+                market_id,
+                now_slot: 6,
+                initial_price: PRICE,
+                observation_sequence: seq,
+            },
+            vec![AccountMeta::new(admin.pubkey(), true), AccountMeta::new(w.env.market, false)],
+            &[&admin],
+        )
+        .expect("RestartAssetOracle must succeed for this pin to be meaningful");
+    assert_eq!(w.aux_marker(), m, "RestartAssetOracle rebuild");
 }
