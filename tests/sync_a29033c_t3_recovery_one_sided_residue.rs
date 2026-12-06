@@ -1126,7 +1126,8 @@ fn recovery_one_sided_residue_exits_without_owner() {
         if env.leg(l).active && env.leg(l).basis != 0 {
             let r = env.tag130(l);
             eprintln!("[t3 want] tag130 L at slot {} -> {}", env.slot(), code(&r));
-            if r.is_ok() {
+            if let Ok(cu) = r {
+                eprintln!("[t3 want] tag130 CU {cu}");
                 closed_at.get_or_insert(env.slot());
             } else {
                 assert!(code(&r).contains("Custom(21)"), "only the delay refuses: {}", code(&r));
