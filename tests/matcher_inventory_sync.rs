@@ -385,8 +385,12 @@ impl Env {
 
     /// Passive (kind 0) LP with a FINITE matcher inventory cap `cap`.
     fn lp(&mut self, cap: i128) -> Lp {
-        let owner = Keypair::new();
-        let account = self.portfolio(&owner, DEPOSIT);
+        self.lp_owned(&Keypair::new(), cap)
+    }
+
+    /// `lp` with a caller-chosen owner (same-owner / taker-reducing tests).
+    fn lp_owned(&mut self, owner: &Keypair, cap: i128) -> Lp {
+        let account = self.portfolio(owner, DEPOSIT);
         let ctx = Pubkey::new_unique();
         let delegate = matcher_delegate_key(
             &self.program_id,
@@ -431,7 +435,7 @@ impl Env {
                 AccountMeta::new_readonly(ctx, false),
                 AccountMeta::new_readonly(delegate, false),
             ],
-            &[&owner],
+            &[owner],
         )
         .expect("set matcher config");
         self.send(
@@ -455,7 +459,7 @@ impl Env {
                 AccountMeta::new_readonly(mp, false),
                 AccountMeta::new_readonly(delegate, false),
             ],
-            &[&owner],
+            &[owner],
         )
         .expect("init matcher ctx");
         Lp {
@@ -971,4 +975,68 @@ fn sec_trade_during_reset_pending_window() {
             "{dir}: expected the engine's EngineAdlReduceOnly (120), got {e}"
         );
     }
+}
+
+// ---- sync(1ec11db) W1: Toly 1ec11db #16-1 analogue (reduce-only judged on the raw basis) ----
+
+/// Legacy (non-growth) asset, short side ADL'd to A_short ~ 1/2: the same-owner taker `t` holds a
+/// short leg with raw basis 20 Q but an ADL-EFFECTIVE position of ~10 Q (what the engine trades
+/// against). Its LP (`lp2`, same owner) is long 20 Q on the un-ADL'd side.
+///
+/// `p1_cpi_preflight_before_matcher` derives `taker_reducing` (the same-owner exemption from 67
+/// AND the `EXT_FLAG_TAKER_REDUCING` bit the matcher trusts on a stale mark) from the taker's
+/// position. A buy of the full RAW size (+20 Q) closes the raw basis but FLIPS the effective
+/// position (-10 Q -> +10 Q). Base 3a204a1b read the raw basis, so it attested the flip as
+/// reducing, ran the matcher, and only the engine's ADL reduce-only flip revert (120) stopped it.
+/// Judged on the effective position the wrapper refuses it before the matcher with
+/// SameOwnerTrade (67). A close of exactly the effective size is reducing either way and fills.
+#[test]
+fn taker_reducing_flag_uses_adl_effective_position_on_legacy_asset() {
+    let mut env = canonical_env();
+    let size = 20 * Q;
+    let lp1 = env.lp(CAP);
+    let owner = Keypair::new();
+    let lp2 = env.lp_owned(&owner, CAP);
+    let t = env.portfolio(&owner, DEPOSIT);
+    let x = env.trader();
+    let y = env.trader();
+    // t short 20 against lp1; x long 20 against lp1 (lp1 flat again); y short 20 against lp2.
+    env.trade_cpi(&owner, t, &lp1, -size).expect("t opens short");
+    env.trade_cpi(&x.0, x.1, &lp1, size).expect("x opens long");
+    env.trade_cpi(&y.0, y.1, &lp2, -size).expect("y opens short");
+    assert_eq!(env.eff(lp1.account), 0);
+    assert_eq!(env.eff(lp2.account), size);
+    // x exits through tag 44: the engine ADL-scales the short side (t and y) by ~1/2.
+    env.rebalance_reduce(&x.0, x.1, size as u128)
+        .expect("tag 44 full exit of the only other long");
+    let (_, _, a_long, a_short) = sec_oi(&env);
+    assert_eq!(a_long, percolator::ADL_ONE, "long side untouched");
+    assert!(a_short < percolator::ADL_ONE, "short side ADL'd");
+    let t_eff = env.eff(t);
+    let t_raw = state::read_portfolio(&env.svm.get_account(&t).unwrap().data)
+        .unwrap()
+        .legs
+        .iter()
+        .find(|l| l.active && l.asset_index == 0)
+        .map(|l| l.basis_pos_q)
+        .unwrap();
+    assert_eq!(t_raw.unsigned_abs() as i128, size, "raw basis still 20 Q");
+    assert!(
+        t_eff < 0 && -t_eff < size,
+        "effective short is below the raw basis: {t_eff}"
+    );
+    // Close the RAW size: an effective flip. Must be refused by the wrapper as non-reducing
+    // (67), not attested as reducing and left to the engine's flip revert (120).
+    let r = env.trade_cpi(&owner, t, &lp2, size);
+    let e = r.expect_err("a same-owner effective flip must not fill");
+    assert!(
+        e.contains("Custom(67)"),
+        "same-owner taker over-closing |eff| < |raw| must be refused as SameOwnerTrade (67) \
+         before the matcher, not reach the engine: {e}"
+    );
+    assert_eq!(env.eff(t), t_eff, "nothing filled");
+    // Close exactly the effective size: reducing on both views, fills to flat.
+    env.trade_cpi(&owner, t, &lp2, -t_eff)
+        .expect("same-owner close of the effective size fills");
+    assert_eq!(env.eff(t), 0, "taker flat");
 }
