@@ -1069,8 +1069,9 @@ fn slot(env: &Env) -> u64 {
 /// W2 (#17-6 cachedIm analogue): a health certificate taken BEFORE an ADL A-index change in
 /// the SAME slot must not stay current afterwards (otherwise a pre-ADL IM/MM could be reused).
 /// The LP's side is ADL'd by a tag-44 partial exit of the opposite side, without touching the LP.
+/// Was the sync-1ec11db W2-4 FINDING (red on engine 514e416d: risk_epoch 0 -> 0); fixed by engine
+/// percolator#412 (9800c4a2: risk_epoch bump on any ADL A change and per B chunk booking).
 #[test]
-#[ignore = "sync-1ec11db W2-4 FINDING (open, engine): a same-slot tag-44 ADL A change bumps no epoch, so the pre-ADL health cert stays current (risk_epoch 0 -> 0); red on 3a204a1b. Run with --ignored"]
 fn health_cert_invalidated_by_adl_a_change_same_slot() {
     let mut env = canonical_env();
     let lp = env.lp(CAP);

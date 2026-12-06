@@ -28997,6 +28997,15 @@ impl V16CuEnv {
             )
             .unwrap();
         let authority_epoch = self.control_sequences(0).authority_epoch;
+        let aux: Vec<AccountMeta> = state::close_slab_aux_accounts(
+            &self.program_id,
+            &self.market,
+            &self.svm.get_account(&self.market).unwrap().data,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|k| AccountMeta::new(k, false))
+        .collect();
         self.svm.expire_blockhash();
         send_tx(
             &mut self.svm,
@@ -29010,7 +29019,13 @@ impl V16CuEnv {
                 AccountMeta::new_readonly(self.vault_authority, false),
                 AccountMeta::new(dest, false),
                 AccountMeta::new_readonly(spl_token::ID, false),
-            ],
+                // [6] primary mint, so the sync-1ec11db F1 aux PDAs below start at [7].
+                AccountMeta::new(self.mint, false),
+            ]
+            .into_iter()
+            // sync-1ec11db F1: the aux PDAs CloseSlab closes (refuses 137 without them).
+            .chain(aux)
+            .collect(),
             &[&self.admin],
         )
     }

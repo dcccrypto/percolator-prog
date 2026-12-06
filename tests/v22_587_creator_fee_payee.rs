@@ -629,7 +629,20 @@ impl Env {
                 AccountMeta::new(dest, false),
                 AccountMeta::new_readonly(spl_token_classic_id(), false),
                 AccountMeta::new(self.mint, false),
-            ],
+            ]
+            .into_iter()
+            // sync-1ec11db F1: the aux PDAs CloseSlab closes (refuses 137 without them).
+            .chain(
+                percolator_prog::state::close_slab_aux_accounts(
+                    &PERCOLATOR_MAINNET,
+                    &self.market,
+                    &self.svm.get_account(&self.market).unwrap().data,
+                )
+                .unwrap()
+                .into_iter()
+                .map(|k| AccountMeta::new(k, false)),
+            )
+            .collect(),
             &[&admin],
         );
         (res, dest)
