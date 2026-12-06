@@ -385,8 +385,12 @@ impl Env {
 
     /// Passive (kind 0) LP with a FINITE matcher inventory cap `cap`.
     fn lp(&mut self, cap: i128) -> Lp {
-        let owner = Keypair::new();
-        let account = self.portfolio(&owner, DEPOSIT);
+        self.lp_owned(&Keypair::new(), cap)
+    }
+
+    /// `lp` with a caller-chosen owner (same-owner / taker-reducing tests).
+    fn lp_owned(&mut self, owner: &Keypair, cap: i128) -> Lp {
+        let account = self.portfolio(owner, DEPOSIT);
         let ctx = Pubkey::new_unique();
         let delegate = matcher_delegate_key(
             &self.program_id,
@@ -431,7 +435,7 @@ impl Env {
                 AccountMeta::new_readonly(ctx, false),
                 AccountMeta::new_readonly(delegate, false),
             ],
-            &[&owner],
+            &[owner],
         )
         .expect("set matcher config");
         self.send(
@@ -455,7 +459,7 @@ impl Env {
                 AccountMeta::new_readonly(mp, false),
                 AccountMeta::new_readonly(delegate, false),
             ],
-            &[&owner],
+            &[owner],
         )
         .expect("init matcher ctx");
         Lp {
@@ -971,4 +975,184 @@ fn sec_trade_during_reset_pending_window() {
             "{dir}: expected the engine's EngineAdlReduceOnly (120), got {e}"
         );
     }
+}
+
+// ---- sync(1ec11db) W1: Toly 1ec11db #16-1 analogue (reduce-only judged on the raw basis) ----
+
+/// Legacy (non-growth) asset, short side ADL'd to A_short ~ 1/2: the same-owner taker `t` holds a
+/// short leg with raw basis 20 Q but an ADL-EFFECTIVE position of ~10 Q (what the engine trades
+/// against). Its LP (`lp2`, same owner) is long 20 Q on the un-ADL'd side.
+///
+/// `p1_cpi_preflight_before_matcher` derives `taker_reducing` (the same-owner exemption from 67
+/// AND the `EXT_FLAG_TAKER_REDUCING` bit the matcher trusts on a stale mark) from the taker's
+/// position. A buy of the full RAW size (+20 Q) closes the raw basis but FLIPS the effective
+/// position (-10 Q -> +10 Q). Base 3a204a1b read the raw basis, so it attested the flip as
+/// reducing, ran the matcher, and only the engine's ADL reduce-only flip revert (120) stopped it.
+/// Judged on the effective position the wrapper refuses it before the matcher with
+/// SameOwnerTrade (67). A close of exactly the effective size is reducing either way and fills.
+#[test]
+fn taker_reducing_flag_uses_adl_effective_position_on_legacy_asset() {
+    let mut env = canonical_env();
+    let size = 20 * Q;
+    let lp1 = env.lp(CAP);
+    let owner = Keypair::new();
+    let lp2 = env.lp_owned(&owner, CAP);
+    let t = env.portfolio(&owner, DEPOSIT);
+    let x = env.trader();
+    let y = env.trader();
+    // t short 20 against lp1; x long 20 against lp1 (lp1 flat again); y short 20 against lp2.
+    env.trade_cpi(&owner, t, &lp1, -size).expect("t opens short");
+    env.trade_cpi(&x.0, x.1, &lp1, size).expect("x opens long");
+    env.trade_cpi(&y.0, y.1, &lp2, -size).expect("y opens short");
+    assert_eq!(env.eff(lp1.account), 0);
+    assert_eq!(env.eff(lp2.account), size);
+    // x exits through tag 44: the engine ADL-scales the short side (t and y) by ~1/2.
+    env.rebalance_reduce(&x.0, x.1, size as u128)
+        .expect("tag 44 full exit of the only other long");
+    let (_, _, a_long, a_short) = sec_oi(&env);
+    assert_eq!(a_long, percolator::ADL_ONE, "long side untouched");
+    assert!(a_short < percolator::ADL_ONE, "short side ADL'd");
+    let t_eff = env.eff(t);
+    let t_raw = state::read_portfolio(&env.svm.get_account(&t).unwrap().data)
+        .unwrap()
+        .legs
+        .iter()
+        .find(|l| l.active && l.asset_index == 0)
+        .map(|l| l.basis_pos_q)
+        .unwrap();
+    assert_eq!(t_raw.unsigned_abs() as i128, size, "raw basis still 20 Q");
+    assert!(
+        t_eff < 0 && -t_eff < size,
+        "effective short is below the raw basis: {t_eff}"
+    );
+    // Close the RAW size: an effective flip. Must be refused by the wrapper as non-reducing
+    // (67), not attested as reducing and left to the engine's flip revert (120).
+    let r = env.trade_cpi(&owner, t, &lp2, size);
+    let e = r.expect_err("a same-owner effective flip must not fill");
+    assert!(
+        e.contains("Custom(67)"),
+        "same-owner taker over-closing |eff| < |raw| must be refused as SameOwnerTrade (67) \
+         before the matcher, not reach the engine: {e}"
+    );
+    assert_eq!(env.eff(t), t_eff, "nothing filled");
+    // Close exactly the effective size: reducing on both views, fills to flat.
+    env.trade_cpi(&owner, t, &lp2, -t_eff)
+        .expect("same-owner close of the effective size fills");
+    assert_eq!(env.eff(t), 0, "taker flat");
+}
+
+// ---- sync(1ec11db) W2: open questions from the 1ec11db hardening review, settled by test ----
+
+/// (cert, header epochs) of `portfolio`: whether its health certificate is CURRENT by the
+/// engine's own predicate (`kernel_cert_is_current`: valid, oracle/funding/risk/asset-set epochs
+/// equal, active bitmap unchanged), plus the market risk_epoch.
+fn cert_current(env: &Env, portfolio: Pubkey) -> (bool, u64, u64) {
+    let mut md = env.svm.get_account(&env.market).unwrap().data;
+    let (_, group) = state::market_view_mut(&mut md).unwrap();
+    let mut pd = env.svm.get_account(&portfolio).unwrap().data;
+    let p = state::portfolio_view_mut_for_market_slots(&mut pd, 1).unwrap();
+    let cert = p.header.health_cert.try_to_runtime().unwrap();
+    let bitmap = p.header.active_bitmap.map(percolator::V16PodU64::get);
+    let current = cert.valid
+        && cert.cert_oracle_epoch == group.header.oracle_epoch.get()
+        && cert.cert_funding_epoch == group.header.funding_epoch.get()
+        && cert.cert_risk_epoch == group.header.risk_epoch.get()
+        && cert.cert_asset_set_epoch == group.header.asset_set_epoch.get()
+        && cert.active_bitmap_at_cert == bitmap;
+    (current, cert.cert_risk_epoch, group.header.risk_epoch.get())
+}
+
+fn slot(env: &Env) -> u64 {
+    env.svm.get_sysvar::<solana_sdk::clock::Clock>().slot
+}
+
+/// W2 (#17-6 cachedIm analogue): a health certificate taken BEFORE an ADL A-index change in
+/// the SAME slot must not stay current afterwards (otherwise a pre-ADL IM/MM could be reused).
+/// The LP's side is ADL'd by a tag-44 partial exit of the opposite side, without touching the LP.
+#[test]
+#[ignore = "sync-1ec11db W2-4 FINDING (open, engine): a same-slot tag-44 ADL A change bumps no epoch, so the pre-ADL health cert stays current (risk_epoch 0 -> 0); red on 3a204a1b. Run with --ignored"]
+fn health_cert_invalidated_by_adl_a_change_same_slot() {
+    let mut env = canonical_env();
+    let lp = env.lp(CAP);
+    let long = env.trader();
+    env.trade_cpi(&long.0, long.1, &lp, CAP / 2).expect("long opens");
+    // The trade's own post-fill health check certifies both portfolios.
+    let s0 = slot(&env);
+    let (current0, cert_re0, re0) = cert_current(&env, lp.account);
+    assert!(current0, "precondition: LP cert current after the crank (cert re {cert_re0}, market re {re0})");
+    let (_, _, _, a_short0) = sec_oi(&env);
+    env.rebalance_reduce(&long.0, long.1, (CAP / 8) as u128)
+        .expect("tag 44 partial exit: ADL-scales the short side (the LP)");
+    assert_eq!(slot(&env), s0, "same slot");
+    let (_, _, _, a_short1) = sec_oi(&env);
+    assert!(a_short1 < a_short0, "A_short changed: {a_short0} -> {a_short1}");
+    let (current1, cert_re1, re1) = cert_current(&env, lp.account);
+    eprintln!("risk_epoch {re0} -> {re1}; LP cert risk_epoch {cert_re0} -> {cert_re1}");
+    assert!(
+        !current1,
+        "a pre-ADL health cert must not be current after a same-slot A change \
+         (cert re {cert_re1}, market re {re1})"
+    );
+}
+
+/// W2 (#16-1 follow-up): a leg from an earlier side-reset epoch (side ResetPending,
+/// `epoch_snap + 1 == epoch`, effective 0) must never reach the engine's `plan_delta` as a live
+/// position (`plan_delta` scales `basis * A / a_basis` with no epoch check). While the side is
+/// ResetPending every fill touching it is refused; FinalizeResetSide cannot complete while the
+/// stale leg is unsettled; after a permissionless crank settles it the portfolio trades from 0.
+#[test]
+fn trade_on_prior_epoch_reset_leg_refused_before_plan_delta() {
+    let mut env = canonical_env();
+    let s = CAP / 4;
+    let lp_owner = Keypair::new();
+    let lp = env.lp_owned(&lp_owner, CAP);
+    let lp2 = env.lp(CAP);
+    let t = env.trader();
+    env.trade_cpi(&t.0, t.1, &lp, -s).expect("t opens short; lp long");
+    // The only long (lp) exits fully through tag 44: the short side (t) is reset.
+    env.rebalance_reduce(&lp_owner, lp.account, s as u128)
+        .expect("tag 44 full exit of the long side");
+    let mode_short = |env: &Env| {
+        let mut md = env.svm.get_account(&env.market).unwrap().data;
+        let (_, group) = state::market_view_mut(&mut md).unwrap();
+        group.markets[0].engine.asset.try_to_runtime().unwrap().mode_short
+    };
+    assert_eq!(mode_short(&env), percolator::SideModeV16::ResetPending);
+    assert_eq!(env.eff(t.1), 0, "prior-epoch leg owns 0");
+    let leg_raw = |env: &Env| {
+        state::read_portfolio(&env.svm.get_account(&t.1).unwrap().data)
+            .unwrap()
+            .legs
+            .iter()
+            .find(|l| l.active && l.asset_index == 0)
+            .map(|l| l.basis_pos_q)
+    };
+    let raw0 = leg_raw(&env);
+    assert!(raw0.is_some_and(|r| r != 0), "stale raw basis still on the leg: {raw0:?}");
+    let oi0 = sec_oi(&env);
+    // Both directions on the stale leg: refused, nothing moves.
+    for size in [s, Q, -Q] {
+        let r = env.trade_cpi(&t.0, t.1, &lp2, size);
+        let e = r.expect_err("a fill on a prior-epoch leg must be refused");
+        eprintln!("size {size}: {}", e.split("err: ").nth(1).unwrap_or(&e).chars().take(50).collect::<String>());
+        assert!(!e.contains("Custom(18)"), "no InvalidLeg brick: {e}");
+        assert_eq!(leg_raw(&env), raw0, "leg untouched");
+        assert_eq!(sec_oi(&env), oi0, "OI untouched");
+        assert_eq!(env.eff(lp2.account), 0, "lp2 never filled");
+    }
+    // FinalizeResetSide before the stale leg is settled must not re-arm the side.
+    env.finalize_resets();
+    if mode_short(&env) != percolator::SideModeV16::ResetPending {
+        // Finalized with the leg still unsettled: the leg must not come back as a position.
+        assert_eq!(leg_raw(&env), None, "finalize with an unsettled prior-epoch leg left it live");
+    }
+    // Permissionless settle, then the portfolio trades from flat (no phantom short).
+    let _ = env.crank(t.1);
+    env.finalize_resets();
+    let _ = env.crank(t.1);
+    assert_eq!(mode_short(&env), percolator::SideModeV16::Normal, "side re-armed");
+    assert_eq!(leg_raw(&env), None, "stale leg settled away");
+    env.trade_cpi(&t.0, t.1, &lp2, Q).expect("fresh buy after settle");
+    assert_eq!(env.eff(t.1), Q, "opens from 0: the prior-epoch basis never resurfaced");
+    assert_eq!(env.eff(lp2.account), -Q);
 }
