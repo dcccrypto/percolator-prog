@@ -217,6 +217,20 @@ fn signer() -> TestAccount {
     TestAccount::new(Pubkey::new_unique(), Pubkey::new_unique(), 0).signer()
 }
 
+/// authfreeze-d5d3ee7: asset 0's insurance authority/operator can no longer be rotated to a wallet (tag 65 moves
+/// them only to the market's stake `vault_auth`, then freezes them). Tests whose subject is the GATES those keys
+/// open (top-up, fee policies, creator-fee claim, asset_admin seizure) place a divergent, signable key directly.
+fn af_place_asset0_insurance_keys(market: &mut TestAccount, auth: Option<[u8; 32]>, op: Option<[u8; 32]>) {
+    let mut profile = state::read_asset_oracle_profile(&market.data, 0).unwrap();
+    if let Some(a) = auth {
+        profile.insurance_authority = a;
+    }
+    if let Some(o) = op {
+        profile.insurance_operator = o;
+    }
+    state::write_asset_oracle_profile(&mut market.data, 0, &profile).unwrap();
+}
+
 fn market_account() -> TestAccount {
     market_account_with_capacity(percolator_prog::constants::WRAPPER_MAX_PORTFOLIO_ASSETS as usize)
 }
@@ -2307,19 +2321,9 @@ fn v16_wrapper_trade_fee_policy_is_marketauth_gated_not_insurance_authority_gate
             }
         }),
     );
-    run_ix(
-        Instruction::UpdateAssetAuthority {
-            market_id: 1,
-            asset_index: 0,
-            kind: ASSET_AUTH_INSURANCE,
-            new_pubkey: insurance_authority.key.to_bytes(),
-            authority_epoch: state::read_asset_control_sequences(&market.data, 0)
-                .unwrap()
-                .authority_epoch,
-        },
-        &mut [&mut admin, &mut insurance_authority, &mut market],
-    )
-    .unwrap();
+    // authfreeze-d5d3ee7: tag 65 can no longer move asset 0's insurance keys to a wallet; place the
+    // divergent, signable key directly (the state this test is about).
+    af_place_asset0_insurance_keys(&mut market, Some(insurance_authority.key.to_bytes()), None);
     let before = market.data.clone();
 
     let rejected_attacker = run_ix(
@@ -4309,19 +4313,9 @@ fn v16_wrapper_backing_fee_policy_is_insurance_authority_gated_and_bounds_fee() 
         &mut [&mut admin, &mut backing_authority, &mut market],
     )
     .unwrap();
-    run_ix(
-        Instruction::UpdateAssetAuthority {
-            market_id: 1,
-            asset_index: 0,
-            kind: ASSET_AUTH_INSURANCE,
-            new_pubkey: insurance_authority.key.to_bytes(),
-            authority_epoch: state::read_asset_control_sequences(&market.data, 0)
-                .unwrap()
-                .authority_epoch,
-        },
-        &mut [&mut admin, &mut insurance_authority, &mut market],
-    )
-    .unwrap();
+    // authfreeze-d5d3ee7: tag 65 can no longer move asset 0's insurance keys to a wallet; place the
+    // divergent, signable key directly (the state this test is about).
+    af_place_asset0_insurance_keys(&mut market, Some(insurance_authority.key.to_bytes()), None);
     let before = market.data.clone();
 
     let rejected_attacker = run_ix(
@@ -10777,32 +10771,12 @@ fn v16_wrapper_update_authority_rotates_insurance_keys_and_supports_operator_bur
     assert_eq!(profile.insurance_operator, admin.key.to_bytes());
 
     // Rotate insurance_authority and insurance_operator to separate keys via UpdateAssetAuthority.
-    run_ix(
-        Instruction::UpdateAssetAuthority {
-            market_id: 1,
-            asset_index: 0,
-            kind: ASSET_AUTH_INSURANCE,
-            new_pubkey: insurance.key.to_bytes(),
-            authority_epoch: state::read_asset_control_sequences(&market.data, 0)
-                .unwrap()
-                .authority_epoch,
-        },
-        &mut [&mut admin, &mut insurance, &mut market],
-    )
-    .unwrap();
-    run_ix(
-        Instruction::UpdateAssetAuthority {
-            market_id: 1,
-            asset_index: 0,
-            kind: ASSET_AUTH_INSURANCE_OPERATOR,
-            new_pubkey: operator.key.to_bytes(),
-            authority_epoch: state::read_asset_control_sequences(&market.data, 0)
-                .unwrap()
-                .authority_epoch,
-        },
-        &mut [&mut admin, &mut operator, &mut market],
-    )
-    .unwrap();
+    // authfreeze-d5d3ee7: tag 65 can no longer move asset 0's insurance keys to a wallet; place the
+    // divergent, signable key directly (the state this test is about).
+    af_place_asset0_insurance_keys(&mut market, Some(insurance.key.to_bytes()), None);
+    // authfreeze-d5d3ee7: tag 65 can no longer move asset 0's insurance keys to a wallet; place the
+    // divergent, signable key directly (the state this test is about).
+    af_place_asset0_insurance_keys(&mut market, None, Some(operator.key.to_bytes()));
 
     let profile = state::read_asset_oracle_profile(&market.data, 0).unwrap();
     assert_eq!(profile.insurance_authority, insurance.key.to_bytes());
@@ -10855,7 +10829,10 @@ fn v16_wrapper_update_authority_rotates_insurance_keys_and_supports_operator_bur
     );
     assert_err_and_market_unchanged(operator_zero_burn, &market, &before_burn_attempt);
     // Operator CAN self-rotate to a live key.
-    run_ix(
+    // authfreeze-d5d3ee7: the holder can no longer self-rotate asset 0's insurance key to a wallet
+    // (Custom 138, market unchanged); place the new key directly to keep exercising the gates below.
+    let held_af = market.data.clone();
+    let refused_af = run_ix(
         Instruction::UpdateAssetAuthority {
             market_id: 1,
             asset_index: 0,
@@ -10866,8 +10843,9 @@ fn v16_wrapper_update_authority_rotates_insurance_keys_and_supports_operator_bur
                 .authority_epoch,
         },
         &mut [&mut operator, &mut new_operator, &mut market],
-    )
-    .unwrap();
+    );
+    assert_err_and_market_unchanged(refused_af, &market, &held_af);
+    af_place_asset0_insurance_keys(&mut market, None, Some(new_operator.key.to_bytes()));
     let profile = state::read_asset_oracle_profile(&market.data, 0).unwrap();
     assert_eq!(profile.insurance_operator, new_operator.key.to_bytes());
     let (_, group) = state::read_market(&market.data).unwrap();
@@ -10905,7 +10883,10 @@ fn v16_wrapper_update_authority_rotates_insurance_keys_and_supports_operator_bur
 
     // After a non-burn self-rotation, the old key can no longer top-up.
     let mut new_insurance = signer();
-    run_ix(
+    // authfreeze-d5d3ee7: the holder can no longer self-rotate asset 0's insurance key to a wallet
+    // (Custom 138, market unchanged); place the new key directly to keep exercising the gates below.
+    let held_af = market.data.clone();
+    let refused_af = run_ix(
         Instruction::UpdateAssetAuthority {
             market_id: 1,
             asset_index: 0,
@@ -10916,8 +10897,9 @@ fn v16_wrapper_update_authority_rotates_insurance_keys_and_supports_operator_bur
                 .authority_epoch,
         },
         &mut [&mut insurance, &mut new_insurance, &mut market],
-    )
-    .unwrap();
+    );
+    assert_err_and_market_unchanged(refused_af, &market, &held_af);
+    af_place_asset0_insurance_keys(&mut market, Some(new_insurance.key.to_bytes()), None);
     let after_rotate = market.data.clone();
     let mut dead_src = user_token_account(insurance.key, mint, 1);
     let dead_insurance_auth = run_ix(
@@ -22216,19 +22198,9 @@ fn v16_wrapper_withdraw_creator_fee_rejects_a_signer_who_is_not_the_asset_admin(
     // leaving asset_admin with the creator. Now `operator` holds ONLY the old
     // gate's key.
     let mut operator = signer();
-    run_ix(
-        Instruction::UpdateAssetAuthority {
-            market_id: 1,
-            asset_index: 0,
-            kind: ASSET_AUTH_INSURANCE_OPERATOR,
-            new_pubkey: operator.key.to_bytes(),
-            authority_epoch: state::read_asset_control_sequences(&market.data, 0)
-                .unwrap()
-                .authority_epoch,
-        },
-        &mut [&mut admin, &mut operator, &mut market],
-    )
-    .unwrap();
+    // authfreeze-d5d3ee7: tag 65 can no longer move asset 0's insurance keys to a wallet; place the
+    // divergent, signable key directly (the state this test is about).
+    af_place_asset0_insurance_keys(&mut market, None, Some(operator.key.to_bytes()));
     let profile = state::read_asset_oracle_profile(&market.data, 0).unwrap();
     assert_eq!(
         profile.insurance_operator,
@@ -22345,19 +22317,9 @@ fn v16_wrapper_withdraw_creator_fee_survives_the_staked_create_flow_and_only_ass
     // still ATTEMPT the claim below -- the point is that holding
     // `insurance_operator` no longer authorizes it.
     let mut operator_pda = signer();
-    run_ix(
-        Instruction::UpdateAssetAuthority {
-            market_id: 1,
-            asset_index: 0,
-            kind: ASSET_AUTH_INSURANCE_OPERATOR,
-            new_pubkey: operator_pda.key.to_bytes(),
-            authority_epoch: state::read_asset_control_sequences(&market.data, 0)
-                .unwrap()
-                .authority_epoch,
-        },
-        &mut [&mut admin, &mut operator_pda, &mut market],
-    )
-    .unwrap();
+    // authfreeze-d5d3ee7: tag 65 can no longer move asset 0's insurance keys to a wallet; place the
+    // divergent, signable key directly (the state this test is about).
+    af_place_asset0_insurance_keys(&mut market, None, Some(operator_pda.key.to_bytes()));
 
     let (cfg_rotated, _) = state::read_market(&market.data).unwrap();
     assert_eq!(
@@ -23824,19 +23786,9 @@ fn v16_wrapper_asset_admin_cannot_seize_insurance_authority_from_holder() {
     let _mint = init_market(&mut admin, &mut market);
 
     // Legitimately hand insurance_authority to `holder` (holder co-signs).
-    run_ix(
-        Instruction::UpdateAssetAuthority {
-            market_id: 1,
-            asset_index: 0,
-            kind: ASSET_AUTH_INSURANCE,
-            new_pubkey: holder.key.to_bytes(),
-            authority_epoch: state::read_asset_control_sequences(&market.data, 0)
-                .unwrap()
-                .authority_epoch,
-        },
-        &mut [&mut admin, &mut holder, &mut market],
-    )
-    .expect("holder-consented rotation must succeed");
+    // authfreeze-d5d3ee7: tag 65 can no longer move asset 0's insurance keys to a wallet; place the
+    // divergent, signable key directly (the state this test is about).
+    af_place_asset0_insurance_keys(&mut market, Some(holder.key.to_bytes()), None);
 
     let held = market.data.clone();
 
@@ -23867,19 +23819,9 @@ fn v16_wrapper_asset_admin_cannot_seize_insurance_operator_from_holder() {
     let mut attacker = signer();
     let _mint = init_market(&mut admin, &mut market);
 
-    run_ix(
-        Instruction::UpdateAssetAuthority {
-            market_id: 1,
-            asset_index: 0,
-            kind: ASSET_AUTH_INSURANCE_OPERATOR,
-            new_pubkey: holder.key.to_bytes(),
-            authority_epoch: state::read_asset_control_sequences(&market.data, 0)
-                .unwrap()
-                .authority_epoch,
-        },
-        &mut [&mut admin, &mut holder, &mut market],
-    )
-    .expect("holder-consented rotation must succeed");
+    // authfreeze-d5d3ee7: tag 65 can no longer move asset 0's insurance keys to a wallet; place the
+    // divergent, signable key directly (the state this test is about).
+    af_place_asset0_insurance_keys(&mut market, None, Some(holder.key.to_bytes()));
 
     let held = market.data.clone();
 
