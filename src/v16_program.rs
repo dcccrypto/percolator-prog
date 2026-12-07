@@ -86,6 +86,14 @@ pub mod lev_profile_v22;
 /// PDA kind 19) and tag 90's permissionless payee route. Pure rules + Kani harnesses.
 pub mod creator_fee_payee_v22;
 
+/// authfreeze-d5d3ee7 (Khubair decision 3): asset 0's insurance authority/operator are born bound to
+/// the market's stake `vault_auth` and FROZEN at InitMarket (Toly `Market.insuranceAuth` birth-frozen);
+/// tag 65 never moves them. Pure rule + Kani harnesses.
+pub mod insurance_auth_freeze_v22;
+
+/// In-place db019142 (4059 B) → 514e416d (4107 B) market rewrite (tag 126).
+pub mod migrate_market_4107;
+
 pub mod constants {
     use core::mem::size_of;
     use percolator::{
@@ -682,6 +690,15 @@ pub mod constants {
     /// the wallet that receives the asset's creator fee once `asset_admin` is burned
     /// (`creator_fee_payee_v22`). Wire `[125][asset_index u16][market_id u64][payee 32][authority_epoch u64]`.
     pub const TAG_SET_CREATOR_FEE_PAYEE: u8 = 125;
+    /// Permissioned in-place layout migrate: db019142 1-slot markets (4,059 B) to
+    /// engine `514e416d` (4,107 B). Signed by the market's `marketauth`. Idempotent
+    /// if the account is already the new length. Wire: `[126]`.
+    pub const TAG_MIGRATE_MARKET_LAYOUT: u8 = 126;
+    /// sync d5d3ee7 K3'' (Khubair decision 4): permissionless single-leg Recovery close at the
+    /// frozen mark after the force-close delay -- Toly percolator-lean d5d3ee75 Op 13 in WINDDOWN.
+    /// Wire `[130, asset_index:u16, now_slot:u64]`; accounts `[0] cranker (signer, pays only)`,
+    /// `[1] market (w)`, `[2] portfolio (w)`. No owner signature, no counterparty.
+    pub const TAG_CLOSE_RECOVERY_LEG_AT_MARK: u8 = 130;
     /// prog#587: `CreatorFeePayeeV22` at `["creator_fee_payee", market, asset_index_le]`.
     pub const KIND_CREATOR_FEE_PAYEE: u8 = 19;
     /// Mainnet builds refuse a risk-increasing fill on ANY clamp-enforced growth asset without a
@@ -724,7 +741,7 @@ pub mod constants {
         }
         true
     }
-    pub const ALL_NAMED_TAGS: [u8; 41] = [
+    pub const ALL_NAMED_TAGS: [u8; 42] = [
         TAG_SET_ASSET_RISK_LIMITS, TAG_INIT_VAULT_LP, TAG_VAULT_LP_SET_MATCHER,
         TAG_DEPOSIT_JUNIOR_TRANCHE, TAG_WITHDRAW_JUNIOR_TRANCHE, TAG_VAULT_LP_RECALL,
         TAG_SET_VAULT_LP_RISK, TAG_VAULT_LP_CONVERT_PNL, TAG_VAULT_LP_SETTLE_RESOLVED,
@@ -738,7 +755,8 @@ pub mod constants {
         TAG_TRANSFER_PORTFOLIO_OWNERSHIP, TAG_SET_NFT_PROGRAM_ID, TAG_UNWRAP_ESCROWED_PORTFOLIO,
         // padding entries (distinct sentinels above any real tag) keep the array length fixed
         TAG_EVICT_AND_TRADE_CPI, TAG_PROPOSE_G9_FEED_ALLOWLIST, TAG_COMMIT_G9_FEED_ALLOWLIST,
-        TAG_INIT_LP_SHARE_METADATA, TAG_SET_DEPTH_SOURCE, TAG_LEV_GUARD, TAG_SET_CREATOR_FEE_PAYEE, 207,
+        TAG_INIT_LP_SHARE_METADATA, TAG_SET_DEPTH_SOURCE, TAG_LEV_GUARD, TAG_SET_CREATOR_FEE_PAYEE, TAG_MIGRATE_MARKET_LAYOUT,
+        TAG_CLOSE_RECOVERY_LEG_AT_MARK,
     ];
     const _: () = assert!(all_distinct_u8(&ALL_NAMED_TAGS), "duplicate instruction tag");
     pub const MARKET_GROUP_LEN: usize = size_of::<MarketGroupV16HeaderAccount>();
@@ -867,8 +885,24 @@ pub mod constants {
     /// is (re-)activated for a new creator. With `asset_admin` burned it makes tag 90
     /// permissionless to the payee's ATA and keeps CloseSlab from re-booking the pot.
     pub const P4_FLAG_CREATOR_FEE_PAYEE: u8 = crate::creator_fee_payee_v22::P4_FLAG_CREATOR_FEE_PAYEE;
-    pub const P4_FLAGS_KNOWN_MASK: u8 =
-        P4_FLAG_INS_UNITS_REQUIRED | P4_FLAG_EXIT_REQUIRES_LOSS_CURRENT | P4_FLAG_CREATOR_FEE_PAYEE;
+    /// authfreeze-d5d3ee7: bit4 = asset 0's insurance authority + operator are FROZEN. Set only by
+    /// InitMarket (both keys = the market's stake `vault_auth`), on asset 0 only, never cleared
+    /// (carried by every profile rebuild). See `insurance_auth_freeze_v22`.
+    pub const P4_FLAG_INSURANCE_AUTH_FROZEN: u8 =
+        crate::insurance_auth_freeze_v22::P4_FLAG_INSURANCE_AUTH_FROZEN;
+    pub const P4_FLAGS_KNOWN_MASK: u8 = P4_FLAG_INS_UNITS_REQUIRED
+        | P4_FLAG_EXIT_REQUIRES_LOSS_CURRENT
+        | P4_FLAG_CREATOR_FEE_PAYEE
+        | P4_FLAG_INSURANCE_AUTH_FROZEN;
+    const _: () = assert!(
+        P4_FLAG_INSURANCE_AUTH_FROZEN.count_ones() == 1
+            && P4_FLAG_INSURANCE_AUTH_FROZEN
+                & (P4_FLAG_INS_UNITS_REQUIRED
+                    | (1 << 1)
+                    | P4_FLAG_EXIT_REQUIRES_LOSS_CURRENT
+                    | P4_FLAG_CREATOR_FEE_PAYEE)
+                == 0
+    );
     // prog#587: bit 3 is one bit, disjoint from bit0 (INS_UNITS_REQUIRED), bit1 (reserved for
     // item 4) and bit2 (EXIT_REQUIRES_LOSS_CURRENT).
     const _: () = assert!(
@@ -896,14 +930,11 @@ pub mod constants {
     /// is refused up front (InvalidInstruction). Those 14-leg figures are historical: with the cap at 4 a
     /// 4-leg refresh weighs 7 and the budget admits 4 of them (28 units); see the S10-X1 ledger.
     pub const REDEMPTION_REFRESH_BASE_WEIGHT: u32 = 3;
-    /// Mainnet condition 1 (security approval of Wave A, 2026-10-06;
-    /// ledger/finding-bankrupt-chunk-wedge-2026-10-06.md): `public_b_chunk_atoms` is a
-    /// MARKET-KILL threshold -- a single bankruptcy whose residual exceeds it takes the whole
-    /// market Live -> Recovery -> Resolved (permissionlessly). InitMarket refuses a chunk below
-    /// 1e9 atoms (1,000 USDC at 6 dp), so no creator can pick a chunk any small bust resolves.
-    /// The seed default is 1e12. Refused with EngineInvalidConfig (Custom 14), like the other
-    /// InitMarket config bounds.
-    pub const PUBLIC_B_CHUNK_ATOMS_MIN: u128 = 1_000_000_000;
+    // Mainnet condition 1 (Wave A, 2026-10-06; ledger/finding-bankrupt-chunk-wedge-2026-10-06.md)
+    // floored the market's public B chunk at 1e9 atoms, because a bust whose residual exceeds the
+    // chunk takes the market to Recovery. Since upstream 083a0d08 the chunk is the engine constant
+    // `percolator::PUBLIC_B_CHUNK_ATOMS` (= MAX_VAULT_TVL, 1e16), no longer an InitMarket field,
+    // so the floor (PUBLIC_B_CHUNK_ATOMS_MIN) is gone with it.
     pub const REDEMPTION_REFRESH_WEIGHT_BUDGET: u32 = 34;
     pub const SWITCHBOARD_RESULT_SCALE: u128 = 1_000_000_000_000;
     pub const DEFAULT_MARK_EWMA_HALFLIFE_SLOTS: u64 = 600;
@@ -925,6 +956,15 @@ pub mod constants {
     /// defer to. This diverges deliberately.
     pub const MIN_PERMISSIONLESS_RESOLVE_STALE_SLOTS: u64 = 9_000;
     pub const MAX_FORCE_CLOSE_DELAY_SLOTS: u64 = 10_000_000;
+    /// K3'' (sync d5d3ee7): the least exit window the permissionless single-leg close (tag 130)
+    /// waits after an asset's shutdown, whatever `force_close_delay_slots` says. Toly
+    /// percolator-lean d5d3ee75 `MIN_EXIT_WINDOW = 10` (Layout.lean:24, checked Program.lean:911)
+    /// gates Op 13 the same way, so an owner gets at least 10 slots to exit before a stranger
+    /// can settle the leg ALONE through tag 130. This floor applies to tag 130 only: tag 64
+    /// (`ForceCloseAbandonedAsset`, the permissionless Recovery pair close) still waits the raw
+    /// configured `force_close_delay_slots` (config floor 1), so with a delay below 10 a pair
+    /// close can settle the leg sooner (spec.md K3'' departures, "window" row; council r2 J3).
+    pub const MIN_EXIT_WINDOW_SLOTS: u64 = 10;
     pub const MIN_INSURANCE_WITHDRAW_FLOOR_UNITS: u128 = 10;
     /// Fork B-11 upper bound on per-asset `max_staleness_secs`. v16 baseline
     /// has no upper bound — an operator could configure unbounded oracle
@@ -2036,7 +2076,21 @@ VaultLpMultiAssetMarket,
         /// `asset_admin`), zero or unchanged payee, a payee account that is not this asset's PDA or
         /// does not validate, or a destination that is not the payee's canonical ATA. Custom(136).
         CreatorFeePayeeInvalid = 136,
+        /// sync-1ec11db F1: CloseSlab (tag 13) refused because the market's aux-rent marker
+        /// (asset-0 profile `_padding2`, see `state::AuxRentMarker`) still records an open
+        /// InsuranceUnits PDA, LP-vault registry PDA or CreatorFeePayee PDA that was not passed
+        /// in CloseSlab's trailing accounts (after `[6]`, any order). Pass them and CloseSlab
+        /// closes each to `admin_dest`. Custom(137). SDK agent: add `CloseSlabAuxRentOpen = 137`.
+        CloseSlabAuxRentOpen = 137,
+        /// authfreeze-d5d3ee7 (Toly `Market.insuranceAuth` @368 is birth-frozen): tag 65 kind 1
+        /// (insurance authority) or 2 (insurance operator) on asset 0. InitMarket binds both to the
+        /// market's stake `vault_auth` and FROZE them (p4_flags bit 4); nothing can move them.
+        /// Custom(138); 137 is prog#816's `CloseSlabAuxRentOpen`; 139 is reserved (front). SDK
+        /// agent: `InsuranceAuthorityFrozen = 138`.
+        InsuranceAuthorityFrozen = 138,
     }
+    const _: () = assert!(PercolatorError::CloseSlabAuxRentOpen as u32 == 137);
+    const _: () = assert!(PercolatorError::InsuranceAuthorityFrozen as u32 == 138);
     const _: () = assert!(PercolatorError::CreatorFeePayeeInvalid as u32 == 136);
     const _: () = assert!(PercolatorError::DepthInputInvalid as u32 == 128);
     const _: () = assert!(PercolatorError::DepthSourceInvalid as u32 == 129);
@@ -3046,9 +3100,12 @@ pub mod state {
         pub next_portfolio_id: u64,
         /// Explicit padding keeping `size_of::<AssetOracleProfileV16>()` a
         /// multiple of 16 after `next_portfolio_id`'s 8-byte append (see that
-        /// field's doc comment). Always-zero, checked in
-        /// `validate_asset_oracle_profile`, same convention as `_padding0`/
-        /// `_padding1` above.
+        /// field's doc comment). Zero except on ASSET 0, where sync-1ec11db F1
+        /// stores the aux-rent marker (`state::aux_rent_marker`: bits 0..1 of
+        /// byte 0 = InsuranceUnits / LP-vault registry open, bytes 1..5 = open
+        /// CreatorFeePayee count). `validate_asset_oracle_profile` allows only
+        /// those bits/bytes (`aux_rent_marker_bytes_ok`); every asset-0 profile
+        /// rebuild carries it across.
         pub _padding2: [u8; 8],
 
         /// sync/w2-tb3 (ADOPT upstream `20f0b9b1`, "make retained top-ups
@@ -4889,6 +4946,79 @@ pub mod state {
         Ok(out)
     }
 
+    /// sync-1ec11db F1 (Toly 1ec11db #17-6 spirit: a close must never strand rent): the
+    /// market's aux-rent marker, kept in ASSET 0's `AssetOracleProfileV16::_padding2` (was
+    /// always-zero; deployed / fresh markets read "nothing open"). Only asset 0's copy is read
+    /// or written; every asset-0 profile rebuild carries it like `next_portfolio_id`.
+    ///   * `_padding2[0]` bit 0: an InsuranceUnits PDA (`["ins_units", market]`, tag 116) exists;
+    ///     bit 1: an LP-vault registry PDA (`["lp_vault", market]`, tag 74) exists (tag 80 clears
+    ///     it when it is given the market writable);
+    ///   * `_padding2[1..5]`: u32 LE count of CreatorFeePayee PDAs (tag 125) created;
+    ///   * `_padding2[5..8]`: zero.
+    /// CloseSlab refuses (`CloseSlabAuxRentOpen`, 137) unless every recorded PDA is passed in
+    /// its trailing accounts, and closes each one to `admin_dest` (no PDA outlives the market).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct AuxRentMarker {
+        pub ins_units_open: bool,
+        pub lp_vault_registry_open: bool,
+        pub creator_fee_payee_open: u32,
+    }
+    pub const AUX_RENT_INS_UNITS_BIT: u8 = 1 << 0;
+    pub const AUX_RENT_LP_VAULT_REGISTRY_BIT: u8 = 1 << 1;
+
+    impl AuxRentMarker {
+        pub fn is_empty(&self) -> bool {
+            !self.ins_units_open && !self.lp_vault_registry_open && self.creator_fee_payee_open == 0
+        }
+    }
+
+    #[inline]
+    pub fn aux_rent_marker_bytes_ok(b: &[u8; 8]) -> bool {
+        b[0] & !(AUX_RENT_INS_UNITS_BIT | AUX_RENT_LP_VAULT_REGISTRY_BIT) == 0 && b[5..] == [0u8; 3]
+    }
+
+    pub fn aux_rent_marker(profile: &AssetOracleProfileV16) -> AuxRentMarker {
+        let b = &profile._padding2;
+        AuxRentMarker {
+            ins_units_open: b[0] & AUX_RENT_INS_UNITS_BIT != 0,
+            lp_vault_registry_open: b[0] & AUX_RENT_LP_VAULT_REGISTRY_BIT != 0,
+            creator_fee_payee_open: u32::from_le_bytes([b[1], b[2], b[3], b[4]]),
+        }
+    }
+
+    /// Off-chain reference (SDK / keeper / tests): the accounts a CloseSlab caller appends after
+    /// `[6]` so the final step can close every aux PDA the marker may record. Derived only, so
+    /// it is safe to pass all of them: InsuranceUnits, the LP-vault registry, and the
+    /// CreatorFeePayee PDA of every configured asset (nonexistent ones are ignored on chain).
+    #[cfg(not(target_os = "solana"))]
+    pub fn close_slab_aux_accounts(
+        program_id: &solana_program::pubkey::Pubkey,
+        market: &solana_program::pubkey::Pubkey,
+        market_data: &[u8],
+    ) -> Result<alloc::vec::Vec<solana_program::pubkey::Pubkey>, ProgramError> {
+        let (_, _, configured_slots, _) = read_market_config_mode_and_capacity(market_data)?;
+        let mut out = alloc::vec![
+            derive_insurance_units(program_id, market).0,
+            derive_lp_vault_registry(program_id, market).0,
+        ];
+        for i in 0..configured_slots.min(u16::MAX as usize) {
+            out.push(derive_creator_fee_payee(program_id, market, i as u16).0);
+        }
+        Ok(out)
+    }
+
+    pub fn set_aux_rent_marker(profile: &mut AssetOracleProfileV16, m: &AuxRentMarker) {
+        let mut b = [0u8; 8];
+        if m.ins_units_open {
+            b[0] |= AUX_RENT_INS_UNITS_BIT;
+        }
+        if m.lp_vault_registry_open {
+            b[0] |= AUX_RENT_LP_VAULT_REGISTRY_BIT;
+        }
+        b[1..5].copy_from_slice(&m.creator_fee_payee_open.to_le_bytes());
+        profile._padding2 = b;
+    }
+
     #[inline]
     pub fn validate_asset_oracle_profile(
         profile: &AssetOracleProfileV16,
@@ -4927,7 +5057,7 @@ pub mod state {
             // is the only writer and enforces this at the source; this is
             // defence-in-depth against a directly-deserialized malformed value.
             || profile.price_move_remainder_bps_num >= 10_000
-            || profile._padding2 != [0u8; 8]
+            || !aux_rent_marker_bytes_ok(&profile._padding2)
             || profile.oracle_leg_count as usize > ORACLE_LEG_CAP
             || (profile.oracle_leg_flags & !ORACLE_LEG_FLAGS_MASK) != 0
             // FIX (ADOPT upstream 06192caa, adapted): shape guard for the
@@ -6527,6 +6657,19 @@ pub mod state {
         bound_market_id == expected_market_id
     }
 
+    /// The lifecycle byte of one asset, read from the market account's bytes (port of upstream
+    /// 257db166, INV-046 second read: the CPI trade routes' staleness gate needs it before the view
+    /// is built).
+    pub fn read_asset_lifecycle(data: &[u8], asset_index: usize) -> Result<u8, ProgramError> {
+        check_header(data, KIND_MARKET)?;
+        validate_market_dynamic_len(data)?;
+        let header = market_header(data)?;
+        if asset_index >= header.config.max_market_slots.get() as usize {
+            return Err(PercolatorError::InvalidInstruction.into());
+        }
+        Ok(asset_slot_wire(data, asset_index)?.asset.lifecycle)
+    }
+
     /// Preflight generation read for `UpdateAssetLifecycle`: an activation binds
     /// against the market's `next_market_id` frontier (the generation about to be
     /// assigned), any other action binds against the slot's current `market_id`.
@@ -6547,6 +6690,67 @@ pub mod state {
             0
         };
         Ok((current_market_id, header.next_market_id.get()))
+    }
+
+    /// What the engine records about one backing domain's provider, read from the market
+    /// account's bytes. Amounts are `BOUND_SCALE`-scaled. Port of upstream `d667c3ed`
+    /// (upstream PR 486; engine #385 = upstream e18a3b98 + 560e05fa, percolator-prog#382).
+    ///
+    /// `protection_num` is the provider principal that neither a claim on the domain nor an
+    /// unrepaid consumption has taken. `floor_num` is the lowest protection the domain has had
+    /// in this generation of its asset, moved only by the provider's own top-ups and principal
+    /// withdrawals: a loss that the domain's losers later refill stays recorded, and spending
+    /// that refill again down to the floor records nothing. A program that keeps depositor
+    /// shares over one provider position therefore charges every loss exactly once whenever it
+    /// reads: its books expect `floor + top-ups - withdrawals` since the last read, and what is
+    /// missing is the loss since then. `market_id` changes when the asset is restarted, which
+    /// starts the floor again from zero.
+    ///
+    /// Accounting only: no instruction is gated on these values, and no instruction needs an
+    /// extra account to keep them. Every instruction that changes a domain's source credit or
+    /// backing keeps them current.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ProviderProtectionV16 {
+        pub market_id: u64,
+        pub principal_num: u128,
+        pub protection_num: u128,
+        pub floor_num: u128,
+    }
+
+    /// Reads `ProviderProtectionV16` for `domain` (`2 * asset_index` long, `+ 1` short, the
+    /// engine's own mapping). A domain whose asset index is at or past the market's configured
+    /// slot count is refused with `InvalidInstruction`.
+    pub fn read_provider_protection(
+        data: &[u8],
+        domain: usize,
+    ) -> Result<ProviderProtectionV16, ProgramError> {
+        check_header(data, KIND_MARKET)?;
+        validate_market_dynamic_len(data)?;
+        let asset_index = domain / 2;
+        if asset_index >= market_header(data)?.config.max_market_slots.get() as usize {
+            return Err(PercolatorError::InvalidInstruction.into());
+        }
+        let slot = asset_slot_wire(data, asset_index)?;
+        let (side, principal_num) = if domain % 2 == 0 {
+            (
+                percolator::SideV16::Long,
+                slot.provider_principal_long.get(),
+            )
+        } else {
+            (
+                percolator::SideV16::Short,
+                slot.provider_principal_short.get(),
+            )
+        };
+        // The stored floor is brought up to date at the domain's next write. Until then the
+        // engine's reader returns the lower of it and the current protection.
+        let (protection_num, floor_num) = slot.provider_protection_and_floor_num(side);
+        Ok(ProviderProtectionV16 {
+            market_id: slot.asset.market_id.get(),
+            principal_num,
+            protection_num,
+            floor_num,
+        })
     }
 
     pub fn read_market_trade_preflight(
@@ -8969,7 +9173,6 @@ pub mod ix {
             max_account_b_settlement_chunks: u64,
             max_bankrupt_close_chunks: u64,
             max_bankrupt_close_lifetime_slots: u64,
-            public_b_chunk_atoms: u128,
             maintenance_fee_per_slot: u128,
         },
         InitPortfolio,
@@ -9383,6 +9586,10 @@ pub mod ix {
             now_slot: u64,
             close_q: u128,
         },
+        /// sync d5d3ee7 K3'' tag 130: permissionless single-leg close of a Recovery asset's leg at
+        /// the frozen mark after `force_close_delay_slots` (Toly d5d3ee75 Op 13 in WINDDOWN).
+        /// Gain kept as a claim, loss paid by the holder; only the leg's side loses OI.
+        CloseRecoveryLegAtMark { asset_index: u16, now_slot: u64 },
         RestartAssetOracle {
             asset_index: u16,
             market_id: u64,
@@ -9468,10 +9675,10 @@ pub mod ix {
         ///
         /// `b_loss_atom_budget` is a **collateral-atom** budget: the maximum loss, in
         /// account atoms, that this call may settle out of the leg's outstanding B debt.
-        /// It is min'd with the market's `public_b_chunk_atoms` and converted to a B-index
+        /// It is min'd with the public B chunk (`percolator::PUBLIC_B_CHUNK_ATOMS`) and converted to a B-index
         /// delta exactly once, inside the engine
         /// (`percolator 2c38570a:src/v16.rs:14149-14166`, "Both limits are collateral
-        /// atoms"), so nothing is ever settled beyond `min(public_b_chunk_atoms,
+        /// atoms"), so nothing is ever settled beyond `min(PUBLIC_B_CHUNK_ATOMS,
         /// b_remaining)`.
         ///
         /// UNIT CHANGE — the field was called `b_delta_budget` and, against the deployed
@@ -9813,6 +10020,9 @@ pub mod ix {
             payee: [u8; 32],
             authority_epoch: u64,
         },
+        /// Tag 126. No payload. Accounts: `[0]` marketauth (signer, writable, pays rent),
+        /// `[1]` market (writable), `[2]` system program.
+        MigrateMarketLayout,
         WithdrawCreatorFee {
             amount: u128,
             /// GH#420: WHICH asset's creator fees. Appended after `amount`, so the
@@ -10119,7 +10329,6 @@ pub mod ix {
                         max_account_b_settlement_chunks: read_u64(&mut rest)?,
                         max_bankrupt_close_chunks: read_u64(&mut rest)?,
                         max_bankrupt_close_lifetime_slots: read_u64(&mut rest)?,
-                        public_b_chunk_atoms: read_u128(&mut rest)?,
                         maintenance_fee_per_slot: read_u128(&mut rest)?,
                     };
                     if rest.is_empty() {
@@ -10755,6 +10964,7 @@ pub mod ix {
                     payee: read_bytes32(&mut rest)?,
                     authority_epoch: read_u64(&mut rest)?,
                 },
+                crate::constants::TAG_MIGRATE_MARKET_LAYOUT => Self::MigrateMarketLayout,
                 90 => Self::WithdrawCreatorFee {
                     amount: read_u128(&mut rest)?,
                     asset_index: read_u16(&mut rest)?,
@@ -10915,6 +11125,10 @@ pub mod ix {
                 crate::constants::TAG_SWEEP_BAND_DUST_LEG => Self::SweepBandDustLeg {
                     asset_index: read_u16(&mut rest)?,
                 },
+                crate::constants::TAG_CLOSE_RECOVERY_LEG_AT_MARK => Self::CloseRecoveryLegAtMark {
+                    asset_index: read_u16(&mut rest)?,
+                    now_slot: read_u64(&mut rest)?,
+                },
                 crate::constants::TAG_EVICT_AND_TRADE_CPI => {
                     // The body is exactly a TradeCpi body: decode it as one.
                     let mut inner = alloc::vec::Vec::with_capacity(rest.len() + 1);
@@ -11015,7 +11229,6 @@ pub mod ix {
                     max_account_b_settlement_chunks,
                     max_bankrupt_close_chunks,
                     max_bankrupt_close_lifetime_slots,
-                    public_b_chunk_atoms,
                     maintenance_fee_per_slot,
                 } => {
                     out.push(0);
@@ -11039,7 +11252,6 @@ pub mod ix {
                     push_u64(&mut out, max_account_b_settlement_chunks);
                     push_u64(&mut out, max_bankrupt_close_chunks);
                     push_u64(&mut out, max_bankrupt_close_lifetime_slots);
-                    push_u128(&mut out, public_b_chunk_atoms);
                     push_u128(&mut out, maintenance_fee_per_slot);
                 }
                 Self::InitPortfolio => out.push(1),
@@ -11820,6 +12032,9 @@ pub mod ix {
                     out.extend_from_slice(&payee);
                     push_u64(&mut out, authority_epoch);
                 }
+                Self::MigrateMarketLayout => {
+                    out.push(crate::constants::TAG_MIGRATE_MARKET_LAYOUT);
+                }
                 Self::WithdrawCreatorFee {
                     amount,
                     asset_index,
@@ -11962,6 +12177,14 @@ pub mod ix {
                 Self::SweepBandDustLeg { asset_index } => {
                     out.push(crate::constants::TAG_SWEEP_BAND_DUST_LEG);
                     push_u16(&mut out, asset_index);
+                }
+                Self::CloseRecoveryLegAtMark {
+                    asset_index,
+                    now_slot,
+                } => {
+                    out.push(crate::constants::TAG_CLOSE_RECOVERY_LEG_AT_MARK);
+                    push_u16(&mut out, asset_index);
+                    push_u64(&mut out, now_slot);
                 }
                 Self::EvictAndTradeCpi { ref trade } => {
                     out = trade.encode();
@@ -12570,19 +12793,24 @@ pub mod oracle_v16 {
     }
 
     /// Tiny-price format (docs/fixes/tiny-price-format.md): one oracle leg is read at E12
-    /// (10^-12 USD) precision so a leg below one e6 tick, or a small leg of a composite, is not
-    /// truncated before composition. `LEG_E12_PER_E6` converts between the two.
+    /// (10^-12 USD) precision so a small leg of a composite is not truncated to six decimals
+    /// before composition. `LEG_E12_PER_E6` converts between the two.
     pub const LEG_E12_PER_E6: u128 = 1_000_000;
 
-    /// A leg read at E12 is valid when it is non-zero and its e6 floor is at most
-    /// `MAX_ORACLE_PRICE` (the same upper bound the e6 reader always applied).
+    /// A leg read at E12 is admissible when its six-decimal floor is in `1..=MAX_ORACLE_PRICE`:
+    /// the six-decimal value decides whether a feed is admissible, exactly as the e6 readers
+    /// always did, and only the composition uses the extra digits (INV-038; ported from upstream
+    /// aeyakovenko/percolator-prog b2f3ffe7, #462). A leg below one e6 tick is refused, alone or
+    /// inside a composite and at every lot exponent; #711 admitted it (any non-zero E12 value).
     #[inline]
     fn leg_e12_in_range(out: u128) -> bool {
-        out != 0 && out / LEG_E12_PER_E6 <= percolator::MAX_ORACLE_PRICE as u128
+        let floor_e6 = out / LEG_E12_PER_E6;
+        floor_e6 != 0 && floor_e6 <= percolator::MAX_ORACLE_PRICE as u128
     }
 
     /// e6 view of an E12 leg: the e6 floor, refusing a leg below one e6 tick exactly as the e6
-    /// readers always did. Kept for direct e6 callers; composition reads the E12 value.
+    /// readers always did (the E12 readers now refuse it too, via `leg_e12_in_range`). Kept for
+    /// direct e6 callers; composition reads the E12 value.
     #[inline]
     fn leg_e12_to_e6(out: u128) -> Result<u64, ProgramError> {
         let e6 = out / LEG_E12_PER_E6;
@@ -12903,7 +13131,8 @@ pub mod oracle_v16 {
     // ("round composite oracle prices once").
     //
     // Tiny-price format (docs/fixes/tiny-price-format.md): the legs arrive at E12, not e6, so a
-    // small leg is no longer truncated before composition; the rational is carried in U256
+    // small leg is no longer truncated before composition (a leg is still only admissible when
+    // its six-decimal floor is in `1..=MAX_ORACLE_PRICE`, INV-038 / upstream b2f3ffe7); the rational is carried in U256
     // (bounded: legs <= 10^18, so the numerator stays <= 10^75 < 2^256); the per-leg
     // intermediate range gate is gone (only legs and the final price are range-checked); and the
     // asset's lot exponent multiplies the final price by 10^lot_exp (the market quotes one lot
@@ -13005,7 +13234,8 @@ pub mod oracle_v16 {
                 config.max_staleness_secs,
                 config.conf_filter_bps,
             )?;
-            // the stored per-leg record stays e6 (its floor; 0 for a sub-tick leg)
+            // the stored per-leg record stays e6 (its floor; at least 1: a sub-tick leg was
+            // refused by the reader, INV-038)
             let price = (price_e12 / LEG_E12_PER_E6) as u64;
             let prev_time = config.oracle_leg_publish_times[i];
             let prev_price = config.oracle_leg_prices_e6[i];
@@ -13070,7 +13300,8 @@ pub mod oracle_v16 {
                 profile.max_staleness_secs,
                 profile.conf_filter_bps,
             )?;
-            // the stored per-leg record stays e6 (its floor; 0 for a sub-tick leg)
+            // the stored per-leg record stays e6 (its floor; at least 1: a sub-tick leg was
+            // refused by the reader, INV-038)
             let price = (price_e12 / LEG_E12_PER_E6) as u64;
             let prev_time = profile.oracle_leg_publish_times[i];
             let prev_price = profile.oracle_leg_prices_e6[i];
@@ -14200,6 +14431,7 @@ pub mod lag_policy {
             Instruction::PushAuthMark { .. } => entry("PushAuthMark", LagPolicy::MarkFree, "moves the TARGET, never a payout"),
             Instruction::PushAuthMarkDepth { .. } => entry("PushAuthMarkDepth", LagPolicy::MarkFree, "moves the TARGET and the G8 depth, never a payout"),
             Instruction::ForceCloseAbandonedAsset { .. } => entry("ForceCloseAbandonedAsset", LagPolicy::MarkDriven, "abandoned-asset close at P_last by design"),
+            Instruction::CloseRecoveryLegAtMark { .. } => entry("CloseRecoveryLegAtMark", LagPolicy::MarkDriven, "K3'' single-leg Recovery close at the frozen P_last by design"),
             Instruction::RestartAssetOracle { .. } => entry("RestartAssetOracle", LagPolicy::MarkDriven, "re-arms the oracle (the band re-initialises at the restart price)"),
             Instruction::UpdateAssetLifecycle { .. } => entry("UpdateAssetLifecycle", LagPolicy::MarkFree, "lifecycle dial"),
             Instruction::WithdrawInsurance { .. } => entry("WithdrawInsurance", LagPolicy::Gated, "insurance is the loss absorber: refused while any asset lags (band markets only; re-review N-3 / N-7)"),
@@ -14237,6 +14469,7 @@ pub mod lag_policy {
             Instruction::ExpireBackingBucket { .. } => entry("ExpireBackingBucket", LagPolicy::MarkFree, "expires a lapsed bucket"),
             Instruction::WithdrawCreatorFee { .. } => entry("WithdrawCreatorFee", LagPolicy::MarkFree, "realised fee atoms"),
             Instruction::SetCreatorFeePayee { .. } => entry("SetCreatorFeePayee", LagPolicy::MarkFree, "records a payee key; moves no value"),
+            Instruction::MigrateMarketLayout => entry("MigrateMarketLayout", LagPolicy::MarkFree, "rewrites market account bytes; no trading value moves"),
             Instruction::InitVaultLp { .. } => entry("InitVaultLp", LagPolicy::MarkFree, "binds a vault LP"),
             Instruction::InitVaultLpV19 { .. } => entry("InitVaultLpV19", LagPolicy::MarkFree, "binds a vault LP"),
             Instruction::InitVaultLpV22Tiers { .. } => entry("InitVaultLpV22Tiers", LagPolicy::MarkFree, "binds a vault LP"),
@@ -14303,6 +14536,15 @@ pub mod processor {
     pub const ASSET_AUTH_INSURANCE_OPERATOR: u8 = 2;
     pub const ASSET_AUTH_BACKING_BUCKET: u8 = 3;
     pub const ASSET_AUTH_ORACLE: u8 = 4;
+    // authfreeze-d5d3ee7: the tag 65 write is `insurance_auth_freeze_v22::rotate` (Kani frame proof);
+    // its kind numbers ARE these.
+    const _: () = assert!(
+        ASSET_AUTH_ADMIN == crate::insurance_auth_freeze_v22::KIND_ADMIN
+            && ASSET_AUTH_INSURANCE == crate::insurance_auth_freeze_v22::KIND_INSURANCE
+            && ASSET_AUTH_INSURANCE_OPERATOR == crate::insurance_auth_freeze_v22::KIND_INSURANCE_OPERATOR
+            && ASSET_AUTH_BACKING_BUCKET == crate::insurance_auth_freeze_v22::KIND_BACKING_BUCKET
+            && ASSET_AUTH_ORACLE == crate::insurance_auth_freeze_v22::KIND_ORACLE
+    );
 
     pub const ASSET_ACTION_ACTIVATE: u8 = 0;
     pub const ASSET_ACTION_DRAIN_ONLY: u8 = 1;
@@ -14486,6 +14728,52 @@ pub mod processor {
         Ok(())
     }
 
+    /// ADOPT upstream 257db166 (INV-046 second read, finding 4; the owner's decision of
+    /// 2026-11-23): the staleness gate of a trade route. A Recovery asset trades only reductions
+    /// (the engine refuses any risk increase off an Active asset), at the price shutdown froze
+    /// (`trade_updates_mark_view`), so its own oracle's staleness cannot move the trade's price
+    /// and does not refuse it: shutdown freezes its `last_good_oracle_slot`, and without this a
+    /// reduction was refused (`OracleStale`) from shutdown + `permissionless_resolve_stale_slots`
+    /// until the force close. Market-wide staleness still refuses every trade.
+    fn trade_resolve_matured_at_slot(
+        cfg: &WrapperConfigV16,
+        profile: &state::AssetOracleProfileV16,
+        asset_lifecycle: u8,
+        now_slot: u64,
+    ) -> bool {
+        if asset_lifecycle == ASSET_LIFECYCLE_RECOVERY {
+            oracle_v16::permissionless_stale_matured(cfg, now_slot)
+        } else {
+            global_or_profile_resolve_matured_at_slot(cfg, profile, now_slot)
+        }
+    }
+
+    fn reject_trade_resolve_matured_live_view(
+        cfg: &WrapperConfigV16,
+        profile: &state::AssetOracleProfileV16,
+        group: &state::MarketViewMutV16<'_>,
+        asset_index: usize,
+    ) -> ProgramResult {
+        let lifecycle = group
+            .markets
+            .get(asset_index)
+            .ok_or(PercolatorError::InvalidInstruction)?
+            .engine
+            .asset
+            .lifecycle;
+        if group.header.mode == 0
+            && trade_resolve_matured_at_slot(
+                cfg,
+                profile,
+                lifecycle,
+                authenticated_market_slot_or_fallback_view(group),
+            )
+        {
+            return Err(PercolatorError::OracleStale.into());
+        }
+        Ok(())
+    }
+
     fn shutdown_asset_matured_at_slot_view(
         cfg: &WrapperConfigV16,
         group: &state::MarketViewMutV16<'_>,
@@ -14544,6 +14832,22 @@ pub mod processor {
             return Ok(true);
         }
         reject_permissionless_resolve_matured_live_view(cfg, group)?;
+        // #438 (upstream 6a9439d9's selected-domain clause, which d2e99bc8 relies on): a pending
+        // loss barrier on THIS domain blocks its withdrawal. Even domains are the asset's long
+        // side, odd domains its short side. An out-of-range asset fails closed.
+        let engine_slot = &group
+            .markets
+            .get(asset_index)
+            .ok_or(PercolatorError::InvalidInstruction)?
+            .engine;
+        let pending_domain_loss_barrier = if domain % 2 == 0 {
+            engine_slot.pending_domain_loss_barrier_long.get()
+        } else {
+            engine_slot.pending_domain_loss_barrier_short.get()
+        };
+        if pending_domain_loss_barrier != 0 {
+            return Err(PercolatorError::EngineLockActive.into());
+        }
         // E-LSA: `group.header.loss_stale_active` is a market-wide byte that the engine
         // documents (percolator src/v16.rs:14740-14743) as a summary of ONLY the LAST-TOUCHED
         // asset — "`slot_last` and `loss_stale_active` summarize only the touched asset; safety
@@ -14720,14 +15024,14 @@ pub mod processor {
     /// #569 follow-up (#666): the raw target the NEXT crank commits for `asset_index`.
     /// PushAuthMark / PushAuthMarkDepth / PushEwmaMark (and an EWMA_MARK trade) write the oracle
     /// profile, never the engine's target; the crank (tag 5, and the tag-104 / settle-rent
-    /// refresh) then commits exactly `profile.mark_ewma_e6` (`hybrid_effective_price_for_crank_view`)
-    /// through `set_asset_raw_oracle_target_not_atomic`. Until then the engine's raw target is the
+    /// refresh) then commits exactly `profile.mark_ewma_e6` (`hybrid_target_for_crank_view`) as
+    /// the asset's raw target (`crank_accrue_asset_view`). Until then the engine's raw target is the
     /// pre-push value and a push bumps no epoch, so a payout priced from the engine fields alone
     /// depended on whether anyone had cranked first. This reads `mark_ewma_e6` (on EWMA_MARK the
     /// stored blend, which a trade can also move), never `oracle_target_price_e6` or the pushed
     /// input. Hybrid keeps its pending price in the external feed account, which the valuation
     /// paths do not take (a soft-stale Hybrid crank commits `mark_ewma_e6` instead,
-    /// `hybrid_effective_price_for_crank_view`; this helper still returns the committed target
+    /// `hybrid_target_for_crank_view`; this helper still returns the committed target
     /// there, as before), and outside Live mode or an Active / DrainOnly lifecycle the crank
     /// commits no target: all of these return the committed one. One corner never commits: a
     /// push followed by no crank until `permissionless_resolve_stale_slots` has passed. The crank
@@ -15582,10 +15886,12 @@ pub mod processor {
         Ok(capacity.min(global_available).min(group.header.vault.get()))
     }
 
+    /// `max_domains` caps the scan to the first domains (afr3 NEW-1 escape: asset 0 only = 2); `usize::MAX` = all.
     fn terminal_insurance_withdraw_capacity_for_authority_view(
         group: &state::MarketViewMutV16<'_>,
         cfg: &WrapperConfigV16,
         authority: &Pubkey,
+        max_domains: usize,
     ) -> Result<u128, ProgramError> {
         let authority_bytes = authority.to_bytes();
         if authority_bytes == [0u8; 32] {
@@ -15593,7 +15899,8 @@ pub mod processor {
         }
         let domain_count = (group.header.config.max_market_slots.get() as usize)
             .checked_mul(2)
-            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+            .ok_or(PercolatorError::EngineArithmeticOverflow)?
+            .min(max_domains);
         let mut total = 0u128;
         let mut domain = 0usize;
         while domain < domain_count {
@@ -15619,6 +15926,7 @@ pub mod processor {
         cfg: &WrapperConfigV16,
         authority: &Pubkey,
         mut amount: u128,
+        max_domains: usize,
     ) -> ProgramResult {
         if amount == 0 {
             return Ok(());
@@ -15629,7 +15937,8 @@ pub mod processor {
         }
         let domain_count = (group.header.config.max_market_slots.get() as usize)
             .checked_mul(2)
-            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+            .ok_or(PercolatorError::EngineArithmeticOverflow)?
+            .min(max_domains);
         let mut domain = 0usize;
         while domain < domain_count && amount != 0 {
             let authorities = domain_authorities_from_view(group, cfg, domain)?;
@@ -15921,8 +16230,10 @@ pub mod processor {
         // F14-Q2) — never an unbound registry pot (pre-bind tag-89 expiry, CloseSlab's terminal
         // scan and CreateLpVault's empty-pot guard keep their own view of those), and never a
         // bucket whose backing authority is not this market's LP-vault registry PDA.
-        let Ok(Some(a)) = market_bound_vault_asset(group) else {
-            return Ok(());
+        let a = match market_bound_vault_asset(group) {
+            Ok(Some(a)) => a,
+            Ok(None) => return restamp_nonbound_vault_pots_view(program_id, market_key, cfg, group),
+            Err(_) => return Ok(()),
         };
         let mut registry: Option<[u8; 32]> = None;
         for d in [a * 2, a * 2 + 1] {
@@ -15952,6 +16263,70 @@ pub mod processor {
         Ok(())
     }
 
+    /// C-04 (audit-1205, verify-1205-1): the same re-stamp for a NON-bound LP vault (no asset of
+    /// this market has a bound vault LP). Its deposits carry the sentinel too, but a pot fully
+    /// consumed by winners goes Fresh -> Expired in the engine and a later loser refill re-opens
+    /// it at the engine horizon (`current_slot + horizon`); once that lapsed, permissionless tag 89
+    /// forfeited the vault principal still booked there (and 77 / 91 / deposits into the pot got
+    /// 21 on the expiry mismatch). Re-stamped here: a Fresh pot whose backing authority is this
+    /// market's LP-vault registry PDA and that still holds VAULT-OWNED atoms (so a pot carrying only
+    /// foreign loss backing keeps the pre-bind tag-89 / Earn-seed behaviour), and only while it has
+    /// NOT lapsed by the W-21 predicate the non-bound exits use
+    /// (`backing_principal_withdrawal_is_fresh` on the authenticated slot): a lapsed pot stays tag
+    /// 89's to forfeit, so expire-first and exit-first keep converging.
+    #[inline(never)]
+    fn restamp_nonbound_vault_pots_view(
+        program_id: &Pubkey,
+        market_key: &Pubkey,
+        cfg: &WrapperConfigV16,
+        group: &mut state::MarketViewMutV16<'_>,
+    ) -> ProgramResult {
+        let n = (group.header.config.max_market_slots.get() as usize).min(group.markets.len());
+        let mut registry: Option<[u8; 32]> = None;
+        let mut now: Option<u64> = None;
+        // Fail-open on any decode error (skip that pot): this is pure normalisation that runs on
+        // every instruction, and before C-04 a non-bound market never decoded here, so it must
+        // never turn an unreadable slot into a refusal of every instruction on the market.
+        for d in 0..n * 2 {
+            // cu-1206: the raw owned-counter read (16 wrapper bytes) runs before the source/bucket
+            // decode. Every skip here is a silent `continue` with no write or log, and both
+            // reads are pure, so testing the cheap one first skips exactly the same pots.
+            if vault_pot_owned(group, d).unwrap_or(0) == 0 {
+                continue;
+            }
+            let Ok((_, bucket)) = backing_domain_parts_view(group, d) else {
+                continue;
+            };
+            if bucket.status != BackingBucketStatusV16::Fresh
+                || bucket.expiry_slot == crate::constants::LP_VAULT_BACKING_EXPIRY_SLOT
+            {
+                continue;
+            }
+            let slot_now = *now.get_or_insert_with(|| authenticated_market_slot_or_fallback_view(group));
+            if !policy_v16::backing_principal_withdrawal_is_fresh(bucket.expiry_slot, slot_now) {
+                continue;
+            }
+            let reg = *registry.get_or_insert_with(|| {
+                state::derive_lp_vault_registry(program_id, market_key).0.to_bytes()
+            });
+            match domain_authorities_from_view(group, cfg, d) {
+                Ok(a) if a.backing_bucket_authority == reg => {}
+                _ => continue,
+            }
+            let slot = &mut group.markets[d / 2].engine;
+            let bucket_acc = if d % 2 == 0 { &mut slot.backing_long } else { &mut slot.backing_short };
+            let mut b = bucket_acc.try_to_runtime().map_err(map_v16_error)?;
+            let was = b.expiry_slot;
+            b.expiry_slot = crate::constants::LP_VAULT_BACKING_EXPIRY_SLOT;
+            *bucket_acc = percolator::BackingBucketV16Account::from_runtime(&b);
+            solana_program::log::sol_log(&alloc::format!(
+                "p3_nonbound_vault_pot_restamp domain={} expiry {}->sentinel",
+                d, was
+            ));
+        }
+        Ok(())
+    }
+
     pub fn process_instruction<'a>(
         program_id: &Pubkey,
         accounts: &'a [AccountInfo<'a>],
@@ -15969,7 +16344,11 @@ pub mod processor {
         // run beside open resolved receipts; they must never lower the claim-free residual that
         // is reserved for those receipts. Fail closed if they do.
         let reserve = match instruction_data.first() {
-            Some(77) | Some(78) | Some(102) | Some(110) => {
+            Some(77) | Some(78) | Some(91) | Some(102) | Some(110) => {
+                // Vault-pot guard (#249 short-paid winner): loser-paid stray owed to a short
+                // receipt leaves the pots for the residual before the exit can take it, or (91,
+                // P2-3) before a rebalance can move it between pots.
+                vault_release_terminal_stray_in_writable_markets(program_id, accounts)?;
                 Some(resolved_receipt_reserve_snapshot(program_id, accounts)?)
             }
             _ => None,
@@ -16062,7 +16441,6 @@ pub mod processor {
                 max_account_b_settlement_chunks,
                 max_bankrupt_close_chunks,
                 max_bankrupt_close_lifetime_slots,
-                public_b_chunk_atoms,
                 maintenance_fee_per_slot,
             } => handle_init_market(
                 program_id,
@@ -16087,7 +16465,6 @@ pub mod processor {
                 max_account_b_settlement_chunks,
                 max_bankrupt_close_chunks,
                 max_bankrupt_close_lifetime_slots,
-                public_b_chunk_atoms,
                 maintenance_fee_per_slot,
                 growth,
                 lot_exp,
@@ -16765,6 +17142,13 @@ pub mod processor {
                 observation_sequence,
                 Some((depth_mode, depth_e6)),
             ),
+            // K3'' tag 130: a cranker closed this portfolio's leg without its owner (AUD-S1-23).
+            Instruction::CloseRecoveryLegAtMark {
+                asset_index,
+                now_slot,
+            } => with_position_epoch_bumps(accounts, &[2], || {
+                handle_close_recovery_leg_at_mark(program_id, accounts, asset_index, now_slot)
+            }),
             Instruction::ForceCloseAbandonedAsset {
                 asset_index,
                 now_slot,
@@ -17081,6 +17465,7 @@ pub mod processor {
                 payee,
                 authority_epoch,
             ),
+            Instruction::MigrateMarketLayout => handle_migrate_market_layout(program_id, accounts),
             Instruction::InitVaultLp { junior_floor_bps } => {
                 handle_init_vault_lp(program_id, accounts, junior_floor_bps, None)?;
                 init_vault_lp_min_leg_guard(program_id, accounts)?;
@@ -17331,7 +17716,6 @@ pub mod processor {
         max_account_b_settlement_chunks: u64,
         max_bankrupt_close_chunks: u64,
         max_bankrupt_close_lifetime_slots: u64,
-        public_b_chunk_atoms: u128,
         maintenance_fee_per_slot: u128,
         // growth-v19: `(r_gap_bps, l_launch_x100)` from the optional trailing block.
         growth: Option<(u16, u16)>,
@@ -17353,7 +17737,6 @@ pub mod processor {
         expect_owner(market_ai, program_id)?;
         verify_mint(mint_ai)?;
         if trade_fee_base_bps > max_trading_fee_bps
-            || public_b_chunk_atoms < constants::PUBLIC_B_CHUNK_ATOMS_MIN
             || max_portfolio_assets == 0
             || max_portfolio_assets > constants::WRAPPER_MAX_PORTFOLIO_ASSETS
             || h_max as u128 > BOUND_SCALE
@@ -17381,7 +17764,6 @@ pub mod processor {
         cfg.max_account_b_settlement_chunks = max_account_b_settlement_chunks;
         cfg.max_bankrupt_close_chunks = max_bankrupt_close_chunks;
         cfg.max_bankrupt_close_lifetime_slots = max_bankrupt_close_lifetime_slots;
-        cfg.public_b_chunk_atoms = public_b_chunk_atoms;
         if initial_price == 0 || initial_price > percolator::MAX_ORACLE_PRICE {
             return Err(PercolatorError::EngineInvalidConfig.into());
         }
@@ -17515,6 +17897,10 @@ pub mod processor {
             initial_price,
             init_slot,
         )?;
+        // authfreeze-d5d3ee7 (Khubair decision 3; Toly `Market.insuranceAuth` @368 is written once, by
+        // CreateMarket, Program.lean:958-959): asset 0's insurance authority + operator are born = this
+        // market's stake `vault_auth` and FROZEN, in this instruction. No unfrozen window exists.
+        init_market_insurance_birth(market_ai)?;
         if let Some((r_gap_bps, l_launch_x100)) = growth {
             // R2-L2: the tier thresholds are in whole collateral tokens of THIS mint.
             let collateral_decimals = unpack_mint(mint_ai)?.decimals;
@@ -17536,6 +17922,28 @@ pub mod processor {
             init_market_lot_exp(market_ai, lot_exp)?;
         }
         Ok(())
+    }
+
+    /// authfreeze-d5d3ee7: InitMarket's birth write of asset 0's insurance keys
+    /// (`insurance_auth_freeze_v22::birth`): both = `module_insurance_authority(market)` (the pinned
+    /// stake program's `vault_auth` of this market's pool) and p4_flags bit 4 FROZEN. A build that pins
+    /// no stake program cannot name the module and births the creator (`marketauth`), also frozen.
+    /// Only asset 0's profile is touched (assets 1..N keep the creator bootstrap: AF-4).
+    #[inline(never)]
+    fn init_market_insurance_birth(market_ai: &AccountInfo<'_>) -> ProgramResult {
+        let module = module_insurance_authority(market_ai.key).map(|k| k.to_bytes());
+        let mut market_data = market_ai.try_borrow_mut_data()?;
+        let (cfg, mut group) = state::market_view_mut(&mut market_data)?;
+        let mut profile = read_oracle_profile_from_view(&group, &cfg, 0)?;
+        let b = crate::insurance_auth_freeze_v22::birth(
+            cfg.marketauth,
+            module,
+            state::profile_p4_flags(&profile),
+        );
+        profile.insurance_authority = b.authority;
+        profile.insurance_operator = b.operator;
+        profile._padding0[constants::PROFILE_P4_FLAGS_IDX] = b.p4_flags;
+        write_oracle_profile_to_view(&mut group, 0, &profile)
     }
 
     /// v2.2 Wave A item 7: write asset 0's lot exponent (profile byte +19) once, at InitMarket.
@@ -18140,10 +18548,11 @@ pub mod processor {
             require_asset_generation_view(&group, asset_index as usize, expected_market_id)?;
             let mut oracle_profile =
                 read_oracle_profile_from_view(&group, &cfg, asset_index as usize)?;
-            reject_permissionless_resolve_matured_live_for_profile_view(
+            reject_trade_resolve_matured_live_view(
                 &cfg,
                 &oracle_profile,
                 &group,
+                asset_index as usize,
             )?;
             let mut account_a_data = account_a_ai.try_borrow_mut_data()?;
             let mut account_b_data = account_b_ai.try_borrow_mut_data()?;
@@ -18811,11 +19220,7 @@ pub mod processor {
                 }
                 require_asset_generation_view(&group, asset_index, leg.market_id)?;
                 let mut oracle_profile = read_oracle_profile_from_view(&group, &cfg, asset_index)?;
-                reject_permissionless_resolve_matured_live_for_profile_view(
-                    &cfg,
-                    &oracle_profile,
-                    &group,
-                )?;
+                reject_trade_resolve_matured_live_view(&cfg, &oracle_profile, &group, asset_index)?;
                 if leg.size_q == i128::MIN || leg.size_q == 0 {
                     return Err(PercolatorError::InvalidInstruction.into());
                 }
@@ -18883,10 +19288,14 @@ pub mod processor {
                     .ok_or(PercolatorError::EngineArithmeticOverflow)?;
                 // w1-s3: this leg's PRE-trade signed position on each account, and whether its
                 // signed delta could newly touch either account's source-domain table.
-                let account_a_position =
-                    signed_position_for_asset_view(&group, &account_a, asset_index)?;
-                let account_b_position =
-                    signed_position_for_asset_view(&group, &account_b, asset_index)?;
+                // cu-1206: the same values read above for the accrual decision. Between the two
+                // reads only `group`'s asset/funding state changed (zero-move accrual); neither
+                // portfolio account nor this asset's `market_id` (written only by activate /
+                // restart / retire) can change, and `signed_position_for_asset_view` is a pure
+                // read of exactly those, so a re-read would return the same value (and could not
+                // error where the first read succeeded).
+                let account_a_position = account_a_position_for_accrual;
+                let account_b_position = account_b_position_for_accrual;
                 needs_source_domain_capacity |=
                     trade_delta_may_require_source_domain_capacity(account_a_position, leg.size_q)?
                         || trade_delta_may_require_source_domain_capacity(
@@ -19546,8 +19955,11 @@ pub mod processor {
         account_b: &percolator::PortfolioV16ViewMut<'_>,
     ) -> ProgramResult {
         for (account, before) in [(account_a, before_a), (account_b, before_b)] {
-            for source in account.header.source_domains.iter() {
+            for (i, source) in account.header.source_domains.iter().enumerate() {
                 if !source.is_occupied() {
+                    if source_domain_tail_is_zero(&account.header.source_domains, i) {
+                        break;
+                    }
                     continue;
                 }
                 let domain = source.domain.get();
@@ -19564,6 +19976,25 @@ pub mod processor {
             }
         }
         Ok(())
+    }
+
+    /// True iff every source-domain slot from `from` on is all-zero bytes, i.e. equal to
+    /// `PortfolioSourceDomainV16Account::default()` and so not occupied. One overlapping byte
+    /// compare (`b[0] == 0 && b[..n-1] == b[1..]`, one `sol_memcmp_` on SBF) instead of testing
+    /// every field of up to 32 slots. The scans below only act on occupied slots, so stopping at
+    /// such a tail leaves their result unchanged.
+    #[doc(hidden)]
+    #[inline]
+    pub fn source_domain_tail_is_zero(
+        domains: &[percolator::PortfolioSourceDomainV16Account],
+        from: usize,
+    ) -> bool {
+        let tail = match domains.get(from..) {
+            Some(tail) if !tail.is_empty() => tail,
+            _ => return true,
+        };
+        let bytes: &[u8] = bytemuck::cast_slice(tail);
+        bytes[0] == 0 && bytes[..bytes.len() - 1] == bytes[1..]
     }
 
     // Sparse before/after trade snapshots: one (domain, value) entry per OCCUPIED source-domain slot
@@ -19583,10 +20014,14 @@ pub mod processor {
         account: &percolator::PortfolioV16ViewMut<'_>,
     ) -> Result<alloc::boxed::Box<[(u32, u128)]>, ProgramError> {
         let mut out = Vec::new();
-        for slot in account.header.source_domains.iter() {
-            if slot.is_occupied() {
-                out.push((slot.domain.get(), slot.source_lien_effective_reserved.get()));
+        for (i, slot) in account.header.source_domains.iter().enumerate() {
+            if !slot.is_occupied() {
+                if source_domain_tail_is_zero(&account.header.source_domains, i) {
+                    break;
+                }
+                continue;
             }
+            out.push((slot.domain.get(), slot.source_lien_effective_reserved.get()));
         }
         Ok(out.into_boxed_slice())
     }
@@ -19661,14 +20096,18 @@ pub mod processor {
             domains: [0u32; percolator::PORTFOLIO_SOURCE_DOMAIN_CAP],
             len: 0,
         };
-        for slot in account.header.source_domains.iter() {
-            if slot.is_occupied() {
-                if out.len >= out.domains.len() {
-                    return Err(PercolatorError::InvalidInstruction.into());
+        for (i, slot) in account.header.source_domains.iter().enumerate() {
+            if !slot.is_occupied() {
+                if source_domain_tail_is_zero(&account.header.source_domains, i) {
+                    break;
                 }
-                out.domains[out.len] = slot.domain.get();
-                out.len += 1;
+                continue;
             }
+            if out.len >= out.domains.len() {
+                return Err(PercolatorError::InvalidInstruction.into());
+            }
+            out.domains[out.len] = slot.domain.get();
+            out.len += 1;
         }
         // Other active legs retain both future settlement domains. A leg fully closed
         // by this trade can release its latent pair, but never its occupied claims.
@@ -19922,6 +20361,132 @@ pub mod processor {
         Ok(())
     }
 
+    /// sync d5d3ee7 K3'' (Khubair decision 4, 6 Dec 2026): tag 130 `CloseRecoveryLegAtMark`, the
+    /// copy of Toly percolator-lean d5d3ee75 Op 13 in WINDDOWN (`handleClearDeadLeg`
+    /// Program.lean:1918-1960): after the exit window ANYONE closes ONE open leg of a Recovery
+    /// asset at the frozen mark, with no counterparty and no owner signature.
+    ///
+    /// Gates are tag 64's (same mapping of Toly's `windDownSlot + exitWindow` to our
+    /// `last_good_oracle_slot + force_close_delay_slots`, Toly :1933-1935): market Live and not
+    /// matured into a permissionless resolve, `force_close_delay_slots != 0`, asset lifecycle
+    /// Recovery, delay elapsed -- `max(force_close_delay_slots, MIN_EXIT_WINDOW_SLOTS = 10)`, Toly
+    /// `exitWindow >= MIN_EXIT_WINDOW` -- (else `EngineLockActive`, Toly `exitWindowActive` 117), frozen mark
+    /// valid. The engine (`close_recovery_leg_at_mark_not_atomic`) settles the leg's K/F the
+    /// ordinary way -- a GAIN is credited and kept as a claim (Toly `creditSatGain` :679,
+    /// `freeLegIfEmpty` :395), never forfeited -- and the holder pays its own LOSS (B chunk at the
+    /// engine's `PUBLIC_B_CHUNK_ATOMS`, principal, domain insurance, residual). Only the leg's side
+    /// loses OI (Toly `closeSingleLegSide` :1899-1916). This asset's insurance and B index are
+    /// charged only with a deficit on record as THIS leg's own loss (engine
+    /// `recovery_leg_exit_residual_charge`: liquidation's ATTRIBUTION rule; council r2 veto): a
+    /// deficit realized on another asset or by several loss domains stays on the account
+    /// (reduce-only), or is resolved account-locally once the account is flat. The AMOUNT is not
+    /// liquidation's: a locked liquidation charges its recorded domain one step of capacity and
+    /// never declares Recovery, while this exit runs the full waterfall (CommitRecovery included).
+    /// As in liquidation (accepted #299 crank timing), a leg's own loss realized together with
+    /// another domain's is `Unattributable` and is written off account-locally. A deficit left on
+    /// a retained zero-basis obligation waits for the permissionless auto-crank (a refresh alone
+    /// does not clear it).
+    ///
+    /// C-W-02 reversal (recorded in spec.md K3''): this path spends an absent owner's principal on
+    /// the leg's own mark-to-market loss at the frozen mark, which our C-W-02 decision used to
+    /// refuse; Khubair chose Toly's rule (21:28). The forfeit (positive PnL dropped) and the
+    /// caller-sized B budget of upstream's Rust wrapper (`upstream/main:9771-9811`) are still NOT
+    /// copied.
+    #[inline(never)]
+    fn handle_close_recovery_leg_at_mark<'a>(
+        program_id: &Pubkey,
+        accounts: &'a [AccountInfo<'a>],
+        asset_index: u16,
+        now_slot: u64,
+    ) -> ProgramResult {
+        let cranker = account(accounts, 0)?;
+        let market_ai = account(accounts, 1)?;
+        let portfolio_ai = account(accounts, 2)?;
+        expect_signer(cranker)?;
+        expect_writable(market_ai)?;
+        expect_writable(portfolio_ai)?;
+        expect_owner(market_ai, program_id)?;
+        expect_owner(portfolio_ai, program_id)?;
+        if market_ai.key == portfolio_ai.key {
+            return Err(PercolatorError::InvalidInstruction.into());
+        }
+        let asset_index_usize = asset_index as usize;
+        let authenticated_slot = authenticated_slot_or_fallback(now_slot);
+        let (_, mode_pre, max_market_slots, _) =
+            state::read_market_config_mode_and_capacity(&market_ai.try_borrow_data()?)?;
+        if mode_pre != MarketModeV16::Live {
+            return Err(PercolatorError::EngineLockActive.into());
+        }
+        ensure_portfolio_storage_for_market_slots(portfolio_ai, max_market_slots)?;
+
+        let mut market_data = market_ai.try_borrow_mut_data()?;
+        let (cfg, mut group) = state::market_view_mut(&mut market_data)?;
+        if group.header.mode != 0
+            || asset_index_usize >= group.header.config.max_market_slots.get() as usize
+            || asset_index_usize >= group.markets.len()
+            || cfg.force_close_delay_slots == 0
+        {
+            return Err(PercolatorError::EngineLockActive.into());
+        }
+        reject_permissionless_resolve_matured_live_view(&cfg, &group)?;
+        let asset = group.markets[asset_index_usize].engine.asset;
+        if asset.lifecycle != ASSET_LIFECYCLE_RECOVERY {
+            return Err(PercolatorError::EngineLockActive.into());
+        }
+        let profile = read_oracle_profile_from_view(&group, &cfg, asset_index_usize)?;
+        let shutdown_slot = profile.last_good_oracle_slot;
+        // Toly's exit window: at least MIN_EXIT_WINDOW_SLOTS (10) even if the market's delay is
+        // configured lower (the config floor stays 1 for tag 64 / CloseResolved; see spec.md).
+        if shutdown_slot == 0
+            || authenticated_slot < shutdown_slot
+            || authenticated_slot.saturating_sub(shutdown_slot)
+                < cfg
+                    .force_close_delay_slots
+                    .max(constants::MIN_EXIT_WINDOW_SLOTS)
+        {
+            return Err(PercolatorError::EngineLockActive.into());
+        }
+        let frozen_mark = asset.effective_price.get();
+        if frozen_mark == 0 || frozen_mark > percolator::MAX_ORACLE_PRICE {
+            return Err(PercolatorError::OracleInvalid.into());
+        }
+
+        let mut portfolio_data = portfolio_ai.try_borrow_mut_data()?;
+        let mut portfolio =
+            state::portfolio_view_mut_for_market_slots(&mut portfolio_data, max_market_slots)?;
+        expect_portfolio_view_account_key(&portfolio, portfolio_ai.key)?;
+        portfolio
+            .validate_with_market(&group.as_view())
+            .map_err(map_v16_error)?;
+        // As tag 64: crystallize the accrued maintenance fee before any value debit.
+        collect_maintenance_fee_before_value_debit_view(&cfg, &mut group, &mut portfolio)?;
+        let before = snapshot_effective_legs_view(&group, &portfolio);
+        group
+            .close_recovery_leg_at_mark_not_atomic(&mut portfolio, asset_index_usize)
+            .map_err(map_v16_error)?;
+        group.validate_shape().map_err(map_v16_error)?;
+        portfolio
+            .validate_with_market(&group.as_view())
+            .map_err(map_v16_error)?;
+        // REDUCE event (log only): reason 9, no counterparty (zero key), ADL-effective units.
+        if let Some((asset, asset_gen, delta, price)) =
+            liquidation_event_view(&group, &portfolio, &before, asset_index_usize)
+        {
+            fill_events_v22::emit_reduce(
+                fill_events_v22::TAG_CLOSE_RECOVERY_LEG_AT_MARK,
+                &market_ai.key.to_bytes(),
+                &portfolio_ai.key.to_bytes(),
+                &[0u8; 32],
+                asset,
+                asset_gen,
+                fill_events_v22::REASON_CLOSE_RECOVERY_LEG,
+                delta,
+                price,
+            );
+        }
+        Ok(())
+    }
+
     /// First matcher-tail account index of TradeCpi / BatchTradeCpi when the taker is the
     /// portfolio owner (accounts 0..=6 are the fixed accounts).
     const MATCHER_TAIL_BASE: usize = 7;
@@ -20077,14 +20642,17 @@ pub mod processor {
         if mode_pre != MarketModeV16::Live {
             return Err(PercolatorError::EngineLockActive.into());
         }
-        let oracle_profile_pre = read_oracle_profile_for_asset(
-            &market_ai.try_borrow_data()?,
-            &cfg_pre,
-            asset_index as usize,
-        )?;
-        let stale_matured = global_or_profile_resolve_matured_at_slot(
+        let (oracle_profile_pre, lifecycle_pre) = {
+            let market_data = market_ai.try_borrow_data()?;
+            (
+                read_oracle_profile_for_asset(&market_data, &cfg_pre, asset_index as usize)?,
+                state::read_asset_lifecycle(&market_data, asset_index as usize)?,
+            )
+        };
+        let stale_matured = trade_resolve_matured_at_slot(
             &cfg_pre,
             &oracle_profile_pre,
+            lifecycle_pre,
             authenticated_slot_or_fallback(current_slot_pre),
         );
         if stale_matured {
@@ -21276,9 +21844,10 @@ pub mod processor {
             for &asset_index in &asset_indices {
                 let oracle_profile_pre =
                     read_oracle_profile_for_asset(&market_data, &cfg_pre, asset_index as usize)?;
-                if global_or_profile_resolve_matured_at_slot(
+                if trade_resolve_matured_at_slot(
                     &cfg_pre,
                     &oracle_profile_pre,
+                    state::read_asset_lifecycle(&market_data, asset_index as usize)?,
                     authenticated_slot,
                 ) {
                     stale_matured = true;
@@ -21814,13 +22383,46 @@ pub mod processor {
         if mode != MarketModeV16::Live {
             return Err(PercolatorError::EngineLockActive.into());
         }
-        expect_live_authority(&asset0_insurance_authority, signer.key)?;
+        expect_asset0_insurance_depositor(&asset0_insurance_authority, &cfg_pre.marketauth, signer.key)?;
         let mint = primary_collateral_mint(&cfg_pre);
         let (vault_authority, _) = derive_vault_authority(program_id, market_ai.key);
         let source_balance = verify_user_token_account(source_token, signer.key, &mint)?;
         verify_vault_token_account(vault_token, &vault_authority, &mint)?;
         let amount_u64 = amount_to_u64(amount)?;
         require_token_balance(source_balance, amount_u64)?;
+        let cfg_after = top_up_insurance_book(
+            market_ai,
+            signer,
+            ledger_ai,
+            units_ai,
+            expected_market_id,
+            intent_id,
+            expected_authority_epoch,
+            amount,
+        )?;
+        transfer_tokens(token_program, source_token, vault_token, signer, amount_u64)?;
+        if let Some(cfg) = cfg_after {
+            state::write_wrapper_config(&mut market_ai.try_borrow_mut_data()?, &cfg)?;
+        }
+        Ok(())
+    }
+
+    /// The market-view block of `handle_top_up_insurance`, out of line so the market view
+    /// (152 B since engine #385's `protection_observed`) does not sit in the handler's SBF
+    /// frame. Same checks in the same order, same errors, same writes; an error here returns
+    /// from the handler exactly as the inline block did. Returns `cfg_after`.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn top_up_insurance_book<'a>(
+        market_ai: &AccountInfo<'a>,
+        signer: &AccountInfo<'a>,
+        ledger_ai: Option<&AccountInfo<'a>>,
+        units_ai: Option<&AccountInfo<'a>>,
+        expected_market_id: u64,
+        intent_id: u64,
+        expected_authority_epoch: u64,
+        amount: u128,
+    ) -> Result<Option<WrapperConfigV16>, ProgramError> {
         let mut cfg_after = None;
         {
             let mut market_data = market_ai.try_borrow_mut_data()?;
@@ -21842,7 +22444,7 @@ pub mod processor {
             reject_permissionless_resolve_matured_live_view(&cfg, &group)?;
             let asset0_insurance_authority =
                 domain_authorities_from_view(&group, &cfg, 0)?.insurance_authority;
-            expect_live_authority(&asset0_insurance_authority, signer.key)?;
+            expect_asset0_insurance_depositor(&asset0_insurance_authority, &cfg.marketauth, signer.key)?;
             // sync/w2-tb3 (ADOPT upstream 20f0b9b1, intent_id slice only):
             // one-shot replay-nonce check, shared with TopUpInsuranceDomain
             // via the same asset-0 `insurance_top_up` lane.
@@ -21903,11 +22505,7 @@ pub mod processor {
                 write_or_init_insurance_ledger(data, ledger, *initialized)?;
             }
         }
-        transfer_tokens(token_program, source_token, vault_token, signer, amount_u64)?;
-        if let Some(cfg) = cfg_after {
-            state::write_wrapper_config(&mut market_ai.try_borrow_mut_data()?, &cfg)?;
-        }
-        Ok(())
+        Ok(cfg_after)
     }
 
     #[inline(never)]
@@ -22899,6 +23497,19 @@ pub mod processor {
         if !local_authorized && !live_authority_matches(&cfg.marketauth, authority.key) {
             return Err(PercolatorError::Unauthorized.into());
         }
+        // afr4 (defence in depth, signer audit): an UNSIGNED Resolved payout whose recorded beneficiary is the
+        // module key (stake `vault_auth`) is refused, exactly as tag 41 refuses it: only stake can sign for that
+        // key, and only for its own pool vault. Not reachable as shipped (asset 0's backing authority is born
+        // `marketauth`; stake never rotates kind 3; tag 57 is signed + Live), so no legit flow changes.
+        if !authority.is_signer
+            && crate::insurance_auth_freeze_v22::module_payout_needs_signature(
+                authority.is_signer,
+                beneficiary,
+                module_insurance_authority(market_ai.key).map(|k| k.to_bytes()),
+            )
+        {
+            return Err(PercolatorError::ExpectedSigner.into());
+        }
         let (vault_authority, bump) = derive_vault_authority(program_id, market_ai.key);
         expect_key(vault_authority_ai, &vault_authority)?;
         // Fork hardening (W5 / upstream b7b6688e / #154): a payout that can complete
@@ -23660,6 +24271,9 @@ pub mod processor {
         let vault_authority_ai = account(accounts, 4)?;
         let token_program = account(accounts, 5)?;
         let (ledger_ai, units_ai) = ins_units_split_tail(program_id, market_ai.key, accounts, 6)?;
+        // afr3 NEW-1: the market's derived stake pool address may ride at [6] (the no-pool escape below); it is
+        // never the insurance ledger.
+        let ledger_ai = ledger_ai.filter(|a| !is_derived_stake_pool(market_ai.key, a.key));
         // W4-PAYOUT (upstream d64cdeeb "make terminal insurance payout permissionless" +
         // 82f44d11/c162d7c7): this is our fork's terminal (tag 41) reserve payout -- it
         // only ever succeeds when `group.header.mode == Resolved` (checked, unconditionally,
@@ -23683,6 +24297,9 @@ pub mod processor {
         // authority's reserve into that authority's own token account, but cannot name a
         // different destination or redirect to itself -- it would just debit zero (both
         // helpers reject the zero key and any key that owns no domain's insurance_authority).
+        // afr4: "that authority's own token account" holds only for a WALLET, which can spend any account it owns.
+        // The module key (stake `vault_auth`) can spend only its pool vault, so an unsigned settle naming it is
+        // refused below (round-3 vetoes: third-party park on no-pool markets).
         expect_writable(market_ai)?;
         expect_writable(dest_token)?;
         expect_writable(vault_token)?;
@@ -23695,6 +24312,22 @@ pub mod processor {
         if amount == 0 {
             return Err(PercolatorError::InvalidInstruction.into());
         }
+        // afr4 (authfreeze council round 3, vetoes V1 = V2): the permissionless settle below is for WALLET
+        // authorities. Naming the MODULE KEY (stake `vault_auth`, a PDA only stake can sign for, and only for its own
+        // pool vault) needs that key's signature, as Lean Op 9 always does (`requireSigner insAuth`,
+        // Program.lean:1188 @d5d3ee75; the InsuranceModule signs via invoke_signed, as stake 29 does here). Without
+        // this a third party could park any reserve bound to the module key in a `vault_auth`-owned account it
+        // opened, unspendable for ever on a no-pool market. Checked before any state is read; signed callers skip
+        // the PDA derivation.
+        if !authority.is_signer
+            && crate::insurance_auth_freeze_v22::module_payout_needs_signature(
+                authority.is_signer,
+                authority.key.to_bytes(),
+                module_insurance_authority(market_ai.key).map(|k| k.to_bytes()),
+            )
+        {
+            return Err(PercolatorError::ExpectedSigner.into());
+        }
         // F-1: read the authenticated slot up front; fail closed if the clock syscall fails.
         let now_slot = Clock::get()?.slot;
 
@@ -23704,6 +24337,18 @@ pub mod processor {
             // v2.2 D-1 (re-review N-3): value here depends on LP / insurance equity at P_last;
             // while any asset's mark lags its target that value is stale, so wait (21).
             reject_market_price_lagged_view(&group)?;
+            // afr3 NEW-1: no-pool escape (`insurance_auth_freeze_v22::no_pool_escape`). When it opens, the domains
+            // matched are asset 0's (whose keys are the module key `match_key`) and the payee is the signing
+            // `marketauth` (`authority`): its own token account, its own ledger, creator-class units. Otherwise
+            // both are `authority` and every domain is scanned, as before.
+            let escape_module = no_pool_escape_module_key(&group, &cfg, market_ai.key, authority, accounts)?;
+            let (match_key, max_domains) = match escape_module {
+                Some(module) => (module, 2usize),
+                None => (*authority.key, usize::MAX),
+            };
+            if escape_module.is_some() {
+                solana_program::log::sol_log("afr3_no_pool_escape: asset-0 terminal insurance -> marketauth");
+            }
             // GH#654: insurance spent on claims that no longer exist comes back through the
             // terminal claim-free re-credit (CloseSlab's scan, tag 78). On a unitised fund run it
             // for asset 0 before any unit burns, so it is paid to the units that owned the spend
@@ -23712,7 +24357,7 @@ pub mod processor {
             // receipt holds the residual; `LockActive` (not terminal-ready) changes nothing.
             // Tag 41 absorbs no residual, so F-1's all-asset order is not needed here.
             let capacity_before_recredit =
-                terminal_insurance_withdraw_capacity_for_authority_view(&group, &cfg, authority.key)?;
+                terminal_insurance_withdraw_capacity_for_authority_view(&group, &cfg, &match_key, max_domains)?;
             if ins_units_required_view(&group, &cfg)? {
                 match group.recredit_terminal_claim_free_residual_for_asset_not_atomic(0) {
                     Ok(_) | Err(percolator::V16Error::LockActive) => {}
@@ -23722,7 +24367,8 @@ pub mod processor {
             let available_insurance = terminal_insurance_withdraw_capacity_for_authority_view(
                 &group,
                 &cfg,
-                authority.key,
+                &match_key,
+                max_domains,
             )?;
             if group.header.mode != 1
                 || group.header.materialized_portfolio_count.get() != 0
@@ -23792,8 +24438,9 @@ pub mod processor {
             debit_terminal_insurance_budgets_for_authority_view(
                 &mut group,
                 &cfg,
-                authority.key,
+                &match_key,
                 amount,
+                max_domains,
             )?;
             if units_on {
                 ins_units_post_op(units_ai, &group)?;
@@ -23937,8 +24584,17 @@ pub mod processor {
                 return Err(PercolatorError::InvalidInstruction.into());
             }
             require_asset_generation_view(&group, asset_index, expected_market_id)?;
-            let shutdown_drain =
+            // #438 (upstream d2e99bc8): the debit below draws on both of the asset's insurance
+            // domains, so each domain's loss barrier must be clear: a bankrupt long's close raises
+            // the short (paying) domain's barrier and relies on that budget staying put.
+            let long_shutdown_drain =
                 live_domain_withdraw_health_or_shutdown_view(&cfg, &group, long_domain)?;
+            let short_domain = long_domain
+                .checked_add(1)
+                .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+            let short_shutdown_drain =
+                live_domain_withdraw_health_or_shutdown_view(&cfg, &group, short_domain)?;
+            let shutdown_drain = long_shutdown_drain && short_shutdown_drain;
             let authorities = domain_authorities_from_view(&group, &cfg, long_domain)?;
             let local_authorized =
                 live_authority_matches(&authorities.insurance_operator, operator.key);
@@ -24593,6 +25249,27 @@ pub mod processor {
             advance_authority_epoch_view(&mut group, idx, authority_epoch)?;
             profile._padding0[crate::constants::PROFILE_P4_FLAGS_IDX] =
                 crate::creator_fee_payee_v22::with_payee_bit(state::profile_p4_flags(&profile), true);
+            // sync-1ec11db F1: count every PDA this creates (asset 0's marker) so CloseSlab
+            // cannot strand its rent. The PDA outlives a slot re-activation (which only clears
+            // the payee bit), so the count, not the bit, is what CloseSlab trusts.
+            if fresh {
+                let mut profile0 = if idx == 0 {
+                    profile
+                } else {
+                    read_oracle_profile_from_view(&group, &cfg, 0)?
+                };
+                let mut aux = state::aux_rent_marker(&profile0);
+                aux.creator_fee_payee_open = aux
+                    .creator_fee_payee_open
+                    .checked_add(1)
+                    .ok_or(PercolatorError::EngineCounterOverflow)?;
+                state::set_aux_rent_marker(&mut profile0, &aux);
+                if idx == 0 {
+                    profile = profile0;
+                } else {
+                    write_oracle_profile_to_view(&mut group, 0, &profile0)?;
+                }
+            }
             write_oracle_profile_to_view(&mut group, idx, &profile)?;
             group.validate_shape().map_err(map_v16_error)?;
         }
@@ -24770,11 +25447,10 @@ pub mod processor {
 
     /// Refresh one asset's oracle target and accrue it to `now_slot`, EXACTLY as one
     /// `PermissionlessCrank` observation hint does for that asset (same primitives, same
-    /// order: resolve-maturity gate, `hybrid_effective_price_for_crank_view`, permissionless
-    /// funding, raw target, asset-0 config mirror, profile write-back, single-segment
-    /// `accrue_asset_to_not_atomic`). This is the price path liquidation uses. Returns
-    /// whether the asset is now fully caught up to `now_slot` (the single segment is capped at
-    /// `max_accrual_dt_slots`; when it is not, the caller must commit and stop, like the
+    /// order: resolve-maturity gate, then `crank_accrue_asset_view`). This is the price path
+    /// liquidation uses. Returns whether the asset is now fully caught up to `now_slot` (one
+    /// call is capped at `max_accrual_dt_slots`, and at `V16_MAX_ACCRUAL_PATH_STEPS` on the
+    /// carry path; when it is not, the caller must commit and stop, like the
     /// crank's `bounded_market_catchup_only` return).
     #[inline(never)]
     fn adl_wind_down_refresh_asset_price_view(
@@ -24800,7 +25476,7 @@ pub mod processor {
                 .oracle_target_publish_time
                 .saturating_add(i64::try_from(elapsed_slots).unwrap_or(i64::MAX))
         });
-        let crank_price = hybrid_effective_price_for_crank_view(
+        let (_, observation) = crank_accrue_asset_view(
             cfg,
             &mut oracle_profile,
             group,
@@ -24809,69 +25485,9 @@ pub mod processor {
             now_unix_ts,
             oracle_accounts,
         )?;
-        let funding_rate_e9 = permissionless_funding_rate_e9_view(
-            &oracle_profile,
-            group,
-            asset_index,
-            authenticated_now_slot,
-            crank_price,
-        )?;
-        group
-            .set_asset_raw_oracle_target_not_atomic(
-                asset_index,
-                oracle_profile.oracle_target_price_e6,
-            )
-            .map_err(map_v16_error)?;
-        if asset_index == 0 {
-            cfg.last_good_oracle_slot =
-                core::cmp::max(cfg.last_good_oracle_slot, oracle_profile.last_good_oracle_slot);
-        }
-        if asset_index == 0 && oracle_v16::profile_is_price_managed(&oracle_profile) {
-            cfg.oracle_mode = oracle_profile.oracle_mode;
-            cfg.oracle_leg_count = oracle_profile.oracle_leg_count;
-            cfg.oracle_leg_flags = oracle_profile.oracle_leg_flags;
-            cfg.invert = oracle_profile.invert;
-            cfg.unit_scale = oracle_profile.unit_scale;
-            cfg.conf_filter_bps = oracle_profile.conf_filter_bps;
-            cfg.max_staleness_secs = oracle_profile.max_staleness_secs;
-            cfg.hybrid_soft_stale_slots = oracle_profile.hybrid_soft_stale_slots;
-            cfg.mark_ewma_e6 = oracle_profile.mark_ewma_e6;
-            cfg.mark_ewma_last_slot = oracle_profile.mark_ewma_last_slot;
-            cfg.mark_ewma_halflife_slots = oracle_profile.mark_ewma_halflife_slots;
-            cfg.mark_min_fee = oracle_profile.mark_min_fee;
-            cfg.oracle_target_price_e6 = oracle_profile.oracle_target_price_e6;
-            cfg.oracle_target_publish_time = oracle_profile.oracle_target_publish_time;
-            cfg.oracle_leg_feeds = oracle_profile.oracle_leg_feeds;
-            cfg.oracle_leg_prices_e6 = oracle_profile.oracle_leg_prices_e6;
-            cfg.oracle_leg_publish_times = oracle_profile.oracle_leg_publish_times;
-        }
-        write_oracle_profile_to_view(group, asset_index, &oracle_profile)?;
-        // v2.2: band-shaped, rent-bearing inputs (a pinned accrual is no-move).
-        let (crank_price, funding_rate_e9, rent_long, rent_short) = band_rent_accrual_inputs_view(
-            group,
-            asset_index,
-            authenticated_now_slot,
-            crank_price,
-            funding_rate_e9,
-        )?;
-        group
-            .accrue_asset_to_with_rent_not_atomic(
-                asset_index,
-                authenticated_now_slot,
-                crank_price,
-                funding_rate_e9,
-                rent_long,
-                rent_short,
-                true,
-            )
-            .map_err(map_v16_error)?;
         Ok((
             group.markets[asset_index].engine.asset.slot_last.get() >= authenticated_now_slot,
-            AutoCrankObservationV16 {
-                asset_index,
-                effective_price: crank_price,
-                funding_rate_e9,
-            },
+            observation,
         ))
     }
 
@@ -25897,7 +26513,7 @@ pub mod processor {
 
     /// W-S1: the market's stake pool PDA is among `accounts`, passes `read_bound_stake_pool`
     /// (pin, owner, bound `vault_auth`, PDA, layout, slab, wrapper program), and is owed nothing
-    /// (`!owed_staker_leg()`). Any miss or failed check is `false` (the leg keeps waiting for tag
+    /// (`!owed_staker_leg()`), or (authfreeze-d5d3ee7) is passed empty and not stake-owned: no pool. Any miss or failed check is `false` (the leg keeps waiting for tag
     /// 87, the pre-W-S1 behaviour): this can only ever re-label a leg tag 87 would refuse forever.
     fn bound_stake_pool_owed_nothing(
         program_id: &Pubkey,
@@ -25919,11 +26535,88 @@ pub mod processor {
             let Some(pool_ai) = accounts.iter().find(|a| *a.key == expected_pool) else {
                 return false;
             };
+            // authfreeze-d5d3ee7: every market is born stake-bound, including one whose creator never
+            // created the pool. No pool => nobody can claim the staker leg through tag 87: re-book it,
+            // as for an unbound market before the freeze (`stake_pool_provably_absent`).
+            if stake_pool_provably_absent(market_ai.key, accounts) {
+                return true;
+            }
             match read_bound_stake_pool(program_id, market_ai, pool_ai, insurance_authority) {
                 Ok(pool) => !pool.owed_staker_leg(),
                 Err(_) => false,
             }
         }
+    }
+
+    /// authfreeze-d5d3ee7: the market's derived stake pool address is among `accounts`, is NOT owned by
+    /// the pinned stake program and holds no data: no pool exists (only the stake program can create an
+    /// account at its PDA; anyone may fund it with lamports, which leaves it system-owned and empty). A
+    /// pool address that is not passed proves nothing (`false`). Every market is born stake-bound
+    /// (InitMarket), so CloseSlab uses this to treat a market whose creator never created the pool like
+    /// an unbound one (staker leg re-booked, InsuranceUnits ledger closed). No pinned stake: `false`.
+    fn stake_pool_provably_absent(market_key: &Pubkey, accounts: &[AccountInfo]) -> bool {
+        #[cfg(not(any(feature = "devnet", feature = "mainnet-ids")))]
+        {
+            let _ = (market_key, accounts);
+            false
+        }
+        #[cfg(any(feature = "devnet", feature = "mainnet-ids"))]
+        {
+            let (expected_pool, _) = Pubkey::find_program_address(
+                &[crate::constants::STAKE_POOL_SEED, market_key.as_ref()],
+                &crate::constants::STAKE_PROGRAM_ID,
+            );
+            accounts.iter().any(|a| {
+                *a.key == expected_pool
+                    && a.owner != &crate::constants::STAKE_PROGRAM_ID
+                    && a.data_is_empty()
+            })
+        }
+    }
+
+    /// afr3 NEW-1: is `key` this market's derived stake pool address (pinned stake program)? No pin: `false`.
+    fn is_derived_stake_pool(market_key: &Pubkey, key: &Pubkey) -> bool {
+        #[cfg(not(any(feature = "devnet", feature = "mainnet-ids")))]
+        {
+            let _ = (market_key, key);
+            false
+        }
+        #[cfg(any(feature = "devnet", feature = "mainnet-ids"))]
+        {
+            let (expected_pool, _) = Pubkey::find_program_address(
+                &[crate::constants::STAKE_POOL_SEED, market_key.as_ref()],
+                &crate::constants::STAKE_PROGRAM_ID,
+            );
+            *key == expected_pool
+        }
+    }
+
+    /// afr3 NEW-1: tag 41's no-pool escape. `Some(module key)` iff the pure rule
+    /// `insurance_auth_freeze_v22::no_pool_escape` opens for `authority` (signing `marketauth`, asset 0 born bound
+    /// to the module key, derived pool provably absent among `accounts`); the caller then settles asset 0's
+    /// terminal reserve (the module key's domains 0/1) into `authority`'s own token account.
+    fn no_pool_escape_module_key(
+        group: &state::MarketViewMutV16<'_>,
+        cfg: &WrapperConfigV16,
+        market_key: &Pubkey,
+        authority: &AccountInfo,
+        accounts: &[AccountInfo],
+    ) -> Result<Option<Pubkey>, ProgramError> {
+        // Cheap checks first: most tag-41 callers are not a signing marketauth.
+        if !authority.is_signer || authority.key.to_bytes() != cfg.marketauth {
+            return Ok(None);
+        }
+        let module = module_insurance_authority(market_key);
+        let auth0 = domain_authorities_from_view(group, cfg, 0)?.insurance_authority;
+        let open = crate::insurance_auth_freeze_v22::no_pool_escape(
+            authority.is_signer,
+            authority.key.to_bytes(),
+            cfg.marketauth,
+            auth0,
+            module.map(|k| k.to_bytes()),
+            stake_pool_provably_absent(market_key, accounts),
+        );
+        Ok(if open { module } else { None })
     }
 
     /// P1 F4: resolved AND no portfolio left -- the only state CloseSlab can proceed from.
@@ -26129,28 +26822,14 @@ pub mod processor {
         // scan's `ScanProgress`), because the refusal below would otherwise roll it back. Only
         // reachable on a terminal-empty Resolved market, after the same authority + epoch
         // checks the close itself performs.
-        {
-            let mut market_data = market_ai.try_borrow_mut_data()?;
-            {
-                let (cfg, group) = state::market_view_mut(&mut market_data)?;
-                expect_live_authority(&cfg.marketauth, admin_dest.key)?;
-                require_authority_epoch_view(&group, 0, expected_authority_epoch)?;
-            }
-            let rebooked = {
-                let (mut cfg, mut group) = state::market_view_mut(&mut market_data)?;
-                let moved = terminal_empty_resolved_view(&group)
-                    && rebook_orphaned_fee_legs_view(
-                        program_id, market_ai, accounts, &mut cfg, &mut group,
-                    )?;
-                if moved {
-                    group.validate_shape().map_err(map_v16_error)?;
-                }
-                moved.then_some(cfg)
-            };
-            if let Some(cfg) = rebooked {
-                state::write_wrapper_config(&mut market_data, &cfg)?;
-                return Ok(());
-            }
+        if close_slab_rebook_orphaned_fee_legs(
+            program_id,
+            accounts,
+            admin_dest,
+            market_ai,
+            expected_authority_epoch,
+        )? {
+            return Ok(());
         }
 
         // S2 audit 2026-10-17 (fee routing): this gate used to run FIRST, so on every market with an Earn
@@ -26159,27 +26838,8 @@ pub mod processor {
         // the protocol leg stayed unclaimable for ever. The re-book only relabels owed atoms (no token moves,
         // same authority + epoch checks, terminal-empty Resolved only), so it is safe to run first; the close
         // itself is still refused by the floor, unchanged.
-        let lp_vault_dead_share_floor_present = {
-            let mut market_data = market_ai.try_borrow_mut_data()?;
-            let (_, group) = state::market_view_mut(&mut market_data)?;
-            let configured_domains =
-                v16_domain_count_for_market_slots(group.header.config.max_market_slots.get())
-                    .map_err(map_v16_error)?;
-            let mut found = false;
-            for domain in 0..configured_domains {
-                let (_, bucket) = backing_domain_parts_view(&group, domain)?;
-                let funded = bucket.status != BackingBucketStatusV16::Empty
-                    || bucket.fresh_unliened_backing_num > 0
-                    || bucket.valid_liened_backing_num > 0
-                    || bucket.consumed_liened_backing_num > 0
-                    || bucket.impaired_liened_backing_num > 0;
-                if funded && bucket.expiry_slot == crate::constants::LP_VAULT_BACKING_EXPIRY_SLOT {
-                    found = true;
-                    break;
-                }
-            }
-            found
-        };
+        let lp_vault_dead_share_floor_present =
+            close_slab_lp_vault_dead_share_floor_present(market_ai)?;
         if lp_vault_dead_share_floor_present {
             return Err(PercolatorError::EngineLockActive.into());
         }
@@ -26190,173 +26850,17 @@ pub mod processor {
             vault_balance,
             secondary_close,
             native_residue_authority,
-        ) = {
-            let mut market_data = market_ai.try_borrow_mut_data()?;
-            let (cfg, mut group) = state::market_view_mut(&mut market_data)?;
-            expect_live_authority(&cfg.marketauth, admin_dest.key)?;
-            // W3A-1: strictly precedes every mutation below (the mode check, the
-            // scan, and the fund sweep) -- matches upstream `238436c5`'s position,
-            // right after the authority check it binds. CHECK-ONLY (asset-0's
-            // `authority_epoch` is not advanced here): CloseSlab is terminal --
-            // once it succeeds the market's own reserve invariant guards the rest
-            // of teardown, so there is no future rotation on THIS market left to
-            // protect against a still-held stale intent.
-            require_authority_epoch_view(&group, 0, expected_authority_epoch)?;
-            if group.header.mode != 1 {
-                return Err(PercolatorError::EngineLockActive.into());
-            }
-            if group.header.c_tot.get() != 0 || group.header.materialized_portfolio_count.get() != 0
-            {
-                return Err(PercolatorError::EngineLockActive.into());
-            }
-            // P1 F4: never burn an owed fee leg. The terminal retirement below SPL-burns (or
-            // escheats) ALL unbudgeted insurance, and the four fee legs live exactly there.
-            // Refuse until each is claimed: protocol (tag 84) and creator (tag 90) are
-            // claimable while Resolved; the LP + staker legs are swept by tag 87 on this
-            // terminal-empty state (see `handle_withdraw_insurance_reserve_to_stake`).
-            //
-            // Refuse only while an owed leg is still BACKED by atoms the retirement would burn:
-            // the fee legs are at-risk claims on the unbudgeted insurance pool (they are not
-            // senior to loss coverage), so if losses already consumed that pool the unbacked
-            // remainder is unpayable by anyone and must not wedge the close forever.
-            let unbudgeted_pool = group
-                .header
-                .insurance
-                .get()
-                .saturating_sub(
-                    group
-                        .header
-                        .source_insurance_credit_reserved_total_atoms
-                        .get(),
-                )
-                .saturating_sub(group.header.insurance_domain_budget_remaining_total.get())
-                // v2.2 rent: unrouted holding-fee rent is the vault LP's claim on insurance
-                // (I_free = I - rent_unrouted); the engine's surplus withdrawal excludes it too.
-                .saturating_sub(group.rent_unrouted_total().unwrap_or(u128::MAX));
-            if risk_limits_v17::close_refused_for_fees(
-                outstanding_fee_legs_view(&cfg, &group)?,
-                unbudgeted_pool,
-            ) {
-                return Err(PercolatorError::CloseSlabFeesOutstanding.into());
-            }
-            let primary_mint = primary_collateral_mint(&cfg);
-            let vault_balance =
-                verify_vault_token_account(vault_token, &vault_authority, &primary_mint)?;
-            verify_user_token_account(dest_token, admin_dest.key, &primary_mint)?;
-            let secondary_close = if cfg.secondary_collateral_mint != [0u8; 32] {
-                let secondary_vault_token = account(accounts, 6)?;
-                let secondary_dest_token = account(accounts, 7)?;
-                expect_writable(secondary_vault_token)?;
-                expect_writable(secondary_dest_token)?;
-                if secondary_vault_token.key == vault_token.key
-                    || secondary_dest_token.key == dest_token.key
-                {
-                    return Err(PercolatorError::InvalidVaultAccount.into());
-                }
-                let secondary_mint = secondary_collateral_mint(&cfg)?;
-                let secondary_vault_balance = verify_vault_token_account(
-                    secondary_vault_token,
-                    &vault_authority,
-                    &secondary_mint,
-                )?;
-                verify_user_token_account(secondary_dest_token, admin_dest.key, &secondary_mint)?;
-                Some((
-                    secondary_vault_token,
-                    secondary_dest_token,
-                    secondary_vault_balance,
-                ))
-            } else {
-                None
-            };
-
-            // Cursor storage: carved into asset-0's `AssetOracleProfileV16` spare
-            // tail (`terminal_slab_scan_progress`), NOT `WrapperConfigV16` --
-            // upstream's offset-160 field collides byte-exact with our LIVE
-            // `insurance_withdraw_deposit_remaining` (KL-FIELD-01). Writing via
-            // `write_oracle_profile_to_view` mutates `group`'s own backing bytes
-            // directly (zero-copy), so no separate `write_wrapper_config` call is
-            // needed the way upstream's cfg-based cursor requires.
-            let authenticated_slot = authenticated_market_slot_or_fallback_view(&group);
-            let configured_assets = group.header.config.max_market_slots.get() as usize;
-            let mut cursor_profile = read_oracle_profile_from_view(&group, &cfg, 0)?;
-            let scan_start = terminal_slab_scan_start(
-                cursor_profile.terminal_slab_scan_progress,
-                configured_assets,
-            )?;
-            // FORK-only engine 3rd parameter (`35ac35c4`/`0efa8f22`, "terminal
-            // retirement fails closed on a protocol-fee reserve" -- absent
-            // upstream, whose call site takes only 2 args). Pass 0: this wrapper
-            // does not reserve a protocol fee out of terminal retirement, so this
-            // is upstream-equivalent behavior (see the engine's own doc comment
-            // on `advance_terminal_slab_not_atomic`: "Pass `0` for upstream
-            // behavior").
-            // W-S2 (v2.2 growth overnight, stake builder finding): CloseSlab does NOT read the
-            // item-6 `InsuranceUnitsV20` ledger. That is safe only because the retirement below
-            // refuses with `EngineLockActive` (21) while ANY insurance domain budget remains
-            // (`insurance_domain_budget_remaining_total != 0`, engine
-            // `retire_terminal_unbudgeted_insurance_delta`), and every unit is minted by a
-            // budget-crediting top-up (tag 9 on asset 0) or by the genesis that the unit hook
-            // re-runs on budget credited while no unit exists (`ins_units_genesis_due`). So while
-            // a unit holder still has value
-            // in the fund the close waits; holders exit through terminal tag 41 (units burned)
-            // first. If units remain after the budget is spent to 0 (losses), they are worth 0
-            // and nothing of theirs is retired. Pinned by `ws2_close_slab_refuses_21_while_a_
-            // unitised_insurance_budget_remains` (tests/v16_cu.rs). Any change that lets this
-            // close proceed with a budget outstanding MUST read the units ledger first.
-            let retired = match group
-                .advance_terminal_slab_not_atomic(authenticated_slot, scan_start, 0)
-                .map_err(map_v16_error)?
-            {
-                TerminalSlabOutcomeV16::ScanProgress { next_asset_index } => {
-                    cursor_profile.terminal_slab_scan_progress =
-                        encode_terminal_slab_scan_progress(next_asset_index, configured_assets)?;
-                    write_oracle_profile_to_view(&mut group, 0, &cursor_profile)?;
-                    return Ok(());
-                }
-                TerminalSlabOutcomeV16::BackingExpired { .. } => {
-                    // ADOPT upstream `547847ed`: reset to 0 (full rescan) rather
-                    // than resuming at `domain / 2`. Expiring a backing bucket can
-                    // retroactively make a LOWER-indexed, already-scanned-past
-                    // asset newly recreditable; resuming above it would silently
-                    // skip it forever. Covered by `d134c64d`'s
-                    // `inv_070_terminal_scan_recredit` test (ported below as
-                    // `terminal_scan_prefix_invalidated_after_backing_expiry`).
-                    cursor_profile.terminal_slab_scan_progress = 0;
-                    write_oracle_profile_to_view(&mut group, 0, &cursor_profile)?;
-                    return Ok(());
-                }
-                TerminalSlabOutcomeV16::InsuranceRecredited { asset_index, .. } => {
-                    cursor_profile.terminal_slab_scan_progress =
-                        encode_terminal_slab_scan_progress(asset_index, configured_assets)?;
-                    write_oracle_profile_to_view(&mut group, 0, &cursor_profile)?;
-                    return Ok(());
-                }
-                TerminalSlabOutcomeV16::ReadyToClose { retired } => retired,
-            };
-            cursor_profile.terminal_slab_scan_progress = 0;
-            write_oracle_profile_to_view(&mut group, 0, &cursor_profile)?;
-            // ADOPT upstream `236b4f85` "retire native booked residue without burn"
-            // (Wave-3 W3C-residue, completing the `NOT ported` gap this fork's
-            // 547847ed/d134c64d port (Wave-1 S1a) left flagged below the account
-            // list at the top of this function). Native SPL tokens (wrapped SOL,
-            // `spl_token::native_mint::id()`) CANNOT be burned -- the real
-            // spl-token program's `process_burn` unconditionally rejects a
-            // native source account with `TokenError::NativeNotSupported`
-            // (Custom(10)). A market whose primary collateral is the native
-            // mint that ever accumulates unbudgeted terminal residue would
-            // permanently fail this CPI, bricking `CloseSlab` for that market
-            // forever (no other code path clears `retired_unbudgeted_insurance`
-            // once the scan reaches `ReadyToClose`). Mirrors upstream exactly:
-            // decide HERE, while `group`/`cfg` are still in scope, whether the
-            // retirement below must escheat via transfer instead of burn.
-            let native_residue_authority = if retired != 0
-                && primary_mint == spl_token::native_mint::id()
-            {
-                Some(domain_authorities_from_view(&group, &cfg, 0)?.insurance_authority)
-            } else {
-                None
-            };
-            (cfg, retired, vault_balance, secondary_close, native_residue_authority)
+        ) = match close_slab_scan_and_check(
+            accounts,
+            admin_dest,
+            market_ai,
+            vault_token,
+            dest_token,
+            &vault_authority,
+            expected_authority_epoch,
+        )? {
+            Some(v) => v,
+            None => return Ok(()),
         };
 
         let primary_mint = primary_collateral_mint(&cfg_pre);
@@ -26503,6 +27007,10 @@ pub mod processor {
         // every other KIND_* accessor via `check_header`'s kind check) but
         // never eligible for reclaim, so the address itself can never be
         // reused for a different market.
+        // sync-1ec11db F1: no aux PDA may outlive the market (its rent would be stranded for
+        // good). Refuses (137) unless every PDA asset 0's marker records is passed after `[6]`,
+        // and closes each to `admin_dest`. Reads the market, so it runs before the realloc.
+        close_slab_close_aux_pdas(program_id, accounts)?;
         market_ai.realloc(constants::HEADER_LEN, false)?;
         state::write_closed_market_tombstone(&mut market_ai.try_borrow_mut_data()?)?;
         let market_lamports = market_ai.lamports();
@@ -26515,6 +27023,409 @@ pub mod processor {
             .checked_add(refunded_lamports)
             .ok_or(PercolatorError::EngineArithmeticOverflow)?;
         Ok(())
+    }
+
+    /// CloseSlab's authority/epoch/fee-leg checks, terminal-slab scan step and sweep-account
+    /// checks, moved out of `handle_close_slab` unchanged so the market view lives in this frame
+    /// (engine #385 grew it; the handler was 4160 B, past the 4096 B SBF frame). `Ok(None)` = a
+    /// scan step was persisted and the handler returns `Ok(())` without closing, exactly as the
+    /// inline `return Ok(())` arms did; `Ok(Some(..))` carries the values the close needs.
+    #[inline(never)]
+    #[allow(clippy::type_complexity)]
+    fn close_slab_scan_and_check<'a>(
+        accounts: &'a [AccountInfo<'a>],
+        admin_dest: &AccountInfo,
+        market_ai: &AccountInfo,
+        vault_token: &AccountInfo,
+        dest_token: &AccountInfo,
+        vault_authority: &Pubkey,
+        expected_authority_epoch: u64,
+    ) -> Result<
+        Option<(
+            WrapperConfigV16,
+            u128,
+            u64,
+            Option<(&'a AccountInfo<'a>, &'a AccountInfo<'a>, u64)>,
+            Option<[u8; 32]>,
+        )>,
+        ProgramError,
+    > {
+        let mut market_data = market_ai.try_borrow_mut_data()?;
+        let (cfg, mut group) = state::market_view_mut(&mut market_data)?;
+        expect_live_authority(&cfg.marketauth, admin_dest.key)?;
+        // W3A-1: strictly precedes every mutation below (the mode check, the
+        // scan, and the fund sweep) -- matches upstream `238436c5`'s position,
+        // right after the authority check it binds. CHECK-ONLY (asset-0's
+        // `authority_epoch` is not advanced here): CloseSlab is terminal --
+        // once it succeeds the market's own reserve invariant guards the rest
+        // of teardown, so there is no future rotation on THIS market left to
+        // protect against a still-held stale intent.
+        require_authority_epoch_view(&group, 0, expected_authority_epoch)?;
+        if group.header.mode != 1 {
+            return Err(PercolatorError::EngineLockActive.into());
+        }
+        if group.header.c_tot.get() != 0 || group.header.materialized_portfolio_count.get() != 0
+        {
+            return Err(PercolatorError::EngineLockActive.into());
+        }
+        // P1 F4: never burn an owed fee leg. The terminal retirement below SPL-burns (or
+        // escheats) ALL unbudgeted insurance, and the four fee legs live exactly there.
+        // Refuse until each is claimed: protocol (tag 84) and creator (tag 90) are
+        // claimable while Resolved; the LP + staker legs are swept by tag 87 on this
+        // terminal-empty state (see `handle_withdraw_insurance_reserve_to_stake`).
+        //
+        // Refuse only while an owed leg is still BACKED by atoms the retirement would burn:
+        // the fee legs are at-risk claims on the unbudgeted insurance pool (they are not
+        // senior to loss coverage), so if losses already consumed that pool the unbacked
+        // remainder is unpayable by anyone and must not wedge the close forever.
+        let unbudgeted_pool = group
+            .header
+            .insurance
+            .get()
+            .saturating_sub(
+                group
+                    .header
+                    .source_insurance_credit_reserved_total_atoms
+                    .get(),
+            )
+            .saturating_sub(group.header.insurance_domain_budget_remaining_total.get())
+            // v2.2 rent: unrouted holding-fee rent is the vault LP's claim on insurance
+            // (I_free = I - rent_unrouted); the engine's surplus withdrawal excludes it too.
+            .saturating_sub(group.rent_unrouted_total().unwrap_or(u128::MAX));
+        if risk_limits_v17::close_refused_for_fees(
+            outstanding_fee_legs_view(&cfg, &group)?,
+            unbudgeted_pool,
+        ) {
+            return Err(PercolatorError::CloseSlabFeesOutstanding.into());
+        }
+        let primary_mint = primary_collateral_mint(&cfg);
+        let vault_balance =
+            verify_vault_token_account(vault_token, vault_authority, &primary_mint)?;
+        verify_user_token_account(dest_token, admin_dest.key, &primary_mint)?;
+        let secondary_close = if cfg.secondary_collateral_mint != [0u8; 32] {
+            let secondary_vault_token = account(accounts, 6)?;
+            let secondary_dest_token = account(accounts, 7)?;
+            expect_writable(secondary_vault_token)?;
+            expect_writable(secondary_dest_token)?;
+            if secondary_vault_token.key == vault_token.key
+                || secondary_dest_token.key == dest_token.key
+            {
+                return Err(PercolatorError::InvalidVaultAccount.into());
+            }
+            let secondary_mint = secondary_collateral_mint(&cfg)?;
+            let secondary_vault_balance = verify_vault_token_account(
+                secondary_vault_token,
+                vault_authority,
+                &secondary_mint,
+            )?;
+            verify_user_token_account(secondary_dest_token, admin_dest.key, &secondary_mint)?;
+            Some((
+                secondary_vault_token,
+                secondary_dest_token,
+                secondary_vault_balance,
+            ))
+        } else {
+            None
+        };
+
+        // Cursor storage: carved into asset-0's `AssetOracleProfileV16` spare
+        // tail (`terminal_slab_scan_progress`), NOT `WrapperConfigV16` --
+        // upstream's offset-160 field collides byte-exact with our LIVE
+        // `insurance_withdraw_deposit_remaining` (KL-FIELD-01). Writing via
+        // `write_oracle_profile_to_view` mutates `group`'s own backing bytes
+        // directly (zero-copy), so no separate `write_wrapper_config` call is
+        // needed the way upstream's cfg-based cursor requires.
+        let authenticated_slot = authenticated_market_slot_or_fallback_view(&group);
+        let configured_assets = group.header.config.max_market_slots.get() as usize;
+        let mut cursor_profile = read_oracle_profile_from_view(&group, &cfg, 0)?;
+        let scan_start = terminal_slab_scan_start(
+            cursor_profile.terminal_slab_scan_progress,
+            configured_assets,
+        )?;
+        // FORK-only engine 3rd parameter (`35ac35c4`/`0efa8f22`, "terminal
+        // retirement fails closed on a protocol-fee reserve" -- absent
+        // upstream, whose call site takes only 2 args). Pass 0: this wrapper
+        // does not reserve a protocol fee out of terminal retirement, so this
+        // is upstream-equivalent behavior (see the engine's own doc comment
+        // on `advance_terminal_slab_not_atomic`: "Pass `0` for upstream
+        // behavior").
+        // W-S2 (v2.2 growth overnight, stake builder finding): CloseSlab does NOT read the
+        // item-6 `InsuranceUnitsV20` ledger. That is safe only because the retirement below
+        // refuses with `EngineLockActive` (21) while ANY insurance domain budget remains
+        // (`insurance_domain_budget_remaining_total != 0`, engine
+        // `retire_terminal_unbudgeted_insurance_delta`), and every unit is minted by a
+        // budget-crediting top-up (tag 9 on asset 0) or by the genesis that the unit hook
+        // re-runs on budget credited while no unit exists (`ins_units_genesis_due`). So while
+        // a unit holder still has value
+        // in the fund the close waits; holders exit through terminal tag 41 (units burned)
+        // first. If units remain after the budget is spent to 0 (losses), they are worth 0
+        // and nothing of theirs is retired. Pinned by `ws2_close_slab_refuses_21_while_a_
+        // unitised_insurance_budget_remains` (tests/v16_cu.rs). Any change that lets this
+        // close proceed with a budget outstanding MUST read the units ledger first.
+        let retired = match group
+            .advance_terminal_slab_not_atomic(authenticated_slot, scan_start, 0)
+            .map_err(map_v16_error)?
+        {
+            TerminalSlabOutcomeV16::ScanProgress { next_asset_index } => {
+                cursor_profile.terminal_slab_scan_progress =
+                    encode_terminal_slab_scan_progress(next_asset_index, configured_assets)?;
+                write_oracle_profile_to_view(&mut group, 0, &cursor_profile)?;
+                return Ok(None);
+            }
+            TerminalSlabOutcomeV16::BackingExpired { .. } => {
+                // ADOPT upstream `547847ed`: reset to 0 (full rescan) rather
+                // than resuming at `domain / 2`. Expiring a backing bucket can
+                // retroactively make a LOWER-indexed, already-scanned-past
+                // asset newly recreditable; resuming above it would silently
+                // skip it forever. Covered by `d134c64d`'s
+                // `inv_070_terminal_scan_recredit` test (ported below as
+                // `terminal_scan_prefix_invalidated_after_backing_expiry`).
+                cursor_profile.terminal_slab_scan_progress = 0;
+                write_oracle_profile_to_view(&mut group, 0, &cursor_profile)?;
+                return Ok(None);
+            }
+            TerminalSlabOutcomeV16::InsuranceRecredited { asset_index, .. } => {
+                cursor_profile.terminal_slab_scan_progress =
+                    encode_terminal_slab_scan_progress(asset_index, configured_assets)?;
+                write_oracle_profile_to_view(&mut group, 0, &cursor_profile)?;
+                return Ok(None);
+            }
+            TerminalSlabOutcomeV16::ReadyToClose { retired } => retired,
+        };
+        cursor_profile.terminal_slab_scan_progress = 0;
+        write_oracle_profile_to_view(&mut group, 0, &cursor_profile)?;
+        // ADOPT upstream `236b4f85` "retire native booked residue without burn"
+        // (Wave-3 W3C-residue, completing the `NOT ported` gap this fork's
+        // 547847ed/d134c64d port (Wave-1 S1a) left flagged below the account
+        // list at the top of this function). Native SPL tokens (wrapped SOL,
+        // `spl_token::native_mint::id()`) CANNOT be burned -- the real
+        // spl-token program's `process_burn` unconditionally rejects a
+        // native source account with `TokenError::NativeNotSupported`
+        // (Custom(10)). A market whose primary collateral is the native
+        // mint that ever accumulates unbudgeted terminal residue would
+        // permanently fail this CPI, bricking `CloseSlab` for that market
+        // forever (no other code path clears `retired_unbudgeted_insurance`
+        // once the scan reaches `ReadyToClose`). Mirrors upstream exactly:
+        // decide HERE, while `group`/`cfg` are still in scope, whether the
+        // retirement below must escheat via transfer instead of burn.
+        let native_residue_authority = if retired != 0
+            && primary_mint == spl_token::native_mint::id()
+        {
+            Some(domain_authorities_from_view(&group, &cfg, 0)?.insurance_authority)
+        } else {
+            None
+        };
+        Ok(Some((cfg, retired, vault_balance, secondary_close, native_residue_authority)))
+    }
+
+    /// CloseSlab's P1 F4 orphaned-fee-leg re-book step, moved out of `handle_close_slab`
+    /// unchanged (engine #385 grew the market view; the handler was 4160 B, past the 4096 B SBF
+    /// frame). `Ok(true)` = the re-book ran and was persisted, so the handler returns `Ok(())`
+    /// without closing, exactly as the inline block did.
+    #[inline(never)]
+    fn close_slab_rebook_orphaned_fee_legs(
+        program_id: &Pubkey,
+        accounts: &[AccountInfo],
+        admin_dest: &AccountInfo,
+        market_ai: &AccountInfo,
+        expected_authority_epoch: u64,
+    ) -> Result<bool, ProgramError> {
+        let mut market_data = market_ai.try_borrow_mut_data()?;
+        {
+            let (cfg, group) = state::market_view_mut(&mut market_data)?;
+            expect_live_authority(&cfg.marketauth, admin_dest.key)?;
+            require_authority_epoch_view(&group, 0, expected_authority_epoch)?;
+        }
+        let rebooked = {
+            let (mut cfg, mut group) = state::market_view_mut(&mut market_data)?;
+            let moved = terminal_empty_resolved_view(&group)
+                && rebook_orphaned_fee_legs_view(
+                    program_id, market_ai, accounts, &mut cfg, &mut group,
+                )?;
+            if moved {
+                group.validate_shape().map_err(map_v16_error)?;
+            }
+            moved.then_some(cfg)
+        };
+        if let Some(cfg) = rebooked {
+            state::write_wrapper_config(&mut market_data, &cfg)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// sync-1ec11db F1 (spec: Toly 1ec11db #17-6 closes his InsReceipt rent path; a close must
+    /// not strand rent). CloseSlab's final step, after `ReadyToClose` and the sweeps, before the
+    /// market shrinks to its tombstone. Asset 0's `state::AuxRentMarker` records which aux PDAs
+    /// this market created; each must appear in `accounts[6..]` (any order, mixed with the
+    /// existing optional mint / secondary / residue accounts):
+    ///   * InsuranceUnits `["ins_units", market]` (NOT on a stake-bound market, see below) and
+    ///     the LP-vault registry `["lp_vault", market]`: matched by their DERIVED address.
+    ///     Program-owned => drained to `admin_dest`, data zeroed (already empty => left alone).
+    ///     NOT program-owned (closed, e.g. registry by tag 80 with a read-only market, possibly
+    ///     re-funded by a third party since) => accepted as closed, no lamports moved.
+    ///   * CreatorFeePayee: any program-owned kind-19 record bound to this market, re-derived
+    ///     from its own `asset_index` + stored bump (`create_program_address`), counts once and
+    ///     is drained the same way (a drained duplicate meta is then empty and skipped).
+    /// Anything still recorded afterwards => `CloseSlabAuxRentOpen` (137) and the whole close
+    /// rolls back. Only the `marketauth` signer reaches here (`expect_live_authority` in the
+    /// scan step), on a Resolved, terminal-empty market, so no one can close a PDA early; the
+    /// rent goes to that signer (`admin_dest`), as the market's own rent does. A registry that
+    /// still carries shares or a bound vault LP is refused like tag 80 refuses it (defensive:
+    /// the dead-share-floor gate already blocks any funded vault before this point).
+    #[inline(never)]
+    fn close_slab_close_aux_pdas<'a>(
+        program_id: &Pubkey,
+        accounts: &'a [AccountInfo<'a>],
+    ) -> ProgramResult {
+        // Same `[0]` / `[1]` the handler already checked (signer + writable admin_dest,
+        // program-owned market); re-read here so the handler's frame does not grow.
+        let admin_dest = account(accounts, 0)?;
+        let market_ai = account(accounts, 1)?;
+        let (mut aux, insurance_authority) = {
+            let data = market_ai.try_borrow_data()?;
+            let profile0 = state::read_asset_oracle_profile(&data, 0)?;
+            (state::aux_rent_marker(&profile0), profile0.insurance_authority)
+        };
+        // A stake-bound market (asset-0 `insurance_authority` = this market's stake-pool
+        // `vault_auth`) keeps its InsuranceUnits ledger: percolator-stake reads it AFTER CloseSlab
+        // (`v5_read_units_closed`, GH#309) to book the closeout, so closing it here would break
+        // that flow. Its rent stays with the ledger until a stake-signalled close exists
+        // (departure recorded in the F1 report). Every other market's ledger has no reader left.
+        // authfreeze-d5d3ee7: every market is born bound; one whose pool provably does not exist
+        // (its derived pool address passed empty, `stake_pool_provably_absent`) has no stake reader.
+        if aux.ins_units_open
+            && insurance_authority_bound_to_stake_pool(market_ai.key, &insurance_authority)
+            && !stake_pool_provably_absent(market_ai.key, accounts)
+        {
+            aux.ins_units_open = false;
+        }
+        if aux.is_empty() {
+            return Ok(());
+        }
+        let ins_key = aux
+            .ins_units_open
+            .then(|| state::derive_insurance_units(program_id, market_ai.key).0);
+        let registry_key = aux
+            .lp_vault_registry_open
+            .then(|| state::derive_lp_vault_registry(program_id, market_ai.key).0);
+        let market_bytes = market_ai.key.to_bytes();
+        for ai in accounts.iter().skip(6) {
+            // An account at a DERIVED aux address that this program does not own was already
+            // closed: a PDA is program-owned only while this program keeps it alive (no one else
+            // can sign for it to `assign`), so a foreign owner (a system account someone funded
+            // after tag 80 drained the registry) proves it. It satisfies the marker and its
+            // lamports are not ours, so nothing moves. Refusing it instead let any third party
+            // block CloseSlab forever (f1blind review, blocker).
+            if aux.ins_units_open && Some(*ai.key) == ins_key {
+                if ai.owner == program_id {
+                    close_slab_drain_aux_pda(program_id, ai, admin_dest)?;
+                }
+                aux.ins_units_open = false;
+            } else if aux.lp_vault_registry_open && Some(*ai.key) == registry_key {
+                if ai.owner != program_id {
+                    aux.lp_vault_registry_open = false;
+                    continue;
+                }
+                if ai.lamports() != 0 {
+                    let registry = state::read_lp_vault_registry(&ai.try_borrow_data()?)?;
+                    if registry.total_lp_shares_outstanding
+                        > crate::constants::LP_VAULT_MINIMUM_LIQUIDITY
+                    {
+                        return Err(PercolatorError::LpVaultSharesOutstanding.into());
+                    }
+                    if state::registry_vault_lp_bound(&registry)? {
+                        return Err(PercolatorError::VaultLpBoundCannotClose.into());
+                    }
+                }
+                close_slab_drain_aux_pda(program_id, ai, admin_dest)?;
+                aux.lp_vault_registry_open = false;
+            } else if aux.creator_fee_payee_open != 0
+                && ai.owner == program_id
+                && ai.lamports() != 0
+            {
+                let rec = {
+                    let data = ai.try_borrow_data()?;
+                    if !state::check_header_kind(&data, constants::KIND_CREATOR_FEE_PAYEE) {
+                        continue;
+                    }
+                    state::read_creator_fee_payee(&data)?
+                };
+                if rec.market != market_bytes {
+                    continue;
+                }
+                let idx_bytes = rec.asset_index.to_le_bytes();
+                let bump_bytes = [rec.bump];
+                let pda = Pubkey::create_program_address(
+                    &[
+                        crate::creator_fee_payee_v22::CREATOR_FEE_PAYEE_SEED,
+                        market_ai.key.as_ref(),
+                        idx_bytes.as_ref(),
+                        bump_bytes.as_ref(),
+                    ],
+                    program_id,
+                )
+                .map_err(|_| PercolatorError::CreatorFeePayeeInvalid)?;
+                if pda != *ai.key {
+                    return Err(PercolatorError::CreatorFeePayeeInvalid.into());
+                }
+                close_slab_drain_aux_pda(program_id, ai, admin_dest)?;
+                aux.creator_fee_payee_open -= 1;
+            }
+        }
+        if !aux.is_empty() {
+            return Err(PercolatorError::CloseSlabAuxRentOpen.into());
+        }
+        Ok(())
+    }
+
+    /// Drains one aux PDA to `admin_dest` (zero data, move every lamport), as tag 80 closes the
+    /// registry. An already-empty account is left alone.
+    fn close_slab_drain_aux_pda(
+        program_id: &Pubkey,
+        ai: &AccountInfo<'_>,
+        admin_dest: &AccountInfo<'_>,
+    ) -> ProgramResult {
+        let reclaim = ai.lamports();
+        if reclaim == 0 {
+            return Ok(());
+        }
+        expect_owner(ai, program_id)?;
+        expect_writable(ai)?;
+        ai.try_borrow_mut_data()?.fill(0);
+        **ai.try_borrow_mut_lamports()? = 0;
+        **admin_dest.try_borrow_mut_lamports()? = admin_dest
+            .lamports()
+            .checked_add(reclaim)
+            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+        Ok(())
+    }
+
+    /// CloseSlab's LP-vault dead-share-floor scan, moved out of `handle_close_slab` unchanged
+    /// (same frame reason as `close_slab_rebook_orphaned_fee_legs`).
+    #[inline(never)]
+    fn close_slab_lp_vault_dead_share_floor_present(
+        market_ai: &AccountInfo,
+    ) -> Result<bool, ProgramError> {
+        let mut market_data = market_ai.try_borrow_mut_data()?;
+        let (_, group) = state::market_view_mut(&mut market_data)?;
+        let configured_domains =
+            v16_domain_count_for_market_slots(group.header.config.max_market_slots.get())
+                .map_err(map_v16_error)?;
+        let mut found = false;
+        for domain in 0..configured_domains {
+            let (_, bucket) = backing_domain_parts_view(&group, domain)?;
+            let funded = bucket.status != BackingBucketStatusV16::Empty
+                || bucket.fresh_unliened_backing_num > 0
+                || bucket.valid_liened_backing_num > 0
+                || bucket.consumed_liened_backing_num > 0
+                || bucket.impaired_liened_backing_num > 0;
+            if funded && bucket.expiry_slot == crate::constants::LP_VAULT_BACKING_EXPIRY_SLOT {
+                found = true;
+                break;
+            }
+        }
+        Ok(found)
     }
 
     #[inline(never)]
@@ -26687,7 +27598,7 @@ pub mod processor {
     /// for the unit, its bound, and the legacy-value hazard (a B-index-scale number forfeits
     /// that many ATOMS). The handler validates only that the budget is nonzero — scale is the
     /// caller's to get right, and the engine caps the settled amount at
-    /// `min(public_b_chunk_atoms, b_remaining)`.
+    /// `min(PUBLIC_B_CHUNK_ATOMS, b_remaining)`.
     #[inline(never)]
     fn handle_forfeit_recovery_leg<'a>(
         program_id: &Pubkey,
@@ -27505,6 +28416,15 @@ pub mod processor {
         require_asset_generation_view(&group, asset_index, expected_market_id)?;
         let mut profile = read_oracle_profile_from_view(&group, &cfg, asset_index)?;
 
+        // authfreeze-d5d3ee7 (Toly `Market.insuranceAuth` @368 is birth-frozen, Program.lean:958-959):
+        // InitMarket bound asset 0's insurance authority (kind 1) and operator (kind 2) to the market's
+        // stake `vault_auth` and FROZE them. Refused here, BEFORE the holder / asset_admin logic below,
+        // so no signer can get around it. Unknown kinds (round 1's kind 5 included) fall to the
+        // InvalidInstruction arms below.
+        if crate::insurance_auth_freeze_v22::refuses(asset_index, kind) {
+            return Err(PercolatorError::InsuranceAuthorityFrozen.into());
+        }
+
         // The asset's own cold-storage admin may rotate ANY of its authorities, and only the admin
         // authority itself may be burned to 0; otherwise the current holder of THIS authority
         // self-rotates. Scoped to this asset's profile only — it can never act on another asset.
@@ -27630,16 +28550,57 @@ pub mod processor {
         // caller's belief about the CURRENT stored value, not a proposed
         // new one. See `advance_authority_epoch_view`'s own doc comment.
         advance_authority_epoch_view(&mut group, asset_index, authority_epoch)?;
-        match kind {
-            ASSET_AUTH_ADMIN => profile.asset_admin = new_pubkey,
-            ASSET_AUTH_INSURANCE => profile.insurance_authority = new_pubkey,
-            ASSET_AUTH_INSURANCE_OPERATOR => profile.insurance_operator = new_pubkey,
-            ASSET_AUTH_BACKING_BUCKET => profile.backing_bucket_authority = new_pubkey,
-            ASSET_AUTH_ORACLE => profile.oracle_authority = new_pubkey,
-            _ => return Err(PercolatorError::InvalidInstruction.into()),
-        }
+        // authfreeze-d5d3ee7: the write is the pure `insurance_auth_freeze_v22::rotate` (Kani: exactly
+        // the key `kind` names changes; asset 0's insurance pair never does), and ALL five keys are
+        // written back from its result, so the handler cannot move a key the rule did not.
+        let next = crate::insurance_auth_freeze_v22::rotate(
+            asset_index,
+            kind,
+            crate::insurance_auth_freeze_v22::AuthorityKeys {
+                admin: profile.asset_admin,
+                insurance: profile.insurance_authority,
+                operator: profile.insurance_operator,
+                bucket: profile.backing_bucket_authority,
+                oracle: profile.oracle_authority,
+            },
+            new_pubkey,
+        )
+        .map_err(|r| -> ProgramError {
+            match r {
+                crate::insurance_auth_freeze_v22::Refusal::Frozen => {
+                    PercolatorError::InsuranceAuthorityFrozen.into()
+                }
+                crate::insurance_auth_freeze_v22::Refusal::UnknownKind => {
+                    PercolatorError::InvalidInstruction.into()
+                }
+            }
+        })?;
+        profile.asset_admin = next.admin;
+        profile.insurance_authority = next.insurance;
+        profile.insurance_operator = next.operator;
+        profile.backing_bucket_authority = next.bucket;
+        profile.oracle_authority = next.oracle;
         write_oracle_profile_to_view(&mut group, asset_index, &profile)?;
         Ok(())
+    }
+
+    /// authfreeze-d5d3ee7: this market's stake-module insurance key, i.e. the pinned stake program's
+    /// `vault_auth = PDA(["vault_auth", PDA(["stake_pool", market])])` (Toly's InsuranceModule pool PDA
+    /// analogue). `None` when this build pins no stake program: InitMarket then births the creator
+    /// (frozen).
+    fn module_insurance_authority(market: &Pubkey) -> Option<Pubkey> {
+        #[cfg(any(feature = "devnet", feature = "mainnet-ids"))]
+        {
+            let stake = crate::constants::STAKE_PROGRAM_ID;
+            let (pool, _) =
+                Pubkey::find_program_address(&[crate::constants::STAKE_POOL_SEED, market.as_ref()], &stake);
+            Some(Pubkey::find_program_address(&[crate::constants::STAKE_VAULT_AUTHORITY_SEED, pool.as_ref()], &stake).0)
+        }
+        #[cfg(not(any(feature = "devnet", feature = "mainnet-ids")))]
+        {
+            let _ = market;
+            None
+        }
     }
 
     #[inline(never)]
@@ -27956,6 +28917,8 @@ pub mod processor {
             // S1 A-3/A-2 (2026-10-17): a restart keeps the permanent portfolio-id allocator (ids are
             // never reused: replay binding), the creator-fee claim and the fee checkpoint.
             profile.next_portfolio_id = existing_profile.next_portfolio_id;
+            // sync-1ec11db F1: the aux-rent marker is carried like the allocator.
+            profile._padding2 = existing_profile._padding2;
             profile.creator_fee_claimable_atoms = existing_profile.creator_fee_claimable_atoms;
             profile.maintenance_fee_checkpoint_slot = existing_profile.maintenance_fee_checkpoint_slot;
             profile.maintenance_fee_previous_rate = existing_profile.maintenance_fee_previous_rate;
@@ -28054,238 +29017,26 @@ pub mod processor {
         if action == ASSET_ACTION_ACTIVATE
             && (asset_index == configured_slots_pre || permissionless_reuse_target)
         {
-            let authenticated_slot = authenticated_slot_or_fallback(now_slot);
-            let append_activation = asset_index == configured_slots_pre;
-            if append_activation && cfg_pre.free_market_slot_count != 0 {
-                return Err(PercolatorError::EngineLockActive.into());
-            }
-            let init_fee = if is_asset_authority {
-                0
-            } else {
-                let fee = permissionless_market_init_fee_for_asset(
-                    cfg_pre.permissionless_market_init_fee,
-                    asset_index,
-                )?;
-                if fee == 0 || fee > max_init_fee {
-                    return Err(PercolatorError::Unauthorized.into());
-                }
-                fee
-            };
-            let transfer_accounts = if init_fee == 0 {
-                None
-            } else {
-                let source_token = account(accounts, 2)?;
-                let vault_token = account(accounts, 3)?;
-                let token_program = account(accounts, 4)?;
-                expect_writable(source_token)?;
-                expect_writable(vault_token)?;
-                verify_token_program(token_program)?;
-                let mint = primary_collateral_mint(&cfg_pre);
-                let (vault_authority, _) = derive_vault_authority(program_id, market_ai.key);
-                let source_balance =
-                    verify_user_token_account(source_token, authority.key, &mint)?;
-                verify_vault_token_account(vault_token, &vault_authority, &mint)?;
-                let amount_u64 = amount_to_u64(init_fee)?;
-                require_token_balance(source_balance, amount_u64)?;
-                Some((source_token, vault_token, token_program, amount_u64))
-            };
-            if asset_index >= capacity_pre {
-                let new_len = state::market_account_len_for_capacity(asset_index + 1)?;
-                market_ai.realloc(new_len, true)?;
-            }
-            // CEI fix: transfer the init fee BEFORE mutating engine state.
-            // A Token-2022 transfer hook fires during the CPI and could re-enter this program
-            // while seeing already-committed engine effects (active slot, decremented
-            // free_market_slot_count). Performing the transfer first means the hook fires against
-            // the pre-activation state, eliminating the re-entrancy window.
-            if let Some((source_token, vault_token, token_program, amount_u64)) = transfer_accounts
-            {
-                transfer_tokens(
-                    token_program,
-                    source_token,
-                    vault_token,
-                    authority,
-                    amount_u64,
-                )?;
-            }
-            {
-                let mut data = market_ai.try_borrow_mut_data()?;
-                let mut reuse_cfg_after = None;
-                let mut reuse_activated = false;
-                {
-                    let (mut cfg, mut group) = state::market_view_mut(&mut data)?;
-                    require_asset_lifecycle_generation_view(
-                        &group,
-                        asset_index,
-                        true,
-                        expected_market_id,
-                    )?;
-                    let still_asset_authority =
-                        cfg.marketauth != [0u8; 32] && cfg.marketauth == authority.key.to_bytes();
-                    if still_asset_authority {
-                        // W3A-2: ADOPT upstream `dd958393` -- market-authority reuse of a
-                        // free slot is authority-consent, so it is bound to the LIVE asset-0
-                        // authority_epoch exactly like the other two call sites below.
-                        require_authority_epoch_view(&group, 0, expected_authority_epoch)?;
-                    } else {
-                        // W3A-2: ADOPT upstream `dd958393` -- the permissionless reuse path
-                        // below is generation- and fee-bound, not authority consent. Requiring
-                        // the canonical zero value here (rather than skipping the check)
-                        // prevents this wire lane from becoming an unaudited caller-controlled
-                        // payload once `authority_epoch` exists on the wire at all.
-                        state::require_current_authority_epoch(0, expected_authority_epoch)?;
-                        let expected_fee = permissionless_market_init_fee_for_asset(
-                            cfg.permissionless_market_init_fee,
-                            asset_index,
-                        )?;
-                        if expected_fee == 0
-                            || expected_fee > max_init_fee
-                            || expected_fee != init_fee
-                        {
-                            return Err(PercolatorError::Unauthorized.into());
-                        }
-                    }
-                    if group.header.mode != 0 {
-                        return Err(PercolatorError::EngineLockActive.into());
-                    }
-                    let configured_slots = group.header.config.max_market_slots.get() as usize;
-                    if asset_index == configured_slots {
-                        if cfg.free_market_slot_count != 0 {
-                            return Err(PercolatorError::EngineLockActive.into());
-                        }
-                    } else if !still_asset_authority
-                        && asset_index < configured_slots
-                        && cfg.free_market_slot_count != 0
-                    {
-                        if group.markets[asset_index].engine.asset.lifecycle
-                            != ASSET_LIFECYCLE_RETIRED
-                        {
-                            // Slot is below max_market_slots and NOT retired. If it is
-                            // one of the three IN-SERVICE lifecycles, say so precisely;
-                            // anything else keeps the prior generic code so no other
-                            // rejection is silently reclassified.
-                            return Err(match group.markets[asset_index].engine.asset.lifecycle {
-                                ASSET_LIFECYCLE_ACTIVE
-                                | ASSET_LIFECYCLE_DRAIN_ONLY
-                                | ASSET_LIFECYCLE_RECOVERY => {
-                                    PercolatorError::AssetSlotAlreadyConfigured.into()
-                                }
-                                _ => PercolatorError::EngineLockActive.into(),
-                            });
-                        }
-                        // Reject zero domain authorities, mirroring the append path
-                        // (activate_dynamic_asset_slot, ~line 1475). A zero
-                        // insurance_authority makes that domain's insurance budget
-                        // withdrawable by nobody (terminal_insurance_remaining rejects a
-                        // zero authority), permanently bricking CloseSlab (Finding F).
-                        if !domain_authority_fields_complete(
-                            insurance_authority,
-                            insurance_operator,
-                            backing_bucket_authority,
-                            oracle_authority,
-                        ) {
-                            return Err(PercolatorError::InvalidInstruction.into());
-                        }
-                        group
-                            .header
-                            .activate_empty_market_slot_not_atomic(
-                                asset_index as u32,
-                                &mut group.markets[asset_index],
-                                initial_price,
-                                authenticated_slot,
-                            )
-                            .map_err(map_v16_error)?;
-                        cfg.free_market_slot_count = cfg
-                            .free_market_slot_count
-                            .checked_sub(1)
-                            .ok_or(PercolatorError::EngineCounterUnderflow)?;
-                        let mut profile =
-                            state::manual_asset_oracle_profile(initial_price, authenticated_slot);
-                        profile.insurance_authority = insurance_authority;
-                        profile.insurance_operator = insurance_operator;
-                        profile.backing_bucket_authority = backing_bucket_authority;
-                        profile.oracle_authority = oracle_authority;
-                        // Per-asset cold-storage admin: bootstrap to the activator; it can later be
-                        // rotated to a cold key or burned via UpdateAssetAuthority.
-                        profile.asset_admin = authority.key.to_bytes();
-                        write_oracle_profile_to_view_if_separate(
-                            &mut group,
-                            asset_index,
-                            &profile,
-                        )?;
-                        // P2b (review L-1): a reused slot starts with no ADL episode.
-                        state::clear_adl_episode_in_wrapper_bytes(
-                            &mut group.markets[asset_index].wrapper[..],
-                        )?;
-                        // Security review I-1 (path 2/4, slot reuse): nor graduation state.
-                        let engine_imr = group.header.config.initial_margin_bps.get();
-                        state::reset_asset_growth_graduation_in_wrapper_bytes(
-                            &mut group.markets[asset_index].wrapper[..],
-                            engine_imr,
-                            authenticated_slot,
-                        )?;
-                        group.validate_shape().map_err(map_v16_error)?;
-                        reuse_cfg_after = Some(cfg);
-                        reuse_activated = true;
-                    } else {
-                        return Err(PercolatorError::EngineLockActive.into());
-                    }
-                }
-                if let Some(cfg) = reuse_cfg_after {
-                    state::write_wrapper_config(&mut data, &cfg)?;
-                }
-                if reuse_activated && init_fee != 0 {
-                    let (_cfg, mut group) = state::market_view_mut(&mut data)?;
-                    deposit_market_zero_insurance_view(&mut group, init_fee)?;
-                    group.validate_shape().map_err(map_v16_error)?;
-                }
-                let (_cfg, _mode, configured_slots, _) =
-                    state::read_market_config_mode_and_capacity(&data)?;
-                if !reuse_activated && asset_index == configured_slots {
-                    let mut profile = state::activate_dynamic_asset_slot(
-                        &mut data,
-                        asset_index,
-                        authenticated_slot,
-                        initial_price,
-                        insurance_authority,
-                        insurance_operator,
-                        backing_bucket_authority,
-                        oracle_authority,
-                    )?;
-                    // Per-asset cold-storage admin: bootstrap to the activator (the permissionless
-                    // creator or the asset_authority); rotatable / burnable via UpdateAssetAuthority.
-                    profile.asset_admin = authority.key.to_bytes();
-                    state::write_asset_oracle_profile(&mut data, asset_index, &profile)?;
-                    // P2b (review L-1): a newly activated slot starts with no ADL episode.
-                    let limits = state::read_asset_risk_limits(&data, asset_index)?;
-                    state::write_asset_risk_limits(
-                        &mut data,
-                        asset_index,
-                        &state::clear_adl_episode(limits),
-                    )?;
-                    state::clear_p2b_senior_floor(&mut data, asset_index)?;
-                    // Security review I-1 (path 3/4, append activation): no graduation state.
-                    {
-                        let (_cfg, mut group) = state::market_view_mut(&mut data)?;
-                        let engine_imr = group.header.config.initial_margin_bps.get();
-                        let market = group
-                            .markets
-                            .get_mut(asset_index)
-                            .ok_or(PercolatorError::InvalidInstruction)?;
-                        state::reset_asset_growth_graduation_in_wrapper_bytes(
-                            &mut market.wrapper[..],
-                            engine_imr,
-                            authenticated_slot,
-                        )?;
-                    }
-                    if init_fee != 0 {
-                        let (_cfg, mut group) = state::market_view_mut(&mut data)?;
-                        deposit_market_zero_insurance_view(&mut group, init_fee)?;
-                        group.validate_shape().map_err(map_v16_error)?;
-                    }
-                }
-            }
-            return Ok(());
+            return update_asset_lifecycle_activate(
+                program_id,
+                accounts,
+                authority,
+                market_ai,
+                &cfg_pre,
+                configured_slots_pre,
+                capacity_pre,
+                is_asset_authority,
+                asset_index,
+                expected_market_id,
+                expected_authority_epoch,
+                now_slot,
+                initial_price,
+                max_init_fee,
+                insurance_authority,
+                insurance_operator,
+                backing_bucket_authority,
+                oracle_authority,
+            );
         }
         if action == ASSET_ACTION_SHUTDOWN {
             if now_slot == 0 || initial_price != 0 || cfg_pre.force_close_delay_slots == 0 {
@@ -28405,6 +29156,268 @@ pub mod processor {
             is_activation,
             expected_market_id,
         )
+    }
+
+    /// The ACTIVATE branch of `handle_update_asset_lifecycle` (append, or reuse of a free
+    /// slot), out of line so its market views (152 B each since engine #385's
+    /// `protection_observed`) do not sit in the handler's SBF frame. The body is the inline
+    /// branch unchanged: same checks in the same order, same errors, same transfer-before-
+    /// mutation order, same writes; the handler returns whatever this returns, exactly as the
+    /// branch's own `return Ok(())` / `?` did.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn update_asset_lifecycle_activate<'a>(
+        program_id: &Pubkey,
+        accounts: &'a [AccountInfo<'a>],
+        authority: &'a AccountInfo<'a>,
+        market_ai: &'a AccountInfo<'a>,
+        cfg_pre: &WrapperConfigV16,
+        configured_slots_pre: usize,
+        capacity_pre: usize,
+        is_asset_authority: bool,
+        asset_index: usize,
+        expected_market_id: u64,
+        expected_authority_epoch: u64,
+        now_slot: u64,
+        initial_price: u64,
+        max_init_fee: u128,
+        insurance_authority: [u8; 32],
+        insurance_operator: [u8; 32],
+        backing_bucket_authority: [u8; 32],
+        oracle_authority: [u8; 32],
+    ) -> ProgramResult {
+        let authenticated_slot = authenticated_slot_or_fallback(now_slot);
+        let append_activation = asset_index == configured_slots_pre;
+        if append_activation && cfg_pre.free_market_slot_count != 0 {
+            return Err(PercolatorError::EngineLockActive.into());
+        }
+        let init_fee = if is_asset_authority {
+            0
+        } else {
+            let fee = permissionless_market_init_fee_for_asset(
+                cfg_pre.permissionless_market_init_fee,
+                asset_index,
+            )?;
+            if fee == 0 || fee > max_init_fee {
+                return Err(PercolatorError::Unauthorized.into());
+            }
+            fee
+        };
+        let transfer_accounts = if init_fee == 0 {
+            None
+        } else {
+            let source_token = account(accounts, 2)?;
+            let vault_token = account(accounts, 3)?;
+            let token_program = account(accounts, 4)?;
+            expect_writable(source_token)?;
+            expect_writable(vault_token)?;
+            verify_token_program(token_program)?;
+            let mint = primary_collateral_mint(&cfg_pre);
+            let (vault_authority, _) = derive_vault_authority(program_id, market_ai.key);
+            let source_balance =
+                verify_user_token_account(source_token, authority.key, &mint)?;
+            verify_vault_token_account(vault_token, &vault_authority, &mint)?;
+            let amount_u64 = amount_to_u64(init_fee)?;
+            require_token_balance(source_balance, amount_u64)?;
+            Some((source_token, vault_token, token_program, amount_u64))
+        };
+        if asset_index >= capacity_pre {
+            let new_len = state::market_account_len_for_capacity(asset_index + 1)?;
+            market_ai.realloc(new_len, true)?;
+        }
+        // CEI fix: transfer the init fee BEFORE mutating engine state.
+        // A Token-2022 transfer hook fires during the CPI and could re-enter this program
+        // while seeing already-committed engine effects (active slot, decremented
+        // free_market_slot_count). Performing the transfer first means the hook fires against
+        // the pre-activation state, eliminating the re-entrancy window.
+        if let Some((source_token, vault_token, token_program, amount_u64)) = transfer_accounts
+        {
+            transfer_tokens(
+                token_program,
+                source_token,
+                vault_token,
+                authority,
+                amount_u64,
+            )?;
+        }
+        {
+            let mut data = market_ai.try_borrow_mut_data()?;
+            let mut reuse_cfg_after = None;
+            let mut reuse_activated = false;
+            {
+                let (mut cfg, mut group) = state::market_view_mut(&mut data)?;
+                require_asset_lifecycle_generation_view(
+                    &group,
+                    asset_index,
+                    true,
+                    expected_market_id,
+                )?;
+                let still_asset_authority =
+                    cfg.marketauth != [0u8; 32] && cfg.marketauth == authority.key.to_bytes();
+                if still_asset_authority {
+                    // W3A-2: ADOPT upstream `dd958393` -- market-authority reuse of a
+                    // free slot is authority-consent, so it is bound to the LIVE asset-0
+                    // authority_epoch exactly like the other two call sites below.
+                    require_authority_epoch_view(&group, 0, expected_authority_epoch)?;
+                } else {
+                    // W3A-2: ADOPT upstream `dd958393` -- the permissionless reuse path
+                    // below is generation- and fee-bound, not authority consent. Requiring
+                    // the canonical zero value here (rather than skipping the check)
+                    // prevents this wire lane from becoming an unaudited caller-controlled
+                    // payload once `authority_epoch` exists on the wire at all.
+                    state::require_current_authority_epoch(0, expected_authority_epoch)?;
+                    let expected_fee = permissionless_market_init_fee_for_asset(
+                        cfg.permissionless_market_init_fee,
+                        asset_index,
+                    )?;
+                    if expected_fee == 0
+                        || expected_fee > max_init_fee
+                        || expected_fee != init_fee
+                    {
+                        return Err(PercolatorError::Unauthorized.into());
+                    }
+                }
+                if group.header.mode != 0 {
+                    return Err(PercolatorError::EngineLockActive.into());
+                }
+                let configured_slots = group.header.config.max_market_slots.get() as usize;
+                if asset_index == configured_slots {
+                    if cfg.free_market_slot_count != 0 {
+                        return Err(PercolatorError::EngineLockActive.into());
+                    }
+                } else if !still_asset_authority
+                    && asset_index < configured_slots
+                    && cfg.free_market_slot_count != 0
+                {
+                    if group.markets[asset_index].engine.asset.lifecycle
+                        != ASSET_LIFECYCLE_RETIRED
+                    {
+                        // Slot is below max_market_slots and NOT retired. If it is
+                        // one of the three IN-SERVICE lifecycles, say so precisely;
+                        // anything else keeps the prior generic code so no other
+                        // rejection is silently reclassified.
+                        return Err(match group.markets[asset_index].engine.asset.lifecycle {
+                            ASSET_LIFECYCLE_ACTIVE
+                            | ASSET_LIFECYCLE_DRAIN_ONLY
+                            | ASSET_LIFECYCLE_RECOVERY => {
+                                PercolatorError::AssetSlotAlreadyConfigured.into()
+                            }
+                            _ => PercolatorError::EngineLockActive.into(),
+                        });
+                    }
+                    // Reject zero domain authorities, mirroring the append path
+                    // (activate_dynamic_asset_slot, ~line 1475). A zero
+                    // insurance_authority makes that domain's insurance budget
+                    // withdrawable by nobody (terminal_insurance_remaining rejects a
+                    // zero authority), permanently bricking CloseSlab (Finding F).
+                    if !domain_authority_fields_complete(
+                        insurance_authority,
+                        insurance_operator,
+                        backing_bucket_authority,
+                        oracle_authority,
+                    ) {
+                        return Err(PercolatorError::InvalidInstruction.into());
+                    }
+                    group
+                        .header
+                        .activate_empty_market_slot_not_atomic(
+                            asset_index as u32,
+                            &mut group.markets[asset_index],
+                            initial_price,
+                            authenticated_slot,
+                        )
+                        .map_err(map_v16_error)?;
+                    cfg.free_market_slot_count = cfg
+                        .free_market_slot_count
+                        .checked_sub(1)
+                        .ok_or(PercolatorError::EngineCounterUnderflow)?;
+                    let mut profile =
+                        state::manual_asset_oracle_profile(initial_price, authenticated_slot);
+                    profile.insurance_authority = insurance_authority;
+                    profile.insurance_operator = insurance_operator;
+                    profile.backing_bucket_authority = backing_bucket_authority;
+                    profile.oracle_authority = oracle_authority;
+                    // Per-asset cold-storage admin: bootstrap to the activator; it can later be
+                    // rotated to a cold key or burned via UpdateAssetAuthority.
+                    profile.asset_admin = authority.key.to_bytes();
+                    write_oracle_profile_to_view_if_separate(
+                        &mut group,
+                        asset_index,
+                        &profile,
+                    )?;
+                    // P2b (review L-1): a reused slot starts with no ADL episode.
+                    state::clear_adl_episode_in_wrapper_bytes(
+                        &mut group.markets[asset_index].wrapper[..],
+                    )?;
+                    // Security review I-1 (path 2/4, slot reuse): nor graduation state.
+                    let engine_imr = group.header.config.initial_margin_bps.get();
+                    state::reset_asset_growth_graduation_in_wrapper_bytes(
+                        &mut group.markets[asset_index].wrapper[..],
+                        engine_imr,
+                        authenticated_slot,
+                    )?;
+                    group.validate_shape().map_err(map_v16_error)?;
+                    reuse_cfg_after = Some(cfg);
+                    reuse_activated = true;
+                } else {
+                    return Err(PercolatorError::EngineLockActive.into());
+                }
+            }
+            if let Some(cfg) = reuse_cfg_after {
+                state::write_wrapper_config(&mut data, &cfg)?;
+            }
+            if reuse_activated && init_fee != 0 {
+                let (_cfg, mut group) = state::market_view_mut(&mut data)?;
+                deposit_market_zero_insurance_view(&mut group, init_fee)?;
+                group.validate_shape().map_err(map_v16_error)?;
+            }
+            let (_cfg, _mode, configured_slots, _) =
+                state::read_market_config_mode_and_capacity(&data)?;
+            if !reuse_activated && asset_index == configured_slots {
+                let mut profile = state::activate_dynamic_asset_slot(
+                    &mut data,
+                    asset_index,
+                    authenticated_slot,
+                    initial_price,
+                    insurance_authority,
+                    insurance_operator,
+                    backing_bucket_authority,
+                    oracle_authority,
+                )?;
+                // Per-asset cold-storage admin: bootstrap to the activator (the permissionless
+                // creator or the asset_authority); rotatable / burnable via UpdateAssetAuthority.
+                profile.asset_admin = authority.key.to_bytes();
+                state::write_asset_oracle_profile(&mut data, asset_index, &profile)?;
+                // P2b (review L-1): a newly activated slot starts with no ADL episode.
+                let limits = state::read_asset_risk_limits(&data, asset_index)?;
+                state::write_asset_risk_limits(
+                    &mut data,
+                    asset_index,
+                    &state::clear_adl_episode(limits),
+                )?;
+                state::clear_p2b_senior_floor(&mut data, asset_index)?;
+                // Security review I-1 (path 3/4, append activation): no graduation state.
+                {
+                    let (_cfg, mut group) = state::market_view_mut(&mut data)?;
+                    let engine_imr = group.header.config.initial_margin_bps.get();
+                    let market = group
+                        .markets
+                        .get_mut(asset_index)
+                        .ok_or(PercolatorError::InvalidInstruction)?;
+                    state::reset_asset_growth_graduation_in_wrapper_bytes(
+                        &mut market.wrapper[..],
+                        engine_imr,
+                        authenticated_slot,
+                    )?;
+                }
+                if init_fee != 0 {
+                    let (_cfg, mut group) = state::market_view_mut(&mut data)?;
+                    deposit_market_zero_insurance_view(&mut group, init_fee)?;
+                    group.validate_shape().map_err(map_v16_error)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     // sync/w2-tb3: same 11-argument shape as the caller this was extracted
@@ -28569,6 +29582,9 @@ pub mod processor {
                         &existing_profile,
                         constants::ORACLE_MODE_MANUAL,
                     )?;
+                    // sync-1ec11db F1: the market-wide aux-rent marker lives in asset 0's
+                    // profile only and outlives an oracle reset (a retired slot >0 reads zero).
+                    profile._padding2 = existing_profile._padding2;
                     profile.insurance_authority = insurance_authority;
                     profile.insurance_operator = insurance_operator;
                     profile.backing_bucket_authority = backing_bucket_authority;
@@ -29449,7 +30465,8 @@ pub mod processor {
                 // already-live portfolio_ids. Carried over exactly like
                 // `backing_bucket_authority`/`oracle_authority` below.
                 next_portfolio_id: existing_profile.next_portfolio_id,
-                _padding2: [0u8; 8],
+                // sync-1ec11db F1: the aux-rent marker is carried like the allocator.
+                _padding2: existing_profile._padding2,
                 // sync/w2-tb3: PRESERVE, do not reset -- these are one-shot
                 // replay-nonces (see the field's own doc comment), unrelated
                 // to oracle configuration. Resetting to 0 here would reopen
@@ -29626,7 +30643,8 @@ pub mod processor {
                 // already-live portfolio_ids. Carried over exactly like
                 // `backing_bucket_authority`/`oracle_authority` below.
                 next_portfolio_id: existing_profile.next_portfolio_id,
-                _padding2: [0u8; 8],
+                // sync-1ec11db F1: the aux-rent marker is carried like the allocator.
+                _padding2: existing_profile._padding2,
                 // sync/w2-tb3: PRESERVE, do not reset -- see the Hybrid
                 // reconfiguration handler's identical comment above.
                 insurance_top_up: existing_profile.insurance_top_up,
@@ -29772,7 +30790,8 @@ pub mod processor {
                 // already-live portfolio_ids. Carried over exactly like
                 // `backing_bucket_authority`/`oracle_authority` below.
                 next_portfolio_id: existing_profile.next_portfolio_id,
-                _padding2: [0u8; 8],
+                // sync-1ec11db F1: the aux-rent marker is carried like the allocator.
+                _padding2: existing_profile._padding2,
                 // sync/w2-tb3: PRESERVE, do not reset -- see the Hybrid
                 // reconfiguration handler's identical comment above.
                 insurance_top_up: existing_profile.insurance_top_up,
@@ -29924,7 +30943,8 @@ pub mod processor {
             profile.oracle_target_publish_time = 0;
             profile.last_good_oracle_slot = authenticated_slot;
             // ADOPT upstream (aeyakovenko/percolator-prog `reset_price_move_remainder_on_target_change_view`):
-            // a target change must not carry the previous target's price-move-cap remainder.
+            // a target change drops the price-move-cap carry, unless the new target is on the same
+            // side of the mark as the engine's stored target (engine #393 keeps it there).
             reset_price_move_remainder_on_target_change_view(
                 &mut profile,
                 &group,
@@ -30396,6 +31416,9 @@ pub mod processor {
             // backing in the SIBLING pot covers a winner's claim pot before the engine realises
             // it at a sub-unit credit rate (the Resolved twin of the Live relabel / top-up).
             vault_cover_resolved_claim_shortfall(program_id, market_ai.key, &cfg, &mut group, &mut portfolio)?;
+            // Vault-pot guard P2-2: a short receipt's close takes the loser-paid stray owed to it
+            // (#249 need) without waiting for a 77/78/102/110 crank. No-op when the need is 0.
+            vault_release_terminal_stray_to_short_receipts(&mut group)?;
             let receipt_only_before = portfolio_is_receipt_only(&portfolio)?;
             let reserved_residual = receipt_reserve_bound(&group)?;
             let insurance_before = group.header.insurance.get();
@@ -30564,6 +31587,10 @@ pub mod processor {
             group
                 .advance_resolved_slot_not_atomic(authenticated_slot)
                 .map_err(map_v16_error)?;
+            // Vault-pot guard P2-2: release the stray owed to short receipts (#249 need) before the
+            // reserve bound is read, so the top-up pays at the raised rate. No-op when the need
+            // is 0. (No residual-snapshot reserve check here: 46 legitimately debits the residual.)
+            vault_release_terminal_stray_to_short_receipts(&mut group)?;
             let receipt_only_before = portfolio_is_receipt_only(&portfolio)?;
             let reserved_residual = receipt_reserve_bound(&group)?;
             let payout = group
@@ -30651,12 +31678,11 @@ pub mod processor {
         // engine crate, `permissionless_auto_crank_not_atomic`) picks the action and the asset.
         // See adopt_autocrank_observation.md for the full analysis. Adaptations vs. upstream's
         // current-tip shape (documented at each site below, not silent):
-        //   (1) uses this fork's existing single-segment `hybrid_effective_price_for_crank_view`
-        //       + `accrue_asset_to_not_atomic` crank-price primitive, NOT upstream's later
-        //       path-based `hybrid_target_for_crank_view` / `canonical_accrual_path_for_target_view`
-        //       refinement -- that refinement is a separate, currently-fully-absent subsystem on
-        //       this fork (0 hits), matching the same adaptation this fork's Wave-1 #4 "zero-move
-        //       funding" unit already made for the identical reason.
+        //   (1) keeps this fork's single-segment crank price + accrual wherever that segment can
+        //       move the price. Where it cannot (an asset with open interest whose step floors to
+        //       0 atoms), the price is built the way upstream builds it, through
+        //       `hybrid_target_for_crank_view` + `canonical_accrual_path_for_target_view` and the
+        //       engine's path accrual, with the carry (`crank_accrue_asset_view`).
         //   (2) does not port upstream's resolve-matured terminal-settlement branch
         //       (`required_market_resolve_accrual_for_profile_view`) -- instead reuses the
         //       existing `reject_permissionless_resolve_matured_live_for_profile_view` gate
@@ -30831,8 +31857,8 @@ pub mod processor {
 
             // Per-hint oracle-reading loop: turns each caller-supplied `CrankObservationHint`
             // into a real `AutoCrankObservationV16`, committing that asset's price/funding
-            // forward via this fork's existing single-segment crank-price primitive (adaptation
-            // (1) above). Every hinted asset's evidence is applied here, independent of which
+            // forward via `crank_accrue_asset_view` (adaptation (1) above). Every hinted
+            // asset's evidence is applied here, independent of which
             // ONE asset the engine's plan selector ultimately picks a bounded action for below.
             let mut observations: alloc::vec::Vec<AutoCrankObservationV16> =
                 alloc::vec::Vec::with_capacity(percolator::V16_MAX_PORTFOLIO_ASSETS_N);
@@ -30840,9 +31866,9 @@ pub mod processor {
             // GATE-2 FIX (bounded_market_catchup_only, ported from upstream
             // `aeyakovenko/percolator-prog` src/v16_program.rs, handler
             // `handle_permissionless_crank_zero_copy`, lines ~13925/14096/14141 at
-            // upstream/main commit a657d195): tracks whether pass-1's own
-            // single-segment `accrue_asset_to_not_atomic` call (capped at
-            // `config.max_accrual_dt_slots`, adaptation (1) above) fully caught any
+            // upstream/main commit a657d195): tracks whether pass-1's own accrual
+            // (capped at `config.max_accrual_dt_slots`, and at
+            // `V16_MAX_ACCRUAL_PATH_STEPS` when it takes the carry path) fully caught any
             // hinted asset up to `authenticated_now_slot`. If the cap bit and any
             // hinted asset is left short (`asset_slot_after < authenticated_now_slot`),
             // this crank instruction must stop HERE -- see the early-return check
@@ -30905,87 +31931,22 @@ pub mod processor {
                         .oracle_target_publish_time
                         .saturating_add(i64::try_from(elapsed_slots).unwrap_or(i64::MAX))
                 });
-                let crank_price = hybrid_effective_price_for_crank_view(
-                    &cfg,
+                let (accrual, observation) = crank_accrue_asset_view(
+                    &mut cfg,
                     &mut oracle_profile,
-                    &group,
+                    &mut group,
                     hint_asset_index,
                     authenticated_now_slot,
                     now_unix_ts,
                     hint_oracle_accounts,
                 )?;
-                let computed_funding_rate_e9 = permissionless_funding_rate_e9_view(
-                    &oracle_profile,
-                    &group,
-                    hint_asset_index,
-                    authenticated_now_slot,
-                    crank_price,
-                )?;
-                group
-                    .set_asset_raw_oracle_target_not_atomic(
-                        hint_asset_index,
-                        oracle_profile.oracle_target_price_e6,
-                    )
-                    .map_err(map_v16_error)?;
-                // #379/#501: base-only, as above. NOTE the existing guard below also requires
-                // `profile_is_price_managed`, so this cannot simply move into it — that would
-                // newly withhold the clock from a base asset that is not price-managed.
-                if hint_asset_index == 0 {
-                    cfg.last_good_oracle_slot = core::cmp::max(
-                        cfg.last_good_oracle_slot,
-                        oracle_profile.last_good_oracle_slot,
-                    );
-                }
-                if hint_asset_index == 0 && oracle_v16::profile_is_price_managed(&oracle_profile) {
-                    cfg.oracle_mode = oracle_profile.oracle_mode;
-                    cfg.oracle_leg_count = oracle_profile.oracle_leg_count;
-                    cfg.oracle_leg_flags = oracle_profile.oracle_leg_flags;
-                    cfg.invert = oracle_profile.invert;
-                    cfg.unit_scale = oracle_profile.unit_scale;
-                    cfg.conf_filter_bps = oracle_profile.conf_filter_bps;
-                    cfg.max_staleness_secs = oracle_profile.max_staleness_secs;
-                    cfg.hybrid_soft_stale_slots = oracle_profile.hybrid_soft_stale_slots;
-                    cfg.mark_ewma_e6 = oracle_profile.mark_ewma_e6;
-                    cfg.mark_ewma_last_slot = oracle_profile.mark_ewma_last_slot;
-                    cfg.mark_ewma_halflife_slots = oracle_profile.mark_ewma_halflife_slots;
-                    cfg.mark_min_fee = oracle_profile.mark_min_fee;
-                    cfg.oracle_target_price_e6 = oracle_profile.oracle_target_price_e6;
-                    cfg.oracle_target_publish_time = oracle_profile.oracle_target_publish_time;
-                    cfg.oracle_leg_feeds = oracle_profile.oracle_leg_feeds;
-                    cfg.oracle_leg_prices_e6 = oracle_profile.oracle_leg_prices_e6;
-                    cfg.oracle_leg_publish_times = oracle_profile.oracle_leg_publish_times;
-                }
-                write_oracle_profile_to_view(&mut group, hint_asset_index, &oracle_profile)?;
-
-                // v2.2: band-shaped, rent-bearing inputs (a pinned accrual is no-move). The
-                // observation below carries the same values, so the engine's own refresh /
-                // liquidation step certifies at exactly the committed P_last.
-                let (crank_price, computed_funding_rate_e9, rent_long, rent_short) =
-                    band_rent_accrual_inputs_view(
-                        &group,
-                        hint_asset_index,
-                        authenticated_now_slot,
-                        crank_price,
-                        computed_funding_rate_e9,
-                    )?;
-                let accrual = group
-                    .accrue_asset_to_with_rent_not_atomic(
-                        hint_asset_index,
-                        authenticated_now_slot,
-                        crank_price,
-                        computed_funding_rate_e9,
-                        rent_long,
-                        rent_short,
-                        true,
-                    )
-                    .map_err(map_v16_error)?;
                 let asset_after = group.markets[hint_asset_index].engine.asset;
                 market_accrual_performed |= accrual.dt != 0
                     || asset_after.raw_oracle_target_price.get() != asset_before_raw_target
                     || asset_after.effective_price.get() != asset_before_effective
                     || oracle_profile != oracle_profile_before;
                 // Mirrors upstream's own post-accrual check (same call site as above):
-                // pass-1's single-segment accrual is capped at `max_accrual_dt_slots`,
+                // pass-1's accrual is capped (see above),
                 // so a large enough wall-clock gap leaves `slot_last` short of
                 // `authenticated_now_slot` for THIS asset even though the call
                 // succeeded. Sticky across the whole loop (`|=`) -- one short asset is
@@ -30993,11 +31954,7 @@ pub mod processor {
                 bounded_market_catchup_only |=
                     asset_after.slot_last.get() < authenticated_now_slot;
 
-                observations.push(AutoCrankObservationV16 {
-                    asset_index: hint_asset_index,
-                    effective_price: crank_price,
-                    funding_rate_e9: computed_funding_rate_e9,
-                });
+                observations.push(observation);
             }
             if !oracle_tail.is_empty() {
                 return Err(PercolatorError::InvalidInstruction.into());
@@ -31040,12 +31997,28 @@ pub mod processor {
             // pre-port for the full livelock mechanics this guards against) -- skip fee
             // collection for this call only; the unified auto-crank dispatch below is already
             // chunk-tolerant of B-staleness and keeps making progress on subsequent calls.
-            match collect_maintenance_fee_before_value_debit_view(&cfg, &mut group, &mut portfolio)
-            {
-                Ok(_) => {}
-                Err(e) if e == ProgramError::from(PercolatorError::EngineBStale) => {}
-                Err(e) => return Err(e),
-            }
+            let fee_cursor_before = portfolio.header.last_fee_slot.get();
+            let had_open_legs = !percolator::active_bitmap_is_empty(
+                portfolio.header.active_bitmap.map(percolator::V16PodU64::get),
+            );
+            let fee_collection_completed =
+                match collect_maintenance_fee_before_value_debit_view(&cfg, &mut group, &mut portfolio)
+                {
+                    Ok(_) => true,
+                    Err(e) if e == ProgramError::from(PercolatorError::EngineBStale) => false,
+                    Err(e) => return Err(e),
+                };
+            // PORT upstream 81a8a8ec (INV-077): a collection that advanced the fee cursor is
+            // progress of its own. A fee sync with nothing to settle keeps a current certificate
+            // (engine #405 / upstream 9cb7d67f, 06b7e5be), so the engine may then find nothing
+            // else to do; the collection still stands, as it did when the sync voided the
+            // certificate and the engine refreshed it. Upstream collects here only for an account
+            // with open legs; this fork collects unconditionally, so a flat account's cursor move
+            // is not counted (its crank keeps the old refusal when nothing else happened). A
+            // collection cut short by EngineBStale is not counted either.
+            let maintenance_collected = fee_collection_completed
+                && had_open_legs
+                && portfolio.header.last_fee_slot.get() != fee_cursor_before;
 
             // P3 senior draw (loss rule 2026-09-30): when THIS crank targets the bound vault LP and
             // the (already accrued) engine state makes it liquidatable, refresh it and draw its
@@ -31143,6 +32116,17 @@ pub mod processor {
                 }
                 _ => None,
             };
+            // Upstream 81a8a8ec keeps a NonProgress state only when the engine took no fee and
+            // moved no position before giving up. Applied here to the case this port adds (a
+            // crank whose only prior work is the collection); the accrual case is unchanged.
+            let fee_only_legs_before = if maintenance_collected && !market_accrual_performed {
+                Some(match &liq_legs_before {
+                    Some(legs) => legs.clone(),
+                    None => snapshot_effective_legs_view(&group, &portfolio),
+                })
+            } else {
+                None
+            };
             let crank_work = AutoCrankWorkV16 {
                 now_slot: authenticated_now_slot,
                 observations: observations.as_slice(),
@@ -31170,7 +32154,7 @@ pub mod processor {
             };
             let result = match engine_result {
                 Ok(result) if matches!(result.selected, AutoCrankPlanV16::NoAction) => {
-                    if market_accrual_performed {
+                    if market_accrual_performed || maintenance_collected {
                         None
                     } else {
                         log_portfolio_lagging_assets(&group, &portfolio, authenticated_now_slot);
@@ -31179,6 +32163,15 @@ pub mod processor {
                 }
                 Ok(result) => Some(result),
                 Err(V16Error::NonProgress) if market_accrual_performed => None,
+                Err(V16Error::NonProgress)
+                    if maintenance_collected
+                        && group.header.insurance.get() == insurance_before
+                        && fee_only_legs_before.as_ref().map_or(false, |legs| {
+                            *legs == snapshot_effective_legs_view(&group, &portfolio)
+                        }) =>
+                {
+                    None
+                }
                 Err(V16Error::NonProgress) => {
                     log_portfolio_lagging_assets(&group, &portfolio, authenticated_now_slot);
                     return Err(PercolatorError::EngineNonProgress.into());
@@ -32109,6 +33102,13 @@ pub mod processor {
             let mut profile = state::read_asset_oracle_profile(&market_data, asset_index)?;
             profile.backing_bucket_authority = registry_pda.to_bytes();
             state::write_asset_oracle_profile(&mut market_data, asset_index, &profile)?;
+            // sync-1ec11db F1: record the registry PDA (asset 0's marker) so CloseSlab cannot
+            // strand its rent; tag 80 clears it when it gets the market writable.
+            let mut profile0 = state::read_asset_oracle_profile(&market_data, 0)?;
+            let mut aux = state::aux_rent_marker(&profile0);
+            aux.lp_vault_registry_open = true;
+            state::set_aux_rent_marker(&mut profile0, &aux);
+            state::write_asset_oracle_profile(&mut market_data, 0, &profile0)?;
         }
 
         let market_bytes = market_ai.key.to_bytes();
@@ -32600,6 +33600,79 @@ pub mod processor {
         )?;
 
         // ── Phase 3: backing-bucket + ledger update. ──
+        deposit_to_lp_vault_book(
+            market_ai,
+            target_ledger_ai,
+            &registry_pda,
+            target_domain,
+            domain,
+            backing_num,
+            amount,
+        )?;
+
+        // ── Phase 4: mint LP shares to depositor (registry PDA signs). ──
+        let mint_ix = spl_token::instruction::mint_to(
+            token_program.key,
+            mint_ai.key,
+            depositor_lp_ata.key,
+            &registry_pda,
+            &[],
+            shares_u64,
+        )?;
+        invoke_signed(
+            &mint_ix,
+            &[
+                mint_ai.clone(),
+                depositor_lp_ata.clone(),
+                registry_ai.clone(),
+                token_program.clone(),
+            ],
+            &[&[
+                crate::constants::LP_VAULT_REGISTRY_SEED,
+                market_ai.key.as_ref(),
+                &[registry_bump],
+            ]],
+        )?;
+
+        // ── Phase 5: bump outstanding shares. ──
+        {
+            let mut reg = state::read_lp_vault_registry(&registry_ai.try_borrow_data()?)?;
+            reg.total_lp_shares_outstanding = reg
+                .total_lp_shares_outstanding
+                .checked_add(shares)
+                .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+            state::write_lp_vault_registry(&mut registry_ai.try_borrow_mut_data()?, &reg)?;
+        }
+        // ── Phase 6 (P3, bound vaults only): the senior claim grows by exactly the deposit. ──
+        if let Some((vault_lp_ai, _, mut st)) = bound_tail {
+            // Genesis (no shares existed): C restarts at exactly the deposit, so any orphaned
+            // claim dust left by an earlier full exit stays with the junior, never the newcomer.
+            st.senior_claim_atoms = if registry.total_lp_shares_outstanding == 0 {
+                amount
+            } else {
+                st.senior_claim_atoms
+                    .checked_add(amount)
+                    .ok_or(PercolatorError::EngineArithmeticOverflow)?
+            };
+            state::write_vault_lp_state(&mut vault_lp_ai.try_borrow_mut_data()?, &st)?;
+        }
+        Ok(())
+    }
+
+    /// Phase 3 of `handle_deposit_to_lp_vault` (backing-bucket + ledger update), out of line so
+    /// the market view (152 B since engine #385's `protection_observed`) does not sit in the
+    /// handler's SBF frame. Same checks in the same order, same errors, same writes; an error
+    /// here returns from the handler exactly as the inline block did.
+    #[inline(never)]
+    fn deposit_to_lp_vault_book<'a>(
+        market_ai: &AccountInfo<'a>,
+        target_ledger_ai: &AccountInfo<'a>,
+        registry_pda: &Pubkey,
+        target_domain: u16,
+        domain: usize,
+        backing_num: u128,
+        amount: u128,
+    ) -> ProgramResult {
         {
             let mut market_data = market_ai.try_borrow_mut_data()?;
             let (cfg_v, mut group) = state::market_view_mut(&mut market_data)?;
@@ -32664,53 +33737,6 @@ pub mod processor {
             group.header.vault = percolator::V16PodU128::new(next_vault);
             group.validate_shape().map_err(map_v16_error)?;
             write_or_init_backing_domain_ledger(&mut ledger_data, &ledger, initialized)?;
-        }
-
-        // ── Phase 4: mint LP shares to depositor (registry PDA signs). ──
-        let mint_ix = spl_token::instruction::mint_to(
-            token_program.key,
-            mint_ai.key,
-            depositor_lp_ata.key,
-            &registry_pda,
-            &[],
-            shares_u64,
-        )?;
-        invoke_signed(
-            &mint_ix,
-            &[
-                mint_ai.clone(),
-                depositor_lp_ata.clone(),
-                registry_ai.clone(),
-                token_program.clone(),
-            ],
-            &[&[
-                crate::constants::LP_VAULT_REGISTRY_SEED,
-                market_ai.key.as_ref(),
-                &[registry_bump],
-            ]],
-        )?;
-
-        // ── Phase 5: bump outstanding shares. ──
-        {
-            let mut reg = state::read_lp_vault_registry(&registry_ai.try_borrow_data()?)?;
-            reg.total_lp_shares_outstanding = reg
-                .total_lp_shares_outstanding
-                .checked_add(shares)
-                .ok_or(PercolatorError::EngineArithmeticOverflow)?;
-            state::write_lp_vault_registry(&mut registry_ai.try_borrow_mut_data()?, &reg)?;
-        }
-        // ── Phase 6 (P3, bound vaults only): the senior claim grows by exactly the deposit. ──
-        if let Some((vault_lp_ai, _, mut st)) = bound_tail {
-            // Genesis (no shares existed): C restarts at exactly the deposit, so any orphaned
-            // claim dust left by an earlier full exit stays with the junior, never the newcomer.
-            st.senior_claim_atoms = if registry.total_lp_shares_outstanding == 0 {
-                amount
-            } else {
-                st.senior_claim_atoms
-                    .checked_add(amount)
-                    .ok_or(PercolatorError::EngineArithmeticOverflow)?
-            };
-            state::write_vault_lp_state(&mut vault_lp_ai.try_borrow_mut_data()?, &st)?;
         }
         Ok(())
     }
@@ -33111,6 +34137,15 @@ pub mod processor {
         let market_key = market_ai.key.to_bytes();
         let mut market_data = market_ai.try_borrow_mut_data()?;
         let (_, group) = state::market_view_mut(&mut market_data)?;
+        // C-01 (audit-1205, verify-1205-1): never net while Resolved terminal-flat receipts are
+        // OPEN. A pot's physical backing beyond its ledger principal is then loser-paid stray owed
+        // to a short receipt (`nonbound_terminal_absorb` leaves it in place for the same reason,
+        // F-2); relabelling the sibling's unbacked principal onto it would let E3 price that stray
+        // as redeemable and the exit pay it to the LP. The per-pot reading (sum of min(P, phys))
+        // is the conservative one; netting resumes once the receipts are settled.
+        if resolved_terminal_flat(&group)?.1 {
+            return Ok(());
+        }
         let now = authenticated_market_slot_or_fallback_view(&group);
         let sib_domain = sibling_domain(domain);
         let (s_own, b_own) = backing_domain_parts_view(&group, domain as usize)?;
@@ -33178,7 +34213,7 @@ pub mod processor {
     ///
     /// AUDIT MIRROR: the backing decrement sequence mirrors handle_withdraw_backing_bucket.
     /// The RESYNC 5ebd136 dual-withdraw gate is preserved: source watermark is
-    /// checked post-decrement; EngineLockActive if credit_rate_num < CREDIT_RATE_SCALE.
+    /// checked post-decrement; EngineLockActive if available backing < positive_claim_bound.
     #[inline(never)]
     /// LP Vault — RebalanceLpVaultBacking (tag 91).
     ///
@@ -33363,6 +34398,9 @@ pub mod processor {
             reject_permissionless_resolve_matured_live_view(&cfg_v, &group)?;
         }
 
+        // P2-3: vault-owned atoms that leave the source (set below; re-credited as owned at the
+        // destination).
+        let owned_moved: u128;
         // ── Source side: withdraw idle backing. Mirrors the withdrawability gate
         //    in percolator::v16::prepare_counterparty_backing_withdraw_delta plus
         //    the RESYNC 5ebd136 dual watermark gate from handle_execute_redemption,
@@ -33424,7 +34462,7 @@ pub mod processor {
             }
             source.credit_rate_num =
                 expected_source_credit_rate_num(source).map_err(map_v16_error)?;
-            if source.credit_rate_num != percolator::CREDIT_RATE_SCALE {
+            if !source_backing_covers_claim_bound(source).map_err(map_v16_error)? {
                 return Err(PercolatorError::EngineLockActive.into());
             }
             source.credit_epoch = source
@@ -33451,7 +34489,14 @@ pub mod processor {
                     .ok_or(PercolatorError::EngineCounterUnderflow)?,
             );
             from_ledger.total_principal_atoms -= amount;
+            // P2-3 (vault-pot guard review): only the vault-OWNED atoms that actually leave the
+            // source are re-credited as owned (and as Fix C provider principal) at the
+            // destination. Ledger principal can exceed the owned counter (A3 cross-pot netting
+            // relabels ledger principal only), and then `amount` includes loser-paid stray; it
+            // must arrive as stray, never as owned principal.
+            let owned_before = vault_pot_owned(&group, from_domain as usize)?;
             vault_pot_owned_adjust(&mut group, from_domain as usize, amount, false)?;
+            owned_moved = owned_before - vault_pot_owned(&group, from_domain as usize)?;
             write_or_init_backing_domain_ledger(
                 &mut from_ledger_data,
                 &from_ledger,
@@ -33501,12 +34546,14 @@ pub mod processor {
             if nonbound_pot_over_impaired_e3(&to_source_pre, &to_bucket_pre, &to_ledger) {
                 return Err(PercolatorError::LpVaultTargetPotImpaired.into());
             }
-            add_fresh_counterparty_backing_view(
+            add_fresh_counterparty_backing_view_owned(
                 &mut group,
                 to_domain as usize,
                 backing_num,
                 crate::constants::LP_VAULT_BACKING_EXPIRY_SLOT,
+                false,
             )?;
+            vault_pot_owned_adjust(&mut group, to_domain as usize, owned_moved, true)?;
             {
                 let (_, to_bucket_post) = backing_domain_parts_view(&group, to_domain as usize)?;
                 to_ledger.last_observed_unavailable_principal_atoms =
@@ -34138,6 +35185,147 @@ pub mod processor {
         };
 
         // ── Inline withdraw — MIRRORS handle_withdraw_backing_bucket. ──
+        execute_redemption_withdraw_view(
+            market_ai,
+            ledger_ai,
+            source_ledger_ai,
+            sibling_ledger_ai,
+            &registry,
+            &registry_pda,
+            source_domain,
+            domain,
+            asset_index,
+            bound_tail.is_some(),
+            atoms,
+            principal_portion,
+            earnings_portion,
+            gross_consumed,
+            backing_num,
+        )?;
+
+        // ── Transfer vault → redeemer (vault_authority PDA signs). ──
+        let vault_bump_arr = [vault_bump];
+        let vault_seeds: &[&[&[u8]]] = &[&[b"vault", market_ai.key.as_ref(), &vault_bump_arr]];
+        transfer_tokens_signed(
+            token_program,
+            vault_token,
+            redeemer_dest,
+            vault_authority_ai,
+            atoms_u64,
+            vault_seeds,
+        )?;
+
+        // ── Burn the escrowed shares (registry PDA signs as escrow owner). ──
+        let shares_u64 = u64::try_from(redemption.shares)
+            .map_err(|_| PercolatorError::EngineArithmeticOverflow)?;
+        let burn_ix = spl_token::instruction::burn(
+            token_program.key,
+            escrow_ai.key,
+            lp_mint.key,
+            &registry_pda,
+            &[],
+            shares_u64,
+        )?;
+        invoke_signed(
+            &burn_ix,
+            &[
+                escrow_ai.clone(),
+                lp_mint.clone(),
+                registry_ai.clone(),
+                token_program.clone(),
+            ],
+            &[&[
+                crate::constants::LP_VAULT_REGISTRY_SEED,
+                market_ai.key.as_ref(),
+                &[registry_bump],
+            ]],
+        )?;
+
+        // ── Decrement outstanding shares (mirrors the burn). ──
+        {
+            let mut reg = state::read_lp_vault_registry(&registry_ai.try_borrow_data()?)?;
+            // P3: the senior claim loses exactly the redeemed pro-rata slice (rounded down, so
+            // the remaining holders' per-share claim never falls). Uses S BEFORE the burn.
+            if let Some((vault_lp_ai, _, mut st)) = bound_tail {
+                st.senior_claim_atoms = vault_lp_v18::senior_claim_after_redemption(
+                    st.senior_claim_atoms,
+                    redemption.shares,
+                    reg.total_lp_shares_outstanding,
+                )
+                .ok_or(PercolatorError::EngineCounterUnderflow)?;
+                state::write_vault_lp_state(&mut vault_lp_ai.try_borrow_mut_data()?, &st)?;
+            }
+            reg.total_lp_shares_outstanding = reg
+                .total_lp_shares_outstanding
+                .checked_sub(redemption.shares)
+                .ok_or(PercolatorError::EngineCounterUnderflow)?;
+            state::write_lp_vault_registry(&mut registry_ai.try_borrow_mut_data()?, &reg)?;
+        }
+
+        // ── Consume the redemption PDA (zero magic — replay guard) + reclaim rent. ──
+        //
+        // GH#412: the rent goes to the REDEEMER, not the cranker.
+        //
+        // It used to go to whoever cranked, while `CancelRedemption` returned it to
+        // the redeemer — the same lamports, two different recipients depending on
+        // how the request ended. The rent was the redeemer's money either way; the
+        // cranker's incentive is a separate question and does not get funded out of
+        // someone else's rent deposit by accident of which path ran.
+        //
+        // Pinned to the RECORDED redeemer, so this cannot become a caller-chosen
+        // payout: `redemption.redeemer` was written at request time and is the same
+        // value `verify_user_token_account` already checks `redeemer_dest` against.
+        if redeemer_rent_dest.key.to_bytes() != redemption.redeemer {
+            return Err(PercolatorError::Unauthorized.into());
+        }
+        expect_writable(redeemer_rent_dest)?;
+        state::consume_lp_redemption(&mut redemption_ai.try_borrow_mut_data()?)?;
+        let reclaim = redemption_ai.lamports();
+        **redemption_ai.try_borrow_mut_lamports()? = 0;
+        **redeemer_rent_dest.try_borrow_mut_lamports()? = redeemer_rent_dest
+            .lamports()
+            .checked_add(reclaim)
+            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+        // v2.2 move event (tag 77): the principal / earnings split of the paid amount (the total
+        // is the vault->redeemer token transfer; the split is decided on chain and appears in no
+        // balance) and the shares burned. Emitted last, after the payout and burn succeeded.
+        fill_events_v22::emit_move(
+            fill_events_v22::TAG_EXECUTE_REDEMPTION,
+            &market_ai.key.to_bytes(),
+            fill_events_v22::MOVE_EARN_EXIT,
+            fill_events_v22::NO_ASSET,
+            fill_events_v22::sat_u64(principal_portion),
+            fill_events_v22::sat_u64(earnings_portion),
+            shares_u64,
+        );
+        Ok(())
+    }
+
+    /// The inline withdraw of `handle_execute_redemption` (mirrors
+    /// `handle_withdraw_backing_bucket`), out of line so the market view (152 B since engine
+    /// #385's `protection_observed`) does not sit in the handler's SBF frame. The body is the
+    /// inline block unchanged except that `bound` is `bound_tail.is_some()` (the block only
+    /// ever asked that); same checks in the same order, same errors, same writes, and an error
+    /// returns from the handler exactly as the inline block's `?` / `return Err` did.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn execute_redemption_withdraw_view<'a>(
+        market_ai: &AccountInfo<'a>,
+        ledger_ai: &AccountInfo<'a>,
+        source_ledger_ai: &AccountInfo<'a>,
+        sibling_ledger_ai: &AccountInfo<'a>,
+        registry: &state::LpVaultRegistryV16,
+        registry_pda: &Pubkey,
+        source_domain: u16,
+        domain: usize,
+        asset_index: usize,
+        bound: bool,
+        atoms: u128,
+        principal_portion: u128,
+        earnings_portion: u128,
+        gross_consumed: u128,
+        backing_num: u128,
+    ) -> ProgramResult {
         {
             let mut market_data = market_ai.try_borrow_mut_data()?;
             // `group` is mut: the LPVAULT-359 stub credit (#381) calls the &mut self engine
@@ -34182,9 +35370,9 @@ pub mod processor {
                 backing_num,
                 source_ledger_ai,
                 other_ledger_ai,
-                if bound_tail.is_some() { None } else { Some(principal_portion) },
+                if bound { None } else { Some(principal_portion) },
             )?;
-            if bound_tail.is_none() {
+            if !bound {
                 vault_pot_earnings_top_up_from_sibling(
                     &mut group,
                     market_ai.key.to_bytes(),
@@ -34227,8 +35415,8 @@ pub mod processor {
             // PHYSICAL fresh backing (checked below); the ledger principal can trail it (the
             // engine's resolved close can return backing to the pot without a wrapper ledger
             // write), so it is not a gate there and is decremented saturating.
-            let ledger_gate = !(bound_tail.is_some() && group.header.mode == 1);
-            let ledger_cap = if bound_tail.is_some() {
+            let ledger_gate = !(bound && group.header.mode == 1);
+            let ledger_cap = if bound {
                 ledger.total_principal_atoms
             } else {
                 vault_lp_v18::nonbound_pot_available(ledger.total_principal_atoms, e3_physical)
@@ -34236,7 +35424,7 @@ pub mod processor {
             if ledger_gate && principal_portion > ledger_cap {
                 // B24 / gate-100: on a LIVE bound vault the chosen pot cannot fund this payout —
                 // name it (recall or redeem less), before any generic counter error.
-                if bound_tail.is_some() && group.header.mode == 0 {
+                if bound && group.header.mode == 0 {
                     return Err(PercolatorError::VaultLpRedeemNeedsRecall.into());
                 }
                 return Err(PercolatorError::EngineCounterUnderflow.into());
@@ -34259,12 +35447,12 @@ pub mod processor {
             // waterfall: V = pots + LP value). A payout the chosen pot cannot fund is NOT lent
             // out; it needs a recall (98, permissionless, LP flat) first, or a smaller
             // redemption. Name it instead of a generic 21.
-            let bound_live = bound_tail.is_some() && group.header.mode == 0;
+            let bound_live = bound && group.header.mode == 0;
             // Security INFO (PR #522): on a NON-bound vault a lapsed source pot is not payable
             // either (W-21, the same predicate tag 50 / 91 / the sibling top-up use): its
             // principal is tag 89's to forfeit, and which instruction lands first must not
             // decide where it goes. Bound pots keep their sentinel-expiry handling (F-14).
-            let source_lapsed = bound_tail.is_none()
+            let source_lapsed = !bound
                 && !policy_v16::backing_principal_withdrawal_is_fresh(
                     bucket.expiry_slot,
                     source_check_slot,
@@ -34318,7 +35506,7 @@ pub mod processor {
             // (accept path) and execute_redemption_oi_reservation_violation_rejects
             // (genuine-lien reject path, solvency-preserving) in
             // tests/v16_fork_lp_vault_redeem.rs.
-            let bound_resolved_withdraw = bound_tail.is_some() && group.header.mode == 1;
+            let bound_resolved_withdraw = bound && group.header.mode == 1;
             if registry.oi_reservation_threshold_bps != 0 && !bound_resolved_withdraw {
                 // Out of line (SBF frame): tag 77 sits at 4,032 of the 4,096-byte frame.
                 // P3U (2026-10-20): a BOUND pot's available principal is the B24 reading the
@@ -34330,7 +35518,7 @@ pub mod processor {
                 // underflowed: a full senior exit got 25 for as long as the counters stood.
                 execute_redemption_oi_reservation_check(
                     &ledger,
-                    if bound_tail.is_some() {
+                    if bound {
                         vault_lp_v18::bound_pot_available_principal(
                             ledger.total_principal_atoms,
                             bucket.fresh_unliened_backing_num,
@@ -34405,7 +35593,7 @@ pub mod processor {
                 .ok_or(PercolatorError::EngineCounterUnderflow)?;
             source_after.credit_rate_num =
                 expected_source_credit_rate_num(source_after).map_err(map_v16_error)?;
-            if source_after.credit_rate_num != percolator::CREDIT_RATE_SCALE {
+            if !source_backing_covers_claim_bound(source_after).map_err(map_v16_error)? {
                 return Err(PercolatorError::EarnExitWouldUnderBackClaims.into());
             }
             source = source_after;
@@ -34522,102 +35710,6 @@ pub mod processor {
             group.validate_shape().map_err(map_v16_error)?;
             write_or_init_backing_domain_ledger(&mut ledger_data, &ledger, initialized)?;
         }
-
-        // ── Transfer vault → redeemer (vault_authority PDA signs). ──
-        let vault_bump_arr = [vault_bump];
-        let vault_seeds: &[&[&[u8]]] = &[&[b"vault", market_ai.key.as_ref(), &vault_bump_arr]];
-        transfer_tokens_signed(
-            token_program,
-            vault_token,
-            redeemer_dest,
-            vault_authority_ai,
-            atoms_u64,
-            vault_seeds,
-        )?;
-
-        // ── Burn the escrowed shares (registry PDA signs as escrow owner). ──
-        let shares_u64 = u64::try_from(redemption.shares)
-            .map_err(|_| PercolatorError::EngineArithmeticOverflow)?;
-        let burn_ix = spl_token::instruction::burn(
-            token_program.key,
-            escrow_ai.key,
-            lp_mint.key,
-            &registry_pda,
-            &[],
-            shares_u64,
-        )?;
-        invoke_signed(
-            &burn_ix,
-            &[
-                escrow_ai.clone(),
-                lp_mint.clone(),
-                registry_ai.clone(),
-                token_program.clone(),
-            ],
-            &[&[
-                crate::constants::LP_VAULT_REGISTRY_SEED,
-                market_ai.key.as_ref(),
-                &[registry_bump],
-            ]],
-        )?;
-
-        // ── Decrement outstanding shares (mirrors the burn). ──
-        {
-            let mut reg = state::read_lp_vault_registry(&registry_ai.try_borrow_data()?)?;
-            // P3: the senior claim loses exactly the redeemed pro-rata slice (rounded down, so
-            // the remaining holders' per-share claim never falls). Uses S BEFORE the burn.
-            if let Some((vault_lp_ai, _, mut st)) = bound_tail {
-                st.senior_claim_atoms = vault_lp_v18::senior_claim_after_redemption(
-                    st.senior_claim_atoms,
-                    redemption.shares,
-                    reg.total_lp_shares_outstanding,
-                )
-                .ok_or(PercolatorError::EngineCounterUnderflow)?;
-                state::write_vault_lp_state(&mut vault_lp_ai.try_borrow_mut_data()?, &st)?;
-            }
-            reg.total_lp_shares_outstanding = reg
-                .total_lp_shares_outstanding
-                .checked_sub(redemption.shares)
-                .ok_or(PercolatorError::EngineCounterUnderflow)?;
-            state::write_lp_vault_registry(&mut registry_ai.try_borrow_mut_data()?, &reg)?;
-        }
-
-        // ── Consume the redemption PDA (zero magic — replay guard) + reclaim rent. ──
-        //
-        // GH#412: the rent goes to the REDEEMER, not the cranker.
-        //
-        // It used to go to whoever cranked, while `CancelRedemption` returned it to
-        // the redeemer — the same lamports, two different recipients depending on
-        // how the request ended. The rent was the redeemer's money either way; the
-        // cranker's incentive is a separate question and does not get funded out of
-        // someone else's rent deposit by accident of which path ran.
-        //
-        // Pinned to the RECORDED redeemer, so this cannot become a caller-chosen
-        // payout: `redemption.redeemer` was written at request time and is the same
-        // value `verify_user_token_account` already checks `redeemer_dest` against.
-        if redeemer_rent_dest.key.to_bytes() != redemption.redeemer {
-            return Err(PercolatorError::Unauthorized.into());
-        }
-        expect_writable(redeemer_rent_dest)?;
-        state::consume_lp_redemption(&mut redemption_ai.try_borrow_mut_data()?)?;
-        let reclaim = redemption_ai.lamports();
-        **redemption_ai.try_borrow_mut_lamports()? = 0;
-        **redeemer_rent_dest.try_borrow_mut_lamports()? = redeemer_rent_dest
-            .lamports()
-            .checked_add(reclaim)
-            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
-        // v2.2 move event (tag 77): the principal / earnings split of the paid amount (the total
-        // is the vault->redeemer token transfer; the split is decided on chain and appears in no
-        // balance) and the shares burned. Emitted last, after the payout and burn succeeded.
-        fill_events_v22::emit_move(
-            fill_events_v22::TAG_EXECUTE_REDEMPTION,
-            &market_ai.key.to_bytes(),
-            fill_events_v22::MOVE_EARN_EXIT,
-            fill_events_v22::NO_ASSET,
-            fill_events_v22::sat_u64(principal_portion),
-            fill_events_v22::sat_u64(earnings_portion),
-            shares_u64,
-        );
         Ok(())
     }
 
@@ -34966,314 +36058,17 @@ pub mod processor {
 
         // Sync the ledger from the live bucket, persist, read current earnings,
         // and compute/consume the wrapper-side LP fee claim.
-        let (total_earnings, available, cfg_after) = {
-            let mut market_data = market_ai.try_borrow_mut_data()?;
-            let (mut cfg, mut group) = state::market_view_mut(&mut market_data)?;
-            // MODE GATE (Finding 1) -- modelled on `handle_deposit_to_lp_vault`
-            // mode gate, NOT on `handle_withdraw_protocol_fee`'s `live_mode`
-            // / `resolved_mode` block, and deliberately the STRICTER of the two.
-            //
-            // Rationale. What this crank does is functionally a DEPOSIT into the
-            // LP backing domain: it calls the same
-            // `add_fresh_counterparty_backing_view` with the same
-            // `LP_VAULT_BACKING_EXPIRY_SLOT` and credits the same
-            // `ledger.total_principal_atoms`. It differs from a real deposit only
-            // in where the atoms come from (senior insurance rather than the
-            // depositor's token account) and in that NOBODY has to authorise it --
-            // tag 78 carries no authority signature at all, only
-            // `expect_signer(cranker)` on an arbitrary fee payer. A handler that
-            // anyone can fire at any moment should not be reachable in more market
-            // states than the same operation performed by its own beneficiary.
-            //
-            // Why not the protocol-fee model. `handle_withdraw_protocol_fee` may
-            // run in Resolved because it (a) requires the protocol fee authority's
-            // signature, and (b) EXTINGUISHES the claim -- atoms leave to an
-            // authority-owned token account and no downstream obligation survives,
-            // which is why the `materialized_portfolio_count == 0 && c_tot == 0`
-            // precondition is sufficient there. This crank does the opposite: it
-            // CONVERTS senior insurance into a junior LP claim that must still be
-            // paid out later through `RequestRedeemLpShares` -> `ExecuteRedemption`.
-            // "Safe to drain now" therefore does not transfer, and creating fresh
-            // backing on a market that is winding down is meaningless.
-            //
-            // Concretely blocked:
-            //   * Recovery (mode 2) -- the failure in the finding. Post-solvency-
-            //     event, `header.insurance` IS the recovery buffer; any signer
-            //     could otherwise convert up to `lp_fee_accrued - lp_fee_withdrawn`
-            //     of it into junior LP backing and have LPs redeem it out.
-            //   * Resolved (mode 1) -- same conversion, before trader portfolios
-            //     are materialised.
-            //   * Live-but-matured -- `reject_permissionless_resolve_matured_live_view`
-            //     is what `handle_deposit_to_lp_vault` uses to stop permissionless
-            //     writes to a market that is past its stale-resolve horizon and is
-            //     merely awaiting someone to resolve it.
-            //
-            // The claim is NOT lost in any of these states: nothing is marked
-            // withdrawn on a rejected crank, so `lp_fee_accrued - lp_fee_withdrawn`
-            // stays fully claimable if the market returns to Live.
-            // P3 (Earn redeem-lock fix, 2026-09-30): on a BOUND vault, a Resolved market that is
-            // TERMINAL-FLAT (no materialized portfolio, c_tot == 0 — exactly the state in which
-            // Resolved Earn redemption is allowed, #377) may harvest the LP fee leg into backing
-            // and the senior claim. Otherwise fees accrued before resolution could never reach
-            // NAV and bound redemption (which requires H == 0) would be locked forever. At
-            // terminal-flat no trader payout can still draw on insurance, so the Finding-1
-            // hazard (converting insurance that still backs traders) cannot arise; the clamp in
-            // `lp_vault_harvestable_fee_atoms` keeps reserved/budgeted insurance untouched.
-            // Earn-drain §5 (2026-10-04): NON-bound vaults get the same terminal-flat harvest. On
-            // a non-bound market the stranded value (claim-free engine Residual, and pot backing
-            // the ledger books as loss although it is physically there) otherwise stays in the
-            // vault forever: 77 prices from the ledger and nothing else can reach it. At
-            // terminal-flat no trader can draw on insurance or on the pots, so the Finding-1
-            // hazard does not arise here either; open receipts keep their reserved residual
-            // (`nonbound_terminal_absorb` only reconciles pot backing then).
-            let (terminal_flat, receipts_open) = resolved_terminal_flat(&group)?;
-            let resolved_terminal_harvest = terminal_flat;
-            if group.header.mode != 0 && !resolved_terminal_harvest {
-                return Err(PercolatorError::EngineLockActive.into());
-            }
-            if !resolved_terminal_harvest {
-                reject_permissionless_resolve_matured_live_view(&cfg, &group)?;
-            }
-            // PROG-1: verify the vault is still the backing authority for this domain.
-            // handle_deposit_to_lp_vault and handle_execute_redemption both enforce this;
-            // without the check here, a fee crank after an asset_admin authority rotation
-            // inflates insurance_fee_snapshot_atoms with earnings the vault does not own,
-            // causing LP holders to lose claim to fees in the gap when authority is restored.
-            let authorities = domain_authorities_from_view(&group, &cfg, domain)?;
-            if authorities.backing_bucket_authority != registry_pda.to_bytes() {
-                return Err(PercolatorError::LpVaultAuthorityMismatch.into());
-            }
-            let (_, bucket) = backing_domain_parts_view(&group, domain)?;
-            let mut ledger_data = ledger_ai.try_borrow_mut_data()?;
-            let (mut ledger, initialized) = read_or_new_backing_domain_ledger(
-                &ledger_data,
-                market_ai.key.to_bytes(),
-                registry_pda.to_bytes(),
-                target_domain,
-                &bucket,
-            )?;
-            sync_backing_domain_ledger(&mut ledger, &bucket)?;
-            let te = ledger.total_earnings_atoms;
-
-            // Claim capacity. Monotonic invariant:
-            // lp_fee_withdrawn_atoms <= lp_fee_accrued_atoms, always — so the
-            // subtraction can only underflow on a corrupt config, which fails
-            // closed.
-            // #411: computed by `lp_vault_harvestable_fee_atoms`, which
-            // `handle_deposit_to_lp_vault` also calls. Deliberately shared — a deposit must
-            // be priced against exactly what a crank in the same slot would realize, and
-            // two separate copies of this clamp would drift and reopen that bug. The
-            // reasoning that used to live here (three legs share one surplus pool with no
-            // cross-leg accounting, so an unclamped claim makes the last leg to crank fail
-            // out of the engine) now lives on the helper.
-            let available = lp_vault_harvestable_fee_atoms(&cfg, &group)?;
-            // F-14 (P3-d): on a TERMINAL claim-free Resolved bound market, first let the engine
-            // run its own claim-free recredit for this asset (insurance's entitled overlap,
-            // upstream 76a86f48), then absorb whatever claim-free RESIDUAL is left
-            // (vault - c_tot - insurance - provider earnings - fresh backing: tokens nobody's
-            // counter owns, created when outside winners were paid from these pots and the
-            // loss side refilled them) into the vault's OWN pot. Seniors then take it first
-            // through min(physical, C); the junior only what is left over C (tag 102).
-            let absorbed = if resolved_terminal_harvest && bound_tail.is_none() {
-                nonbound_terminal_absorb(&mut group, domain, &mut ledger, receipts_open)?
-            } else if resolved_terminal_harvest && receipts_open {
-                // P3 option (b): receipts are open, so the residual is reserved for them (no
-                // engine recredit, no residual absorption); only the stray (claim-free POT
-                // backing, never receipt value) becomes the vault's.
-                let stray = vault_absorb_terminal_stray(&mut group, domain)?;
-                if stray != 0 {
-                    let (_, bucket_after) = backing_domain_parts_view(&group, domain)?;
-                    ledger.last_observed_unavailable_principal_atoms =
-                        backing_unavailable_principal_atoms(&bucket_after)?;
-                    ledger.total_principal_atoms = ledger
-                        .total_principal_atoms
-                        .checked_add(stray)
-                        .ok_or(PercolatorError::EngineArithmeticOverflow)?;
-                }
-                stray
-            } else if resolved_terminal_harvest {
-                // F-1: every configured asset's insurance recredit runs before the slab-global
-                // residual is absorbed (`terminal_recredit_all_assets`).
-                match terminal_recredit_all_assets(&mut group, domain / 2).map(|ready| {
-                    if ready { Ok(()) } else { Err(percolator::V16Error::LockActive) }
-                })? {
-                    Ok(_) => {
-                        let residual = vault_terminal_residual_atoms(&group)?;
-                        if residual != 0 {
-                            add_fresh_counterparty_backing_view(
-                                &mut group,
-                                domain,
-                                residual
-                                    .checked_mul(BOUND_SCALE)
-                                    .ok_or(PercolatorError::EngineArithmeticOverflow)?,
-                                crate::constants::LP_VAULT_BACKING_EXPIRY_SLOT,
-                            )?;
-                            {
-                                let (_, bucket_after) = backing_domain_parts_view(&group, domain)?;
-                                ledger.last_observed_unavailable_principal_atoms =
-                                    backing_unavailable_principal_atoms(&bucket_after)?;
-                            }
-                            ledger.total_principal_atoms = ledger
-                                .total_principal_atoms
-                                .checked_add(residual)
-                                .ok_or(PercolatorError::EngineArithmeticOverflow)?;
-                            group.validate_shape().map_err(map_v16_error)?;
-                        }
-                        // Stranded pot backing: loss backing whose winners all exited sits in a
-                        // pot the vault never funded (often ledger-less). Make it the vault's.
-                        let stray = vault_absorb_terminal_stray(&mut group, domain)?;
-                        if stray != 0 {
-                            let (_, bucket_after) = backing_domain_parts_view(&group, domain)?;
-                            ledger.last_observed_unavailable_principal_atoms =
-                                backing_unavailable_principal_atoms(&bucket_after)?;
-                            ledger.total_principal_atoms = ledger
-                                .total_principal_atoms
-                                .checked_add(stray)
-                                .ok_or(PercolatorError::EngineArithmeticOverflow)?;
-                        }
-                        residual
-                            .checked_add(stray)
-                            .ok_or(PercolatorError::EngineArithmeticOverflow)?
-                    }
-                    Err(percolator::V16Error::LockActive) => 0,
-                    Err(e) => return Err(map_v16_error(e)),
-                }
-            } else {
-                0
-            };
-            // Zero case: nothing accrued, or the surplus pool is currently dry
-            // (another leg got there first). Same error either way — the claim
-            // is NOT marked withdrawn, so it stays fully claimable next crank.
-            // Deadlock fix (frontend-lane review): on a terminal Resolved bound market the
-            // crank is also the residual step 77 waits for; if the engine's own recredit cleared
-            // the residual (or nothing was pending), succeed as a no-op instead of reverting it.
-            if available == 0 && absorbed == 0 && !resolved_terminal_harvest && !draw_booked {
-                return Err(PercolatorError::LpVaultNoFeesToCrank.into());
-            }
-            if available == 0 {
-                write_or_init_backing_domain_ledger(&mut ledger_data, &ledger, initialized)?;
-                (te, 0u128, cfg)
-            } else {
-
-            // ── Reclassify `available` atoms: senior insurance → LP backing. ──
-            // No token moves. See the MECHANISM block on this handler.
-            let v_before = group.header.vault.get();
-            group
-                .withdraw_insurance_surplus_not_atomic(available) // I−a, V−a
-                .map_err(map_v16_error)?;
-            group.header.vault = percolator::V16PodU128::new(v_before); // restore V
-            // Lane MEDIUM (2026-09-30): on a BOUND vault the seniors' claim is pooled across both
-            // pots, but every redemption draws from ONE pot, so a harvest booked into one pot
-            // left the other pot's seniors short of their fee share. Split the harvest pro rata
-            // to the two pots' principal (when the other ledger is passed writable).
-            let other_ledger_ai = if ledger_ai.key == own_ledger_ai.key {
-                sibling_ledger_ai
-            } else {
-                own_ledger_ai
-            };
-            let other_domain = sibling_domain(domain as u16) as usize;
-            let other_part = if bound_tail.is_some()
-                && other_ledger_ai.is_writable
-                && !other_ledger_ai.data_is_empty()
-            {
-                let od = other_ledger_ai.try_borrow_data()?;
-                let (_, ob) = backing_domain_parts_view(&group, other_domain)?;
-                let (ol, _) = read_or_new_backing_domain_ledger(
-                    &od,
-                    market_ai.key.to_bytes(),
-                    registry_pda.to_bytes(),
-                    other_domain as u16,
-                    &ob,
-                )?;
-                let p_t = ledger.total_principal_atoms;
-                let p_o = ol.total_principal_atoms;
-                match p_t.checked_add(p_o) {
-                    Some(tot) if tot != 0 && p_o != 0 => {
-                        vault_lp_v18::mul_div_floor(available, p_o, tot)
-                            .ok_or(PercolatorError::EngineArithmeticOverflow)?
-                    }
-                    _ => 0,
-                }
-            } else {
-                0
-            };
-            let target_part = available - other_part;
-            if target_part != 0 {
-                add_fresh_counterparty_backing_view(
-                    &mut group,
-                    domain,
-                    target_part
-                        .checked_mul(BOUND_SCALE)
-                        .ok_or(PercolatorError::EngineArithmeticOverflow)?, // FB += a·BOUND_SCALE
-                    crate::constants::LP_VAULT_BACKING_EXPIRY_SLOT,
-                )?;
-            }
-            if other_part != 0 {
-                let mut od = other_ledger_ai.try_borrow_mut_data()?;
-                let (_, ob) = backing_domain_parts_view(&group, other_domain)?;
-                let (mut ol, oinit) = read_or_new_backing_domain_ledger(
-                    &od,
-                    market_ai.key.to_bytes(),
-                    registry_pda.to_bytes(),
-                    other_domain as u16,
-                    &ob,
-                )?;
-                sync_backing_domain_ledger(&mut ol, &ob)?;
-                let expiry = if ob.status == BackingBucketStatusV16::Fresh {
-                    ob.expiry_slot
-                } else {
-                    crate::constants::LP_VAULT_BACKING_EXPIRY_SLOT
-                };
-                add_fresh_counterparty_backing_view(
-                    &mut group,
-                    other_domain,
-                    other_part
-                        .checked_mul(BOUND_SCALE)
-                        .ok_or(PercolatorError::EngineArithmeticOverflow)?,
-                    expiry,
-                )?;
-                let (_, ob_after) = backing_domain_parts_view(&group, other_domain)?;
-                ol.last_observed_unavailable_principal_atoms =
-                    backing_unavailable_principal_atoms(&ob_after)?;
-                ol.total_principal_atoms = ol
-                    .total_principal_atoms
-                    .checked_add(other_part)
-                    .ok_or(PercolatorError::EngineArithmeticOverflow)?;
-                write_or_init_backing_domain_ledger(&mut od, &ol, oinit)?;
-            }
-            // #413: re-baseline before booking the principal — same reasoning as the
-            // deposit and rebalance paths. The refill above lowers
-            // `consumed_liened_backing_num`, and the NEXT sync would otherwise read that
-            // drop as `cumulative_recovery_atoms` while these same atoms are also being
-            // added as principal directly below. The sync at the top of this handler ran
-            // against the pre-refill bucket, so pinning the watermark here is what keeps
-            // the two from counting the same value twice.
-            {
-                let (_, bucket_after) = backing_domain_parts_view(&group, domain)?;
-                ledger.last_observed_unavailable_principal_atoms =
-                    backing_unavailable_principal_atoms(&bucket_after)?;
-            }
-            // The LP-visible half: same shares, more principal ⇒ higher NAV ⇒ a
-            // strictly larger redeemable claim for every existing LP.
-            ledger.total_principal_atoms = ledger
-                .total_principal_atoms
-                .checked_add(target_part)
-                .ok_or(PercolatorError::EngineArithmeticOverflow)?;
-            // Conservation: C + (I−a) + E + (FB+a) = S against an unchanged V.
-            group.validate_shape().map_err(map_v16_error)?;
-            write_or_init_backing_domain_ledger(&mut ledger_data, &ledger, initialized)?;
-
-            // Mark withdrawn by exactly the CLAMPED `available` that was just
-            // applied — never `claim_capacity`. A clamped (partial) crank leaves
-            // `claim_capacity - available` claimable on the next crank rather
-            // than marking it paid without paying it.
-            cfg.lp_fee_withdrawn_atoms = cfg
-                .lp_fee_withdrawn_atoms
-                .checked_add(available)
-                .ok_or(PercolatorError::EngineArithmeticOverflow)?;
-            (te, available, cfg)
-            }
-        };
+        let (total_earnings, available, cfg_after) = lp_vault_crank_fees_book(
+            market_ai,
+            ledger_ai,
+            own_ledger_ai,
+            sibling_ledger_ai,
+            &registry_pda,
+            target_domain,
+            domain,
+            bound_tail.is_some(),
+            draw_booked,
+        )?;
 
         {
             let mut reg = state::read_lp_vault_registry(&registry_ai.try_borrow_data()?)?;
@@ -35293,11 +36088,337 @@ pub mod processor {
         // rather than the trade-fee sites' opt-in `cfg_after` pattern.
         state::write_wrapper_config(&mut market_ai.try_borrow_mut_data()?, &cfg_after)?;
         if let Some((_, _, st)) = bound_tail.as_ref() {
-            // Phase 2b G6 + the senior credit, out of line (this frame is frozen at 3,968 B).
+            // Phase 2b G6 + the senior credit, out of line (this frame is pinned, ci/sbf-frame-baseline.txt).
             let _ = no_real_seniors;
             p2b_credit_bound_fee_leg(program_id, accounts, st, available)?;
         }
         Ok(())
+    }
+
+    /// Tag 78's ledger sync + fee booking, moved out of `handle_lp_vault_crank_fees` unchanged so
+    /// the market view (which engine #385 grew by its `protection_observed` array) lives in this
+    /// frame instead of the handler's (the handler was 4224 B, past the 4096 B SBF frame).
+    /// Returns `(total_earnings, available, cfg_after)` exactly as the inline block did.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn lp_vault_crank_fees_book<'a>(
+        market_ai: &AccountInfo<'a>,
+        ledger_ai: &AccountInfo<'a>,
+        own_ledger_ai: &AccountInfo<'a>,
+        sibling_ledger_ai: &AccountInfo<'a>,
+        registry_pda: &Pubkey,
+        target_domain: u16,
+        domain: usize,
+        bound: bool,
+        draw_booked: bool,
+    ) -> Result<(u128, u128, WrapperConfigV16), ProgramError> {
+        let mut market_data = market_ai.try_borrow_mut_data()?;
+        let (mut cfg, mut group) = state::market_view_mut(&mut market_data)?;
+        // MODE GATE (Finding 1) -- modelled on `handle_deposit_to_lp_vault`
+        // mode gate, NOT on `handle_withdraw_protocol_fee`'s `live_mode`
+        // / `resolved_mode` block, and deliberately the STRICTER of the two.
+        //
+        // Rationale. What this crank does is functionally a DEPOSIT into the
+        // LP backing domain: it calls the same
+        // `add_fresh_counterparty_backing_view` with the same
+        // `LP_VAULT_BACKING_EXPIRY_SLOT` and credits the same
+        // `ledger.total_principal_atoms`. It differs from a real deposit only
+        // in where the atoms come from (senior insurance rather than the
+        // depositor's token account) and in that NOBODY has to authorise it --
+        // tag 78 carries no authority signature at all, only
+        // `expect_signer(cranker)` on an arbitrary fee payer. A handler that
+        // anyone can fire at any moment should not be reachable in more market
+        // states than the same operation performed by its own beneficiary.
+        //
+        // Why not the protocol-fee model. `handle_withdraw_protocol_fee` may
+        // run in Resolved because it (a) requires the protocol fee authority's
+        // signature, and (b) EXTINGUISHES the claim -- atoms leave to an
+        // authority-owned token account and no downstream obligation survives,
+        // which is why the `materialized_portfolio_count == 0 && c_tot == 0`
+        // precondition is sufficient there. This crank does the opposite: it
+        // CONVERTS senior insurance into a junior LP claim that must still be
+        // paid out later through `RequestRedeemLpShares` -> `ExecuteRedemption`.
+        // "Safe to drain now" therefore does not transfer, and creating fresh
+        // backing on a market that is winding down is meaningless.
+        //
+        // Concretely blocked:
+        //   * Recovery (mode 2) -- the failure in the finding. Post-solvency-
+        //     event, `header.insurance` IS the recovery buffer; any signer
+        //     could otherwise convert up to `lp_fee_accrued - lp_fee_withdrawn`
+        //     of it into junior LP backing and have LPs redeem it out.
+        //   * Resolved (mode 1) -- same conversion, before trader portfolios
+        //     are materialised.
+        //   * Live-but-matured -- `reject_permissionless_resolve_matured_live_view`
+        //     is what `handle_deposit_to_lp_vault` uses to stop permissionless
+        //     writes to a market that is past its stale-resolve horizon and is
+        //     merely awaiting someone to resolve it.
+        //
+        // The claim is NOT lost in any of these states: nothing is marked
+        // withdrawn on a rejected crank, so `lp_fee_accrued - lp_fee_withdrawn`
+        // stays fully claimable if the market returns to Live.
+        // P3 (Earn redeem-lock fix, 2026-09-30): on a BOUND vault, a Resolved market that is
+        // TERMINAL-FLAT (no materialized portfolio, c_tot == 0 — exactly the state in which
+        // Resolved Earn redemption is allowed, #377) may harvest the LP fee leg into backing
+        // and the senior claim. Otherwise fees accrued before resolution could never reach
+        // NAV and bound redemption (which requires H == 0) would be locked forever. At
+        // terminal-flat no trader payout can still draw on insurance, so the Finding-1
+        // hazard (converting insurance that still backs traders) cannot arise; the clamp in
+        // `lp_vault_harvestable_fee_atoms` keeps reserved/budgeted insurance untouched.
+        // Earn-drain §5 (2026-10-04): NON-bound vaults get the same terminal-flat harvest. On
+        // a non-bound market the stranded value (claim-free engine Residual, and pot backing
+        // the ledger books as loss although it is physically there) otherwise stays in the
+        // vault forever: 77 prices from the ledger and nothing else can reach it. At
+        // terminal-flat no trader can draw on insurance or on the pots, so the Finding-1
+        // hazard does not arise here either; open receipts keep their reserved residual
+        // (`nonbound_terminal_absorb` only reconciles pot backing then).
+        let (terminal_flat, receipts_open) = resolved_terminal_flat(&group)?;
+        let resolved_terminal_harvest = terminal_flat;
+        if group.header.mode != 0 && !resolved_terminal_harvest {
+            return Err(PercolatorError::EngineLockActive.into());
+        }
+        if !resolved_terminal_harvest {
+            reject_permissionless_resolve_matured_live_view(&cfg, &group)?;
+        }
+        // PROG-1: verify the vault is still the backing authority for this domain.
+        // handle_deposit_to_lp_vault and handle_execute_redemption both enforce this;
+        // without the check here, a fee crank after an asset_admin authority rotation
+        // inflates insurance_fee_snapshot_atoms with earnings the vault does not own,
+        // causing LP holders to lose claim to fees in the gap when authority is restored.
+        let authorities = domain_authorities_from_view(&group, &cfg, domain)?;
+        if authorities.backing_bucket_authority != registry_pda.to_bytes() {
+            return Err(PercolatorError::LpVaultAuthorityMismatch.into());
+        }
+        let (_, bucket) = backing_domain_parts_view(&group, domain)?;
+        let mut ledger_data = ledger_ai.try_borrow_mut_data()?;
+        let (mut ledger, initialized) = read_or_new_backing_domain_ledger(
+            &ledger_data,
+            market_ai.key.to_bytes(),
+            registry_pda.to_bytes(),
+            target_domain,
+            &bucket,
+        )?;
+        sync_backing_domain_ledger(&mut ledger, &bucket)?;
+        let te = ledger.total_earnings_atoms;
+
+        // Claim capacity. Monotonic invariant:
+        // lp_fee_withdrawn_atoms <= lp_fee_accrued_atoms, always — so the
+        // subtraction can only underflow on a corrupt config, which fails
+        // closed.
+        // #411: computed by `lp_vault_harvestable_fee_atoms`, which
+        // `handle_deposit_to_lp_vault` also calls. Deliberately shared — a deposit must
+        // be priced against exactly what a crank in the same slot would realize, and
+        // two separate copies of this clamp would drift and reopen that bug. The
+        // reasoning that used to live here (three legs share one surplus pool with no
+        // cross-leg accounting, so an unclamped claim makes the last leg to crank fail
+        // out of the engine) now lives on the helper.
+        let available = lp_vault_harvestable_fee_atoms(&cfg, &group)?;
+        // F-14 (P3-d): on a TERMINAL claim-free Resolved bound market, first let the engine
+        // run its own claim-free recredit for this asset (insurance's entitled overlap,
+        // upstream 76a86f48), then absorb whatever claim-free RESIDUAL is left
+        // (vault - c_tot - insurance - provider earnings - fresh backing: tokens nobody's
+        // counter owns, created when outside winners were paid from these pots and the
+        // loss side refilled them) into the vault's OWN pot. Seniors then take it first
+        // through min(physical, C); the junior only what is left over C (tag 102).
+        let absorbed = if resolved_terminal_harvest && !bound {
+            nonbound_terminal_absorb(&mut group, domain, &mut ledger, receipts_open)?
+        } else if resolved_terminal_harvest && receipts_open {
+            // P3 option (b): receipts are open, so the residual is reserved for them (no
+            // engine recredit, no residual absorption); only the stray (claim-free POT
+            // backing, never receipt value) becomes the vault's.
+            let stray = vault_absorb_terminal_stray(&mut group, domain)?;
+            if stray != 0 {
+                let (_, bucket_after) = backing_domain_parts_view(&group, domain)?;
+                ledger.last_observed_unavailable_principal_atoms =
+                    backing_unavailable_principal_atoms(&bucket_after)?;
+                ledger.total_principal_atoms = ledger
+                    .total_principal_atoms
+                    .checked_add(stray)
+                    .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+            }
+            stray
+        } else if resolved_terminal_harvest {
+            // F-1: every configured asset's insurance recredit runs before the slab-global
+            // residual is absorbed (`terminal_recredit_all_assets`).
+            match terminal_recredit_all_assets(&mut group, domain / 2).map(|ready| {
+                if ready { Ok(()) } else { Err(percolator::V16Error::LockActive) }
+            })? {
+                Ok(_) => {
+                    let residual = vault_terminal_residual_atoms(&group)?;
+                    if residual != 0 {
+                        add_fresh_counterparty_backing_view(
+                            &mut group,
+                            domain,
+                            residual
+                                .checked_mul(BOUND_SCALE)
+                                .ok_or(PercolatorError::EngineArithmeticOverflow)?,
+                            crate::constants::LP_VAULT_BACKING_EXPIRY_SLOT,
+                        )?;
+                        {
+                            let (_, bucket_after) = backing_domain_parts_view(&group, domain)?;
+                            ledger.last_observed_unavailable_principal_atoms =
+                                backing_unavailable_principal_atoms(&bucket_after)?;
+                        }
+                        ledger.total_principal_atoms = ledger
+                            .total_principal_atoms
+                            .checked_add(residual)
+                            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+                        group.validate_shape().map_err(map_v16_error)?;
+                    }
+                    // Stranded pot backing: loss backing whose winners all exited sits in a
+                    // pot the vault never funded (often ledger-less). Make it the vault's.
+                    let stray = vault_absorb_terminal_stray(&mut group, domain)?;
+                    if stray != 0 {
+                        let (_, bucket_after) = backing_domain_parts_view(&group, domain)?;
+                        ledger.last_observed_unavailable_principal_atoms =
+                            backing_unavailable_principal_atoms(&bucket_after)?;
+                        ledger.total_principal_atoms = ledger
+                            .total_principal_atoms
+                            .checked_add(stray)
+                            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+                    }
+                    residual
+                        .checked_add(stray)
+                        .ok_or(PercolatorError::EngineArithmeticOverflow)?
+                }
+                Err(percolator::V16Error::LockActive) => 0,
+                Err(e) => return Err(map_v16_error(e)),
+            }
+        } else {
+            0
+        };
+        // Zero case: nothing accrued, or the surplus pool is currently dry
+        // (another leg got there first). Same error either way — the claim
+        // is NOT marked withdrawn, so it stays fully claimable next crank.
+        // Deadlock fix (frontend-lane review): on a terminal Resolved bound market the
+        // crank is also the residual step 77 waits for; if the engine's own recredit cleared
+        // the residual (or nothing was pending), succeed as a no-op instead of reverting it.
+        if available == 0 && absorbed == 0 && !resolved_terminal_harvest && !draw_booked {
+            return Err(PercolatorError::LpVaultNoFeesToCrank.into());
+        }
+        let booked = if available == 0 {
+            write_or_init_backing_domain_ledger(&mut ledger_data, &ledger, initialized)?;
+            (te, 0u128, cfg)
+        } else {
+
+        // ── Reclassify `available` atoms: senior insurance → LP backing. ──
+        // No token moves. See the MECHANISM block on this handler.
+        let v_before = group.header.vault.get();
+        group
+            .withdraw_insurance_surplus_not_atomic(available) // I−a, V−a
+            .map_err(map_v16_error)?;
+        group.header.vault = percolator::V16PodU128::new(v_before); // restore V
+        // Lane MEDIUM (2026-09-30): on a BOUND vault the seniors' claim is pooled across both
+        // pots, but every redemption draws from ONE pot, so a harvest booked into one pot
+        // left the other pot's seniors short of their fee share. Split the harvest pro rata
+        // to the two pots' principal (when the other ledger is passed writable).
+        let other_ledger_ai = if ledger_ai.key == own_ledger_ai.key {
+            sibling_ledger_ai
+        } else {
+            own_ledger_ai
+        };
+        let other_domain = sibling_domain(domain as u16) as usize;
+        let other_part = if bound
+            && other_ledger_ai.is_writable
+            && !other_ledger_ai.data_is_empty()
+        {
+            let od = other_ledger_ai.try_borrow_data()?;
+            let (_, ob) = backing_domain_parts_view(&group, other_domain)?;
+            let (ol, _) = read_or_new_backing_domain_ledger(
+                &od,
+                market_ai.key.to_bytes(),
+                registry_pda.to_bytes(),
+                other_domain as u16,
+                &ob,
+            )?;
+            let p_t = ledger.total_principal_atoms;
+            let p_o = ol.total_principal_atoms;
+            match p_t.checked_add(p_o) {
+                Some(tot) if tot != 0 && p_o != 0 => {
+                    vault_lp_v18::mul_div_floor(available, p_o, tot)
+                        .ok_or(PercolatorError::EngineArithmeticOverflow)?
+                }
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        let target_part = available - other_part;
+        if target_part != 0 {
+            add_fresh_counterparty_backing_view(
+                &mut group,
+                domain,
+                target_part
+                    .checked_mul(BOUND_SCALE)
+                    .ok_or(PercolatorError::EngineArithmeticOverflow)?, // FB += a·BOUND_SCALE
+                crate::constants::LP_VAULT_BACKING_EXPIRY_SLOT,
+            )?;
+        }
+        if other_part != 0 {
+            let mut od = other_ledger_ai.try_borrow_mut_data()?;
+            let (_, ob) = backing_domain_parts_view(&group, other_domain)?;
+            let (mut ol, oinit) = read_or_new_backing_domain_ledger(
+                &od,
+                market_ai.key.to_bytes(),
+                registry_pda.to_bytes(),
+                other_domain as u16,
+                &ob,
+            )?;
+            sync_backing_domain_ledger(&mut ol, &ob)?;
+            let expiry = if ob.status == BackingBucketStatusV16::Fresh {
+                ob.expiry_slot
+            } else {
+                crate::constants::LP_VAULT_BACKING_EXPIRY_SLOT
+            };
+            add_fresh_counterparty_backing_view(
+                &mut group,
+                other_domain,
+                other_part
+                    .checked_mul(BOUND_SCALE)
+                    .ok_or(PercolatorError::EngineArithmeticOverflow)?,
+                expiry,
+            )?;
+            let (_, ob_after) = backing_domain_parts_view(&group, other_domain)?;
+            ol.last_observed_unavailable_principal_atoms =
+                backing_unavailable_principal_atoms(&ob_after)?;
+            ol.total_principal_atoms = ol
+                .total_principal_atoms
+                .checked_add(other_part)
+                .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+            write_or_init_backing_domain_ledger(&mut od, &ol, oinit)?;
+        }
+        // #413: re-baseline before booking the principal — same reasoning as the
+        // deposit and rebalance paths. The refill above lowers
+        // `consumed_liened_backing_num`, and the NEXT sync would otherwise read that
+        // drop as `cumulative_recovery_atoms` while these same atoms are also being
+        // added as principal directly below. The sync at the top of this handler ran
+        // against the pre-refill bucket, so pinning the watermark here is what keeps
+        // the two from counting the same value twice.
+        {
+            let (_, bucket_after) = backing_domain_parts_view(&group, domain)?;
+            ledger.last_observed_unavailable_principal_atoms =
+                backing_unavailable_principal_atoms(&bucket_after)?;
+        }
+        // The LP-visible half: same shares, more principal ⇒ higher NAV ⇒ a
+        // strictly larger redeemable claim for every existing LP.
+        ledger.total_principal_atoms = ledger
+            .total_principal_atoms
+            .checked_add(target_part)
+            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+        // Conservation: C + (I−a) + E + (FB+a) = S against an unchanged V.
+        group.validate_shape().map_err(map_v16_error)?;
+        write_or_init_backing_domain_ledger(&mut ledger_data, &ledger, initialized)?;
+
+        // Mark withdrawn by exactly the CLAMPED `available` that was just
+        // applied — never `claim_capacity`. A clamped (partial) crank leaves
+        // `claim_capacity - available` claimable on the next crank rather
+        // than marking it paid without paying it.
+        cfg.lp_fee_withdrawn_atoms = cfg
+            .lp_fee_withdrawn_atoms
+            .checked_add(available)
+            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+        (te, available, cfg)
+        };
+        Ok(booked)
     }
 
     /// Tag 78's bound tail: split the harvested leg (G6 waterfall when the ext exists, else all to
@@ -35839,6 +36960,20 @@ pub mod processor {
                 return Err(PercolatorError::LpVaultSharesOutstanding.into());
             }
         }
+        // sync-1ec11db F1: with the market writable (optional, so the 4-account wire is
+        // unchanged), clear asset 0's registry marker; CloseSlab then no longer needs the
+        // (now empty) registry PDA. A read-only market leaves the marker set and CloseSlab
+        // accepts the empty PDA in its trailing accounts instead.
+        if market_ai.is_writable {
+            let mut market_data = market_ai.try_borrow_mut_data()?;
+            let mut profile0 = state::read_asset_oracle_profile(&market_data, 0)?;
+            let mut aux = state::aux_rent_marker(&profile0);
+            if aux.lp_vault_registry_open {
+                aux.lp_vault_registry_open = false;
+                state::set_aux_rent_marker(&mut profile0, &aux);
+                state::write_asset_oracle_profile(&mut market_data, 0, &profile0)?;
+            }
+        }
         // Close the registry PDA: zero data + reclaim rent to admin.
         {
             let mut data = registry_ai.try_borrow_mut_data()?;
@@ -36060,13 +37195,50 @@ pub mod processor {
         if atoms == 0 {
             return Ok(());
         }
-        let num = atoms
-            .checked_mul(BOUND_SCALE)
-            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
         let vault_before = group.header.vault.get();
         if atoms > vault_before {
             return Err(PercolatorError::EngineLockActive.into());
         }
+        vault_pot_fresh_backing_decrement(group, domain, atoms)?;
+        group.header.vault = percolator::V16PodU128::new(vault_before - atoms);
+        vault_pot_owned_adjust(group, domain, atoms, false)?;
+        Ok(())
+    }
+
+    /// Info-1 (vault-pot guard review): decrement `atoms` of pot `domain`'s UNOWNED Fresh backing
+    /// (loser-paid stray, `fresh - vault-owned`) without touching `header.vault`, the vault-owned
+    /// counter or the engine's provider-principal mirror. The atoms stay in the vault as
+    /// claim-free residual. Refuses more than the pot's stray, so it can never reach owned
+    /// principal (and so never the Fix C mirror).
+    #[inline(never)]
+    fn vault_pot_unowned_decrement(
+        group: &mut state::MarketViewMutV16<'_>,
+        domain: usize,
+        atoms: u128,
+    ) -> ProgramResult {
+        if atoms == 0 {
+            return Ok(());
+        }
+        let (_, bucket) = backing_domain_parts_view(group, domain)?;
+        let stray = (bucket.fresh_unliened_backing_num / BOUND_SCALE).saturating_sub(vault_pot_owned(group, domain)?);
+        if atoms > stray {
+            return Err(PercolatorError::EngineLockActive.into());
+        }
+        vault_pot_fresh_backing_decrement(group, domain, atoms)
+    }
+
+    /// The engine-side half shared by the two decrements above: pot `domain`'s Fresh unliened
+    /// backing, its source's fresh reserve and the header aggregate drop by `atoms` (credit rate
+    /// recomputed; fails with NO mutation if the pot would be left under-backed against its
+    /// claims). `header.vault`, vault-owned and the principal mirror are the caller's.
+    fn vault_pot_fresh_backing_decrement(
+        group: &mut state::MarketViewMutV16<'_>,
+        domain: usize,
+        atoms: u128,
+    ) -> ProgramResult {
+        let num = atoms
+            .checked_mul(BOUND_SCALE)
+            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
         let asset_index = domain / 2;
         if asset_index >= group.markets.len() {
             return Err(PercolatorError::InvalidInstruction.into());
@@ -36094,7 +37266,7 @@ pub mod processor {
         source_after.fresh_reserved_backing_num -= num;
         source_after.credit_rate_num =
             expected_source_credit_rate_num(source_after).map_err(map_v16_error)?;
-        if source_after.credit_rate_num != percolator::CREDIT_RATE_SCALE {
+        if !source_backing_covers_claim_bound(source_after).map_err(map_v16_error)? {
             return Err(PercolatorError::EngineLockActive.into());
         }
         source_after.credit_epoch = source_after
@@ -36130,8 +37302,6 @@ pub mod processor {
                 .checked_add(1)
                 .ok_or(PercolatorError::EngineArithmeticOverflow)?,
         );
-        group.header.vault = percolator::V16PodU128::new(vault_before - atoms);
-        vault_pot_owned_adjust(group, domain, atoms, false)?;
         Ok(())
     }
 
@@ -37144,7 +38314,16 @@ pub mod processor {
             return Ok(());
         }
         let mut from_free = vault_pot_free_backing_num(&from_source, &from_bucket) / BOUND_SCALE;
-        if nonbound_need_ledger.is_some() {
+        if nonbound_need_ledger.is_none() {
+            // C-03 (audit-1205, verify-1205-1): on a BOUND vault only the sibling's VAULT-OWNED
+            // atoms may move. Claim-free backing beyond the owned counter is loss backing the
+            // engine routed there for winners whose claims are not registered yet (untouched;
+            // the same reason `vault_pot_drawable_atoms` caps at owned), and the move below
+            // credits every atom as owned principal (and Fix C provider principal) at the
+            // destination. Uncapped, a senior exit laundered that stray into owned principal and
+            // left the untouched winners' pot under-backed. Tag 91's P2-3 fix, applied here.
+            from_free = from_free.min(vault_pot_owned(group, from_domain)?);
+        } else {
             if !from_init
                 || !policy_v16::backing_principal_withdrawal_is_fresh(
                     from_bucket.expiry_slot,
@@ -37730,6 +38909,283 @@ pub mod processor {
         Ok(credited)
     }
 
+    /// Vault-pot guard for the short-paid winner (engine #249 / Fix C; Khubair 2026-12-05).
+    ///
+    /// At Resolved terminal-flat with receipts OPEN, if the engine's #249 junior payout need is
+    /// positive (the payout ledger's `snapshot_residual` is below `ceil(claim bound)`, so an open
+    /// receipt is paid at a rate below one), the loser-paid STRAY of the bound asset's pots (Fresh,
+    /// claim-free backing beyond the vault-owned counter, `vault_terminal_stray_atoms`) is not the
+    /// vault's: in the engine it lapses with the bucket into the junior pool and raises the
+    /// receipts (`resolved_counterparty_backing_surplus` keeps the need back; Fix C never lets the
+    /// provider take backing beyond its principal). The wrapper's bound pots never lapse (sentinel
+    /// restamp), so do the lapse's work for exactly that part here, BEFORE 77/78/102/110 can absorb
+    /// or price it: release `min(stray, need)` from the pots into the claim-free residual
+    /// (`header.vault` unchanged, the pot's UNOWNED fresh backing down through
+    /// `vault_pot_unowned_decrement`; vault-owned counter and principal mirror never touched) and
+    /// credit it to the payout
+    /// ledger exactly as the engine credits post-snapshot residual released by an expiry
+    /// (`credit_post_snapshot_residual_not_atomic`: snapshot residual and legacy snapshot up, rate
+    /// recomputed). The short receipts are then paid from the residual (P3 option (b)) at the
+    /// raised rate; stray above the need stays where it was (F-14). No-op when the need is 0.
+    /// Returns the atoms released.
+    #[inline(never)]
+    fn vault_release_terminal_stray_to_short_receipts(
+        group: &mut state::MarketViewMutV16<'_>,
+    ) -> Result<u128, ProgramError> {
+        if group.header.payout_snapshot_captured == 0 || !resolved_terminal_flat(group)?.1 {
+            return Ok(0);
+        }
+        let Some(a) = market_bound_vault_asset(group)? else {
+            return Ok(0);
+        };
+        let mut ledger = group
+            .header
+            .resolved_payout_ledger
+            .try_to_runtime()
+            .map_err(map_v16_error)?;
+        // P2-1: a halted payout ledger fails closed, as the engine's `resolved_junior_payout_pool`
+        // does (RecoveryRequired), so no exit can move stray while payouts are halted.
+        if ledger.payout_halted {
+            return Err(map_v16_error(percolator::V16Error::RecoveryRequired));
+        }
+        let bound_num = ledger
+            .terminal_claim_exact_receipts_num
+            .checked_add(ledger.terminal_claim_bound_unreceipted_num)
+            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+        // `kernel_resolved_junior_backing_need_num`, in atoms.
+        let need = bound_num.div_ceil(BOUND_SCALE).saturating_sub(ledger.snapshot_residual);
+        if need == 0 {
+            return Ok(0);
+        }
+        let stray = vault_terminal_stray_atoms(group, a)?;
+        let mut released = 0u128;
+        for (i, d) in [a * 2, a * 2 + 1].into_iter().enumerate() {
+            let x = stray[i].min(need - released);
+            if x == 0 {
+                continue;
+            }
+            // Info-1: unowned backing only; `header.vault`, vault-owned and the principal mirror
+            // are never touched (no decrement-and-restore round trip).
+            vault_pot_unowned_decrement(group, d, x)?;
+            released += x;
+            solana_program::log::sol_log(&alloc::format!(
+                "p3_terminal_stray_to_short_receipts from={} atoms={} need={}",
+                d, x, need
+            ));
+        }
+        if released == 0 {
+            return Ok(0);
+        }
+        ledger.snapshot_residual = ledger
+            .snapshot_residual
+            .checked_add(released)
+            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+        // `kernel_recompute_resolved_payout_rate` (bound_num > 0 here: the need is positive).
+        ledger.current_payout_rate_num = ledger
+            .snapshot_residual
+            .checked_mul(BOUND_SCALE)
+            .ok_or(PercolatorError::EngineArithmeticOverflow)?
+            .min(bound_num);
+        ledger.current_payout_rate_den = bound_num;
+        group.header.payout_snapshot = percolator::V16PodU128::new(
+            group
+                .header
+                .payout_snapshot
+                .get()
+                .checked_add(released)
+                .ok_or(PercolatorError::EngineArithmeticOverflow)?,
+        );
+        group.header.resolved_payout_ledger =
+            percolator::ResolvedPayoutLedgerV16Account::from_runtime(&ledger);
+        group.validate_shape().map_err(map_v16_error)?;
+        Ok(released)
+    }
+
+    /// Runs `vault_release_terminal_stray_to_short_receipts` on every writable market account in
+    /// `accounts`, before a Resolved vault-pot exit (77/78/102/110) can absorb or price the stray.
+    #[inline(never)]
+    fn vault_release_terminal_stray_in_writable_markets(
+        program_id: &Pubkey,
+        accounts: &[AccountInfo],
+    ) -> ProgramResult {
+        for ai in accounts.iter() {
+            if !ai.is_writable || ai.owner != program_id {
+                continue;
+            }
+            let Ok(mut data) = ai.try_borrow_mut_data() else {
+                continue;
+            };
+            if data.len() < crate::constants::MIN_MARKET_ACCOUNT_LEN {
+                continue;
+            }
+            let Ok((cfg, mut group)) = state::market_view_mut(&mut data) else {
+                continue;
+            };
+            vault_release_terminal_stray_to_short_receipts(&mut group)?;
+            nonbound_release_terminal_stray_to_short_receipts(program_id, ai.key, &cfg, &mut group, accounts)?;
+        }
+        Ok(())
+    }
+
+    /// C-01 (audit-1205, verify-1205-1; follow-up to #809): the NON-bound sibling of
+    /// `vault_release_terminal_stray_to_short_receipts`. On a market with no bound vault LP, the
+    /// LP-vault registry's pots are stamped with the sentinel too (deposits, the C-04 re-stamp), so
+    /// the loser-paid stray left in them never lapses into the junior pool either, and an open
+    /// short receipt stayed short (`source_fresh_backing_total_num > 0`, rate below one) until the
+    /// pots drained. Same gates, same conservation and the same payout-ledger credit as the bound
+    /// path; only the stray measure differs. For a non-bound pot the vault's claim is BOTH the
+    /// vault-owned counter and the LP-vault ledger principal (which can exceed the counter: A3
+    /// relabel, fee-crank principal), so the stray is `fresh - max(owned, ledger principal)`. The
+    /// ledger is read from the canonical `lp_backing_ledger` PDA when it is among the instruction's
+    /// accounts (every 77/78/91/102/110 that exits a pot is handed that pot's ledger); a pot whose
+    /// ledger is not passed, or does not decode, releases nothing (its stray stays protected: the
+    /// per-pot E3 reading never prices it and 78 leaves it alone while receipts are open, F-2).
+    /// A halted payout ledger fails closed (P2-1) whenever a registry pot holds stray.
+    #[inline(never)]
+    fn nonbound_release_terminal_stray_to_short_receipts(
+        program_id: &Pubkey,
+        market_key: &Pubkey,
+        cfg: &WrapperConfigV16,
+        group: &mut state::MarketViewMutV16<'_>,
+        accounts: &[AccountInfo],
+    ) -> Result<u128, ProgramError> {
+        if group.header.payout_snapshot_captured == 0 || !resolved_terminal_flat(group)?.1 {
+            return Ok(0);
+        }
+        if !matches!(market_bound_vault_asset(group)?, None) {
+            return Ok(0);
+        }
+        let n = (group.header.config.max_market_slots.get() as usize).min(group.markets.len());
+        let registry = state::derive_lp_vault_registry(program_id, market_key).0.to_bytes();
+        let mut any = false;
+        for d in 0..n * 2 {
+            if nonbound_pot_unowned_stray_atoms(group, cfg, &registry, d)? != 0 {
+                any = true;
+                break;
+            }
+        }
+        if !any {
+            return Ok(0);
+        }
+        let mut ledger = group
+            .header
+            .resolved_payout_ledger
+            .try_to_runtime()
+            .map_err(map_v16_error)?;
+        // P2-1: fail closed, as the bound path and the engine's `resolved_junior_payout_pool` do.
+        if ledger.payout_halted {
+            return Err(map_v16_error(percolator::V16Error::RecoveryRequired));
+        }
+        let bound_num = ledger
+            .terminal_claim_exact_receipts_num
+            .checked_add(ledger.terminal_claim_bound_unreceipted_num)
+            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+        let need = bound_num.div_ceil(BOUND_SCALE).saturating_sub(ledger.snapshot_residual);
+        if need == 0 {
+            return Ok(0);
+        }
+        let mut released = 0u128;
+        for d in 0..n * 2 {
+            if released == need {
+                break;
+            }
+            if nonbound_pot_unowned_stray_atoms(group, cfg, &registry, d)? == 0 {
+                continue;
+            }
+            let Some(principal) = nonbound_pot_ledger_principal(program_id, market_key, &registry, group, d, accounts)
+            else {
+                continue;
+            };
+            let (_, bucket) = backing_domain_parts_view(group, d)?;
+            let stray = (bucket.fresh_unliened_backing_num / BOUND_SCALE)
+                .saturating_sub(vault_pot_owned(group, d)?.max(principal));
+            let x = stray.min(need - released);
+            if x == 0 {
+                continue;
+            }
+            // Unowned backing only (never more than `fresh - owned`); `header.vault`, vault-owned,
+            // the principal mirror and the LP ledger principal are never touched.
+            vault_pot_unowned_decrement(group, d, x)?;
+            released += x;
+            solana_program::log::sol_log(&alloc::format!(
+                "p3_nonbound_terminal_stray_to_short_receipts from={} atoms={} need={}",
+                d, x, need
+            ));
+        }
+        if released == 0 {
+            return Ok(0);
+        }
+        ledger.snapshot_residual = ledger
+            .snapshot_residual
+            .checked_add(released)
+            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+        ledger.current_payout_rate_num = ledger
+            .snapshot_residual
+            .checked_mul(BOUND_SCALE)
+            .ok_or(PercolatorError::EngineArithmeticOverflow)?
+            .min(bound_num);
+        ledger.current_payout_rate_den = bound_num;
+        group.header.payout_snapshot = percolator::V16PodU128::new(
+            group
+                .header
+                .payout_snapshot
+                .get()
+                .checked_add(released)
+                .ok_or(PercolatorError::EngineArithmeticOverflow)?,
+        );
+        group.header.resolved_payout_ledger =
+            percolator::ResolvedPayoutLedgerV16Account::from_runtime(&ledger);
+        group.validate_shape().map_err(map_v16_error)?;
+        Ok(released)
+    }
+
+    /// Fresh, claim-free backing of pot `d` beyond its vault-owned counter, when the pot's backing
+    /// authority is this market's LP-vault registry PDA; 0 otherwise.
+    fn nonbound_pot_unowned_stray_atoms(
+        group: &state::MarketViewMutV16<'_>,
+        cfg: &WrapperConfigV16,
+        registry: &[u8; 32],
+        d: usize,
+    ) -> Result<u128, ProgramError> {
+        let (source, bucket) = backing_domain_parts_view(group, d)?;
+        if bucket.status != BackingBucketStatusV16::Fresh || source.positive_claim_bound_num != 0 {
+            return Ok(0);
+        }
+        let unowned = (bucket.fresh_unliened_backing_num / BOUND_SCALE).saturating_sub(vault_pot_owned(group, d)?);
+        if unowned == 0 || domain_authorities_from_view(group, cfg, d)?.backing_bucket_authority != *registry {
+            return Ok(0);
+        }
+        Ok(unowned)
+    }
+
+    /// LP-vault ledger principal of pot `d`, read from the canonical `lp_backing_ledger` PDA if it
+    /// is among `accounts`. An empty account at the PDA is a ledger that was never created
+    /// (principal 0: only this program can allocate it). `None` (release nothing) when the PDA is
+    /// not passed, is owned by another program, or does not decode for this market / registry.
+    #[inline(never)]
+    fn nonbound_pot_ledger_principal(
+        program_id: &Pubkey,
+        market_key: &Pubkey,
+        registry: &[u8; 32],
+        group: &state::MarketViewMutV16<'_>,
+        d: usize,
+        accounts: &[AccountInfo],
+    ) -> Option<u128> {
+        let (pda, _) = state::derive_lp_backing_ledger(program_id, market_key, d as u16);
+        let ai = accounts.iter().find(|a| *a.key == pda)?;
+        if ai.data_is_empty() {
+            return Some(0);
+        }
+        if ai.owner != program_id {
+            return None;
+        }
+        let (_, bucket) = backing_domain_parts_view(group, d).ok()?;
+        let data = ai.try_borrow_data().ok()?;
+        let (l, _) =
+            read_or_new_backing_domain_ledger(&data, market_key.to_bytes(), *registry, d as u16, &bucket).ok()?;
+        Some(l.total_principal_atoms)
+    }
+
     /// F-1 (security review of E1, 2026-10-04): before ANY slab-global Residual is absorbed into
     /// one asset's pot, run the engine's claim-free insurance recredit (insurance's entitled
     /// overlap of receivable × paired insurance spend × residual, upstream 76a86f48) for EVERY
@@ -38164,6 +39620,114 @@ pub mod processor {
             return Err(PercolatorError::RentExemptRequired.into());
         }
 
+        let (senior_claim, pinned_caps, growth_on) = init_vault_lp_bind_view(
+            market_ai,
+            lp_portfolio_ai,
+            own_ledger_ai,
+            sibling_ledger_ai,
+            &registry,
+            &registry_pda,
+            &canonical_matcher,
+            asset_index,
+            max_market_slots,
+            l_launch_x100,
+        )?;
+
+        let market_bytes = market_ai.key.to_bytes();
+        let bump_bytes = [vault_lp_bump];
+        let seeds: &[&[u8]] = &[
+            crate::constants::VAULT_LP_STATE_SEED,
+            market_bytes.as_ref(),
+            bump_bytes.as_ref(),
+        ];
+        create_pda_account(
+            admin,
+            vault_lp_ai,
+            system_program_ai,
+            state::vault_lp_state_account_len(),
+            program_id,
+            seeds,
+        )?;
+        let st = state::VaultLpStateV18 {
+            market_group: market_bytes,
+            registry: registry_pda.to_bytes(),
+            lp_portfolio: lp_portfolio_ai.key.to_bytes(),
+            junior_owner: admin.key.to_bytes(),
+            senior_claim_atoms: senior_claim,
+            junior_deposited_atoms: 0,
+            junior_withdrawn_atoms: 0,
+            senior_fee_credited_atoms: 0,
+            recalled_atoms: 0,
+            asset_index: asset_index as u16,
+            junior_floor_bps,
+            senior_fee_share_bps: crate::constants::VAULT_LP_SENIOR_FEE_SHARE_BPS,
+            version: crate::constants::VAULT_LP_STATE_VERSION,
+            bump: vault_lp_bump,
+            backstop_outstanding_atoms: 0,
+            senior_drawn_atoms: 0,
+            senior_draw_outstanding_atoms: 0,
+        };
+        state::init_vault_lp_state(&mut vault_lp_ai.try_borrow_mut_data()?, &st)?;
+        state::set_registry_vault_lp_bound(&mut registry);
+        state::write_lp_vault_registry(&mut registry_ai.try_borrow_mut_data()?, &registry)?;
+
+        // Auto-pin the matcher context (SetMatcherConfig + InitMatcherCtx for the registry-owned
+        // LP) with PROTOCOL parameters only.
+        let expected_sequence = state::read_portfolio_matcher_sequence(&lp_portfolio_ai.try_borrow_data()?)?;
+        let asset_generation_frontier =
+            state::read_market_asset_generation_frontier(&market_ai.try_borrow_data()?)?;
+        pin_vault_lp_matcher_ctx(
+            program_id,
+            market_ai,
+            lp_portfolio_ai,
+            &registry_pda,
+            matcher_prog,
+            matcher_ctx,
+            matcher_delegate,
+            VaultLpMatcherParams {
+                expected_sequence,
+                asset_generation_frontier,
+                trade_fee_cap_bps: vault_lp_v18::PIN_TRADE_FEE_CAP_BPS,
+                expiry_slot: u64::MAX,
+                // G4: a growth asset's vault LP quotes with the v2 adaptive matcher (kind 2).
+                kind: if growth_on {
+                    growth_v19::GROWTH_PIN_MATCHER_KIND
+                } else {
+                    vault_lp_v18::PIN_MATCHER_KIND
+                },
+                trading_fee_bps: vault_lp_v18::PIN_TRADING_FEE_BPS,
+                base_spread_bps: vault_lp_v18::PIN_BASE_SPREAD_BPS,
+                max_total_bps: vault_lp_v18::PIN_MAX_TOTAL_BPS,
+                impact_k_bps: vault_lp_v18::PIN_IMPACT_K_BPS,
+                liquidity_notional_e6: pinned_caps.liquidity_notional_e6,
+                max_fill_abs: pinned_caps.max_fill_abs,
+                max_inventory_abs: pinned_caps.max_inventory_abs,
+                fee_to_insurance_bps: vault_lp_v18::PIN_FEE_TO_INSURANCE_BPS,
+                skew_spread_mult_bps: vault_lp_v18::PIN_SKEW_SPREAD_MULT_BPS,
+            },
+        )
+    }
+
+    /// The market-view block of `handle_init_vault_lp` (bind checks, NAV -> senior claim, LP
+    /// portfolio init + registration, growth bind, vault-LP record, skew defaults, pinned caps),
+    /// out of line so the market view (152 B since engine #385's `protection_observed`) does not
+    /// sit in the handler's SBF frame. Same checks in the same order, same errors, same writes;
+    /// an error here returns from the handler exactly as the inline block did. Returns
+    /// `(senior_claim, pinned_caps, growth_on)`.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn init_vault_lp_bind_view<'a>(
+        market_ai: &AccountInfo<'a>,
+        lp_portfolio_ai: &AccountInfo<'a>,
+        own_ledger_ai: &AccountInfo<'a>,
+        sibling_ledger_ai: &AccountInfo<'a>,
+        registry: &state::LpVaultRegistryV16,
+        registry_pda: &Pubkey,
+        canonical_matcher: &Pubkey,
+        asset_index: usize,
+        max_market_slots: usize,
+        l_launch_x100: Option<u16>,
+    ) -> Result<(u128, vault_lp_v18::PinnedMatcherCaps, bool), ProgramError> {
         let senior_claim = {
             let mut market_data = market_ai.try_borrow_mut_data()?;
             let (cfg_v, mut group) = state::market_view_mut(&mut market_data)?;
@@ -38269,81 +39833,7 @@ pub mod processor {
             };
             (senior_claim, caps, growth_on)
         };
-        let (senior_claim, pinned_caps, growth_on) = senior_claim;
-
-        let market_bytes = market_ai.key.to_bytes();
-        let bump_bytes = [vault_lp_bump];
-        let seeds: &[&[u8]] = &[
-            crate::constants::VAULT_LP_STATE_SEED,
-            market_bytes.as_ref(),
-            bump_bytes.as_ref(),
-        ];
-        create_pda_account(
-            admin,
-            vault_lp_ai,
-            system_program_ai,
-            state::vault_lp_state_account_len(),
-            program_id,
-            seeds,
-        )?;
-        let st = state::VaultLpStateV18 {
-            market_group: market_bytes,
-            registry: registry_pda.to_bytes(),
-            lp_portfolio: lp_portfolio_ai.key.to_bytes(),
-            junior_owner: admin.key.to_bytes(),
-            senior_claim_atoms: senior_claim,
-            junior_deposited_atoms: 0,
-            junior_withdrawn_atoms: 0,
-            senior_fee_credited_atoms: 0,
-            recalled_atoms: 0,
-            asset_index: asset_index as u16,
-            junior_floor_bps,
-            senior_fee_share_bps: crate::constants::VAULT_LP_SENIOR_FEE_SHARE_BPS,
-            version: crate::constants::VAULT_LP_STATE_VERSION,
-            bump: vault_lp_bump,
-            backstop_outstanding_atoms: 0,
-            senior_drawn_atoms: 0,
-            senior_draw_outstanding_atoms: 0,
-        };
-        state::init_vault_lp_state(&mut vault_lp_ai.try_borrow_mut_data()?, &st)?;
-        state::set_registry_vault_lp_bound(&mut registry);
-        state::write_lp_vault_registry(&mut registry_ai.try_borrow_mut_data()?, &registry)?;
-
-        // Auto-pin the matcher context (SetMatcherConfig + InitMatcherCtx for the registry-owned
-        // LP) with PROTOCOL parameters only.
-        let expected_sequence = state::read_portfolio_matcher_sequence(&lp_portfolio_ai.try_borrow_data()?)?;
-        let asset_generation_frontier =
-            state::read_market_asset_generation_frontier(&market_ai.try_borrow_data()?)?;
-        pin_vault_lp_matcher_ctx(
-            program_id,
-            market_ai,
-            lp_portfolio_ai,
-            &registry_pda,
-            matcher_prog,
-            matcher_ctx,
-            matcher_delegate,
-            VaultLpMatcherParams {
-                expected_sequence,
-                asset_generation_frontier,
-                trade_fee_cap_bps: vault_lp_v18::PIN_TRADE_FEE_CAP_BPS,
-                expiry_slot: u64::MAX,
-                // G4: a growth asset's vault LP quotes with the v2 adaptive matcher (kind 2).
-                kind: if growth_on {
-                    growth_v19::GROWTH_PIN_MATCHER_KIND
-                } else {
-                    vault_lp_v18::PIN_MATCHER_KIND
-                },
-                trading_fee_bps: vault_lp_v18::PIN_TRADING_FEE_BPS,
-                base_spread_bps: vault_lp_v18::PIN_BASE_SPREAD_BPS,
-                max_total_bps: vault_lp_v18::PIN_MAX_TOTAL_BPS,
-                impact_k_bps: vault_lp_v18::PIN_IMPACT_K_BPS,
-                liquidity_notional_e6: pinned_caps.liquidity_notional_e6,
-                max_fill_abs: pinned_caps.max_fill_abs,
-                max_inventory_abs: pinned_caps.max_inventory_abs,
-                fee_to_insurance_bps: vault_lp_v18::PIN_FEE_TO_INSURANCE_BPS,
-                skew_spread_mult_bps: vault_lp_v18::PIN_SKEW_SPREAD_MULT_BPS,
-            },
-        )
+        Ok(senior_claim)
     }
 
     /// Phase 2b: tag 94's skew-funding defaults for the just-bound asset.
@@ -40207,6 +41697,10 @@ pub mod processor {
             let mut profile0 = read_oracle_profile_from_view(&group, &cfg, 0)?;
             profile0._padding0[crate::constants::PROFILE_P4_FLAGS_IDX] |=
                 crate::constants::P4_FLAG_INS_UNITS_REQUIRED;
+            // sync-1ec11db F1: record the PDA so CloseSlab cannot strand its rent.
+            let mut aux = state::aux_rent_marker(&profile0);
+            aux.ins_units_open = true;
+            state::set_aux_rent_marker(&mut profile0, &aux);
             write_oracle_profile_to_view(&mut group, 0, &profile0)?;
             group.validate_shape().map_err(map_v16_error)?;
             u
@@ -42457,7 +43951,7 @@ pub mod processor {
         source_after.fresh_reserved_backing_num -= backing_num;
         source_after.credit_rate_num =
             expected_source_credit_rate_num(source_after).map_err(map_v16_error)?;
-        if source_after.credit_rate_num != percolator::CREDIT_RATE_SCALE {
+        if !source_backing_covers_claim_bound(source_after).map_err(map_v16_error)? {
             return Err(PercolatorError::EngineLockActive.into());
         }
         source = source_after;
@@ -44419,6 +45913,15 @@ pub mod processor {
             .ok_or(V16Error::ArithmeticOverflow)
     }
 
+    /// Provider exit gate for the backing-withdraw paths (port of upstream 596b3d98, #250):
+    /// the unliened backing left behind must cover the whole claim bound, lien-covered face
+    /// included. On the pinned engine's rate this is exactly "the rate stays full". Once the
+    /// rate becomes lien-aware it is full as soon as total backing covers the claims, so the
+    /// gate states its watermark directly instead of going through the rate.
+    fn source_backing_covers_claim_bound(state: SourceCreditStateV16) -> Result<bool, V16Error> {
+        Ok(source_credit_available_backing_num(state)? >= state.positive_claim_bound_num)
+    }
+
     fn expected_source_credit_rate_num(state: SourceCreditStateV16) -> Result<u128, V16Error> {
         if state.exact_positive_claim_num > state.positive_claim_bound_num
             || state.credit_rate_num > percolator::CREDIT_RATE_SCALE
@@ -44565,6 +46068,81 @@ pub mod processor {
         Ok(())
     }
 
+    fn handle_migrate_market_layout<'a>(
+        program_id: &Pubkey,
+        accounts: &'a [AccountInfo<'a>],
+    ) -> ProgramResult {
+        let authority = account(accounts, 0)?;
+        let market_ai = account(accounts, 1)?;
+        let system_program_ai = account(accounts, 2)?;
+        expect_signer(authority)?;
+        expect_writable(authority)?;
+        expect_writable(market_ai)?;
+        expect_owner(market_ai, program_id)?;
+        if system_program_ai.key != &solana_program::system_program::ID {
+            return Err(ProgramError::IncorrectProgramId);
+        }
+        {
+            let data = market_ai.try_borrow_data()?;
+            if !crate::state::check_header_kind(&data, crate::constants::KIND_MARKET) {
+                return Err(ProgramError::InvalidAccountData);
+            }
+            // WrapperConfigV16.marketauth is the first 32 bytes after HEADER_LEN; the
+            // 576-byte wrapper config was not shifted by this layout change.
+            if data.len() < crate::constants::HEADER_LEN + 32 {
+                return Err(PercolatorError::InvalidAccountLen.into());
+            }
+            // Locals are named so the v16_authority_binding canary does not treat
+            // a read-into-stack-array as a write to the on-account authority fields.
+            let mut stored_marketauth = [0u8; 32];
+            stored_marketauth.copy_from_slice(
+                &data[crate::constants::HEADER_LEN..crate::constants::HEADER_LEN + 32],
+            );
+            // Each live v2.2 market has its own `marketauth` (the creator). A
+            // layout migrate is a program-side rewrite, so also accept asset-0
+            // `oracle_authority` — the same key that already signs PushAuthMark
+            // (FbTbDeGW on the live set). The wrapper slot was not shifted by
+            // this layout change; only the engine header before it was.
+            let header_len = if crate::migrate_market_4107::is_new_layout(data.len()) {
+                crate::migrate_market_4107::NEW_HEADER_LEN
+            } else if crate::migrate_market_4107::is_old_layout(data.len()) {
+                crate::migrate_market_4107::OLD_HEADER_LEN
+            } else {
+                return Err(PercolatorError::InvalidAccountLen.into());
+            };
+            let oracle_off = crate::migrate_market_4107::MARKET_GROUP_OFF
+                + header_len
+                + core::mem::offset_of!(crate::state::AssetOracleProfileV16, oracle_authority);
+            if data.len() < oracle_off + 32 {
+                return Err(PercolatorError::InvalidAccountLen.into());
+            }
+            let mut stored_oracle_authority = [0u8; 32];
+            stored_oracle_authority.copy_from_slice(&data[oracle_off..oracle_off + 32]);
+            let ok = live_authority_matches(&stored_marketauth, authority.key)
+                || live_authority_matches(&stored_oracle_authority, authority.key);
+            if !ok {
+                return Err(PercolatorError::Unauthorized.into());
+            }
+            if crate::migrate_market_4107::is_new_layout(data.len()) {
+                return Ok(());
+            }
+        }
+        let old = market_ai.try_borrow_data()?.to_vec();
+        let new = crate::migrate_market_4107::migrate_market_account_bytes(&old)
+            .map_err(|_| ProgramError::InvalidAccountData)?;
+        let rent_needed = Rent::get()?.minimum_balance(new.len());
+        let have = market_ai.lamports();
+        if have < rent_needed {
+            invoke(
+                &system_instruction::transfer(authority.key, market_ai.key, rent_needed - have),
+                &[authority.clone(), market_ai.clone(), system_program_ai.clone()],
+            )?;
+        }
+        market_ai.realloc(new.len(), false)?;
+        market_ai.try_borrow_mut_data()?.copy_from_slice(&new);
+        Ok(())
+    }
+
     fn account<'a>(
         accounts: &'a [AccountInfo<'a>],
         idx: usize,
@@ -44653,6 +46231,27 @@ pub mod processor {
         *expected != [0u8; 32] && *expected == signer.to_bytes()
     }
 
+    /// authfreeze-d5d3ee7: who may ADD to asset 0's insurance through tag 9 (TopUpInsurance). Asset
+    /// 0's insurance authority is born = the stake `vault_auth` (frozen), so the creator can no longer
+    /// seed it as the authority; `marketauth` may deposit too. That is the creator until stake InitPool
+    /// hands `marketauth` to the pool PDA, i.e. exactly the window in which the pre-freeze flow seeded
+    /// insurance (stake Bind records it as the creator's seed). Deposits only: withdrawals (tag 57) and
+    /// ledger sync (tag 55) and the per-domain top-up (tag 51, kept authority-only: its SBF frame is at the
+    /// gate) stay with the authority/operator. Units minted to `marketauth` are creator
+    /// class, as before (`ins_unit_class_for`). Toly Op 8 DepositInsurance is permissionless; we keep a
+    /// signer gate (the `insurance_top_up` intent lane must not be griefable by strangers).
+    #[inline(never)]
+    fn expect_asset0_insurance_depositor(
+        insurance_authority: &[u8; 32],
+        marketauth: &[u8; 32],
+        signer: &Pubkey,
+    ) -> Result<(), ProgramError> {
+        if live_authority_matches(marketauth, signer) {
+            return Ok(());
+        }
+        expect_live_authority(insurance_authority, signer)
+    }
+
     fn expect_portfolio_view_owner(
         portfolio: &percolator::PortfolioV16ViewMut<'_>,
         owner: &Pubkey,
@@ -44704,11 +46303,36 @@ pub mod processor {
     const TOKEN_2022_PROGRAM_ID: Pubkey =
         solana_program::pubkey!("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
 
+    /// Token-2022 `AccountType::Account`, the byte at offset `Account::LEN` of an
+    /// extended token account.
+    const TOKEN_2022_ACCOUNT_TYPE_ACCOUNT: u8 = 2;
+    /// Multisig account length (both token programs). Token-2022 never gives an
+    /// extended token account this length, so it can't be mistaken for one.
+    const TOKEN_MULTISIG_LEN: usize = 355;
+
+    /// True only for data laid out as a token ACCOUNT (not a Mint or Multisig) under
+    /// the owning token program's own rules: classic SPL accounts are exactly
+    /// `Account::LEN`; Token-2022 accounts are exactly `Account::LEN`, or longer with
+    /// the account-type byte set to `Account` and a length other than Multisig's.
+    pub(crate) fn token_account_layout_is_account(owner_is_token_2022: bool, data: &[u8]) -> bool {
+        let base = spl_token::state::Account::LEN;
+        if data.len() == base {
+            return true;
+        }
+        owner_is_token_2022
+            && data.len() > base
+            && data.len() != TOKEN_MULTISIG_LEN
+            && data[base] == TOKEN_2022_ACCOUNT_TYPE_ACCOUNT
+    }
+
     /// Read (mint, owner, amount, initialized) from an SPL OR Token-2022 token
     /// account's base layout (identical first 165 bytes; Token-2022 extensions
     /// follow). The classic-only `unpack_token_account` (requires owner ==
     /// spl_token::ID) cannot read a Token-2022 NFT ATA, so E2 uses this for the
     /// NFT-holder token account.
+    /// The layout check accepts any 165-byte account regardless of state; the
+    /// `initialized` flag returned here (byte 108 == 1) is enforced downstream by
+    /// `nft_holder_auth_decision`.
     fn read_nft_holder_token_account(
         ai: &AccountInfo,
     ) -> Result<([u8; 32], [u8; 32], u64, bool), ProgramError> {
@@ -44716,7 +46340,10 @@ pub mod processor {
             return Err(PercolatorError::InvalidTokenAccount.into());
         }
         let data = ai.try_borrow_data()?;
-        if data.len() < spl_token::state::Account::LEN {
+        // The holder proof reads mint/owner/amount/state at fixed offsets, so the account
+        // must actually BE a token account: any token-program-owned account of at least
+        // 165 bytes (a Multisig, for instance) was accepted before.
+        if !token_account_layout_is_account(ai.owner == &TOKEN_2022_PROGRAM_ID, &data) {
             return Err(PercolatorError::InvalidTokenAccount.into());
         }
         let mut mint = [0u8; 32];
@@ -44776,10 +46403,37 @@ pub mod processor {
         program_id: &Pubkey,
     ) -> Result<(), ProgramError> {
         // ── Normal path: signer IS the portfolio owner. ──
+        // Sound only when `signer` is a REAL transaction signer (a PDA cannot sign), or when the
+        // caller never pays out to `signer`'s key. F-M5-G1: the unsigned escrowed terminal-payout
+        // guard must NOT use this short-circuit; it calls `authorize_nft_holder_only_raw`.
         if *portfolio_owner == signer.to_bytes() {
             return Ok(());
         }
+        authorize_nft_holder_only_raw(
+            portfolio_owner,
+            portfolio_key,
+            market_group,
+            portfolio_id,
+            signer,
+            nft,
+            program_id,
+        )
+    }
 
+    /// F-M5-G1: the NFT-holder path ONLY — no `portfolio_owner == <key>` short-circuit. `signer`
+    /// here is the claimed payee/holder key, which may be unsigned. Ok iff the trailing NFT trio
+    /// proves that this key owns a token account holding exactly one unit of THIS portfolio's
+    /// bound NFT (registry trust root, PositionNft PDA, incarnation binding), via the pure
+    /// Kani-proven `nft_holder_auth_decision`.
+    fn authorize_nft_holder_only_raw(
+        portfolio_owner: &[u8; 32],
+        portfolio_key: &Pubkey,
+        market_group: &[u8; 32],
+        portfolio_id: u64,
+        signer: &Pubkey,
+        nft: Option<NftHolderAccounts<'_, '_>>,
+        program_id: &Pubkey,
+    ) -> Result<(), ProgramError> {
         // ── NFT-holder path: requires the trailing accounts. ──
         let nft = nft.ok_or(PercolatorError::Unauthorized)?;
 
@@ -44877,6 +46531,15 @@ pub mod processor {
         } else {
             Err(PercolatorError::Unauthorized.into())
         }
+    }
+
+    /// F-M5-G1: PURE verdict of the escrowed terminal-payout guard (no I/O) — Lean
+    /// `terminalPayoutFixed` (NftMath.lean Part A′): `signed ∨ ¬escrowed ∨ holderProof`.
+    /// `holder_proof` is the holder-ONLY proof for the payee key (`accounts[0]`), never the
+    /// owner short-circuit. Proved in Lean: `terminalPayoutFixed_sound` (unsigned + escrowed ⇒
+    /// valid holder proof) and `terminalPayoutFixed_keeps` (only the PDA self-payee is removed).
+    pub fn escrowed_terminal_payout_decision(signed: bool, escrowed: bool, holder_proof: bool) -> bool {
+        signed || !escrowed || holder_proof
     }
 
     /// PURE NFT-holder authorization verdict (no I/O) — the load-bearing fund-safety
@@ -47923,7 +49586,8 @@ pub mod processor {
 
     /// Per-leg output of `p1_cpi_preflight_before_matcher`.
     struct P1CpiLegPreflight {
-        /// The request only reduces the taker (`position_change_reduce_only`): attested to the
+        /// The request only reduces the taker's ADL-EFFECTIVE position (`position_change_reduce_only`
+        /// on every asset; `growth_leg_reduce_class` on a growth asset): attested to the
         /// matcher as P2 `TAKER_REDUCING` and exempts a same-owner / creator taker from 67. It
         /// does NOT exempt the fill from the LP halt / cap (finding F-7).
         taker_reducing: bool,
@@ -48040,7 +49704,13 @@ pub mod processor {
                 .ok_or(PercolatorError::InvalidAccountLen)?;
             let taker_is_creator =
                 asset_admin != [0u8; 32].as_slice() && asset_admin == taker_owner.as_slice();
-            let taker_before = signed_position_for_asset_view(&group, &account_a, asset_index)?;
+            // sync(1ec11db) W1 (Toly #16-1 analogue): the taker's ADL-EFFECTIVE position on
+            // every asset, as the growth path below always did. The engine trades the effective
+            // position (`plan_delta`); on the raw basis a request that over-closes |eff| < |raw|
+            // into a flip was classed reducing: exempt from 67 and sent to the matcher as
+            // TAKER_REDUCING, stopped only by the engine's ADL flip revert after the matcher ran.
+            let (_, taker_before) =
+                raw_and_effective_signed_position_for_asset_view(&group, &account_a, asset_index)?;
             let taker_after = taker_before
                 .checked_add(size_q)
                 .ok_or(PercolatorError::EngineArithmeticOverflow)?;
@@ -48083,11 +49753,7 @@ pub mod processor {
             // taker's ADL-effective position before (N-1 OI room below).
             let (taker_reducing, close_room, growth_open) = match growth_rec {
                 Some(_) => {
-                    let (_, taker_eff) = raw_and_effective_signed_position_for_asset_view(
-                        &group,
-                        &account_a,
-                        asset_index,
-                    )?;
+                    let taker_eff = taker_before;
                     match growth_v19::growth_leg_reduce_class(
                         taker_eff,
                         size_q,
@@ -48381,13 +50047,17 @@ pub mod processor {
         account: &percolator::PortfolioV16ViewMut<'_>,
     ) -> Result<SourceBackingSnapshot, ProgramError> {
         let mut out = Vec::new();
-        for slot in account.header.source_domains.iter() {
-            if slot.is_occupied() {
-                out.push((
-                    slot.domain.get(),
-                    slot.source_lien_counterparty_backing_num.get(),
-                ));
+        for (i, slot) in account.header.source_domains.iter().enumerate() {
+            if !slot.is_occupied() {
+                if source_domain_tail_is_zero(&account.header.source_domains, i) {
+                    break;
+                }
+                continue;
             }
+            out.push((
+                slot.domain.get(),
+                slot.source_lien_counterparty_backing_num.get(),
+            ));
         }
         Ok(out.into_boxed_slice())
     }
@@ -48450,8 +50120,11 @@ pub mod processor {
         // counterparty-backing increase vs the before snapshot (looked up by domain) and charge the
         // backing fee. O(active source-domains), independent of N.
         let mut total = 0u128;
-        for slot in account.header.source_domains.iter() {
+        for (i, slot) in account.header.source_domains.iter().enumerate() {
             if !slot.is_occupied() {
+                if source_domain_tail_is_zero(&account.header.source_domains, i) {
+                    break;
+                }
                 continue;
             }
             let domain = slot.domain.get();
@@ -48771,9 +50444,9 @@ pub mod processor {
             return Ok(base);
         }
         let now_slot = authenticated_market_slot_or_fallback_view(group);
-        if oracle_v16::profile_is_hybrid(profile)
-            && !oracle_v16::profile_hybrid_soft_stale_matured(profile, now_slot)
-        {
+        // ADOPT upstream aac89b9e (INV-046): a print that cannot move the mark (an unmatured
+        // Hybrid, or any asset in Recovery) pays no mark-externality fee.
+        if !trade_updates_mark_view(profile, group, asset_index, now_slot) {
             return Ok(base);
         }
         if asset_index >= group.header.config.max_market_slots.get() as usize
@@ -48988,7 +50661,9 @@ pub mod processor {
             / 10_000;
         // (1) Cap dead zone: a 0-tick step cannot move the price in EITHER direction, pinned or
         //     not (a certified book keeps re-anchoring at the same price there, which resets
-        //     the pin clock every epoch, so the pin cannot be required for this case).
+        //     the pin clock every epoch, so the pin cannot be required for this case). The
+        //     crank carries the sub-tick remainder there (`crank_accrue_asset_view`), so the
+        //     mark still creeps toward a target that holds still; exits stay open as before.
         // (2) Width floor (round-2 re-review tightening): the engine's pin clock must be running
         //     as well, i.e. the price sits at the edge of the last wide band with the target
         //     beyond it and the re-anchor refused. While a sub-threshold price can still move
@@ -49409,7 +51084,12 @@ pub mod processor {
         Ok(())
     }
 
-    fn hybrid_effective_price_for_crank_view(
+    /// The target one crank observation moves `asset_index` toward, and whether it is a fresh
+    /// external oracle read. Hybrid reads the oracle (or falls back to the EWMA mark once
+    /// soft-stale has matured), EWMA_MARK / AUTH_MARK use the pushed mark, any other profile
+    /// holds its committed price. The price is derived by the caller
+    /// (`crank_accrue_asset_view`).
+    fn hybrid_target_for_crank_view(
         cfg: &WrapperConfigV16,
         profile: &mut state::AssetOracleProfileV16,
         group: &state::MarketViewMutV16<'_>,
@@ -49417,7 +51097,7 @@ pub mod processor {
         now_slot: u64,
         now_unix_ts: i64,
         oracle_accounts: &[AccountInfo],
-    ) -> Result<u64, ProgramError> {
+    ) -> Result<(u64, bool), ProgramError> {
         if asset_index >= group.header.config.max_market_slots.get() as usize {
             return Err(PercolatorError::InvalidInstruction.into());
         }
@@ -49433,17 +51113,6 @@ pub mod processor {
             if target == 0 {
                 return Err(PercolatorError::OracleInvalid.into());
             }
-            let asset = group.markets[asset_index].engine.asset;
-            let exposed = asset.oi_eff_long_q.get() != 0 || asset.oi_eff_short_q.get() != 0;
-            let price = oracle_v16::effective_price_from_target(
-                asset.effective_price.get(),
-                target,
-                group.header.config.max_price_move_bps_per_slot.get(),
-                asset_segment_dt_view(group, asset_index, now_slot)?,
-                exposed,
-            );
-            // v2.2 band: the staircase price, then the band (edge / duration pin).
-            let (price, _) = band_shape_price_view(group, asset_index, now_slot, price)?;
             profile.oracle_target_price_e6 = target;
             // FIX (ADOPT upstream 01ec6161, adapted): a crank that reads the
             // authenticated EWMA/auth-mark target directly (no external oracle
@@ -49457,7 +51126,7 @@ pub mod processor {
             // past trade.
             profile.effective_price_provenance =
                 constants::EFFECTIVE_PRICE_PROVENANCE_AUTHENTICATED;
-            return Ok(price);
+            return Ok((target, false));
         }
         if !oracle_v16::profile_is_hybrid(profile) {
             let price = group.markets[asset_index]
@@ -49469,7 +51138,7 @@ pub mod processor {
                 return Err(PercolatorError::OracleInvalid.into());
             }
             profile.oracle_target_price_e6 = price;
-            return Ok(price);
+            return Ok((price, false));
         }
         if cfg.permissionless_resolve_stale_slots != 0
             && now_slot.saturating_sub(profile.last_good_oracle_slot)
@@ -49484,16 +51153,30 @@ pub mod processor {
             Err(ProgramError::NotEnoughAccountKeys)
         };
         // FIX (ADOPT upstream 01ec6161, adapted): remembered for the provenance
-        // reset below -- `read` is consumed by the `match` immediately after.
-        let fresh_oracle_read = read.is_ok();
+        // reset in the caller -- `read` is consumed by the `match` immediately after.
+        // Port of 257db166: a read that rule A replaces with the average (soft-stale, not
+        // advanced) is the fallback, not a fresh read, and must not clear the trade taint.
+        let mut fresh_oracle_read = read.is_ok();
         let target = match read {
             Ok((price, publish_time, advanced)) => {
-                profile.oracle_target_price_e6 = price;
-                profile.oracle_target_publish_time = publish_time;
                 if advanced {
                     profile.last_good_oracle_slot = now_slot;
                 }
-                price
+                // ADOPT upstream 257db166 (INV-046 second read, finding 1; the owner's rule A of
+                // 2026-11-23): past the soft-stale window the trade average owns a hybrid's
+                // target until the feed publishes a newer reading. A reading already observed
+                // (`!advanced`) is then not staged again: the crank stages the average, as the
+                // trade-time accrual does (`stored_mark_target_for_zero_move_accrual_view`), so
+                // the target does not depend on which writer acts last. A newer reading restarts
+                // the window.
+                if oracle_v16::profile_hybrid_soft_stale_matured(profile, now_slot) {
+                    fresh_oracle_read = false;
+                    profile.mark_ewma_e6
+                } else {
+                    profile.oracle_target_price_e6 = price;
+                    profile.oracle_target_publish_time = publish_time;
+                    price
+                }
             }
             Err(e)
                 if e == ProgramError::from(PercolatorError::OracleStale)
@@ -49509,50 +51192,198 @@ pub mod processor {
         if target == 0 {
             return Err(PercolatorError::OracleInvalid.into());
         }
+        profile.oracle_target_price_e6 = target;
+        Ok((target, fresh_oracle_read))
+    }
+
+    /// One crank observation of `asset_index`: read the target, move the price toward it and
+    /// accrue the asset to `now_slot` (bounded per call). Shared by the permissionless crank
+    /// (the price path liquidation uses) and the ADL / settle-rent refresh.
+    ///
+    /// The single-segment price is `floor(P * cap * dt / 10_000)` toward the target, with no
+    /// carry. Once `P * cap * dt < 10_000` that is 0, so a low mark that was cranked every slot
+    /// never moved, whatever the target did. When the segment cannot move an asset that has open
+    /// interest and is off its target, the price is instead built the way upstream's crank
+    /// builds it: the canonical one-slot path (`canonical_accrual_path_for_target_view`), where
+    /// each step may move `floor((anchor * cap + carry) / 10_000)` and the sub-atom carry is
+    /// kept in the oracle profile across cranks. One path call commits at most
+    /// `V16_MAX_ACCRUAL_PATH_STEPS` slots. The same route stages a changed target while a path
+    /// walk has left the engine's cap anchor away from the mark (see `anchor_off_mark` below).
+    ///
+    /// Every other case keeps the single-segment accrual: it already moves the price there (or
+    /// the price is at its target, or the asset has no open interest and the cap does not bind).
+    ///
+    /// Returns the engine outcome and the observation for the engine's plan. When the asset
+    /// did not reach `now_slot` the caller must commit and stop.
+    #[inline(never)]
+    fn crank_accrue_asset_view(
+        cfg: &mut WrapperConfigV16,
+        profile: &mut state::AssetOracleProfileV16,
+        group: &mut state::MarketViewMutV16<'_>,
+        asset_index: usize,
+        now_slot: u64,
+        now_unix_ts: i64,
+        oracle_accounts: &[AccountInfo],
+    ) -> Result<(percolator::AccrueAssetOutcomeV16, AutoCrankObservationV16), ProgramError> {
+        let (target, fresh_oracle_read) = hybrid_target_for_crank_view(
+            cfg,
+            profile,
+            group,
+            asset_index,
+            now_slot,
+            now_unix_ts,
+            oracle_accounts,
+        )?;
         let asset = group.markets[asset_index].engine.asset;
+        let asset_slot = asset.slot_last.get();
+        let current = asset.effective_price.get();
         let exposed = asset.oi_eff_long_q.get() != 0 || asset.oi_eff_short_q.get() != 0;
-        let price = oracle_v16::effective_price_from_target(
-            asset.effective_price.get(),
+        let cap_bps = group.header.config.max_price_move_bps_per_slot.get();
+        let segment_price = oracle_v16::effective_price_from_target(
+            current,
             target,
-            group.header.config.max_price_move_bps_per_slot.get(),
+            cap_bps,
             asset_segment_dt_view(group, asset_index, now_slot)?,
             exposed,
         );
-        // v2.2 band: the staircase price, then the band (edge / duration pin).
-        let (price, _) = band_shape_price_view(group, asset_index, now_slot, price)?;
-        profile.oracle_target_price_e6 = target;
-        // FIX (ADOPT upstream 01ec6161, "preserve Hybrid liquidation reward
-        // provenance", adapted): at the time this hunk was ported, our fork had no
-        // `canonical_accrual_path_for_target_view` (upstream's home for this
-        // hunk -- subsystem (2), then lacking entirely per
-        // ADOPT_HYBRID_REWARD_RECLAIM.md); `canonical_accrual_path_for_target_view`
-        // has since been ADOPTED (upstream `18f3ae94`/`2669bf1b`, W3C-accrual) for
-        // the SEPARATE zero-move-funding "before position change" hook below, but
-        // that instance owns only the stationary-interval case and is not wired
-        // into this ordinary crank-price path -- this remains the structurally
-        // equivalent, still-independent site here. Clear the trade-driven taint
-        // only once we
-        // took a genuinely FRESH oracle read (not the soft-stale EWMA fallback below)
-        // AND the engine's effective price has fully walked all the way to that fresh
-        // target -- a partial catch-up (clamped by `max_price_move_bps_per_slot`/
-        // `max_accrual_dt_slots`) must NOT re-enable the reward while the position that
-        // gets liquidated is still being evaluated against a price that has not fully
-        // caught up to the authenticated feed.
+        // The segment is stuck below one atom: take the carry path. (A zero cap means the
+        // price is held on purpose, and with no open interest the segment goes to the target.)
+        // A second crank in the same slot (dt = 0) is stuck too, on purpose: its empty path
+        // keeps the carry, where the single-segment branch would drop it.
+        let stuck = exposed && cap_bps != 0 && segment_price == current;
+        // A path walk leaves the engine's cap anchor (`fund_px_last`) at the price the walk
+        // started from. The single-segment branch stages a changed target through the engine
+        // setter, which keeps that anchor (INV-045); if the band then held the price in place,
+        // a later path step would run from the stale anchor. So while the anchor is off the
+        // mark a changed target is also staged by the path accrual, which restarts the anchor
+        // at the mark. Off the path the anchor always equals the mark and this is never taken.
+        let anchor_off_mark = asset.fund_px_last.get() != current
+            && asset.raw_oracle_target_price.get() != target;
+        let path = if target != current && (stuck || anchor_off_mark) {
+            Some(canonical_accrual_path_for_target_view(
+                profile,
+                group,
+                asset_index,
+                now_slot,
+                target,
+                asset_slot.saturating_add(1),
+            )?)
+        } else {
+            None
+        };
+        let price = match path.as_ref() {
+            Some(path) => path.last().map_or(current, |step| step.effective_price),
+            None => {
+                // v2.2 band: the staircase price, then the band (edge / duration pin).
+                let (price, _) = band_shape_price_view(group, asset_index, now_slot, segment_price)?;
+                if oracle_v16::profile_is_hybrid(profile)
+                    && !oracle_v16::profile_hybrid_soft_stale_matured(profile, now_slot)
+                    && price != profile.mark_ewma_e6
+                {
+                    // FIX (ADOPT upstream 06192caa, adapted): same non-retroactive checkpoint
+                    // recording as the push-mark handlers and the trade-time mark update.
+                    record_funding_mark_transition_view(profile, asset_slot, price, now_slot)?;
+                    profile.mark_ewma_e6 = price;
+                    profile.mark_ewma_last_slot = now_slot;
+                }
+                // The segment keeps no sub-atom carry, and a carry left by an earlier path
+                // belongs to that path's trajectory: drop it, so a later path starts clean.
+                set_price_move_remainder_bps_num_view(profile, 0)?;
+                price
+            }
+        };
+        // FIX (ADOPT upstream 01ec6161, "preserve Hybrid liquidation reward provenance",
+        // adapted): clear the trade-driven taint only after a genuinely FRESH oracle read (not
+        // the soft-stale EWMA fallback) AND once the price has walked all the way to that
+        // target. A partial catch-up must not re-enable the reward.
         if fresh_oracle_read && price == target {
             profile.effective_price_provenance =
                 constants::EFFECTIVE_PRICE_PROVENANCE_AUTHENTICATED;
         }
-        // FIX (ADOPT upstream 06192caa, adapted): route the Hybrid crank-price
-        // mark update through the same non-retroactive checkpoint recording as
-        // the push-mark handlers and the trade-time mark update below.
-        if !oracle_v16::profile_hybrid_soft_stale_matured(profile, now_slot)
-            && price != profile.mark_ewma_e6
-        {
-            record_funding_mark_transition_view(profile, asset_slot, price, now_slot)?;
-            profile.mark_ewma_e6 = price;
-            profile.mark_ewma_last_slot = now_slot;
+        // #379/#501: the market-wide stale clock is the BASE asset's. This write is separate
+        // from the mirror below, which also requires `profile_is_price_managed`.
+        if asset_index == 0 {
+            cfg.last_good_oracle_slot =
+                core::cmp::max(cfg.last_good_oracle_slot, profile.last_good_oracle_slot);
         }
-        Ok(price)
+        if asset_index == 0 && oracle_v16::profile_is_price_managed(profile) {
+            cfg.oracle_mode = profile.oracle_mode;
+            cfg.oracle_leg_count = profile.oracle_leg_count;
+            cfg.oracle_leg_flags = profile.oracle_leg_flags;
+            cfg.invert = profile.invert;
+            cfg.unit_scale = profile.unit_scale;
+            cfg.conf_filter_bps = profile.conf_filter_bps;
+            cfg.max_staleness_secs = profile.max_staleness_secs;
+            cfg.hybrid_soft_stale_slots = profile.hybrid_soft_stale_slots;
+            cfg.mark_ewma_e6 = profile.mark_ewma_e6;
+            cfg.mark_ewma_last_slot = profile.mark_ewma_last_slot;
+            cfg.mark_ewma_halflife_slots = profile.mark_ewma_halflife_slots;
+            cfg.mark_min_fee = profile.mark_min_fee;
+            cfg.oracle_target_price_e6 = profile.oracle_target_price_e6;
+            cfg.oracle_target_publish_time = profile.oracle_target_publish_time;
+            cfg.oracle_leg_feeds = profile.oracle_leg_feeds;
+            cfg.oracle_leg_prices_e6 = profile.oracle_leg_prices_e6;
+            cfg.oracle_leg_publish_times = profile.oracle_leg_publish_times;
+        }
+        let Some(path) = path else {
+            let funding_rate_e9 =
+                permissionless_funding_rate_e9_view(profile, group, asset_index, now_slot, price)?;
+            group
+                .set_asset_raw_oracle_target_not_atomic(asset_index, target)
+                .map_err(map_v16_error)?;
+            write_oracle_profile_to_view(group, asset_index, profile)?;
+            // v2.2: band-shaped, rent-bearing inputs (a pinned accrual is no-move). The
+            // observation carries the same values, so the engine's own refresh / liquidation
+            // step certifies at exactly the committed P_last.
+            let (price, funding_rate_e9, rent_long, rent_short) =
+                band_rent_accrual_inputs_view(group, asset_index, now_slot, price, funding_rate_e9)?;
+            let accrual = group
+                .accrue_asset_to_with_rent_not_atomic(
+                    asset_index,
+                    now_slot,
+                    price,
+                    funding_rate_e9,
+                    rent_long,
+                    rent_short,
+                    true,
+                )
+                .map_err(map_v16_error)?;
+            return Ok((
+                accrual,
+                AutoCrankObservationV16 {
+                    asset_index,
+                    effective_price: price,
+                    funding_rate_e9,
+                },
+            ));
+        };
+        write_oracle_profile_to_view(group, asset_index, profile)?;
+        // The path accrual stages the raw target itself (and restarts the cap anchor when the
+        // target changed), so it is not staged separately here. The engine re-derives every
+        // step and applies rent to each step that is not duration-pinned.
+        let (rent_long, rent_short) = rent_rates_view(group, asset_index)?;
+        let accrual = group
+            .accrue_asset_path_with_rent_to_not_atomic(
+                asset_index,
+                now_slot,
+                target,
+                &path,
+                rent_long,
+                rent_short,
+                true,
+            )
+            .map_err(map_v16_error)?;
+        // The engine's plan accrues this asset again at `now_slot`, a zero-length segment that
+        // reads no funding rate (a caller stops before the plan when the path fell short of
+        // `now_slot`). A non-zero rate there would only trip the duration-pin check.
+        Ok((
+            accrual,
+            AutoCrankObservationV16 {
+                asset_index,
+                effective_price: price,
+                funding_rate_e9: 0,
+            },
+        ))
     }
 
     /// FIX (ADOPT upstream 01ec6161, "preserve Hybrid liquidation reward
@@ -49576,6 +51407,27 @@ pub mod processor {
         oracle_v16::profile_is_ewma_mark(profile)
             || (oracle_v16::profile_is_hybrid(profile)
                 && oracle_v16::profile_hybrid_soft_stale_matured(profile, now_slot))
+    }
+
+    /// ADOPT upstream aac89b9e ("ignore a trade print on a Recovery asset", INV-046): a trade
+    /// print discovers the mark only for a trade-driven profile on an asset whose mark can still
+    /// move. Shutdown freezes a Recovery asset's mark, so there the print is ignored, as for an
+    /// authenticated mark: no mark-externality fee and no EWMA move. Our fork has no trade-driven
+    /// target push, so upstream's revert (`EngineLockActive`) cannot occur here; the port keeps
+    /// the frozen-mark semantics and drops the mark fee on a Recovery reduction.
+    fn trade_updates_mark_view(
+        profile: &state::AssetOracleProfileV16,
+        group: &state::MarketViewMutV16<'_>,
+        asset_index: usize,
+        now_slot: u64,
+    ) -> bool {
+        profile_updates_mark_from_trade_view(profile, now_slot)
+            && group.markets.get(asset_index).is_some_and(|market| {
+                matches!(
+                    market.engine.asset.lifecycle,
+                    ASSET_LIFECYCLE_ACTIVE | ASSET_LIFECYCLE_DRAIN_ONLY
+                )
+            })
     }
 
     fn liquidation_penalty_reclaimable_from_profile_view(
@@ -49925,6 +51777,22 @@ pub mod processor {
         Ok(())
     }
 
+    /// Whether a change of the engine's stored target from `stored_target` to `new_target` keeps
+    /// the sub-atom price-move carry: both on the same side of the mark. The engine
+    /// (`accrue_asset_path_to_not_atomic`, engine #393) refuses a carried first step only on a
+    /// reversal, a target at the mark, or a first target (`stored_target == 0`). Dropping the
+    /// carry on every change pinned a low mark whose `mark * cap` is below one atom while the
+    /// oracle reported a new price every slot.
+    fn target_change_keeps_price_move_carry(
+        stored_target: u64,
+        new_target: u64,
+        mark: u64,
+    ) -> bool {
+        stored_target != 0
+            && ((stored_target > mark && new_target > mark)
+                || (stored_target < mark && new_target < mark))
+    }
+
     fn reset_price_move_remainder_on_target_change_view(
         profile: &mut state::AssetOracleProfileV16,
         group: &state::MarketViewMutV16<'_>,
@@ -49937,7 +51805,14 @@ pub mod processor {
             .ok_or(PercolatorError::InvalidInstruction)?
             .engine
             .asset;
-        if asset.raw_oracle_target_price.get() != target {
+        let stored_target = asset.raw_oracle_target_price.get();
+        if stored_target != target
+            && !target_change_keeps_price_move_carry(
+                stored_target,
+                target,
+                asset.effective_price.get(),
+            )
+        {
             set_price_move_remainder_bps_num_view(profile, 0)?;
         }
         Ok(())
@@ -49999,7 +51874,14 @@ pub mod processor {
             effective_price
         };
         let mut simulated_profile = *profile;
-        let mut price_move_remainder = if old_target == target {
+        // The cap anchor restarts at the mark on any target change (above); the carry survives
+        // a change to a target on the same side of the mark, as the engine accepts it.
+        let mut price_move_remainder = if old_target == target
+            || target_change_keeps_price_move_carry(
+                asset.raw_oracle_target_price.get(),
+                target,
+                effective_price,
+            ) {
             price_move_remainder_bps_num_view(&simulated_profile)
         } else {
             0
@@ -50313,9 +52195,10 @@ pub mod processor {
         fee_paid: u128,
     ) -> Result<(), ProgramError> {
         let now_slot = authenticated_market_slot_or_fallback_view(group);
-        let ewma_updates_from_trade = oracle_v16::profile_is_ewma_mark(profile)
-            || (oracle_v16::profile_is_hybrid(profile)
-                && oracle_v16::profile_hybrid_soft_stale_matured(profile, now_slot));
+        // ADOPT upstream aac89b9e (INV-046): shutdown freezes a Recovery asset's mark, so a
+        // trade print there leaves the average (and its funding checkpoint) unchanged.
+        let ewma_updates_from_trade =
+            trade_updates_mark_view(profile, group, asset_index, now_slot);
         if !ewma_updates_from_trade
             || asset_index >= group.header.config.max_market_slots.get() as usize
         {
@@ -50542,6 +52425,10 @@ pub mod processor {
         Ok(())
     }
 
+    // Deliberately no freeze-authority check (here or in `unpack_mint`): collateral mints
+    // with a freeze authority (e.g. USDC) are allowed, not rejected or allowlisted. The
+    // issuer can freeze the vault or user token accounts and so stop deposits and
+    // withdrawals for that mint; Percolator can't prevent this. See README "Trust boundaries".
     fn verify_mint(mint_ai: &AccountInfo) -> Result<(), ProgramError> {
         if mint_ai.owner != &spl_token::ID {
             return Err(PercolatorError::InvalidMint.into());
@@ -50639,7 +52526,7 @@ pub mod processor {
     /// GH#496: a PERMISSIONLESS terminal payout must never be routed to a key that
     /// cannot spend what lands there.
     ///
-    /// `CloseResolved` (tag 45) and `ClaimResolvedPayoutTopup` (tag 46) are
+    /// `CloseResolved` (tag 30) and `ClaimResolvedPayoutTopup` (tag 46) are
     /// deliberately permissionless: `accounts[0]` (`owner`) need not sign, and the
     /// payout destination is bound to its key, so an unaffiliated cranker can finish
     /// an owner-bound terminal payout and let a resolved market wind down. Upstream
@@ -50720,9 +52607,16 @@ pub mod processor {
             // unproven payee; here an escrow-PDA payee needs its own token account to hold the
             // bound NFT, which no third party can arrange (security, d1fb6023 review: a blanket
             // escrow-PDA refusal re-locked a portfolio whose NFT was parked there pre-close).
+            // F-M5-G1 fix (Lean `terminalPayoutFixed`, NftMath.lean Part A'): on this UNSIGNED
+            // path `owner.key` is an arbitrary account key, so the `portfolio_owner == signer`
+            // short-circuit inside `authorize_owner_or_nft_holder_raw` let anyone name the escrow
+            // PDA itself as `accounts[0]` and strand the payout in an escrow-owned token account.
+            // Use the holder-only verifier instead: the escrow-PDA payee is admitted ONLY if the
+            // trio proves the escrow PDA's own token account holds the bound NFT (the genuine
+            // parked-NFT case above), which no third party can arrange.
             let nft = optional_nft_holder_accounts(accounts, registry_index);
-            if nft.is_none()
-                || authorize_owner_or_nft_holder_raw(
+            let holder_proof = nft.is_some()
+                && authorize_nft_holder_only_raw(
                     portfolio_owner,
                     portfolio_key,
                     market_group,
@@ -50731,8 +52625,8 @@ pub mod processor {
                     nft,
                     program_id,
                 )
-                .is_err()
-            {
+                .is_ok();
+            if !escrowed_terminal_payout_decision(owner.is_signer, true, holder_proof) {
                 return Err(PercolatorError::ExpectedSigner.into());
             }
         }
@@ -50982,6 +52876,94 @@ pub mod processor {
         use super::*;
         use alloc::vec;
         use percolator::HealthCertV16;
+
+        /// The NFT-holder proof must read a real token ACCOUNT, never a Mint or Multisig that
+        /// merely has the right owner and at least 165 bytes.
+        #[test]
+        fn nft_holder_token_account_layout_is_exact() {
+            let base = spl_token::state::Account::LEN;
+            // Classic SPL: exactly 165 bytes only.
+            assert!(token_account_layout_is_account(false, &vec![0u8; base]));
+            assert!(!token_account_layout_is_account(false, &vec![0u8; spl_token::state::Mint::LEN]));
+            assert!(!token_account_layout_is_account(false, &vec![0u8; TOKEN_MULTISIG_LEN]));
+            assert!(!token_account_layout_is_account(false, &vec![0u8; base + 1]));
+            // Token-2022: 165 bytes, or an extended Account (type byte 2 at offset 165).
+            assert!(token_account_layout_is_account(true, &vec![0u8; base]));
+            let mut extended = vec![0u8; base + 1 + 8];
+            extended[base] = TOKEN_2022_ACCOUNT_TYPE_ACCOUNT;
+            assert!(token_account_layout_is_account(true, &extended));
+            // An extended Mint (type byte 1) is not an account.
+            let mut extended_mint = vec![0u8; base + 1 + 8];
+            extended_mint[base] = 1;
+            assert!(!token_account_layout_is_account(true, &extended_mint));
+            // A Multisig is refused even when its byte 165 happens to equal the Account type.
+            let mut multisig = vec![0u8; TOKEN_MULTISIG_LEN];
+            multisig[base] = TOKEN_2022_ACCOUNT_TYPE_ACCOUNT;
+            assert!(!token_account_layout_is_account(true, &multisig));
+            assert!(!token_account_layout_is_account(true, &vec![0u8; base - 1]));
+        }
+
+        fn gate_state(bound: u128, fresh: u128, lien: u128) -> SourceCreditStateV16 {
+            SourceCreditStateV16 {
+                positive_claim_bound_num: bound,
+                exact_positive_claim_num: bound,
+                fresh_reserved_backing_num: fresh,
+                valid_liened_backing_num: lien,
+                ..SourceCreditStateV16::EMPTY
+            }
+        }
+
+        /// Port of upstream 596b3d98 (#250): the provider withdraw gate keeps the
+        /// `available >= positive_claim_bound` watermark beside a lien. Upstream's numbers:
+        /// 300 of backing, 200 of claims, 75 liened. 25 may leave, 26 may not; the other 75
+        /// only after the lien is released.
+        #[test]
+        fn withdraw_gate_watermark_beside_a_lien() {
+            let after = |fresh: u128, lien: u128, x: u128| {
+                source_backing_covers_claim_bound(gate_state(200, fresh - x, lien)).unwrap()
+            };
+            assert!(after(300, 75, 25));
+            assert!(!after(300, 75, 26));
+            assert!(!after(300, 75, 100));
+            // Lien released: its 75 is unliened again.
+            assert!(after(275, 0, 75));
+            assert!(!after(275, 0, 76));
+            // No claims: any unliened backing may leave.
+            assert!(source_backing_covers_claim_bound(gate_state(0, 0, 0)).unwrap());
+        }
+
+        /// On the pinned engine's rate the new gate is exactly the old "rate stays full"
+        /// check, errors included, so the four withdraw handlers behave the same.
+        #[test]
+        fn withdraw_gate_matches_full_rate_on_pinned_formula() {
+            let vals = [0u128, 1, 2, 3, 74, 75, 76, 199, 200, 201, 225, 300, u64::MAX as u128];
+            let mut n = 0u32;
+            for &bound in &vals {
+                for &fresh in &vals {
+                    for &lien in &vals {
+                        for &(ins, ins_lien) in &[(0u128, 0u128), (50, 0), (50, 20), (10, 30)] {
+                            let mut s = gate_state(bound, fresh, lien);
+                            s.insurance_credit_reserved_num = ins;
+                            s.valid_liened_insurance_num = ins_lien;
+                            let rate = expected_source_credit_rate_num(s);
+                            let gate = source_backing_covers_claim_bound(s);
+                            match rate {
+                                Ok(r) => {
+                                    assert_eq!(
+                                        gate.unwrap(),
+                                        r == percolator::CREDIT_RATE_SCALE,
+                                        "{s:?}"
+                                    );
+                                    n += 1;
+                                }
+                                Err(_) => assert!(gate.is_err(), "{s:?}"),
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(n > 1000);
+        }
 
         /// v2.2 item 4: the stake pin per build flavour. Default (no pin): nothing is ever bound
         /// to a stake pool and `STAKE_PINNED` is false (tags 87 / 116 fail closed). `devnet` and

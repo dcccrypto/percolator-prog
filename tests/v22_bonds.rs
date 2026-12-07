@@ -170,8 +170,6 @@ struct Params {
     /// v2.2 W-L1 tests: `Some(d)` => the growth market is a BAND market (InitMarketV22, band
     /// `d` bps, no rent): clamp-enforced, so λ_eff applies.
     band: Option<u16>,
-    /// #571 follow-up: the market's `public_b_chunk_atoms` (default: never splits a bankrupt residual).
-    b_chunk: u128,
 }
 
 impl Default for Params {
@@ -186,7 +184,6 @@ impl Default for Params {
             funding: 0,
             growth: None,
             band: None,
-            b_chunk: percolator::MAX_VAULT_TVL,
         }
     }
 }
@@ -339,7 +336,6 @@ impl Env {
                 max_account_b_settlement_chunks: 1,
                 max_bankrupt_close_chunks: 1,
                 max_bankrupt_close_lifetime_slots: 100,
-                public_b_chunk_atoms: p.b_chunk,
                 maintenance_fee_per_slot: p.maint_fee,
             };
         let init = match (p.growth, p.band) {
@@ -514,7 +510,6 @@ impl Env {
                 max_account_b_settlement_chunks: 1,
                 max_bankrupt_close_chunks: 1,
                 max_bankrupt_close_lifetime_slots: 100,
-                public_b_chunk_atoms: p.b_chunk,
                 maintenance_fee_per_slot: p.maint_fee,
             };
         let init = match (p.growth, p.band) {
@@ -2760,6 +2755,166 @@ fn bond_resolved_exit_and_junior_after_bonds() {
     let paid_s = env.earn_execute(&d, Some(lp.portfolio)).expect("senior");
     assert_eq!(paid_s as u128, 10_000 * U as u128 * shares / (shares + 1_000));
     env.assert_conserved("resolved");
+}
+
+/// (fresh unliened backing, engine provider-principal mirror) of pot `domain`, BOUND_SCALE units.
+fn pot_fresh_and_principal_num(env: &Env, domain: usize) -> (u128, u128) {
+    let mut data = env.svm.get_account(&env.market).unwrap().data;
+    let (_, g) = state::market_view_mut(&mut data).unwrap();
+    let slot = &g.markets[domain / 2].engine;
+    let (bucket, principal) = if domain % 2 == 0 {
+        (&slot.backing_long, slot.provider_principal_long.get())
+    } else {
+        (&slot.backing_short, slot.provider_principal_short.get())
+    };
+    (bucket.try_to_runtime().unwrap().fresh_unliened_backing_num, principal)
+}
+
+/// Land `atoms` of claim-free loser-paid backing in pot `domain` the way engine fix C describes
+/// it (issue #274 residual: a loser pays into a domain after its winner's gain was burned, so
+/// no claim owns the payment): fresh backing, reserved backing, the fresh-backing total and the
+/// vault all rise; the vault-owned counter and the provider-principal mirror do not. SPL enters
+/// the vault token account to match.
+fn land_claim_free_loser_backing(env: &mut Env, domain: usize, atoms: u64) {
+    let num = atoms as u128 * percolator::BOUND_SCALE;
+    let mut acct = env.svm.get_account(&env.market).unwrap();
+    {
+        let (_, g) = state::market_view_mut(&mut acct.data).unwrap();
+        let slot = &mut g.markets[domain / 2].engine;
+        let (bucket_acc, source_acc) = if domain % 2 == 0 {
+            (&mut slot.backing_long, &mut slot.source_credit_long)
+        } else {
+            (&mut slot.backing_short, &mut slot.source_credit_short)
+        };
+        let mut bucket = bucket_acc.try_to_runtime().unwrap();
+        let mut source = source_acc.try_to_runtime().unwrap();
+        assert_eq!(bucket.status, percolator::BackingBucketStatusV16::Fresh);
+        assert_eq!(source.positive_claim_bound_num, 0, "terminal-flat: no claim on the pot");
+        bucket.fresh_unliened_backing_num += num;
+        source.fresh_reserved_backing_num += num;
+        *bucket_acc = percolator::BackingBucketV16Account::from_runtime(&bucket);
+        *source_acc = percolator::SourceCreditStateV16Account::from_runtime(&source);
+        let total = g.header.source_fresh_backing_total_num.get();
+        g.header.source_fresh_backing_total_num = percolator::V16PodU128::new(total + num);
+        let vault = g.header.vault.get();
+        g.header.vault = percolator::V16PodU128::new(vault + atoms as u128);
+    }
+    env.svm.set_account(env.market, acct).unwrap();
+    let mut tok = env.svm.get_account(&env.vault_token).unwrap();
+    let mut ta = TokenAccount::unpack(&tok.data).unwrap();
+    ta.amount += atoms;
+    TokenAccount::pack(ta, &mut tok.data).unwrap();
+    env.svm.set_account(env.vault_token, tok).unwrap();
+    env.paid_in += atoms as u128;
+}
+
+/// One terminal-flat bound world (senior 10,000, junior 3,000, bonds 2,000 requested) with
+/// `stray` atoms of claim-free loser-paid backing landed in the source pot. Then the Resolved
+/// exits run in one of two orders: `junior_first == false` cranks 78 first; `true` lets the
+/// junior sweep (102) while the stray is still there. Every pot exit is checked against the
+/// engine's provider-principal mirror of the pot at that moment. Returns (junior, bonds,
+/// seniors) paid.
+fn fixc_vault_pot_exit_run(stray: u64, junior_first: bool) -> (u128, u64, u64) {
+    let bs = percolator::BOUND_SCALE;
+    let (mut env, lp, d, h) = bond_world(Params::default(), 10_000, 3_000, 2_000, 0);
+    let admin = env.admin.insecure_clone();
+    env.bond_request(&h, 2_000 * U as u128).expect("109");
+    env.resolve();
+    let junior_dest = env.token_account(env.mint, admin.pubkey(), 0);
+    env.settle_resolved(&Keypair::new(), lp.portfolio, 0, junior_dest).expect("101 settle");
+    let registry = env.registry;
+    env.permissionless_close_portfolio(lp.portfolio, registry).expect("terminal-flat");
+    env.slot += COOLDOWN as u64;
+    env.svm.warp_to_slot(env.slot);
+    let t = Some(env.tranche_key());
+    let pot = DOMAIN as usize;
+
+    let (fresh0, principal0) = pot_fresh_and_principal_num(&env, pot);
+    assert!(fresh0 > 0, "vacuity: the pot holds the vault's backing");
+    assert!(fresh0 <= principal0, "before: the pot's fresh backing is all provider principal");
+    if stray != 0 {
+        land_claim_free_loser_backing(&mut env, pot, stray);
+        let (fresh1, principal1) = pot_fresh_and_principal_num(&env, pot);
+        assert_eq!(principal1, principal0, "loser-paid backing is not provider principal");
+        assert!(fresh1 > principal1, "the pot now holds backing beyond provider principal");
+        // The bond exit refuses while the stray is there, and writes nothing.
+        let market_before = env.svm.get_account(&env.market).unwrap().data;
+        err_has(&env.bond_execute(&h, lp.portfolio, 0), PercolatorError::VaultLpHarvestPending);
+        assert_eq!(env.svm.get_account(&env.market).unwrap().data, market_before);
+    }
+    // physical 15,000 + stray - C 10,000 - K 2,000: the junior's layer, whether or not 78 ran.
+    let junior = (3_000 * U + stray) as u128;
+    let sweep = |env: &mut Env| {
+        err_has(
+            &env.release_surplus_resolved_bond(&admin, lp.portfolio, junior + 1, junior_dest, t),
+            PercolatorError::VaultLpReleaseRefused,
+        );
+        let (_, principal) = pot_fresh_and_principal_num(env, pot);
+        assert!(junior * bs <= principal, "102 pays within the pot's provider principal");
+        let before = env.tok(junior_dest);
+        env.release_surplus_resolved_bond(&admin, lp.portfolio, junior, junior_dest, t)
+            .expect("junior sweep");
+        let paid = (env.tok(junior_dest) - before) as u128;
+        env.paid_out += paid;
+        paid
+    };
+    let mut junior_paid = 0;
+    if junior_first {
+        junior_paid = sweep(&mut env);
+    }
+    if stray != 0 {
+        // Tag 78 routes the claim-free stray to the vault (F-14) and books it as provider
+        // principal: the mirror rises by exactly the stray.
+        let (fresh_a, principal_a) = pot_fresh_and_principal_num(&env, pot);
+        env.crank_fees_bond(lp.portfolio).expect("78 absorbs the terminal stray");
+        let (fresh_b, principal_b) = pot_fresh_and_principal_num(&env, pot);
+        assert_eq!(fresh_b, fresh_a, "absorption moves no backing");
+        assert_eq!(principal_b, principal_a + stray as u128 * bs, "the mirror rises by the stray");
+        assert!(fresh_b <= principal_b);
+    }
+    let (_, principal) = pot_fresh_and_principal_num(&env, pot);
+    let paid_b = env.bond_execute(&h, lp.portfolio, 0).expect("110 Resolved");
+    assert!(paid_b as u128 * bs <= principal, "110 pays within the pot's provider principal");
+    if !junior_first {
+        junior_paid = sweep(&mut env);
+    }
+    let (fresh, principal) = pot_fresh_and_principal_num(&env, pot);
+    assert!(fresh <= principal, "what is left in the pot is provider principal");
+    let shares = env.lp_shares(&d);
+    env.earn_request(&d, shares);
+    let paid_s = env.earn_execute(&d, Some(lp.portfolio)).expect("senior");
+    env.assert_conserved("fix C vault-pot exits");
+    (junior_paid, paid_b, paid_s)
+}
+
+/// Engine fix C (upstream 189ddaf1) caps every provider exit at provider principal: loser-paid
+/// backing beyond it is never the provider's. The wrapper's Resolved vault-pot exits (102
+/// junior sweep, 110 bond exit) withdraw through `vault_pot_principal_withdraw`, which writes
+/// the bucket directly instead of calling the engine exit, so neither the engine cap nor the
+/// #249 resolved-surplus reserve is on that path. Pinned here, it still pays out nothing that
+/// is owed elsewhere:
+/// - both exits run only at terminal-flat (no position, capital or claim left anywhere), so no
+///   winner, twin or unregistered gain can still be owed the pot's backing;
+/// - claim-free loser-paid backing in a pot (the stray) reaches the vault only as F-14 routes
+///   it: tag 78 books it as provider principal (the S10 mirror rises by exactly the stray);
+///   the bond exit refuses until then, and the junior sweep counts it in the junior's layer
+///   exactly as 78 would, so the junior, bonds and seniors are paid the same in either order;
+/// - every pot exit pays within the engine's provider-principal mirror of the pot.
+/// Receipts never had a claim on pot backing: the pots carry the sentinel expiry, so they
+/// never forfeit into the junior pool, and receipts are paid from the claim-free residual only
+/// (option (b)); the engine's #249 reserve would only strand the pot.
+#[test]
+fn fixc_resolved_pot_exits_never_take_loser_paid_backing_beyond_vault_principal() {
+    const STRAY: u64 = 700 * U;
+    let control = fixc_vault_pot_exit_run(0, false);
+    assert_eq!(control.0, 3_000 * U as u128, "control: the junior's own 3,000");
+    assert_eq!(control.1, 2_000 * U, "control: bonds whole before the junior");
+    let after_78 = fixc_vault_pot_exit_run(STRAY, false);
+    let junior_first = fixc_vault_pot_exit_run(STRAY, true);
+    assert_eq!(after_78, junior_first, "the payout does not depend on whether 78 ran first");
+    assert_eq!(after_78.0, (3_000 * U + STRAY) as u128, "the routed stray is the junior's layer");
+    assert_eq!(after_78.1, control.1, "bonds unaffected");
+    assert_eq!(after_78.2, control.2, "seniors unaffected (capped at C)");
 }
 
 /// Codes are explicit and pinned (SDK error maps).
@@ -5196,69 +5351,6 @@ impl Env {
         }
         panic!("the portfolio never went flat");
     }
-}
-
-/// #571 follow-up (#678): the Recovery route. A bankrupt residual larger than the market's
-/// `public_b_chunk_atoms` declares Recovery (ActiveBankruptCloseCannotProgress); a later
-/// permissionless crank finalises it, and `resolved_slot` is that FINALIZE slot. The first
-/// Resolved settlement settles the stretch `[last_coupon_slot, resolved_slot]`, the Recovery
-/// period included: an over-accrual paid by the junior (the Recovery-entry slot is not stored).
-/// Measured here: of x = 507,412 atoms, 507,357 accrued during the 100,000-slot Recovery.
-/// NEGATIVE CONTROL (244d63d1 .so): the holder is paid principal only.
-#[test]
-fn gh571_followup_recovery_route_settles_to_the_finalize_slot() {
-    let p = Params { b_chunk: percolator_prog::constants::PUBLIC_B_CHUNK_ATOMS_MIN, ..Params::default() };
-    let (mut env, lp, d, h) = bond_world(p, 10_000, 3_000, 2_000, 2_000);
-    let sh = env.bond_pos(&h).shares;
-    env.bond_request(&h, sh).expect("109 while Live");
-    env.hold(1, &[lp.portfolio]);
-    let t_rs = env.tranche();
-    // a 510 USDC trader, 500 units long against the vault LP; $10 -> $6 leaves a 1,490 USDC
-    // residual, above the 1,000 USDC chunk
-    let bust = env.new_trader(510 * U);
-    env.trade(&bust, &lp, 5_000 * UQ).expect("levered long vs the vault LP");
-    env.move_price(PRICE * 60 / 100, &[lp.portfolio]);
-    env.svm.expire_blockhash();
-    env.crank(bust.portfolio).expect("the bust's crank");
-    let g = env.market_state().1;
-    assert_eq!(format!("{:?}", g.mode), "Recovery", "vacuity: the residual exceeds the chunk");
-    let declared = env.slot;
-    // nobody cranks for 100,000 slots; then one permissionless crank finalises
-    env.slot += 100_000;
-    env.svm.warp_to_slot(env.slot);
-    env.svm.expire_blockhash();
-    env.crank(bust.portfolio).expect("finalise");
-    let g = env.market_state().1;
-    assert_eq!(format!("{:?}", g.mode), "Resolved");
-    let rs = g.resolved_slot;
-    assert_eq!(rs, env.slot, "resolved_slot is the finalize slot");
-    assert!(env.tranche() == t_rs, "nothing settled the tranche before the wind-down");
-    let x = bond_v20::coupon_due(t_rs.c_b_atoms, 2_000, rs - t_rs.last_coupon_slot).unwrap();
-    let x_live = bond_v20::coupon_due(t_rs.c_b_atoms, 2_000, declared - t_rs.last_coupon_slot).unwrap();
-    assert_eq!(x, 507_412, "20% on 2,000 USDC over 100,011 slots");
-    assert!(x_live < 100, "vacuity: almost all of x accrued inside Recovery ({x_live})");
-    // wind-down: the bust is closed chunk by chunk, the LP settles (101) and closes
-    env.close_resolved_until_flat(&bust);
-    env.permissionless_close_portfolio(bust.portfolio, bust.kp.pubkey()).expect("bust closed");
-    let admin = env.admin.insecure_clone();
-    let jd = env.token_account(env.mint, admin.pubkey(), 0);
-    for _ in 0..2 {
-        env.settle_resolved(&Keypair::new(), lp.portfolio, 0, jd).expect("101 settle");
-        env.slot += 1;
-        env.svm.warp_to_slot(env.slot);
-    }
-    let registry = env.registry;
-    env.permissionless_close_portfolio(lp.portfolio, registry).expect("terminal-flat");
-    env.slot += COOLDOWN as u64 + 10;
-    env.svm.warp_to_slot(env.slot);
-    env.crank_fees_bond(lp.portfolio).expect("terminal 78");
-    let t1 = env.tranche();
-    assert_eq!(t1.c_b_atoms, t_rs.c_b_atoms + x, "terminal 78 settles the stretch to the finalize slot");
-    let paid = env.bond_execute(&h, lp.portfolio, 0).expect("110 Resolved") as u128;
-    assert_eq!(paid, t_rs.c_b_atoms + x, "the holder is paid K + the stretch incl. Recovery");
-    let mut w = Gh571f { env, lp, d, hs: vec![h], t_rs, rs, x, jd };
-    w.junior_sweep();
-    w.finish("gh571 follow-up recovery route");
 }
 
 /// #571 follow-up (#678) CONTROL: the gate was OPEN at the last Live settlement; then the vault
