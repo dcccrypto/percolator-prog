@@ -43,7 +43,7 @@ const AUTHORITY_FIELDS: [&str; 6] = [
 /// reviewer stops trusting this file. `asset_admin` and `cfg.<field>` were listed but
 /// matched nothing in the shipped source (verified by removing them and re-running),
 /// so they are gone. Re-add one only alongside the assignment that needs it.
-const ALLOWED_RIGHT_HAND_SIDES: [&str; 8] = [
+const ALLOWED_RIGHT_HAND_SIDES: [&str; 13] = [
     // Caller-supplied instruction parameters, named at activation or rotation.
     "insurance_authority",
     "insurance_operator",
@@ -55,6 +55,14 @@ const ALLOWED_RIGHT_HAND_SIDES: [&str; 8] = [
     // Carry-forward of an authority already validated on an earlier write.
     "existing.<field>",
     "existing_profile.<field>",
+    // authfreeze-d5d3ee7: tag 65 writes all five keys back from the pure
+    // `insurance_auth_freeze_v22::rotate` result, which changes exactly the key its kind names to
+    // `new_pubkey` (above) and leaves the rest as read (Kani `kani_iaf_rotate_frame`).
+    "next.admin",
+    "next.insurance",
+    "next.operator",
+    "next.bucket",
+    "next.oracle",
 ];
 
 /// PDA bindings that are known, reviewed, and individually guarded.
@@ -66,17 +74,34 @@ const ALLOWED_RIGHT_HAND_SIDES: [&str; 8] = [
 /// for the guard to actually exist. Without it this table is an unchecked claim: the
 /// binding would be certified "guarded" purely because it is listed here, which is how
 /// a canary starts lying. See `guarded_pda_bindings_name_a_guard_that_exists`.
-const GUARDED_PDA_BINDINGS: [(&str, &str, &str); 1] = [(
-    "backing_bucket_authority = registry_pda.to_bytes()",
-    "#415: handle_update_asset_authority rejects rotating ASSET_AUTH_BACKING_BUCKET away \
-     from an initialised LP vault registry",
-    // Must be a fragment of the GUARD ITSELF, not of anything it merely mentions.
-    // `ASSET_AUTH_BACKING_BUCKET` alone is the authority-kind constant and is already
-    // present at the deployed commit (it is one of the rotation match arms), so it
-    // would report the guard as present when it is not. This branch condition appears
-    // 0 times at 19d5d932 and 1 time on #415.
-    "kind == ASSET_AUTH_BACKING_BUCKET",
-)];
+const GUARDED_PDA_BINDINGS: [(&str, &str, &str); 3] = [
+    (
+        "backing_bucket_authority = registry_pda.to_bytes()",
+        "#415: handle_update_asset_authority rejects rotating ASSET_AUTH_BACKING_BUCKET away \
+         from an initialised LP vault registry",
+        // Must be a fragment of the GUARD ITSELF, not of anything it merely mentions.
+        // `ASSET_AUTH_BACKING_BUCKET` alone is the authority-kind constant and is already
+        // present at the deployed commit (it is one of the rotation match arms), so it
+        // would report the guard as present when it is not. This branch condition appears
+        // 0 times at 19d5d932 and 1 time on #415.
+        "kind == ASSET_AUTH_BACKING_BUCKET",
+    ),
+    // authfreeze-d5d3ee7: InitMarket binds asset 0's insurance authority + operator to the market's
+    // stake `vault_auth` PDA (`insurance_auth_freeze_v22::birth`). The stake program signs as it, and
+    // tag 65 refuses kinds 1/2 on asset 0 for EVERY signer (holder and asset_admin) before the bypass.
+    (
+        "insurance_authority = b.authority",
+        "authfreeze-d5d3ee7: handle_update_asset_authority refuses asset-0 kinds 1/2 \
+         (InsuranceAuthorityFrozen) before the asset_admin bypass",
+        "if crate::insurance_auth_freeze_v22::refuses(asset_index, kind) {",
+    ),
+    (
+        "insurance_operator = b.operator",
+        "authfreeze-d5d3ee7: handle_update_asset_authority refuses asset-0 kinds 1/2 \
+         (InsuranceAuthorityFrozen) before the asset_admin bypass",
+        "if crate::insurance_auth_freeze_v22::refuses(asset_index, kind) {",
+    ),
+];
 
 /// Assignment shapes this scanner deliberately does NOT cover.
 ///
