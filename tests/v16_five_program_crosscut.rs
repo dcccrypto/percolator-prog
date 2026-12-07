@@ -341,6 +341,11 @@ fn x0_smoke_wrapper_vault_gate_requires_classic_token_program() {
 // ════════════════════════════════════════════════════════════════════════════
 
 const CROSSCUT_MAX_ASSETS: u16 = 1;
+
+thread_local! {
+    /// authfreeze CU probe: compute units of the last `new_single_asset_with` InitMarket on this thread.
+    static AF_LAST_INIT_CU: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 /// Tradable asset index (proven v16_cu pattern: activate+trade asset 1, domain 2).
 const CROSSCUT_ASSET: u16 = 1;
 /// LP-vault domain = long side of the tradable asset (`domain = 2 * asset_index`).
@@ -375,13 +380,18 @@ impl CrosscutEnv {
     /// processor.rs:2322; the bind must happen BEFORE an asset is appended), so every test that
     /// drives the real stake bind starts here and activates asset 1 only afterwards (if at all).
     fn new_single_asset() -> Self {
+        Self::new_single_asset_with(Keypair::new())
+    }
+
+    /// `new_single_asset` with a caller-chosen market keypair (authfreeze CU probe: seeded keys make the
+    /// InitMarket / stake PDA bump searches reproducible). Records InitMarket's compute units in `AF_LAST_INIT_CU`.
+    fn new_single_asset_with(market_kp: Keypair) -> Self {
         let matcher_program = Pubkey::new_unique();
         let mut svm = assemble_five_program_svm(matcher_program);
         let program_id = PERCOLATOR_MAINNET;
 
         let payer = Keypair::new();
         let admin = Keypair::new();
-        let market_kp = Keypair::new();
         let market = market_kp.pubkey();
         let mint = Pubkey::new_unique();
         // PDA derived under MAINNET — the error-prone re-key.
@@ -454,8 +464,7 @@ impl CrosscutEnv {
 
         let admin = env.admin.insecure_clone();
         let market_kp = env.market_kp.insecure_clone();
-        env.try_wrapper(
-            ProgInstruction::InitMarket {
+        let init_data = ProgInstruction::InitMarket {
                 max_portfolio_assets: CROSSCUT_MAX_ASSETS,
                 h_min: 0,
                 h_max: 10,
@@ -476,17 +485,27 @@ impl CrosscutEnv {
                 max_account_b_settlement_chunks: 1,
                 max_bankrupt_close_chunks: 1,
                 max_bankrupt_close_lifetime_slots: 100,
-                public_b_chunk_atoms: percolator::MAX_VAULT_TVL,
                 maintenance_fee_per_slot: 0,
-            },
-            vec![
+            }
+        .encode();
+        let init_ix = Instruction {
+            program_id: env.program_id,
+            accounts: vec![
                 AccountMeta::new(admin.pubkey(), true),
                 AccountMeta::new(env.market, true),
                 AccountMeta::new_readonly(env.mint, false),
             ],
-            &[&admin, &market_kp],
-        )
-        .expect("init market @ MAINNET");
+            data: init_data,
+        };
+        env.svm.expire_blockhash();
+        let tx = solana_sdk::transaction::Transaction::new_signed_with_payer(
+            &[heap_ix(), cu_ix(), init_ix],
+            Some(&env.payer.pubkey()),
+            &[&env.payer, &admin, &market_kp],
+            env.svm.latest_blockhash(),
+        );
+        let meta = env.svm.send_transaction(tx).expect("init market @ MAINNET");
+        AF_LAST_INIT_CU.with(|c| c.set(meta.compute_units_consumed));
         env
     }
 
@@ -3109,6 +3128,96 @@ fn x0_e2_escrowed_position_rejects_non_holder_at_mainnet() {
     assert_eq!(env.token_amount(dest), 0, "no funds moved to the attacker");
 }
 
+/// #660 / finding 4114: the NFT-holder proof must read a real token ACCOUNT. Each impostor
+/// below is owned by a token program, carries the bound mint, the signer as owner, amount 1
+/// and the Initialized state byte at the base-layout offsets, but is laid out as something
+/// other than a token account (Multisig length, extended Mint, classic over-length). Each
+/// must be refused with InvalidTokenAccount (Custom(11)) and move nothing. The genuine
+/// holder ATA then withdraws, so the rest of the E2 trio was valid throughout.
+#[test]
+fn x0_e2_nft_holder_proof_rejects_non_account_token_layouts() {
+    let mut env = CrosscutEnv::new();
+    let registry = env.register_nft_program();
+    let (mint_auth, _) = mint_auth_pda();
+    let holder = Keypair::new();
+    env.svm.airdrop(&holder.pubkey(), 10_000_000_000).unwrap();
+
+    let portfolio = env.create_portfolio(&holder);
+    let amount = 1_000u128;
+    env.deposit(&holder, portfolio, amount);
+    let (nft_pda, nft_mint, holder_nft_ata) =
+        attach_nft_to_portfolio(&mut env, &holder, portfolio, 7);
+    reown_portfolio(&mut env, portfolio, &mint_auth.to_bytes());
+    let dest = make_dest_ata(&mut env, holder.pubkey());
+
+    let impostor = |len: usize, type_byte: Option<u8>| -> Vec<u8> {
+        let mut d = vec![0u8; len];
+        d[0..32].copy_from_slice(nft_mint.as_ref());
+        d[32..64].copy_from_slice(holder.pubkey().as_ref());
+        d[64..72].copy_from_slice(&1u64.to_le_bytes());
+        d[108] = 1; // AccountState::Initialized
+        if let Some(t) = type_byte {
+            d[165] = t;
+        }
+        d
+    };
+    let cases: [(&str, Pubkey, Vec<u8>); 4] = [
+        // Multisig length (355), even with the Account type byte at offset 165.
+        ("token-2022 multisig-length", TOKEN_2022, impostor(355, Some(2))),
+        ("classic multisig-length", spl_token_classic_id(), impostor(355, None)),
+        // Token-2022 extended Mint: AccountType::Mint (1) at offset 165.
+        ("token-2022 extended mint", TOKEN_2022, impostor(200, Some(1))),
+        // Classic SPL token accounts are exactly 165 bytes.
+        ("classic over-length", spl_token_classic_id(), impostor(166, Some(2))),
+    ];
+    for (label, owner, data) in cases {
+        let fake = Pubkey::new_unique();
+        env.svm
+            .set_account(
+                fake,
+                Account {
+                    lamports: 10_000_000,
+                    data,
+                    owner,
+                    executable: false,
+                    rent_epoch: 0,
+                },
+            )
+            .unwrap();
+        let (portfolio_id, expected_sequence, _) = env.portfolio_identity(portfolio);
+        let res = env.try_wrapper(
+            ProgInstruction::Withdraw {
+                portfolio_id,
+                expected_sequence,
+                amount,
+            },
+            e2_withdraw_accounts(&env, &holder, portfolio, dest, registry, nft_pda, fake),
+            &[&holder],
+        );
+        let err = res.expect_err(&format!("{label}: a non-account layout must not prove holding"));
+        assert!(
+            format!("{err:?}").contains("Custom(11)"),
+            "{label}: rejection must be InvalidTokenAccount, got: {err:?}"
+        );
+        assert_eq!(env.portfolio(portfolio).capital, amount, "{label}: capital untouched");
+        assert_eq!(env.token_amount(dest), 0, "{label}: no funds moved");
+    }
+
+    // Control: the genuine Token-2022 holder ATA still proves holding.
+    let (portfolio_id, expected_sequence, _) = env.portfolio_identity(portfolio);
+    let res = env.try_wrapper(
+        ProgInstruction::Withdraw {
+            portfolio_id,
+            expected_sequence,
+            amount,
+        },
+        e2_withdraw_accounts(&env, &holder, portfolio, dest, registry, nft_pda, holder_nft_ata),
+        &[&holder],
+    );
+    assert!(res.is_ok(), "the genuine holder ATA must still withdraw: {res:?}");
+    assert_eq!(env.token_amount(dest), amount as u64, "funds routed to the holder");
+}
+
 // ── Phase 4 item 6 (stake v5): the v4 flush / rotate-out flows above are REMOVED by design. ──
 // Deployment is the permissionless SyncInsuranceDeployment (stake tag 31), exercised against the
 // real stake v5 .so in `tests/p4_wave_d.rs` (xprog_*). These replacements pin the removal in the
@@ -3826,3 +3935,662 @@ fn r12_stale_trade(kind: CpiKind) {
 fn r12_tradecpi_stale_nft_refused() { r12_stale_trade(CpiKind::Single); }
 #[test]
 fn r12_batchtradecpi_stale_nft_refused() { r12_stale_trade(CpiKind::Batch); }
+// ════════════════════════════════════════════════════════════════════════════
+// authfreeze-d5d3ee7 round 2 (Khubair decision 3: "bind insurance authority to the stake vault at market
+// creation, then freeze it"; Toly percolator-lean d5d3ee75 Layout.lean:167 `MktOff.insuranceAuth` @368 is
+// birth-frozen: written only by CreateMarket, Program.lean:958-959, never rotated). InitMarket writes asset 0's
+// insurance authority AND operator = this market's derived stake `vault_auth`
+// (PDA(["vault_auth", PDA(["stake_pool", market])]) under the pinned STAKE_PROGRAM_ID) and sets the FROZEN bit
+// (asset-0 p4_flags bit 4) in the same instruction. Tag 65 kinds 1/2 on asset 0 are refused for ever (138);
+// round 1's kind 5 (wallet freeze) is gone. Stake Bind (19) no longer CPIs: on a born-frozen market it only
+// verifies the keys and records the creator seed, once. The creator seeds insurance as `marketauth` (tag 9)
+// before stake InitPool hands `marketauth` to the pool. Codes/bits are literals so the tests compile, and are
+// red, on the round-1 head.
+// ════════════════════════════════════════════════════════════════════════════
+
+const AF_INSURANCE_AUTH_FROZEN: u32 = 138; // wrapper PercolatorError::InsuranceAuthorityFrozen
+const AF_STAKE_INSURANCE_AUTH_FROZEN: u32 = 50; // stake StakeError::InsuranceAuthorityFrozen
+const AF_P4_FLAG_FROZEN: u8 = 1 << 4; // asset-0 profile p4_flags (byte +20) bit 4
+const AF_KIND_INSURANCE: u8 = 1;
+const AF_KIND_OPERATOR: u8 = 2;
+const AF_KIND_ROUND1_FREEZE: u8 = 5; // round 1's wallet freeze; an unknown kind now
+const AF_STAKE_RISK_MODE_FEE_ONLY: u8 = 2;
+const AF_POOL_CLOSEOUT_FLAGS: usize = 333; // stake pool _reserved[13]; bit 0 = creator seed recorded
+const AF_POOL_CREATOR_SEED: core::ops::Range<usize> = 457..464; // u56 LE
+
+impl CrosscutEnv {
+    fn af_profile0(&self) -> state::AssetOracleProfileV16 {
+        state::read_asset_oracle_profile(&self.svm.get_account(&self.market).unwrap().data, 0).unwrap()
+    }
+    fn af_frozen(&self) -> bool {
+        self.af_profile0()._padding0[1] & AF_P4_FLAG_FROZEN != 0
+    }
+    /// The market's stake `vault_auth`, derived exactly as the wrapper and stake derive it.
+    fn af_vault_auth(&self) -> Pubkey {
+        let (pool, _) = Pubkey::find_program_address(&[b"stake_pool", self.market.as_ref()], &STAKE_ID);
+        Pubkey::find_program_address(&[b"vault_auth", pool.as_ref()], &STAKE_ID).0
+    }
+    /// tag 65 on asset 0: `current` signs as the holder, `incoming` (if any) co-signs as the new key.
+    fn af_tag65(
+        &mut self,
+        current: &Keypair,
+        incoming: Option<&Keypair>,
+        kind: u8,
+        new_pubkey: [u8; 32],
+    ) -> Result<(), TransactionError> {
+        let data = self.svm.get_account(&self.market).unwrap().data;
+        let authority_epoch = state::read_asset_control_sequences(&data, 0).unwrap().authority_epoch;
+        let market_id = state::read_market_trade_preflight(&data, 0).unwrap().3;
+        let new_meta = incoming.map(|k| k.pubkey()).unwrap_or(current.pubkey());
+        let mut signers: Vec<&Keypair> = vec![current];
+        if let Some(k) = incoming {
+            signers.push(k);
+        }
+        let wix = Instruction {
+            program_id: self.program_id,
+            accounts: vec![
+                AccountMeta::new_readonly(current.pubkey(), true),
+                AccountMeta::new_readonly(new_meta, incoming.is_some()),
+                AccountMeta::new(self.market, false),
+            ],
+            data: ProgInstruction::UpdateAssetAuthority { asset_index: 0, market_id, kind, new_pubkey, authority_epoch }
+                .encode(),
+        };
+        send_ixs(&mut self.svm, &self.payer, vec![wix], &signers)
+    }
+    /// Wrapper tag 9 (TopUpInsurance) signed by `who` from a fresh token account holding `amount`.
+    fn af_top_up(&mut self, who: &Keypair, amount: u64, intent_id: u64) -> Result<(), TransactionError> {
+        let source = Pubkey::new_unique();
+        self.svm
+            .set_account(
+                source,
+                Account {
+                    lamports: 1_000_000_000,
+                    data: make_token_data(self.mint, who.pubkey(), amount),
+                    owner: spl_token_classic_id(),
+                    executable: false,
+                    rent_epoch: 0,
+                },
+            )
+            .unwrap();
+        let data = self.svm.get_account(&self.market).unwrap().data;
+        let authority_epoch = state::read_asset_control_sequences(&data, 0).unwrap().authority_epoch;
+        let market_id = state::read_market_trade_preflight(&data, 0).unwrap().3;
+        let wix = Instruction {
+            program_id: self.program_id,
+            accounts: vec![
+                AccountMeta::new(who.pubkey(), true),
+                AccountMeta::new(self.market, false),
+                AccountMeta::new(source, false),
+                AccountMeta::new(self.vault, false),
+                AccountMeta::new_readonly(spl_token_classic_id(), false),
+            ],
+            data: ProgInstruction::TopUpInsurance { market_id, intent_id, authority_epoch, amount: amount as u128 }
+                .encode(),
+        };
+        send_ixs(&mut self.svm, &self.payer, vec![wix], &[who])
+    }
+    fn af_set_pool_risk_mode(&mut self, ctx: &StakeCtx, risk_mode: u8) {
+        let mut acct = self.svm.get_account(&ctx.pool_pda).unwrap();
+        acct.data[408] = risk_mode;
+        self.svm.set_account(ctx.pool_pda, acct).unwrap();
+    }
+    fn af_pool_seed(&self, ctx: &StakeCtx) -> Option<u64> {
+        let d = self.svm.get_account(&ctx.pool_pda).unwrap().data;
+        if d[AF_POOL_CLOSEOUT_FLAGS] & 1 == 0 {
+            return None;
+        }
+        let mut b = [0u8; 8];
+        b[..7].copy_from_slice(&d[AF_POOL_CREATOR_SEED]);
+        Some(u64::from_le_bytes(b))
+    }
+    /// stake 20 (RotateInsuranceAuthority) / 22 (RotateInsuranceOperator), v5 pool writable.
+    fn af_stake_rotate(&mut self, ctx: &StakeCtx, tag: u8, new_target: &Keypair) -> Result<(), TransactionError> {
+        let admin = self.admin.insecure_clone();
+        let ix = Instruction {
+            program_id: STAKE_ID,
+            accounts: vec![
+                AccountMeta::new(admin.pubkey(), true),
+                AccountMeta::new(ctx.pool_pda, false),
+                AccountMeta::new_readonly(ctx.vault_auth, false),
+                AccountMeta::new_readonly(new_target.pubkey(), true),
+                AccountMeta::new(self.market, false),
+                AccountMeta::new_readonly(self.program_id, false),
+            ],
+            data: vec![tag],
+        };
+        send_ixs(&mut self.svm, &self.payer, vec![ix], &[&admin, new_target])
+    }
+}
+
+/// THE goal: InitMarket itself binds asset 0's insurance authority and operator to the market's stake
+/// `vault_auth` and freezes them. No later instruction is needed, so there is no unfrozen window.
+#[test]
+fn authfreeze_init_market_births_vault_auth_frozen() {
+    let env = CrosscutEnv::new_single_asset();
+    let va = env.af_vault_auth().to_bytes();
+    let p = env.af_profile0();
+    assert_eq!(p.insurance_authority, va, "insurance authority = stake vault_auth at birth");
+    assert_eq!(p.insurance_operator, va, "insurance operator = stake vault_auth at birth");
+    assert!(env.af_frozen(), "FROZEN at birth (p4 bit 4)");
+    // Only the insurance pair moves: the creator stays asset_admin / bucket / oracle authority.
+    let admin = env.admin.pubkey().to_bytes();
+    assert_eq!((p.asset_admin, p.backing_bucket_authority, p.oracle_authority), (admin, admin, admin));
+}
+
+/// Nobody can rotate asset 0's insurance keys: not the creator as `asset_admin`, not to a wallet, and not even
+/// to the stake `vault_auth` they already hold (kinds 1 and 2 are refused outright on asset 0).
+#[test]
+fn authfreeze_tag65_asset0_insurance_kinds_refused() {
+    let mut env = CrosscutEnv::new_single_asset();
+    let admin = env.admin.insecure_clone();
+    let other = Keypair::new();
+    env.svm.airdrop(&other.pubkey(), 1_000_000_000).unwrap();
+    let before = env.af_profile0();
+    for kind in [AF_KIND_INSURANCE, AF_KIND_OPERATOR] {
+        assert_custom(
+            env.af_tag65(&admin, Some(&other), kind, other.pubkey().to_bytes()),
+            AF_INSURANCE_AUTH_FROZEN,
+            "asset_admin rotating an asset-0 insurance key to a wallet",
+        );
+        assert_custom(
+            env.af_tag65(&other, Some(&other), kind, other.pubkey().to_bytes()),
+            AF_INSURANCE_AUTH_FROZEN,
+            "a stranger rotating an asset-0 insurance key",
+        );
+    }
+    let after = env.af_profile0();
+    assert_eq!(after.insurance_authority, before.insurance_authority);
+    assert_eq!(after.insurance_operator, before.insurance_operator);
+    assert!(env.af_frozen());
+}
+
+/// Round 1's tag 65 kind 5 (freeze the birth wallet in place) is removed: it is an unknown kind.
+#[test]
+fn authfreeze_round1_kind5_wallet_freeze_removed() {
+    let mut env = CrosscutEnv::new_single_asset();
+    let admin = env.admin.insecure_clone();
+    let before = env.af_profile0();
+    assert_custom(
+        env.af_tag65(&admin, None, AF_KIND_ROUND1_FREEZE, [0u8; 32]),
+        percolator_prog::error::PercolatorError::InvalidInstruction as u32,
+        "kind 5",
+    );
+    let after = env.af_profile0();
+    assert_eq!((after.insurance_authority, after.insurance_operator), (before.insurance_authority, before.insurance_operator));
+}
+
+/// The creator seeds asset-0 insurance as `marketauth` (tag 9), which is how the pre-freeze flow seeded it as the
+/// insurance authority. A stranger still cannot top up (no griefing of the `insurance_top_up` intent lane).
+#[test]
+fn authfreeze_creator_tops_up_as_marketauth_stranger_refused() {
+    let mut env = CrosscutEnv::new_single_asset();
+    let admin = env.admin.insecure_clone();
+    let ins0 = env.group().insurance;
+    env.af_top_up(&admin, 5_000, 1).expect("creator (marketauth) top-up");
+    assert_eq!(env.group().insurance, ins0 + 5_000);
+    let stranger = Keypair::new();
+    env.svm.airdrop(&stranger.pubkey(), 1_000_000_000).unwrap();
+    assert!(env.af_top_up(&stranger, 1, 2).is_err(), "a stranger cannot top up asset-0 insurance");
+    assert_eq!(env.group().insurance, ins0 + 5_000);
+}
+
+/// Stake Bind on a born-frozen market: no CPI, keys stay at vault_auth, the creator's seed (its tag-9 top-up)
+/// is recorded once, and a second Bind is refused with stake 50 (the seed cannot be re-measured later).
+#[test]
+fn authfreeze_stake_bind_verifies_and_records_seed_once() {
+    let mut env = CrosscutEnv::new_single_asset();
+    let admin = env.admin.insecure_clone();
+    env.af_top_up(&admin, 7_000, 1).expect("creator seed");
+    let ctx = env.setup_stake_pool(1_000_000);
+    assert_eq!(ctx.vault_auth, env.af_vault_auth());
+    let epoch_before = state::read_asset_control_sequences(&env.svm.get_account(&env.market).unwrap().data, 0)
+        .unwrap()
+        .authority_epoch;
+    env.stake_bind(&ctx).expect("bind on a born-frozen market");
+    let p = env.af_profile0();
+    assert_eq!((p.insurance_authority, p.insurance_operator), (ctx.vault_auth.to_bytes(), ctx.vault_auth.to_bytes()));
+    assert!(env.af_frozen());
+    assert_eq!(env.af_pool_seed(&ctx), Some(7_000), "creator seed = the creator's top-up");
+    let epoch_after = state::read_asset_control_sequences(&env.svm.get_account(&env.market).unwrap().data, 0)
+        .unwrap()
+        .authority_epoch;
+    assert_eq!(epoch_after, epoch_before, "no tag 65 CPI ran (the asset-0 authority epoch did not advance)");
+    env.svm.expire_blockhash();
+    assert_custom(env.stake_bind(&ctx), AF_STAKE_INSURANCE_AUTH_FROZEN, "second bind");
+    assert_eq!(env.af_pool_seed(&ctx), Some(7_000));
+}
+
+/// The stake Rotate escapes (20 authority, 22 operator) are refused on a born-frozen market, even on a FEE_ONLY
+/// pool (which the pre-freeze stake allowed to rotate back to the admin), before and after Bind.
+#[test]
+fn authfreeze_fee_only_rotate_refused() {
+    let mut env = CrosscutEnv::new_single_asset();
+    let ctx = env.setup_stake_pool(1_000_000);
+    env.af_set_pool_risk_mode(&ctx, AF_STAKE_RISK_MODE_FEE_ONLY);
+    let target = Keypair::new();
+    env.svm.airdrop(&target.pubkey(), 1_000_000_000).unwrap();
+    assert_custom(env.af_stake_rotate(&ctx, 20, &target), AF_STAKE_INSURANCE_AUTH_FROZEN, "stake 20 before bind");
+    env.stake_bind(&ctx).expect("bind");
+    assert_custom(env.af_stake_rotate(&ctx, 20, &target), AF_STAKE_INSURANCE_AUTH_FROZEN, "stake 20 after bind");
+    assert_custom(env.af_stake_rotate(&ctx, 22, &target), AF_STAKE_INSURANCE_AUTH_FROZEN, "stake 22 after bind");
+    let p = env.af_profile0();
+    assert_eq!(p.insurance_authority, ctx.vault_auth.to_bytes());
+    assert_eq!(p.insurance_operator, ctx.vault_auth.to_bytes());
+}
+
+/// Bit 4 and the bound keys survive asset-0 profile REBUILDS (ConfigureAuthMark -> ConfigureEwmaMark ->
+/// ConfigureAuthMark: each rebuilds the whole profile through `carried_profile_padding0`).
+#[test]
+fn authfreeze_bit4_survives_profile_rebuilds() {
+    let mut env = CrosscutEnv::new_single_asset();
+    let admin = env.admin.insecure_clone();
+    let va = env.af_vault_auth().to_bytes();
+    assert!(env.af_frozen());
+    let check = |env: &CrosscutEnv, what: &str| {
+        let p = env.af_profile0();
+        assert!(p._padding0[1] & AF_P4_FLAG_FROZEN != 0, "{what}: FROZEN bit carried");
+        assert_eq!((p.insurance_authority, p.insurance_operator), (va, va), "{what}: bound keys carried");
+    };
+    let market_id = || 1u64;
+    let mut slot = 10u64;
+    let seq = |env: &CrosscutEnv| {
+        state::read_asset_control_sequences(&env.svm.get_account(&env.market).unwrap().data, 0)
+            .unwrap()
+            .oracle_observation
+            + 1
+    };
+    env.warp(slot);
+    let s = seq(&env);
+    env.try_wrapper(
+        ProgInstruction::ConfigureAuthMark { market_id: market_id(), asset_index: 0, now_slot: slot, initial_mark_e6: 100, observation_sequence: s },
+        vec![AccountMeta::new(admin.pubkey(), true), AccountMeta::new(env.market, false)],
+        &[&admin],
+    )
+    .expect("ConfigureAuthMark");
+    check(&env, "ConfigureAuthMark");
+    slot += 10;
+    env.warp(slot);
+    env.svm.expire_blockhash();
+    let s = seq(&env);
+    env.try_wrapper(
+        ProgInstruction::ConfigureEwmaMark {
+            market_id: market_id(),
+            asset_index: 0,
+            now_slot: slot,
+            initial_mark_e6: 100,
+            mark_ewma_halflife_slots: 100,
+            mark_min_fee: 0,
+            observation_sequence: s,
+        },
+        vec![AccountMeta::new(admin.pubkey(), true), AccountMeta::new(env.market, false)],
+        &[&admin],
+    )
+    .expect("ConfigureEwmaMark");
+    check(&env, "ConfigureEwmaMark");
+    slot += 10;
+    env.warp(slot);
+    env.svm.expire_blockhash();
+    let s = seq(&env);
+    let r = env.try_wrapper(
+        ProgInstruction::ConfigureAuthMark { market_id: market_id(), asset_index: 0, now_slot: slot, initial_mark_e6: 101, observation_sequence: s },
+        vec![AccountMeta::new(admin.pubkey(), true), AccountMeta::new(env.market, false)],
+        &[&admin],
+    );
+    r.expect("ConfigureAuthMark again");
+    check(&env, "ConfigureAuthMark again");
+    check(&env, "end");
+}
+
+/// authfreeze CU probe (diagnostic, run explicitly with `--ignored --nocapture`). 32 SEEDED market keypairs (the PDA
+/// bump searches depend only on the market key), so the numbers are reproducible: InitMarket (now derives pool +
+/// vault_auth: two find_program_address) and the stake Bind (verify with the stored bump + seed record, no CPI).
+/// Prints one `AF_CU seed=..` line per market and the min/max.
+#[test]
+#[ignore]
+fn authfreeze_cu_probe() {
+    fn cu(env: &mut CrosscutEnv, ixs: Vec<Instruction>, signers: &[&Keypair]) -> Option<u64> {
+        env.svm.expire_blockhash();
+        let mut all = vec![heap_ix(), cu_ix()];
+        all.extend(ixs);
+        let mut s: Vec<&Keypair> = vec![&env.payer];
+        s.extend_from_slice(signers);
+        let tx = solana_sdk::transaction::Transaction::new_signed_with_payer(
+            &all,
+            Some(&env.payer.pubkey()),
+            &s,
+            env.svm.latest_blockhash(),
+        );
+        env.svm.send_transaction(tx).ok().map(|m| m.compute_units_consumed)
+    }
+    let (mut init_cu, mut bind_cu) = (Vec::new(), Vec::new());
+    for seed in 1u8..=32 {
+        // Seeded market key: the wrapper's two PDA bump searches at InitMarket (pool, then vault_auth) depend only
+        // on it, so every run measures the same 32 markets.
+        let kp = Keypair::from_bytes(&{
+            let sk = solana_sdk::signer::keypair::keypair_from_seed(&[seed; 32]).unwrap();
+            sk.to_bytes()
+        })
+        .unwrap();
+        let mut env = CrosscutEnv::new_single_asset_with(kp);
+        let init_units = AF_LAST_INIT_CU.with(|c| c.get());
+        let admin = env.admin.insecure_clone();
+        let (pool, pool_bump) = Pubkey::find_program_address(&[b"stake_pool", env.market.as_ref()], &STAKE_ID);
+        let (_, va_bump) = Pubkey::find_program_address(&[b"vault_auth", pool.as_ref()], &STAKE_ID);
+        let ctx = env.setup_stake_pool(1_000_000);
+        let bind = Instruction {
+            program_id: STAKE_ID,
+            accounts: vec![
+                AccountMeta::new(admin.pubkey(), true),
+                AccountMeta::new(ctx.pool_pda, false),
+                AccountMeta::new_readonly(ctx.vault_auth, false),
+                AccountMeta::new(env.market, false),
+                AccountMeta::new_readonly(env.program_id, false),
+            ],
+            data: vec![19u8],
+        };
+        let units = cu(&mut env, vec![bind], &[&admin]);
+        println!(
+            "AF_CU seed={seed} market={} pool_tries={} va_tries={} init_market={init_units} stake_bind={units:?}",
+            env.market,
+            256 - pool_bump as u32,
+            256 - va_bump as u32
+        );
+        init_cu.push(init_units);
+        if let Some(u) = units {
+            bind_cu.push(u);
+        }
+    }
+    println!("AF_CU init_market min={:?} max={:?} n={}", init_cu.iter().min(), init_cu.iter().max(), init_cu.len());
+    println!("AF_CU stake_bind min={:?} max={:?} n={}", bind_cu.iter().min(), bind_cu.iter().max(), bind_cu.len());
+}
+
+impl CrosscutEnv {
+    /// A REAL stake InitPool (tag 0, v5 FEE_ONLY: deploy target 0), which creates the pool PDA, initialises the
+    /// LP mint + vault and CPIs wrapper tag 32 (marketauth -> pool PDA). The LP mint and vault are pre-allocated
+    /// token-program accounts, as the app's create flow does.
+    fn af_real_init_pool(&mut self) -> Result<StakeCtx, TransactionError> {
+        let (pool_pda, _) = Pubkey::find_program_address(&[b"stake_pool", self.market.as_ref()], &STAKE_ID);
+        let (vault_auth, _) = Pubkey::find_program_address(&[b"vault_auth", pool_pda.as_ref()], &STAKE_ID);
+        let lp_mint = Pubkey::new_unique();
+        let stake_vault = Pubkey::new_unique();
+        for (k, len) in [(lp_mint, Mint::LEN), (stake_vault, TokenAccount::LEN)] {
+            self.svm
+                .set_account(
+                    k,
+                    Account { lamports: 1_000_000_000, data: vec![0u8; len], owner: spl_token_classic_id(), executable: false, rent_epoch: 0 },
+                )
+                .unwrap();
+        }
+        let mut data = vec![0u8];
+        data.extend_from_slice(&1_000u64.to_le_bytes()); // cooldown_slots
+        data.extend_from_slice(&0u64.to_le_bytes()); // deposit_cap (0 = uncapped)
+        data.push(AF_STAKE_RISK_MODE_FEE_ONLY);
+        data.extend_from_slice(&0u16.to_le_bytes()); // deploy_target_bps (FEE_ONLY: 0)
+        data.extend_from_slice(&0u16.to_le_bytes()); // liquid_buffer_bps
+        data.extend_from_slice(&0u16.to_le_bytes()); // hysteresis_bps
+        let admin = self.admin.insecure_clone();
+        let ix = Instruction {
+            program_id: STAKE_ID,
+            accounts: vec![
+                AccountMeta::new(admin.pubkey(), true),
+                AccountMeta::new(self.market, false),
+                AccountMeta::new(pool_pda, false),
+                AccountMeta::new(lp_mint, false),
+                AccountMeta::new(stake_vault, false),
+                AccountMeta::new_readonly(vault_auth, false),
+                AccountMeta::new_readonly(self.mint, false),
+                AccountMeta::new_readonly(self.program_id, false),
+                AccountMeta::new_readonly(spl_token_classic_id(), false),
+                AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
+                AccountMeta::new_readonly(solana_sdk::sysvar::rent::ID, false),
+            ],
+            data,
+        };
+        send_ixs(&mut self.svm, &self.payer, vec![ix], &[&admin])?;
+        Ok(StakeCtx { pool_pda, vault_auth, stake_vault })
+    }
+}
+
+/// The full create flow on chain: InitMarket (born bound + frozen) -> creator top-up as marketauth -> REAL stake
+/// InitPool (marketauth -> pool PDA) -> stake Bind (verify + seed). After InitPool the creator is no longer
+/// `marketauth` and cannot top up any more, so the recorded seed is exactly the creator's money.
+#[test]
+fn authfreeze_real_init_pool_then_bind_on_born_frozen_market() {
+    let mut env = CrosscutEnv::new_single_asset();
+    let admin = env.admin.insecure_clone();
+    env.af_top_up(&admin, 9_000, 1).expect("creator seed as marketauth");
+    let ctx = env.af_real_init_pool().expect("real InitPool on a born-frozen market");
+    assert_eq!(ctx.vault_auth, env.af_vault_auth());
+    let cfg = state::read_market(&env.svm.get_account(&env.market).unwrap().data).unwrap().0;
+    assert_eq!(cfg.marketauth, ctx.pool_pda.to_bytes(), "InitPool handed marketauth to the pool");
+    env.svm.expire_blockhash();
+    assert!(env.af_top_up(&admin, 1, 2).is_err(), "the creator can no longer add after InitPool");
+    env.stake_bind(&ctx).expect("bind");
+    assert_eq!(env.af_pool_seed(&ctx), Some(9_000));
+    let p = env.af_profile0();
+    assert_eq!((p.insurance_authority, p.insurance_operator), (ctx.vault_auth.to_bytes(), ctx.vault_auth.to_bytes()));
+    assert!(env.af_frozen());
+}
+
+/// Stake InitPool refuses (50) a market whose asset-0 insurance keys are FROZEN to anything other than this pool's
+/// vault_auth (such a pool could never hold the market's insurance). The frozen-to-foreign state is planted
+/// directly (no freeze-aware wrapper instruction can produce it); a frozen market with the right keys passes.
+#[test]
+fn authfreeze_init_pool_refuses_market_frozen_to_another_key() {
+    let mut env = CrosscutEnv::new_single_asset();
+    let foreign = Pubkey::new_unique().to_bytes();
+    for (auth, op) in [(foreign, env.af_vault_auth().to_bytes()), (env.af_vault_auth().to_bytes(), foreign)] {
+        let mut env = CrosscutEnv::new_single_asset();
+        let mut acct = env.svm.get_account(&env.market).unwrap();
+        let mut p = state::read_asset_oracle_profile(&acct.data, 0).unwrap();
+        p.insurance_authority = if auth == foreign { foreign } else { env.af_vault_auth().to_bytes() };
+        p.insurance_operator = if op == foreign { foreign } else { env.af_vault_auth().to_bytes() };
+        assert!(p._padding0[1] & AF_P4_FLAG_FROZEN != 0);
+        state::write_asset_oracle_profile(&mut acct.data, 0, &p).unwrap();
+        env.svm.set_account(env.market, acct).unwrap();
+        let r = env.af_real_init_pool().map(|_| ());
+        assert_custom(r, AF_STAKE_INSURANCE_AUTH_FROZEN, "InitPool on a market frozen to a foreign key");
+    }
+    env.af_real_init_pool().expect("frozen to its own vault_auth: InitPool passes");
+}
+
+/// Liveness: every market is born bound to its stake vault_auth, so a creator who never created the pool must still be
+/// able to reach the insurance after the market resolves. Stake InitPool + Bind work on a RESOLVED market (the creator
+/// is still marketauth; neither wrapper tag 32 nor InitPool checks the mode), after which the stake terminal recovery
+/// flows apply as for any staked market.
+#[test]
+fn authfreeze_init_pool_and_bind_still_possible_after_resolve() {
+    let mut env = CrosscutEnv::new_single_asset();
+    let admin = env.admin.insecure_clone();
+    env.af_top_up(&admin, 4_000, 1).expect("creator seed as marketauth");
+    env.warp(5);
+    env.resolve_market().expect("resolve");
+    let ctx = env.af_real_init_pool().expect("InitPool on a resolved, born-frozen market");
+    env.stake_bind(&ctx).expect("Bind on a resolved, born-frozen market");
+    assert_eq!(env.af_pool_seed(&ctx), Some(4_000));
+}
+
+impl CrosscutEnv {
+    fn af_token_account(&mut self, owner: Pubkey, amount: u64) -> Pubkey {
+        let k = Pubkey::new_unique();
+        self.svm
+            .set_account(
+                k,
+                Account {
+                    lamports: 1_000_000_000,
+                    data: make_token_data(self.mint, owner, amount),
+                    owner: spl_token_classic_id(),
+                    executable: false,
+                    rent_epoch: 0,
+                },
+            )
+            .unwrap();
+        k
+    }
+    /// stake tag 29 RecoverTerminalInsurance (FEE_ONLY: accounts 0..8 + the creator's token account).
+    fn af_stake_recover_terminal(&mut self, ctx: &StakeCtx, amount: u64, creator_dest: Pubkey) -> Result<(), TransactionError> {
+        let cranker = Keypair::new();
+        self.svm.airdrop(&cranker.pubkey(), 1_000_000_000).unwrap();
+        let mut data = vec![29u8];
+        data.extend_from_slice(&amount.to_le_bytes());
+        let ix = Instruction {
+            program_id: STAKE_ID,
+            accounts: vec![
+                AccountMeta::new_readonly(cranker.pubkey(), false),
+                AccountMeta::new(ctx.pool_pda, false),
+                AccountMeta::new(ctx.stake_vault, false),
+                AccountMeta::new_readonly(ctx.vault_auth, false),
+                AccountMeta::new(self.market, false),
+                AccountMeta::new(self.vault, false),
+                AccountMeta::new_readonly(self.vault_authority, false),
+                AccountMeta::new_readonly(spl_token_classic_id(), false),
+                AccountMeta::new_readonly(self.program_id, false),
+                AccountMeta::new(creator_dest, false),
+            ],
+            data,
+        };
+        self.svm.expire_blockhash();
+        send_ixs(&mut self.svm, &self.payer, vec![ix], &[])
+    }
+    /// stake tag 30 AdminCloseSlab (the 10-account ABI), admin-signed.
+    fn af_stake_admin_close_slab(&mut self, ctx: &StakeCtx, pool_dest: Pubkey) -> Result<(), TransactionError> {
+        let admin = self.admin.insecure_clone();
+        let ix = Instruction {
+            program_id: STAKE_ID,
+            accounts: vec![
+                AccountMeta::new(admin.pubkey(), true),
+                AccountMeta::new(ctx.pool_pda, false),
+                AccountMeta::new(self.market, false),
+                AccountMeta::new(self.vault, false),
+                AccountMeta::new_readonly(self.vault_authority, false),
+                AccountMeta::new(pool_dest, false),
+                AccountMeta::new_readonly(spl_token_classic_id(), false),
+                AccountMeta::new(self.mint, false),
+                AccountMeta::new(ctx.stake_vault, false),
+                AccountMeta::new_readonly(self.program_id, false),
+            ],
+            data: vec![30u8],
+        };
+        self.svm.expire_blockhash();
+        send_ixs(&mut self.svm, &self.payer, vec![ix], &[&admin])
+    }
+}
+
+/// afr3 NEW-1, single-asset no-pool escape END TO END (council round 2: the old test asserted only the seed): the
+/// creator seeds 4,000 as marketauth, never creates the pool, the market resolves; THEN the creator runs the real
+/// stake InitPool + Bind (seed recorded), stake tag 29 pulls the terminal budget into the pool vault and forwards
+/// the seed to the creator's own token account, and stake tag 30 closes the slab. Funds out, slab closed.
+#[test]
+fn afr3_single_asset_no_pool_late_init_pool_bind_recovers_seed_and_closes_slab() {
+    const SEED: u64 = 4_000;
+    let mut env = CrosscutEnv::new_single_asset();
+    let admin = env.admin.insecure_clone();
+    env.af_top_up(&admin, SEED, 1).expect("creator seed as marketauth");
+    assert_eq!(env.token_amount(env.vault), SEED);
+    env.warp(5);
+    env.resolve_market().expect("resolve");
+    let ctx = env.af_real_init_pool().expect("late InitPool on a resolved, born-frozen market");
+    env.stake_bind(&ctx).expect("late Bind");
+    assert_eq!(env.af_pool_seed(&ctx), Some(SEED));
+    let creator_dest = env.af_token_account(admin.pubkey(), 0);
+    env.af_stake_recover_terminal(&ctx, SEED, creator_dest).expect("stake tag 29: terminal budget -> pool vault, seed -> creator");
+    assert_eq!(env.token_amount(creator_dest), SEED, "the creator's seed came back to the creator");
+    assert_eq!(env.token_amount(env.vault), 0, "the wrapper vault is empty");
+    let pool_dest = env.af_token_account(ctx.pool_pda, 0);
+    for _ in 0..3 {
+        if env.svm.get_account(&env.market).map_or(true, |a| a.data.len() <= HEADER_LEN) {
+            break;
+        }
+        env.af_stake_admin_close_slab(&ctx, pool_dest).expect("stake tag 30 AdminCloseSlab");
+    }
+    let closed = env.svm.get_account(&env.market).map_or(true, |a| a.data.len() <= HEADER_LEN);
+    assert!(closed, "the slab closed (tombstone)");
+    assert_eq!(env.token_amount(creator_dest), SEED);
+}
+
+/// afr3 NEW-1, single-asset variant of the wrapper-only escape: with no pool ever created, the creator (still
+/// marketauth) settles the resolved market's seed straight to itself via tag 41, naming the empty pool address.
+#[test]
+fn afr3_single_asset_no_pool_creator_tag41_escape() {
+    const SEED: u64 = 3_000;
+    let mut env = CrosscutEnv::new_single_asset();
+    let admin = env.admin.insecure_clone();
+    env.af_top_up(&admin, SEED, 1).expect("creator seed as marketauth");
+    env.warp(5);
+    env.resolve_market().expect("resolve");
+    let (pool, _) = Pubkey::find_program_address(&[b"stake_pool", env.market.as_ref()], &STAKE_ID);
+    let dest = env.af_token_account(admin.pubkey(), 0);
+    let wix = Instruction {
+        program_id: env.program_id,
+        accounts: vec![
+            AccountMeta::new_readonly(admin.pubkey(), true),
+            AccountMeta::new(env.market, false),
+            AccountMeta::new(dest, false),
+            AccountMeta::new(env.vault, false),
+            AccountMeta::new_readonly(env.vault_authority, false),
+            AccountMeta::new_readonly(spl_token_classic_id(), false),
+            AccountMeta::new_readonly(pool, false),
+        ],
+        data: ProgInstruction::WithdrawInsurance { amount: SEED as u128 }.encode(),
+    };
+    send_ixs(&mut env.svm, &env.payer, vec![wix], &[&admin]).expect("creator escape");
+    assert_eq!(env.token_amount(dest), SEED);
+    assert_eq!(env.token_amount(env.vault), 0);
+    assert!(env.af_frozen());
+}
+
+/// afr4 (council round 3 vetoes), SINGLE-ASSET no-pool variant: a third party's UNSIGNED tag 41 naming the module key
+/// (stake `vault_auth`) into a `vault_auth`-owned token account is refused (ExpectedSigner, 6); the creator then
+/// escapes with the whole seed, and the late InitPool + Bind path is untouched (covered above).
+#[test]
+fn afr4_single_asset_unsigned_module_key_settle_refused_then_creator_escapes() {
+    const SEED: u64 = 3_000;
+    let mut env = CrosscutEnv::new_single_asset();
+    let admin = env.admin.insecure_clone();
+    env.af_top_up(&admin, SEED, 1).expect("creator seed as marketauth");
+    env.warp(5);
+    env.resolve_market().expect("resolve");
+    let va = env.af_vault_auth();
+    let park = env.af_token_account(va, 0);
+    let griefer = Keypair::new();
+    env.svm.airdrop(&griefer.pubkey(), 1_000_000_000).unwrap();
+    let grief = Instruction {
+        program_id: env.program_id,
+        accounts: vec![
+            AccountMeta::new_readonly(va, false),
+            AccountMeta::new(env.market, false),
+            AccountMeta::new(park, false),
+            AccountMeta::new(env.vault, false),
+            AccountMeta::new_readonly(env.vault_authority, false),
+            AccountMeta::new_readonly(spl_token_classic_id(), false),
+        ],
+        data: ProgInstruction::WithdrawInsurance { amount: SEED as u128 }.encode(),
+    };
+    env.svm.expire_blockhash();
+    let r = send_ixs(&mut env.svm, &griefer, vec![grief], &[]);
+    eprintln!("AFR4 single-asset griefer unsigned settle to vault_auth: {:?}", r);
+    assert_custom(r, 6, "unsigned tag 41 naming the module key (single asset)");
+    assert_eq!(env.token_amount(park), 0);
+    assert_eq!(env.token_amount(env.vault), SEED);
+    let (pool, _) = Pubkey::find_program_address(&[b"stake_pool", env.market.as_ref()], &STAKE_ID);
+    let dest = env.af_token_account(admin.pubkey(), 0);
+    let wix = Instruction {
+        program_id: env.program_id,
+        accounts: vec![
+            AccountMeta::new_readonly(admin.pubkey(), true),
+            AccountMeta::new(env.market, false),
+            AccountMeta::new(dest, false),
+            AccountMeta::new(env.vault, false),
+            AccountMeta::new_readonly(env.vault_authority, false),
+            AccountMeta::new_readonly(spl_token_classic_id(), false),
+            AccountMeta::new_readonly(pool, false),
+        ],
+        data: ProgInstruction::WithdrawInsurance { amount: SEED as u128 }.encode(),
+    };
+    env.svm.expire_blockhash();
+    send_ixs(&mut env.svm, &env.payer, vec![wix], &[&admin]).expect("creator escape after the refused grief");
+    assert_eq!(env.token_amount(dest), SEED);
+    assert_eq!(env.token_amount(env.vault), 0);
+    assert!(env.af_frozen());
+}

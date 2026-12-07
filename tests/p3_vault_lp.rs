@@ -334,7 +334,6 @@ impl Env {
                 max_account_b_settlement_chunks: 1,
                 max_bankrupt_close_chunks: 1,
                 max_bankrupt_close_lifetime_slots: 100,
-                public_b_chunk_atoms: percolator::MAX_VAULT_TVL,
                 maintenance_fee_per_slot: p.maint_fee,
             };
         let init = match p.growth {
@@ -2873,13 +2872,15 @@ fn p3_init_vault_lp_former_protocol_path_is_refused() {
 // ═══════════════════════════════════════════════════════════════════════════════════════
 
 fn p2_matcher_so() -> PathBuf {
-    // Same resolution as tests/p1_fee_channel.rs: env, else the CI sibling checkout.
+    // env, else the DEPLOYED matcher line (MATCHER_DEPLOYED 2b08537, ../percolator-match), as ci.yml does.
+    // NOT ../percolator-match-p2 (4a0f696): it predates the ext-v2 inventory wire the wrapper sends and
+    // answers InvalidInstructionData after 639 CU (J-20261117-PROG-P2MATCHER-PINCHECK).
     if let Some(p) = std::env::var_os("P2_MATCHER_SO") {
         return PathBuf::from(p);
     }
     let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     p.pop();
-    p.push("percolator-match-p2/target/deploy/percolator_match.so");
+    p.push("percolator-match/target/deploy/percolator_match.so");
     assert!(p.exists(), "P2 matcher BPF not found at {p:?} (set P2_MATCHER_SO)");
     p
 }
@@ -3101,8 +3102,23 @@ impl Env {
     }
 }
 
+/// authfreeze-d5d3ee7 round 2: InitMarket births asset 0's insurance authority + operator = the stake vault_auth,
+/// FROZEN. The tests that call this exercise tag 51/56/57 with the CREATOR as the asset-0 insurance authority, a state
+/// only pre-freeze markets have: plant it (both keys = the creator, FROZEN bit cleared).
+fn af_plant_pre_freeze_creator_insurance_authority(env: &mut Env) {
+    let creator = env.admin.pubkey().to_bytes();
+    let mut acct = env.svm.get_account(&env.market).unwrap();
+    let mut p = state::read_asset_oracle_profile(&acct.data, 0).unwrap();
+    p.insurance_authority = creator;
+    p.insurance_operator = creator;
+    p._padding0[1] &= !0x10;
+    state::write_asset_oracle_profile(&mut acct.data, 0, &p).unwrap();
+    env.svm.set_account(env.market, acct).unwrap();
+}
+
 fn b12_run(bound: bool) {
     let mut env = Env::new(Params { fee_bps: 30, ..Params::default() });
+    af_plant_pre_freeze_creator_insurance_authority(&mut env);
     let admin = env.admin.insecure_clone();
     let walked_away = env.new_trader(5_000_000);
     let lp = if bound {
@@ -5347,8 +5363,10 @@ fn p3u_e1_bound_earnings_gate_checks_gross_not_the_lp_slice() {
 #[test]
 fn p3u_d_tag51_refuses_nonzero_backing_fee_on_a_bound_pot() {
     let mut ctrl = Env::new(Params::default());
+    af_plant_pre_freeze_creator_insurance_authority(&mut ctrl);
     ctrl.sec_set_backing_fee(0, 100, 0).expect("control: unbound market takes a backing fee policy");
     let mut env = Env::new(Params::default());
+    af_plant_pre_freeze_creator_insurance_authority(&mut env);
     let _lp = env.bind(1_000);
     for d in [0u16, 1] {
         err_has(&env.sec_set_backing_fee(d, 100, 0), PercolatorError::VaultLpAlreadyBound);
@@ -5366,6 +5384,7 @@ fn p3u_d_tag51_refuses_nonzero_backing_fee_on_a_bound_pot() {
 fn p3u_d_bind_refused_while_a_pot_has_a_backing_fee_policy() {
     for d in [0u16, 1] {
         let mut env = Env::new(Params::default());
+        af_plant_pre_freeze_creator_insurance_authority(&mut env);
         env.sec_set_backing_fee(d, 100, 0).expect("policy on the unbound pot");
         let admin = env.admin.insecure_clone();
         let m = env.matcher;
