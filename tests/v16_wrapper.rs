@@ -26264,6 +26264,609 @@ fn k3_tag130_exit_window_floor_is_ten_slots() {
     }
 }
 
+// ---- keeper #531 review note K1: tag 130 then tag 5 clears the retained obligation's deficit ----
+//
+// Wrapper-level pin of engine `k3_retained_obligation_deficit_cleared_by_auto_crank_not_by_refresh`
+// (dcccrypto/percolator #420, e0f4a026; engine src identical to the ENGINE_CI_SIBLING pin 3b26c0cc
+// apart from doc comments). The k3_tag130_* tests above cover refusal and the delay window only.
+// Here a realistic LIVE market (asset 0 Active and cranked every slot, asset 1 shut down to
+// Recovery) is driven through the real processor entrypoint, real instructions only:
+//
+//   L longs 1 unit of asset 0 (vs SA) and 1 unit of asset 1 (vs SR) on 10% margin; a bystander
+//   pair X/Y keeps its own open interest on asset 0 throughout, and asset 0's auth mark keeps
+//   moving every slot. Every loss domain holds insurance (so a wrong charge would show). Both
+//   assets fall (auth-mark pushes, observe-cranks of X), asset 1 is shut down to Recovery,
+//   the keeper's tag 5 liquidates L's Active asset-0 leg (the refresh inside realizes both legs'
+//   losses at once, so the deficit has no single loss domain on record), and L is left holding
+//   only its Recovery leg plus a deficit. After the exit window (max(force_close_delay, 10)):
+//   tag 130 on L's asset-1 leg closes it reduce-only and, because SR still holds real basis,
+//   RETAINS it as a zero-basis obligation with the deficit still on L. SR then takes its own
+//   tag 130 exit (gain kept). A permissionless tag 5 with NO observations on L then runs the
+//   engine's released-obligation step: the obligation leg clears, L is flat, and the deficit is
+//   written off account-locally -- no insurance (global or per-domain) and no B index moved,
+//   C_tot = sum of capital. The final tag 5 lands in a slot where asset 0 has an UNOBSERVED
+//   pending mark move: the same no-observation crank of the bystander X (an Active asset-0 leg) is
+//   refused EngineNonProgress (22) by the completeness gate, which does not apply to L (it holds
+//   no Active leg).
+
+const K1_P: u64 = 1_000_000;
+
+struct K1Book {
+    admin: TestAccount,
+    cranker: TestAccount,
+    market: TestAccount,
+    l_owner: TestAccount,
+    l: TestAccount,
+    sa_owner: TestAccount,
+    sa: TestAccount,
+    sr_owner: TestAccount,
+    sr: TestAccount,
+    x_owner: TestAccount,
+    x: TestAccount,
+    y_owner: TestAccount,
+    y: TestAccount,
+    slot: u64,
+    /// Asset 0's post-fall mark; `tick` wiggles the target around it.
+    base0: u64,
+}
+
+impl K1Book {
+    fn market_id(&self, asset: usize) -> u64 {
+        state::read_market_trade_preflight(&self.market.data, asset)
+            .map(|t| t.3)
+            .unwrap()
+    }
+
+    fn obs_seq(&self, asset: usize) -> u64 {
+        state::read_asset_control_sequences(&self.market.data, asset)
+            .unwrap()
+            .oracle_observation
+            + 1
+    }
+
+    fn configure_auth_mark(&mut self, asset: u16, mark: u64) {
+        let ix = Instruction::ConfigureAuthMark {
+            market_id: self.market_id(asset as usize),
+            asset_index: asset,
+            now_slot: self.slot,
+            initial_mark_e6: mark,
+            observation_sequence: self.obs_seq(asset as usize),
+        };
+        run_ix(ix, &mut [&mut self.admin, &mut self.market])
+            .unwrap_or_else(|e| panic!("ConfigureAuthMark asset {asset}: {e:?}"));
+    }
+
+    fn push_mark(&mut self, asset: u16, mark: u64) {
+        let ix = Instruction::PushAuthMark {
+            market_id: self.market_id(asset as usize),
+            asset_index: asset,
+            now_slot: self.slot,
+            mark_e6: mark,
+            observation_sequence: self.obs_seq(asset as usize),
+        };
+        run_ix(ix, &mut [&mut self.admin, &mut self.market])
+            .unwrap_or_else(|e| panic!("PushAuthMark asset {asset} at {}: {e:?}", self.slot));
+    }
+
+    /// 1 unit at K1_P on `asset`: long `long` (0 = L, 3 = X) vs short `short` (1 = SA, 2 = SR,
+    /// 4 = Y).
+    fn trade(&mut self, asset: u16, long: usize, short: usize) {
+        let market_id = self.market_id(asset as usize);
+        let [l_owner, l, s_owner, s, market] = {
+            let K1Book { l_owner, l, sa_owner, sa, sr_owner, sr, x_owner, x, y_owner, y, market, .. } =
+                self;
+            let (lo, lp) = if long == 0 { (l_owner, l) } else { (x_owner, x) };
+            let (so, sp) = match short {
+                1 => (sa_owner, sa),
+                2 => (sr_owner, sr),
+                _ => (y_owner, y),
+            };
+            [lo, lp, so, sp, market]
+        };
+        let ix = Instruction::TradeNoCpi {
+            account_a_portfolio_id: portfolio_identity(l).0,
+            account_a_position_epoch: portfolio_identity(l).2,
+            account_b_portfolio_id: portfolio_identity(s).0,
+            account_b_position_epoch: portfolio_identity(s).2,
+            market_id,
+            asset_index: asset,
+            size_q: POS_SCALE as i128,
+            exec_price: K1_P,
+            fee_bps: 0,
+            backing_fee_cap_bps: 10_000,
+        };
+        run_ix(ix, &mut [l_owner, s_owner, market, l, s])
+            .unwrap_or_else(|e| panic!("trade asset {asset}: {e:?}"));
+    }
+
+    fn acct(&mut self, which: usize) -> &mut TestAccount {
+        match which {
+            0 => &mut self.l,
+            1 => &mut self.sa,
+            2 => &mut self.sr,
+            3 => &mut self.x,
+            _ => &mut self.y,
+        }
+    }
+
+    /// Tag 5 on `which` (0 = L, 1 = SA, 2 = SR, 3 = X, 4 = Y) at the current slot with hints
+    /// for `assets`.
+    fn crank(&mut self, which: usize, assets: &[u16]) -> Result<(), ProgramError> {
+        let ix = Instruction::PermissionlessCrank {
+            now_slot: self.slot,
+            observations: assets
+                .iter()
+                .map(|&asset_index| CrankObservationHint {
+                    asset_index,
+                    oracle_accounts: 0,
+                })
+                .collect(),
+        };
+        let mut cranker = std::mem::replace(&mut self.cranker, signer());
+        let mut market = std::mem::replace(&mut self.market, signer());
+        let r = run_ix(ix, &mut [&mut cranker, &mut market, self.acct(which)]);
+        self.cranker = cranker;
+        self.market = market;
+        r
+    }
+
+    /// Asset 0's next wiggled target: +-1% around `base0`, alternating by slot.
+    fn wiggle0(&self) -> u64 {
+        if self.slot % 2 == 0 {
+            self.base0
+        } else {
+            self.base0 + self.base0 / 100
+        }
+    }
+
+    /// The live market keeps going: one slot passes, asset 0's auth mark moves, and a keeper
+    /// observe-cranks asset 0 through the bystander X.
+    fn tick(&mut self) {
+        self.slot += 1;
+        let m = self.wiggle0();
+        self.push_mark(0, m);
+        self.crank(3, &[0])
+            .unwrap_or_else(|e| panic!("observe-crank asset 0 at {}: {e:?}", self.slot));
+    }
+
+    /// The final slot: asset 0's mark moves and nobody has observed it yet.
+    fn tick_unobserved(&mut self) {
+        self.slot += 1;
+        let m = self.wiggle0();
+        self.push_mark(0, m);
+        let g = self.group();
+        assert_ne!(g.assets[0].effective_price, m, "asset 0 has a pending, unobserved move");
+    }
+
+    fn group(&self) -> MarketGroupV16 {
+        state::read_market(&self.market.data).unwrap().1
+    }
+
+    fn portfolio(&self, which: usize) -> PortfolioAccountV16 {
+        let a = match which {
+            0 => &self.l,
+            1 => &self.sa,
+            2 => &self.sr,
+            3 => &self.x,
+            _ => &self.y,
+        };
+        state::read_portfolio(&a.data).unwrap()
+    }
+
+    fn any_active_leg(&self, which: usize) -> bool {
+        self.portfolio(which).legs.iter().any(|l| l.active)
+    }
+
+    fn has_basis_leg(&self, which: usize, asset: u32) -> bool {
+        self.portfolio(which)
+            .legs
+            .iter()
+            .any(|l| l.active && l.asset_index == asset && l.basis_pos_q != 0)
+    }
+
+    fn describe(&self, label: &str) {
+        let g = self.group();
+        for (i, name) in ["L", "SA", "SR", "X", "Y"].iter().enumerate() {
+            let p = self.portfolio(i);
+            let legs: Vec<_> = p
+                .legs
+                .iter()
+                .filter(|l| l.active)
+                .map(|l| (l.asset_index, l.basis_pos_q, l.loss_weight, l.stale, l.b_stale))
+                .collect();
+            println!(
+                "(k1) {label}: {name} cap={} pnl={} lock={} legs={legs:?}",
+                p.capital, p.pnl, p.liquidation_lock
+            );
+        }
+        for a in 0..2 {
+            let s = &g.assets[a];
+            println!(
+                "(k1) {label}: asset{a} {:?} px={} oi=({},{}) b=({},{}) slot_last={}",
+                s.lifecycle,
+                s.effective_price,
+                s.oi_eff_long_q,
+                s.oi_eff_short_q,
+                s.b_long_num,
+                s.b_short_num,
+                s.slot_last
+            );
+        }
+        println!(
+            "(k1) {label}: slot={} ins={} dom={:?} c_tot={} vault={} neg={}",
+            self.slot,
+            g.insurance,
+            &g.insurance_domain_budget[..4],
+            g.c_tot,
+            g.vault,
+            g.negative_pnl_account_count
+        );
+    }
+
+    /// What may not move while the leftover is cleared: global insurance, every domain budget,
+    /// both assets' B indices, the vault.
+    fn money_snapshot(&self) -> (u128, Vec<u128>, [(u128, u128); 2], u128) {
+        let g = self.group();
+        (
+            g.insurance,
+            g.insurance_domain_budget.clone(),
+            [
+                (g.assets[0].b_long_num, g.assets[0].b_short_num),
+                (g.assets[1].b_long_num, g.assets[1].b_short_num),
+            ],
+            g.vault,
+        )
+    }
+
+    fn assert_conservation(&self, label: &str) {
+        let g = self.group();
+        let caps: u128 = (0..5).map(|i| self.portfolio(i).capital).sum();
+        assert_eq!(g.c_tot, caps, "{label}: C_tot == sum of portfolio capital");
+        assert!(g.vault >= g.c_tot + g.insurance, "{label}: V >= C_tot + I");
+    }
+}
+
+/// Builds the live book up to asset 1's shutdown (Recovery). L still holds both legs, its losses
+/// unrealized. Returns it with the asset-1 shutdown slot.
+fn k1_book_after_shutdown(force_close_delay_slots: u64) -> (K1Book, u64) {
+    let mut b = K1Book {
+        admin: signer(),
+        cranker: signer(),
+        market: market_account_with_capacity(2),
+        l_owner: signer(),
+        l: portfolio_account_for_market_slots(2),
+        sa_owner: signer(),
+        sa: portfolio_account_for_market_slots(2),
+        sr_owner: signer(),
+        sr: portfolio_account_for_market_slots(2),
+        x_owner: signer(),
+        x: portfolio_account_for_market_slots(2),
+        y_owner: signer(),
+        y: portfolio_account_for_market_slots(2),
+        slot: 0,
+        base0: K1_P * 85 / 100,
+    };
+    let mint = init_market_with_ix(
+        &mut b.admin,
+        &mut b.market,
+        init_market_ix_with(|ix| {
+            if let Instruction::InitMarket {
+                max_portfolio_assets,
+                initial_price,
+                maintenance_margin_bps,
+                initial_margin_bps,
+                max_price_move_bps_per_slot,
+                ..
+            } = ix
+            {
+                *max_portfolio_assets = 2;
+                *initial_price = K1_P;
+                *maintenance_margin_bps = 1_000;
+                *initial_margin_bps = 1_000;
+                *max_price_move_bps_per_slot = 500;
+            }
+        }),
+    );
+    run_ix(
+        Instruction::ConfigurePermissionlessResolve {
+            asset_generation_frontier: state::read_asset_generation_frontier(&b.market.data)
+                .unwrap(),
+            stale_slots: 9000,
+            force_close_delay_slots,
+            policy_sequence: state::read_asset_control_sequences(&b.market.data, 0)
+                .unwrap()
+                .permissionless_resolve
+                + 1,
+        },
+        &mut [&mut b.admin, &mut b.market],
+    )
+    .unwrap();
+    // `max_portfolio_assets = 2`: InitMarket activates both asset slots at K1_P.
+    assert_eq!(b.group().assets[1].lifecycle, AssetLifecycleV16::Active);
+    b.configure_auth_mark(0, K1_P);
+    b.configure_auth_mark(1, K1_P);
+
+    init_portfolio(&mut b.l_owner, &mut b.market, &mut b.l);
+    init_portfolio(&mut b.sa_owner, &mut b.market, &mut b.sa);
+    init_portfolio(&mut b.sr_owner, &mut b.market, &mut b.sr);
+    init_portfolio(&mut b.x_owner, &mut b.market, &mut b.x);
+    init_portfolio(&mut b.y_owner, &mut b.market, &mut b.y);
+    // Every loss domain (2 per asset) holds insurance, so a charge to the wrong one would show.
+    // (devnet build: InitMarket freezes asset 0's insurance authority to the stake vault auth; a
+    // test-only wire write lets the admin fund asset 0's domains, as other tests here do.)
+    af_place_asset0_insurance_keys(&mut b.market, Some(b.admin.key.to_bytes()), None);
+    let mut token_program = token_program_account();
+    for domain in 0u16..4 {
+        let asset = (domain / 2) as usize;
+        let mut source = user_token_account(b.admin.key, mint, 1_000_000);
+        let mut vault = vault_token_account(&b.market, mint, 0);
+        run_ix(
+            Instruction::TopUpInsuranceDomain {
+                market_id: b.market_id(asset),
+                intent_id: next_intent_id(),
+                domain,
+                amount: 1_000_000,
+                authority_epoch: state::read_asset_control_sequences(&b.market.data, asset)
+                    .unwrap()
+                    .authority_epoch,
+            },
+            &mut [&mut b.admin, &mut b.market, &mut source, &mut vault, &mut token_program],
+        )
+        .unwrap_or_else(|e| panic!("top up domain {domain}: {e:?}"));
+    }
+    // L: exactly the 10% initial margin on 2 x 1 unit at K1_P.
+    deposit(&mut b.l_owner, &mut b.market, &mut b.l, 200_000);
+    for who in 1..5 {
+        let (owner, p) = match who {
+            1 => (&mut b.sa_owner, &mut b.sa),
+            2 => (&mut b.sr_owner, &mut b.sr),
+            3 => (&mut b.x_owner, &mut b.x),
+            _ => (&mut b.y_owner, &mut b.y),
+        };
+        deposit(owner, &mut b.market, p, 1_000_000_000);
+    }
+    b.trade(0, 0, 1);
+    b.trade(1, 0, 2);
+    b.trade(0, 3, 4);
+    b.describe("opened");
+
+    // Both assets fall (asset 0 by 15%, asset 1 by 20%) at 5%/slot. Only the bystander X is
+    // cranked: L is not touched until both moves are in.
+    b.slot += 1;
+    b.push_mark(0, K1_P * 85 / 100);
+    b.push_mark(1, K1_P * 80 / 100);
+    for _ in 0..6 {
+        b.crank(3, &[0, 1])
+            .unwrap_or_else(|e| panic!("observe-crank both at {}: {e:?}", b.slot));
+        b.slot += 1;
+    }
+    b.slot -= 1;
+    let g = b.group();
+    assert_eq!(g.assets[0].effective_price, K1_P * 85 / 100, "asset 0 fell 15%");
+    assert_eq!(g.assets[1].effective_price, K1_P * 80 / 100, "asset 1 fell 20%");
+    b.describe("fallen");
+
+    // Asset 1 is shut down: Recovery, frozen at its fallen mark.
+    b.slot += 1;
+    update_asset_lifecycle(
+        &mut b.admin,
+        &mut b.market,
+        processor::ASSET_ACTION_SHUTDOWN,
+        1,
+        b.slot,
+        0,
+    )
+    .unwrap();
+    assert_eq!(b.group().assets[1].lifecycle, AssetLifecycleV16::Recovery);
+    let shutdown = state::read_asset_oracle_profile(&b.market.data, 1)
+        .unwrap()
+        .last_good_oracle_slot;
+    println!("(k1) shutdown at slot {} (anchor {shutdown})", b.slot);
+    assert!(shutdown != 0);
+    b.describe("shutdown");
+
+    (b, shutdown)
+}
+
+/// The keeper liquidates L (tag 5, hints for both of L's assets) until its Active asset-0 leg is
+/// gone. The engine picks the Active leg (a Recovery leg is never liquidated). As the SDK keeper
+/// does (`buildCatchUpAndRefreshIxsV22`), it sends its cranks within one slot: asset 0's mark
+/// moves every slot here and a moved target advances the oracle epoch, so the first crank of a
+/// slot refreshes and re-certifies L and the second (same slot, no new target) liquidates.
+fn k1_keeper_liquidates_active_leg(b: &mut K1Book, label: &str) {
+    b.tick();
+    let mut steps = 0;
+    while b.has_basis_leg(0, 0) {
+        steps += 1;
+        assert!(steps <= 6, "{label}: liquidation of L's asset-0 leg did not finish");
+        for _ in 0..2 {
+            let r = b.crank(0, &[0, 1]);
+            println!("(k1) {label}: keeper tag 5 on L at {} -> {r:?}", b.slot);
+            b.describe("after keeper crank");
+            if !b.has_basis_leg(0, 0) {
+                break;
+            }
+        }
+        if b.has_basis_leg(0, 0) {
+            b.tick();
+        }
+    }
+    let l = b.portfolio(0);
+    assert!(
+        l.capital == 0 && l.pnl < 0,
+        "{label}: L is bankrupt with a deficit: {} / {}",
+        l.capital,
+        l.pnl
+    );
+}
+
+/// The exit window: tag 130 refused (nothing written) one slot before it closes, then the book
+/// is ticked to exactly `shutdown + max(delay, 10)`.
+fn k1_wait_exit_window(b: &mut K1Book, shutdown: u64, delay: u64, label: &str) {
+    let window = delay.max(percolator_prog::constants::MIN_EXIT_WINDOW_SLOTS);
+    assert!(b.slot < shutdown + window - 1, "{label}: still inside the window");
+    while b.slot < shutdown + window - 1 {
+        b.tick();
+    }
+    for which in [0usize, 2] {
+        let mut cranker = std::mem::replace(&mut b.cranker, signer());
+        let mut market = std::mem::replace(&mut b.market, signer());
+        k3_tag130_refused_writes_nothing(
+            &mut cranker,
+            &mut market,
+            b.acct(which),
+            shutdown + window - 1,
+            &format!("{label}: portfolio {which} at shutdown+window-1"),
+        );
+        b.cranker = cranker;
+        b.market = market;
+    }
+    b.tick();
+    assert_eq!(b.slot, shutdown + window);
+}
+
+/// Tag 130 on portfolio `which`'s asset-1 leg at the current slot.
+fn k1_tag130(b: &mut K1Book, which: usize) -> Result<(), ProgramError> {
+    let slot = b.slot;
+    let mut cranker = std::mem::replace(&mut b.cranker, signer());
+    let mut market = std::mem::replace(&mut b.market, signer());
+    let r = k3_tag130(&mut cranker, &mut market, b.acct(which), 1, slot);
+    b.cranker = cranker;
+    b.market = market;
+    r
+}
+
+/// SR leaves asset 1 by its own tag 130 (gain kept); L's leftover is untouched by it.
+fn k1_counterparty_exits(b: &mut K1Book, deficit: i128, label: &str) {
+    let sr_before = b.portfolio(2);
+    k1_tag130(b, 2).unwrap_or_else(|e| panic!("{label}: tag 130 on SR {e:?}"));
+    b.describe("after SR tag 130");
+    assert!(!b.has_basis_leg(2, 1), "{label}: SR's leg closed");
+    let sr_after = b.portfolio(2);
+    assert!(
+        sr_after.capital as i128 + sr_after.pnl >= sr_before.capital as i128 + sr_before.pnl,
+        "{label}: SR keeps its gain"
+    );
+    assert_eq!(b.portfolio(0).pnl, deficit, "{label}: still waiting on the obligation");
+}
+
+/// The step under test: in a slot where asset 0 has an unobserved pending move, the
+/// permissionless tag 5 with NO observations on L clears the obligation leg and the leftover.
+/// `before` is the money snapshot that must not move. The same crank of the bystander X (Active
+/// asset-0 leg) is refused by the completeness gate and writes nothing.
+fn k1_tag5_no_observations_clears(
+    b: &mut K1Book,
+    deficit: i128,
+    before: &(u128, Vec<u128>, [(u128, u128); 2], u128),
+    label: &str,
+) {
+    b.tick_unobserved();
+    let x_before = (b.market.data.clone(), b.x.data.clone());
+    let rx = b.crank(3, &[]);
+    assert_eq!(
+        rx,
+        Err(percolator_prog::error::PercolatorError::EngineNonProgress.into()),
+        "{label}: an Active-leg holder's no-observation crank is refused (gate is live)"
+    );
+    assert!(
+        (b.market.data.clone(), b.x.data.clone()) == x_before,
+        "{label}: the refused crank wrote nothing"
+    );
+
+    let r = b.crank(0, &[]);
+    println!("(k1) {label}: tag 5 (no observations) on L at {} -> {r:?}", b.slot);
+    b.describe("after tag 5");
+    assert_eq!(r, Ok(()), "{label}: tag 5 with no observations lands on L");
+    assert!(!b.any_active_leg(0), "{label}: the obligation leg is cleared by tag 5");
+    assert_eq!(b.portfolio(0).pnl, 0, "{label}: leftover deficit {deficit} cleared");
+    assert_eq!(b.portfolio(0).capital, 0, "{label}: no capital invented");
+    assert_eq!(b.group().negative_pnl_account_count, 0, "{label}: nobody negative");
+    let after = b.money_snapshot();
+    assert_eq!(after.0, before.0, "{label}: global insurance untouched");
+    assert_eq!(after.1, before.1, "{label}: no domain insurance drawn");
+    assert_eq!(after.2, before.2, "{label}: no B booked on either asset");
+    assert_eq!(after.3, before.3, "{label}: vault untouched");
+    b.assert_conservation(&format!("{label}: after tag 5"));
+}
+
+/// Keeper order: the keeper's tag 5 liquidates L's Active leg first (L left holding only its
+/// Recovery leg plus a deficit with no single loss domain on record), then tag 130, then tag 5.
+#[test]
+fn k1_tag130_then_tag5_clears_retained_obligation_deficit_on_live_market() {
+    for delay in [5u64, 12] {
+        let label = format!("liquidate-first delay={delay}");
+        let (mut b, shutdown) = k1_book_after_shutdown(delay);
+        k1_keeper_liquidates_active_leg(&mut b, &label);
+        assert!(b.has_basis_leg(0, 1), "{label}: L still holds its Recovery leg");
+        k1_wait_exit_window(&mut b, shutdown, delay, &label);
+
+        let deficit = b.portfolio(0).pnl;
+        let before = b.money_snapshot();
+        b.describe("before tag 130");
+
+        // Tag 130 on L's Recovery leg: reduce-only, retained as a zero-basis obligation (SR still
+        // holds real basis on asset 1), deficit stays on L, charged to nobody.
+        k1_tag130(&mut b, 0).unwrap_or_else(|e| panic!("{label}: tag 130 on L {e:?}"));
+        b.describe("after L tag 130");
+        assert!(!b.has_basis_leg(0, 1), "{label}: L's Recovery leg closed");
+        assert!(b.any_active_leg(0), "{label}: retained as a zero-basis obligation");
+        assert_eq!(b.portfolio(0).pnl, deficit, "{label}: the leftover deficit stays on L");
+        assert!(b.group().negative_pnl_account_count >= 1, "{label}: L counted negative");
+        assert_eq!(b.money_snapshot(), before, "{label}: tag 130 charged nobody");
+        b.assert_conservation(&format!("{label}: after L tag 130"));
+
+        k1_counterparty_exits(&mut b, deficit, &label);
+        k1_tag5_no_observations_clears(&mut b, deficit, &before, &label);
+    }
+}
+
+/// Engine-pin order: tag 130 on L's Recovery leg while L still holds its Active asset-0 leg.
+/// While that Active leg is open a no-observation tag 5 on L is refused by the completeness gate
+/// (asset 0 has an unobserved move); the keeper's observed tag 5 liquidates it; then the
+/// counterparty exits and the no-observation tag 5 clears the leftover.
+#[test]
+fn k1_tag130_before_active_leg_liquidation_then_tag5_clears_leftover() {
+    for delay in [5u64, 12] {
+        let label = format!("tag130-first delay={delay}");
+        let (mut b, shutdown) = k1_book_after_shutdown(delay);
+        k1_wait_exit_window(&mut b, shutdown, delay, &label);
+        b.describe("before tag 130");
+        let before = b.money_snapshot();
+        k1_tag130(&mut b, 0).unwrap_or_else(|e| panic!("{label}: tag 130 on L {e:?}"));
+        b.describe("after L tag 130");
+        assert!(!b.has_basis_leg(0, 1), "{label}: L's Recovery leg closed");
+        assert!(b.has_basis_leg(0, 0), "{label}: L's Active leg still open");
+        assert!(b.any_active_leg(0) && b.portfolio(0).legs.iter().any(|l| l.active && l.asset_index == 1),
+            "{label}: the asset-1 leg is retained as a zero-basis obligation");
+        assert_eq!(b.money_snapshot(), before, "{label}: tag 130 drew no insurance and booked no B");
+        b.assert_conservation(&format!("{label}: after L tag 130"));
+
+        // No-observation tag 5 while L holds an Active leg with an unobserved move: refused.
+        b.tick_unobserved();
+        let l_before = (b.market.data.clone(), b.l.data.clone());
+        let r = b.crank(0, &[]);
+        println!("(k1) {label}: tag 5 (no observations) on L with an Active leg -> {r:?}");
+        assert_eq!(
+            r,
+            Err(percolator_prog::error::PercolatorError::EngineNonProgress.into()),
+            "{label}: completeness gate"
+        );
+        assert!((b.market.data.clone(), b.l.data.clone()) == l_before, "{label}: nothing written");
+
+        k1_keeper_liquidates_active_leg(&mut b, &label);
+        let deficit = b.portfolio(0).pnl;
+        assert!(b.any_active_leg(0), "{label}: the zero-basis obligation is still retained");
+        assert!(!b.has_basis_leg(0, 0) && !b.has_basis_leg(0, 1), "{label}: no open risk");
+        assert!(b.group().negative_pnl_account_count >= 1, "{label}: L counted negative");
+        // The keeper's liquidation (no single loss domain on record) charged nobody either.
+        assert_eq!(b.money_snapshot(), before, "{label}: liquidation drew no insurance, no B");
+        b.assert_conservation(&format!("{label}: after liquidation"));
+
+        k1_counterparty_exits(&mut b, deficit, &label);
+        k1_tag5_no_observations_clears(&mut b, deficit, &before, &label);
+    }
+}
+
 /// Site enumeration, re-pinned. Before B-3 there were FOUR `basis_pos_q.unsigned_abs()`
 /// occurrences: the two tag-64 clamp lines and two signed-position READS. The clamp is
 /// gone, so only the reads remain.
