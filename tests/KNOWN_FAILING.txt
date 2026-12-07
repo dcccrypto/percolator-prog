@@ -142,3 +142,43 @@ p2_fee_channel_refuses_without_taker_consent_or_above_protocol_max
 # Follow-up: build / fetch those artifacts in the job instead of hiding the tests here.
 # day1 2026-10-28: DONE. ci.yml builds them from pinned source (scripts/ci-build-test-artifacts.sh, pins in
 # ci/deployed-refs.env) and sets the env vars; still nothing about them is listed here.
+#
+# 2026-11-23 (PR #795, engine pin db019142 -> 2d2691f2 = #385 provider floor, #386 raw-basis A index,
+# #395 batches 1-12 incl. the public B chunk as the engine constant, #403 frame fix). Re-measured on CI run
+# 45233922833 (de0419b9): 2287 passed / 97 failed; before this block the list had 21 entries, all still
+# failing. 75 names are added below (96 entries). The wrapper's own frame splits change no result: the
+# same 11 suites, run locally against the pre-split and the split .so, give 633 ok / 27 failed both ways,
+# test by test. Each group says why it cannot pass in this checkout and what removes it.
+#
+# (1) REMOVED 2026-12-06 (stakepin-1206): all 63 entries pass. They failed because the stake sibling read the
+# wrapper market slab at hard-coded offsets this pin moves (MARKET_GROUP_LEN 806 for the deployed 53f54803; the
+# 3ce4cbd1 asset slot, MARKET_ASSET_SLOT_LEN 2661, for the previous STAKE_CI_SIBLING c83fc2de), so every stake
+# Bind / BindInsuranceAuthority refused (stake Custom 32 UnsupportedWrapperLayout / Custom 65) before the
+# behaviour under test ran. STAKE_CI_SIBLING moved c83fc2de -> d297af46 (percolator-stake #355, the 4107-byte
+# market of engine 514e416d). Measured locally on rc23 3a204a1b, the 6 suites that hold them (v16_fee_split 22,
+# v22_587_creator_fee_payee 14, p4_wave_d 12, p1_close_fees 9, v16_five_program_crosscut 4, sec_v22d_adv 2):
+# stake c83fc2de 98 passed / 63 failed (all 63 = this group, Custom(32)); stake d297af46 161 passed / 0 failed.
+# No test was edited. STAKE_DEPLOYED is unchanged (devnet still runs 53f54803).
+#
+# (2) REMOVED 2026-12-04 (refresh onto rc23 28470922, engine e474de3d): the 3 earn_drain_replay bust tests
+# pass. rc23 #794 (0a630f3b) re-stated them for the 1e16 constant chunk (big_bust world, 30% walk), so the
+# premise exists again; the sec_v22a_r3 a5_real_bust_* #[ignore] is dropped for the same reason.
+#
+# (3) 5 tests (v16_wrapper f05_*, host-side): the C-W-04 fixture's owner-signed tag-43 forfeit, the call
+# that flipped the market to Recovery, is now refused EngineInvalidConfig (Custom 14) by the engine, so
+# the Recovery -> Resolved route these tests walk is never entered. Engine behaviour on the new pin; the
+# fixture needs rebuilding against it.
+f05_f02_lock_is_the_close_slot_available_gate_16955
+f05_f02_pending_residual_ledger_is_never_booked_through_the_wired_crank
+f05_f02_route3_open_ledger_still_hits_lock_active_through_the_wired_crank
+f05_old_c_w_04_lock_assertions_must_now_fail - should panic
+f05_permissionless_crank_advances_recovery_to_resolved_and_unlocks_bystanders
+#
+# (4) 1 test (was 4), other engine behaviour changes on the new pin:
+#  - f2_regression_tag5_*: #386 re-derives each side's A index from its raw-basis sum after every change
+#    (upstream 3a690205), so a matched close on a latched side moves A by rounding (924845230769230 ->
+#    924845235027245, 4.6e-9 relative); the test asserts A exactly unchanged.
+#  - 2026-12-04 (rc23 28470922 + engine e474de3d): q8_engine_liquidation_refusal_surface_is_pinned,
+#    v16_w2_autocrank_d63c4dc9_* and v16_wrapper_configuring_empty_asset_* now PASS and are removed
+#    (measured locally with scripts/local-test-env.sh: 2313 passed / 90 failed, failing set = this list).
+f2_regression_tag5_matched_close_on_a_latched_market_neither_deepens_nor_lifts
