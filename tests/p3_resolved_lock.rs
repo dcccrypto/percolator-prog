@@ -320,7 +320,8 @@ impl World {
         let (pool, _) = Pubkey::find_program_address(&[b"stake_pool", m.as_ref()], &stake_id);
         let (va, va_bump) = Pubkey::find_program_address(&[b"vault_auth", pool.as_ref()], &stake_id);
         let sv = self.new_token(va, 0);
-        let mut d = vec![0u8; 408];
+        // afr3: the v5 pool layout (480 B, risk_mode @408) the pinned stake requires (a v4 408 B pool is refused, 16).
+        let mut d = vec![0u8; 480];
         d[0] = 1; d[1] = 255; d[2] = va_bump;
         d[8..40].copy_from_slice(m.as_ref());
         d[40..72].copy_from_slice(self.env.admin.pubkey().as_ref());
@@ -330,7 +331,8 @@ impl World {
         d[176..184].copy_from_slice(&total_lp_supply.to_le_bytes());
         d[224..256].copy_from_slice(self.env.program_id.as_ref());
         d[320..328].copy_from_slice(b"SPOOL_V1");
-        d[328] = 4;
+        d[328] = 5;
+        d[408] = 1; // v5 RISK_MODE_FIRST_LOSS (tag 87 pays first-loss pools only)
         self.env.svm.set_account(pool, Account { lamports: 1_000_000_000, data: d, owner: stake_id, executable: false, rent_epoch: 0 }).unwrap();
         let admin = self.env.admin.insecure_clone();
         let pid = self.env.program_id;

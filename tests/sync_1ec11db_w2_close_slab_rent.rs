@@ -218,6 +218,16 @@ impl W {
         ];
         let mut metas = metas;
         metas.extend_from_slice(tail);
+        // authfreeze-d5d3ee7: every market is born stake-bound (asset-0 insurance keys = the stake vault_auth). A
+        // market whose creator never created the pool passes its EMPTY derived pool address, so CloseSlab can see
+        // there is no stake reader and closes the InsuranceUnits ledger (`stake_pool_provably_absent`).
+        let (pool, _) = Pubkey::find_program_address(
+            &[percolator_prog::constants::STAKE_POOL_SEED, self.env.market.as_ref()],
+            &percolator_prog::constants::STAKE_PROGRAM_ID,
+        );
+        if self.env.svm.get_account(&pool).map_or(true, |a| a.data.is_empty()) {
+            metas.push(AccountMeta::new_readonly(pool, false));
+        }
         self.env.send(ProgInstruction::CloseSlab { authority_epoch }, metas, &[&admin])
     }
 
@@ -469,9 +479,9 @@ fn f1_forged_or_read_only_payee_record_and_non_admin_refused() {
     assert_eq!(lamports(&w.env, &real), 0);
 }
 
-/// Stake-bound market (asset-0 insurance_authority = this market's stake-pool vault_auth):
-/// CloseSlab leaves the InsuranceUnits ledger in place for percolator-stake's post-close read
-/// (`v5_read_units_closed`) and does not require it in the tail.
+/// Stake-bound market WITH a pool (authfreeze-d5d3ee7: every market is born with asset-0 insurance_authority = its
+/// stake-pool vault_auth; here the pool account exists, stake-owned): CloseSlab leaves the InsuranceUnits ledger in
+/// place for percolator-stake's post-close read (`v5_read_units_closed`) and does not require it in the tail.
 #[test]
 fn f1_stake_bound_market_keeps_ins_units_ledger_after_close() {
     let mut w = W::new();
@@ -485,11 +495,22 @@ fn f1_stake_bound_market_keeps_ins_units_ledger_after_close() {
         &[percolator_prog::constants::STAKE_VAULT_AUTHORITY_SEED, pool.as_ref()],
         &stake,
     );
-    let mut acct = w.env.svm.get_account(&w.env.market).unwrap();
-    let mut p0 = state::read_asset_oracle_profile(&acct.data, 0).unwrap();
-    p0.insurance_authority = vault_auth.to_bytes();
-    state::write_asset_oracle_profile(&mut acct.data, 0, &p0).unwrap();
-    w.env.svm.set_account(w.env.market, acct).unwrap();
+    let p0 = state::read_asset_oracle_profile(&w.env.svm.get_account(&w.env.market).unwrap().data, 0).unwrap();
+    assert_eq!(p0.insurance_authority, vault_auth.to_bytes(), "born bound");
+    // The pool exists (a stake-owned account at the pool PDA; CloseSlab only checks presence + owner here).
+    w.env
+        .svm
+        .set_account(
+            pool,
+            solana_sdk::account::Account {
+                lamports: 1_000_000_000,
+                data: vec![1u8; 480],
+                owner: stake,
+                executable: false,
+                rent_epoch: 0,
+            },
+        )
+        .unwrap();
 
     let ledger = w.pda(Kind::InsuranceUnits);
     let lam = lamports(&w.env, &ledger);

@@ -351,10 +351,9 @@ impl Env {
         self.pool_pda = pool_pda;
         self.stake_vault = stake_vault;
         if !bind {
-            assert_eq!(
-                self.asset0_profile().insurance_authority,
-                self.admin.pubkey().to_bytes()
-            );
+            // authfreeze-d5d3ee7: InitMarket births asset 0's insurance authority = this vault_auth (frozen); "not
+            // bound" now only means stake Bind (the seed record) has not run.
+            assert_eq!(self.asset0_profile().insurance_authority, vault_auth.to_bytes());
             return;
         }
         let admin = self.admin.insecure_clone();

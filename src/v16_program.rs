@@ -86,6 +86,11 @@ pub mod lev_profile_v22;
 /// PDA kind 19) and tag 90's permissionless payee route. Pure rules + Kani harnesses.
 pub mod creator_fee_payee_v22;
 
+/// authfreeze-d5d3ee7 (Khubair decision 3): asset 0's insurance authority/operator are born bound to
+/// the market's stake `vault_auth` and FROZEN at InitMarket (Toly `Market.insuranceAuth` birth-frozen);
+/// tag 65 never moves them. Pure rule + Kani harnesses.
+pub mod insurance_auth_freeze_v22;
+
 /// In-place db019142 (4059 B) → 514e416d (4107 B) market rewrite (tag 126).
 pub mod migrate_market_4107;
 
@@ -689,6 +694,11 @@ pub mod constants {
     /// engine `514e416d` (4,107 B). Signed by the market's `marketauth`. Idempotent
     /// if the account is already the new length. Wire: `[126]`.
     pub const TAG_MIGRATE_MARKET_LAYOUT: u8 = 126;
+    /// sync d5d3ee7 K3'' (Khubair decision 4): permissionless single-leg Recovery close at the
+    /// frozen mark after the force-close delay -- Toly percolator-lean d5d3ee75 Op 13 in WINDDOWN.
+    /// Wire `[130, asset_index:u16, now_slot:u64]`; accounts `[0] cranker (signer, pays only)`,
+    /// `[1] market (w)`, `[2] portfolio (w)`. No owner signature, no counterparty.
+    pub const TAG_CLOSE_RECOVERY_LEG_AT_MARK: u8 = 130;
     /// prog#587: `CreatorFeePayeeV22` at `["creator_fee_payee", market, asset_index_le]`.
     pub const KIND_CREATOR_FEE_PAYEE: u8 = 19;
     /// Mainnet builds refuse a risk-increasing fill on ANY clamp-enforced growth asset without a
@@ -731,7 +741,7 @@ pub mod constants {
         }
         true
     }
-    pub const ALL_NAMED_TAGS: [u8; 41] = [
+    pub const ALL_NAMED_TAGS: [u8; 42] = [
         TAG_SET_ASSET_RISK_LIMITS, TAG_INIT_VAULT_LP, TAG_VAULT_LP_SET_MATCHER,
         TAG_DEPOSIT_JUNIOR_TRANCHE, TAG_WITHDRAW_JUNIOR_TRANCHE, TAG_VAULT_LP_RECALL,
         TAG_SET_VAULT_LP_RISK, TAG_VAULT_LP_CONVERT_PNL, TAG_VAULT_LP_SETTLE_RESOLVED,
@@ -746,6 +756,7 @@ pub mod constants {
         // padding entries (distinct sentinels above any real tag) keep the array length fixed
         TAG_EVICT_AND_TRADE_CPI, TAG_PROPOSE_G9_FEED_ALLOWLIST, TAG_COMMIT_G9_FEED_ALLOWLIST,
         TAG_INIT_LP_SHARE_METADATA, TAG_SET_DEPTH_SOURCE, TAG_LEV_GUARD, TAG_SET_CREATOR_FEE_PAYEE, TAG_MIGRATE_MARKET_LAYOUT,
+        TAG_CLOSE_RECOVERY_LEG_AT_MARK,
     ];
     const _: () = assert!(all_distinct_u8(&ALL_NAMED_TAGS), "duplicate instruction tag");
     pub const MARKET_GROUP_LEN: usize = size_of::<MarketGroupV16HeaderAccount>();
@@ -881,8 +892,24 @@ pub mod constants {
     /// is (re-)activated for a new creator. With `asset_admin` burned it makes tag 90
     /// permissionless to the payee's ATA and keeps CloseSlab from re-booking the pot.
     pub const P4_FLAG_CREATOR_FEE_PAYEE: u8 = crate::creator_fee_payee_v22::P4_FLAG_CREATOR_FEE_PAYEE;
-    pub const P4_FLAGS_KNOWN_MASK: u8 =
-        P4_FLAG_INS_UNITS_REQUIRED | P4_FLAG_EXIT_REQUIRES_LOSS_CURRENT | P4_FLAG_CREATOR_FEE_PAYEE;
+    /// authfreeze-d5d3ee7: bit4 = asset 0's insurance authority + operator are FROZEN. Set only by
+    /// InitMarket (both keys = the market's stake `vault_auth`), on asset 0 only, never cleared
+    /// (carried by every profile rebuild). See `insurance_auth_freeze_v22`.
+    pub const P4_FLAG_INSURANCE_AUTH_FROZEN: u8 =
+        crate::insurance_auth_freeze_v22::P4_FLAG_INSURANCE_AUTH_FROZEN;
+    pub const P4_FLAGS_KNOWN_MASK: u8 = P4_FLAG_INS_UNITS_REQUIRED
+        | P4_FLAG_EXIT_REQUIRES_LOSS_CURRENT
+        | P4_FLAG_CREATOR_FEE_PAYEE
+        | P4_FLAG_INSURANCE_AUTH_FROZEN;
+    const _: () = assert!(
+        P4_FLAG_INSURANCE_AUTH_FROZEN.count_ones() == 1
+            && P4_FLAG_INSURANCE_AUTH_FROZEN
+                & (P4_FLAG_INS_UNITS_REQUIRED
+                    | (1 << 1)
+                    | P4_FLAG_EXIT_REQUIRES_LOSS_CURRENT
+                    | P4_FLAG_CREATOR_FEE_PAYEE)
+                == 0
+    );
     // prog#587: bit 3 is one bit, disjoint from bit0 (INS_UNITS_REQUIRED), bit1 (reserved for
     // item 4) and bit2 (EXIT_REQUIRES_LOSS_CURRENT).
     const _: () = assert!(
@@ -936,6 +963,15 @@ pub mod constants {
     /// defer to. This diverges deliberately.
     pub const MIN_PERMISSIONLESS_RESOLVE_STALE_SLOTS: u64 = 9_000;
     pub const MAX_FORCE_CLOSE_DELAY_SLOTS: u64 = 10_000_000;
+    /// K3'' (sync d5d3ee7): the least exit window the permissionless single-leg close (tag 130)
+    /// waits after an asset's shutdown, whatever `force_close_delay_slots` says. Toly
+    /// percolator-lean d5d3ee75 `MIN_EXIT_WINDOW = 10` (Layout.lean:24, checked Program.lean:911)
+    /// gates Op 13 the same way, so an owner gets at least 10 slots to exit before a stranger
+    /// can settle the leg ALONE through tag 130. This floor applies to tag 130 only: tag 64
+    /// (`ForceCloseAbandonedAsset`, the permissionless Recovery pair close) still waits the raw
+    /// configured `force_close_delay_slots` (config floor 1), so with a delay below 10 a pair
+    /// close can settle the leg sooner (spec.md K3'' departures, "window" row; council r2 J3).
+    pub const MIN_EXIT_WINDOW_SLOTS: u64 = 10;
     pub const MIN_INSURANCE_WITHDRAW_FLOOR_UNITS: u128 = 10;
     /// Fork B-11 upper bound on per-asset `max_staleness_secs`. v16 baseline
     /// has no upper bound — an operator could configure unbounded oracle
@@ -2053,12 +2089,18 @@ VaultLpMultiAssetMarket,
         /// in CloseSlab's trailing accounts (after `[6]`, any order). Pass them and CloseSlab
         /// closes each to `admin_dest`. Custom(137). SDK agent: add `CloseSlabAuxRentOpen = 137`.
         CloseSlabAuxRentOpen = 137,
-        // 138 is reserved by seat authfreeze (prog #819, `InsuranceAuthorityFrozen`).
+        /// authfreeze-d5d3ee7 (Toly `Market.insuranceAuth` @368 is birth-frozen): tag 65 kind 1
+        /// (insurance authority) or 2 (insurance operator) on asset 0. InitMarket binds both to the
+        /// market's stake `vault_auth` and FROZE them (p4_flags bit 4); nothing can move them.
+        /// Custom(138); 137 is prog#816's `CloseSlabAuxRentOpen`; 139 is reserved (front). SDK
+        /// agent: `InsuranceAuthorityFrozen = 138`.
+        InsuranceAuthorityFrozen = 138,
         /// v22(d5d3ee7): InitMarket's insurance-fronting cap `max_front_bps` is above 10_000
         /// (Toly `invalidParams`, Program.lean:906). Custom(139).
         MaxFrontBpsInvalid = 139,
     }
     const _: () = assert!(PercolatorError::CloseSlabAuxRentOpen as u32 == 137);
+    const _: () = assert!(PercolatorError::InsuranceAuthorityFrozen as u32 == 138);
     const _: () = assert!(PercolatorError::CreatorFeePayeeInvalid as u32 == 136);
     const _: () = assert!(PercolatorError::MaxFrontBpsInvalid as u32 == 139);
     const _: () = assert!(PercolatorError::DepthInputInvalid as u32 == 128);
@@ -5702,7 +5744,7 @@ pub mod state {
             && state.valid_liened_insurance_num.get() == 0
             && state.impaired_liened_insurance_num.get() == 0
             && state.consumed_insurance_num.get() == 0
-            && state.front_last_ramp_slot.get() == 0
+        // v22 fronting: `front_policy_word` is engine config (asset 0 only), not value.
     }
 
     #[cfg(not(target_os = "solana"))]
@@ -9557,6 +9599,10 @@ pub mod ix {
             now_slot: u64,
             close_q: u128,
         },
+        /// sync d5d3ee7 K3'' tag 130: permissionless single-leg close of a Recovery asset's leg at
+        /// the frozen mark after `force_close_delay_slots` (Toly d5d3ee75 Op 13 in WINDDOWN).
+        /// Gain kept as a claim, loss paid by the holder; only the leg's side loses OI.
+        CloseRecoveryLegAtMark { asset_index: u16, now_slot: u64 },
         RestartAssetOracle {
             asset_index: u16,
             market_id: u64,
@@ -11102,6 +11148,10 @@ pub mod ix {
                 crate::constants::TAG_SWEEP_BAND_DUST_LEG => Self::SweepBandDustLeg {
                     asset_index: read_u16(&mut rest)?,
                 },
+                crate::constants::TAG_CLOSE_RECOVERY_LEG_AT_MARK => Self::CloseRecoveryLegAtMark {
+                    asset_index: read_u16(&mut rest)?,
+                    now_slot: read_u64(&mut rest)?,
+                },
                 crate::constants::TAG_EVICT_AND_TRADE_CPI => {
                     // The body is exactly a TradeCpi body: decode it as one.
                     let mut inner = alloc::vec::Vec::with_capacity(rest.len() + 1);
@@ -12153,6 +12203,14 @@ pub mod ix {
                 Self::SweepBandDustLeg { asset_index } => {
                     out.push(crate::constants::TAG_SWEEP_BAND_DUST_LEG);
                     push_u16(&mut out, asset_index);
+                }
+                Self::CloseRecoveryLegAtMark {
+                    asset_index,
+                    now_slot,
+                } => {
+                    out.push(crate::constants::TAG_CLOSE_RECOVERY_LEG_AT_MARK);
+                    push_u16(&mut out, asset_index);
+                    push_u64(&mut out, now_slot);
                 }
                 Self::EvictAndTradeCpi { ref trade } => {
                     out = trade.encode();
@@ -14399,6 +14457,7 @@ pub mod lag_policy {
             Instruction::PushAuthMark { .. } => entry("PushAuthMark", LagPolicy::MarkFree, "moves the TARGET, never a payout"),
             Instruction::PushAuthMarkDepth { .. } => entry("PushAuthMarkDepth", LagPolicy::MarkFree, "moves the TARGET and the G8 depth, never a payout"),
             Instruction::ForceCloseAbandonedAsset { .. } => entry("ForceCloseAbandonedAsset", LagPolicy::MarkDriven, "abandoned-asset close at P_last by design"),
+            Instruction::CloseRecoveryLegAtMark { .. } => entry("CloseRecoveryLegAtMark", LagPolicy::MarkDriven, "K3'' single-leg Recovery close at the frozen P_last by design"),
             Instruction::RestartAssetOracle { .. } => entry("RestartAssetOracle", LagPolicy::MarkDriven, "re-arms the oracle (the band re-initialises at the restart price)"),
             Instruction::UpdateAssetLifecycle { .. } => entry("UpdateAssetLifecycle", LagPolicy::MarkFree, "lifecycle dial"),
             Instruction::WithdrawInsurance { .. } => entry("WithdrawInsurance", LagPolicy::Gated, "insurance is the loss absorber: refused while any asset lags (band markets only; re-review N-3 / N-7)"),
@@ -14503,6 +14562,15 @@ pub mod processor {
     pub const ASSET_AUTH_INSURANCE_OPERATOR: u8 = 2;
     pub const ASSET_AUTH_BACKING_BUCKET: u8 = 3;
     pub const ASSET_AUTH_ORACLE: u8 = 4;
+    // authfreeze-d5d3ee7: the tag 65 write is `insurance_auth_freeze_v22::rotate` (Kani frame proof);
+    // its kind numbers ARE these.
+    const _: () = assert!(
+        ASSET_AUTH_ADMIN == crate::insurance_auth_freeze_v22::KIND_ADMIN
+            && ASSET_AUTH_INSURANCE == crate::insurance_auth_freeze_v22::KIND_INSURANCE
+            && ASSET_AUTH_INSURANCE_OPERATOR == crate::insurance_auth_freeze_v22::KIND_INSURANCE_OPERATOR
+            && ASSET_AUTH_BACKING_BUCKET == crate::insurance_auth_freeze_v22::KIND_BACKING_BUCKET
+            && ASSET_AUTH_ORACLE == crate::insurance_auth_freeze_v22::KIND_ORACLE
+    );
 
     pub const ASSET_ACTION_ACTIVATE: u8 = 0;
     pub const ASSET_ACTION_DRAIN_ONLY: u8 = 1;
@@ -15882,10 +15950,12 @@ pub mod processor {
         Ok(capacity.min(global_available).min(group.header.vault.get()))
     }
 
+    /// `max_domains` caps the scan to the first domains (afr3 NEW-1 escape: asset 0 only = 2); `usize::MAX` = all.
     fn terminal_insurance_withdraw_capacity_for_authority_view(
         group: &state::MarketViewMutV16<'_>,
         cfg: &WrapperConfigV16,
         authority: &Pubkey,
+        max_domains: usize,
     ) -> Result<u128, ProgramError> {
         let authority_bytes = authority.to_bytes();
         if authority_bytes == [0u8; 32] {
@@ -15893,7 +15963,8 @@ pub mod processor {
         }
         let domain_count = (group.header.config.max_market_slots.get() as usize)
             .checked_mul(2)
-            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+            .ok_or(PercolatorError::EngineArithmeticOverflow)?
+            .min(max_domains);
         let mut total = 0u128;
         let mut domain = 0usize;
         while domain < domain_count {
@@ -15919,6 +15990,7 @@ pub mod processor {
         cfg: &WrapperConfigV16,
         authority: &Pubkey,
         mut amount: u128,
+        max_domains: usize,
     ) -> ProgramResult {
         if amount == 0 {
             return Ok(());
@@ -15929,7 +16001,8 @@ pub mod processor {
         }
         let domain_count = (group.header.config.max_market_slots.get() as usize)
             .checked_mul(2)
-            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+            .ok_or(PercolatorError::EngineArithmeticOverflow)?
+            .min(max_domains);
         let mut domain = 0usize;
         while domain < domain_count && amount != 0 {
             let authorities = domain_authorities_from_view(group, cfg, domain)?;
@@ -17133,6 +17206,13 @@ pub mod processor {
                 observation_sequence,
                 Some((depth_mode, depth_e6)),
             ),
+            // K3'' tag 130: a cranker closed this portfolio's leg without its owner (AUD-S1-23).
+            Instruction::CloseRecoveryLegAtMark {
+                asset_index,
+                now_slot,
+            } => with_position_epoch_bumps(accounts, &[2], || {
+                handle_close_recovery_leg_at_mark(program_id, accounts, asset_index, now_slot)
+            }),
             Instruction::ForceCloseAbandonedAsset {
                 asset_index,
                 now_slot,
@@ -17881,6 +17961,10 @@ pub mod processor {
             initial_price,
             init_slot,
         )?;
+        // authfreeze-d5d3ee7 (Khubair decision 3; Toly `Market.insuranceAuth` @368 is written once, by
+        // CreateMarket, Program.lean:958-959): asset 0's insurance authority + operator are born = this
+        // market's stake `vault_auth` and FROZEN, in this instruction. No unfrozen window exists.
+        init_market_insurance_birth(market_ai)?;
         if let Some((r_gap_bps, l_launch_x100)) = growth {
             // R2-L2: the tier thresholds are in whole collateral tokens of THIS mint.
             let collateral_decimals = unpack_mint(mint_ai)?.decimals;
@@ -17923,6 +18007,28 @@ pub mod processor {
         let b = bps.to_le_bytes();
         profile._padding0[i] = b[0];
         profile._padding0[i + 1] = b[1];
+        write_oracle_profile_to_view(&mut group, 0, &profile)
+    }
+
+    /// authfreeze-d5d3ee7: InitMarket's birth write of asset 0's insurance keys
+    /// (`insurance_auth_freeze_v22::birth`): both = `module_insurance_authority(market)` (the pinned
+    /// stake program's `vault_auth` of this market's pool) and p4_flags bit 4 FROZEN. A build that pins
+    /// no stake program cannot name the module and births the creator (`marketauth`), also frozen.
+    /// Only asset 0's profile is touched (assets 1..N keep the creator bootstrap: AF-4).
+    #[inline(never)]
+    fn init_market_insurance_birth(market_ai: &AccountInfo<'_>) -> ProgramResult {
+        let module = module_insurance_authority(market_ai.key).map(|k| k.to_bytes());
+        let mut market_data = market_ai.try_borrow_mut_data()?;
+        let (cfg, mut group) = state::market_view_mut(&mut market_data)?;
+        let mut profile = read_oracle_profile_from_view(&group, &cfg, 0)?;
+        let b = crate::insurance_auth_freeze_v22::birth(
+            cfg.marketauth,
+            module,
+            state::profile_p4_flags(&profile),
+        );
+        profile.insurance_authority = b.authority;
+        profile.insurance_operator = b.operator;
+        profile._padding0[constants::PROFILE_P4_FLAGS_IDX] = b.p4_flags;
         write_oracle_profile_to_view(&mut group, 0, &profile)
     }
 
@@ -20341,6 +20447,132 @@ pub mod processor {
         Ok(())
     }
 
+    /// sync d5d3ee7 K3'' (Khubair decision 4, 6 Dec 2026): tag 130 `CloseRecoveryLegAtMark`, the
+    /// copy of Toly percolator-lean d5d3ee75 Op 13 in WINDDOWN (`handleClearDeadLeg`
+    /// Program.lean:1918-1960): after the exit window ANYONE closes ONE open leg of a Recovery
+    /// asset at the frozen mark, with no counterparty and no owner signature.
+    ///
+    /// Gates are tag 64's (same mapping of Toly's `windDownSlot + exitWindow` to our
+    /// `last_good_oracle_slot + force_close_delay_slots`, Toly :1933-1935): market Live and not
+    /// matured into a permissionless resolve, `force_close_delay_slots != 0`, asset lifecycle
+    /// Recovery, delay elapsed -- `max(force_close_delay_slots, MIN_EXIT_WINDOW_SLOTS = 10)`, Toly
+    /// `exitWindow >= MIN_EXIT_WINDOW` -- (else `EngineLockActive`, Toly `exitWindowActive` 117), frozen mark
+    /// valid. The engine (`close_recovery_leg_at_mark_not_atomic`) settles the leg's K/F the
+    /// ordinary way -- a GAIN is credited and kept as a claim (Toly `creditSatGain` :679,
+    /// `freeLegIfEmpty` :395), never forfeited -- and the holder pays its own LOSS (B chunk at the
+    /// engine's `PUBLIC_B_CHUNK_ATOMS`, principal, domain insurance, residual). Only the leg's side
+    /// loses OI (Toly `closeSingleLegSide` :1899-1916). This asset's insurance and B index are
+    /// charged only with a deficit on record as THIS leg's own loss (engine
+    /// `recovery_leg_exit_residual_charge`: liquidation's ATTRIBUTION rule; council r2 veto): a
+    /// deficit realized on another asset or by several loss domains stays on the account
+    /// (reduce-only), or is resolved account-locally once the account is flat. The AMOUNT is not
+    /// liquidation's: a locked liquidation charges its recorded domain one step of capacity and
+    /// never declares Recovery, while this exit runs the full waterfall (CommitRecovery included).
+    /// As in liquidation (accepted #299 crank timing), a leg's own loss realized together with
+    /// another domain's is `Unattributable` and is written off account-locally. A deficit left on
+    /// a retained zero-basis obligation waits for the permissionless auto-crank (a refresh alone
+    /// does not clear it).
+    ///
+    /// C-W-02 reversal (recorded in spec.md K3''): this path spends an absent owner's principal on
+    /// the leg's own mark-to-market loss at the frozen mark, which our C-W-02 decision used to
+    /// refuse; Khubair chose Toly's rule (21:28). The forfeit (positive PnL dropped) and the
+    /// caller-sized B budget of upstream's Rust wrapper (`upstream/main:9771-9811`) are still NOT
+    /// copied.
+    #[inline(never)]
+    fn handle_close_recovery_leg_at_mark<'a>(
+        program_id: &Pubkey,
+        accounts: &'a [AccountInfo<'a>],
+        asset_index: u16,
+        now_slot: u64,
+    ) -> ProgramResult {
+        let cranker = account(accounts, 0)?;
+        let market_ai = account(accounts, 1)?;
+        let portfolio_ai = account(accounts, 2)?;
+        expect_signer(cranker)?;
+        expect_writable(market_ai)?;
+        expect_writable(portfolio_ai)?;
+        expect_owner(market_ai, program_id)?;
+        expect_owner(portfolio_ai, program_id)?;
+        if market_ai.key == portfolio_ai.key {
+            return Err(PercolatorError::InvalidInstruction.into());
+        }
+        let asset_index_usize = asset_index as usize;
+        let authenticated_slot = authenticated_slot_or_fallback(now_slot);
+        let (_, mode_pre, max_market_slots, _) =
+            state::read_market_config_mode_and_capacity(&market_ai.try_borrow_data()?)?;
+        if mode_pre != MarketModeV16::Live {
+            return Err(PercolatorError::EngineLockActive.into());
+        }
+        ensure_portfolio_storage_for_market_slots(portfolio_ai, max_market_slots)?;
+
+        let mut market_data = market_ai.try_borrow_mut_data()?;
+        let (cfg, mut group) = state::market_view_mut(&mut market_data)?;
+        if group.header.mode != 0
+            || asset_index_usize >= group.header.config.max_market_slots.get() as usize
+            || asset_index_usize >= group.markets.len()
+            || cfg.force_close_delay_slots == 0
+        {
+            return Err(PercolatorError::EngineLockActive.into());
+        }
+        reject_permissionless_resolve_matured_live_view(&cfg, &group)?;
+        let asset = group.markets[asset_index_usize].engine.asset;
+        if asset.lifecycle != ASSET_LIFECYCLE_RECOVERY {
+            return Err(PercolatorError::EngineLockActive.into());
+        }
+        let profile = read_oracle_profile_from_view(&group, &cfg, asset_index_usize)?;
+        let shutdown_slot = profile.last_good_oracle_slot;
+        // Toly's exit window: at least MIN_EXIT_WINDOW_SLOTS (10) even if the market's delay is
+        // configured lower (the config floor stays 1 for tag 64 / CloseResolved; see spec.md).
+        if shutdown_slot == 0
+            || authenticated_slot < shutdown_slot
+            || authenticated_slot.saturating_sub(shutdown_slot)
+                < cfg
+                    .force_close_delay_slots
+                    .max(constants::MIN_EXIT_WINDOW_SLOTS)
+        {
+            return Err(PercolatorError::EngineLockActive.into());
+        }
+        let frozen_mark = asset.effective_price.get();
+        if frozen_mark == 0 || frozen_mark > percolator::MAX_ORACLE_PRICE {
+            return Err(PercolatorError::OracleInvalid.into());
+        }
+
+        let mut portfolio_data = portfolio_ai.try_borrow_mut_data()?;
+        let mut portfolio =
+            state::portfolio_view_mut_for_market_slots(&mut portfolio_data, max_market_slots)?;
+        expect_portfolio_view_account_key(&portfolio, portfolio_ai.key)?;
+        portfolio
+            .validate_with_market(&group.as_view())
+            .map_err(map_v16_error)?;
+        // As tag 64: crystallize the accrued maintenance fee before any value debit.
+        collect_maintenance_fee_before_value_debit_view(&cfg, &mut group, &mut portfolio)?;
+        let before = snapshot_effective_legs_view(&group, &portfolio);
+        group
+            .close_recovery_leg_at_mark_not_atomic(&mut portfolio, asset_index_usize)
+            .map_err(map_v16_error)?;
+        group.validate_shape().map_err(map_v16_error)?;
+        portfolio
+            .validate_with_market(&group.as_view())
+            .map_err(map_v16_error)?;
+        // REDUCE event (log only): reason 9, no counterparty (zero key), ADL-effective units.
+        if let Some((asset, asset_gen, delta, price)) =
+            liquidation_event_view(&group, &portfolio, &before, asset_index_usize)
+        {
+            fill_events_v22::emit_reduce(
+                fill_events_v22::TAG_CLOSE_RECOVERY_LEG_AT_MARK,
+                &market_ai.key.to_bytes(),
+                &portfolio_ai.key.to_bytes(),
+                &[0u8; 32],
+                asset,
+                asset_gen,
+                fill_events_v22::REASON_CLOSE_RECOVERY_LEG,
+                delta,
+                price,
+            );
+        }
+        Ok(())
+    }
+
     /// First matcher-tail account index of TradeCpi / BatchTradeCpi when the taker is the
     /// portfolio owner (accounts 0..=6 are the fixed accounts).
     const MATCHER_TAIL_BASE: usize = 7;
@@ -22237,7 +22469,7 @@ pub mod processor {
         if mode != MarketModeV16::Live {
             return Err(PercolatorError::EngineLockActive.into());
         }
-        expect_live_authority(&asset0_insurance_authority, signer.key)?;
+        expect_asset0_insurance_depositor(&asset0_insurance_authority, &cfg_pre.marketauth, signer.key)?;
         let mint = primary_collateral_mint(&cfg_pre);
         let (vault_authority, _) = derive_vault_authority(program_id, market_ai.key);
         let source_balance = verify_user_token_account(source_token, signer.key, &mint)?;
@@ -22298,7 +22530,7 @@ pub mod processor {
             reject_permissionless_resolve_matured_live_view(&cfg, &group)?;
             let asset0_insurance_authority =
                 domain_authorities_from_view(&group, &cfg, 0)?.insurance_authority;
-            expect_live_authority(&asset0_insurance_authority, signer.key)?;
+            expect_asset0_insurance_depositor(&asset0_insurance_authority, &cfg.marketauth, signer.key)?;
             // sync/w2-tb3 (ADOPT upstream 20f0b9b1, intent_id slice only):
             // one-shot replay-nonce check, shared with TopUpInsuranceDomain
             // via the same asset-0 `insurance_top_up` lane.
@@ -23351,6 +23583,19 @@ pub mod processor {
         if !local_authorized && !live_authority_matches(&cfg.marketauth, authority.key) {
             return Err(PercolatorError::Unauthorized.into());
         }
+        // afr4 (defence in depth, signer audit): an UNSIGNED Resolved payout whose recorded beneficiary is the
+        // module key (stake `vault_auth`) is refused, exactly as tag 41 refuses it: only stake can sign for that
+        // key, and only for its own pool vault. Not reachable as shipped (asset 0's backing authority is born
+        // `marketauth`; stake never rotates kind 3; tag 57 is signed + Live), so no legit flow changes.
+        if !authority.is_signer
+            && crate::insurance_auth_freeze_v22::module_payout_needs_signature(
+                authority.is_signer,
+                beneficiary,
+                module_insurance_authority(market_ai.key).map(|k| k.to_bytes()),
+            )
+        {
+            return Err(PercolatorError::ExpectedSigner.into());
+        }
         let (vault_authority, bump) = derive_vault_authority(program_id, market_ai.key);
         expect_key(vault_authority_ai, &vault_authority)?;
         // Fork hardening (W5 / upstream b7b6688e / #154): a payout that can complete
@@ -24112,6 +24357,9 @@ pub mod processor {
         let vault_authority_ai = account(accounts, 4)?;
         let token_program = account(accounts, 5)?;
         let (ledger_ai, units_ai) = ins_units_split_tail(program_id, market_ai.key, accounts, 6)?;
+        // afr3 NEW-1: the market's derived stake pool address may ride at [6] (the no-pool escape below); it is
+        // never the insurance ledger.
+        let ledger_ai = ledger_ai.filter(|a| !is_derived_stake_pool(market_ai.key, a.key));
         // W4-PAYOUT (upstream d64cdeeb "make terminal insurance payout permissionless" +
         // 82f44d11/c162d7c7): this is our fork's terminal (tag 41) reserve payout -- it
         // only ever succeeds when `group.header.mode == Resolved` (checked, unconditionally,
@@ -24135,6 +24383,9 @@ pub mod processor {
         // authority's reserve into that authority's own token account, but cannot name a
         // different destination or redirect to itself -- it would just debit zero (both
         // helpers reject the zero key and any key that owns no domain's insurance_authority).
+        // afr4: "that authority's own token account" holds only for a WALLET, which can spend any account it owns.
+        // The module key (stake `vault_auth`) can spend only its pool vault, so an unsigned settle naming it is
+        // refused below (round-3 vetoes: third-party park on no-pool markets).
         expect_writable(market_ai)?;
         expect_writable(dest_token)?;
         expect_writable(vault_token)?;
@@ -24147,6 +24398,22 @@ pub mod processor {
         if amount == 0 {
             return Err(PercolatorError::InvalidInstruction.into());
         }
+        // afr4 (authfreeze council round 3, vetoes V1 = V2): the permissionless settle below is for WALLET
+        // authorities. Naming the MODULE KEY (stake `vault_auth`, a PDA only stake can sign for, and only for its own
+        // pool vault) needs that key's signature, as Lean Op 9 always does (`requireSigner insAuth`,
+        // Program.lean:1188 @d5d3ee75; the InsuranceModule signs via invoke_signed, as stake 29 does here). Without
+        // this a third party could park any reserve bound to the module key in a `vault_auth`-owned account it
+        // opened, unspendable for ever on a no-pool market. Checked before any state is read; signed callers skip
+        // the PDA derivation.
+        if !authority.is_signer
+            && crate::insurance_auth_freeze_v22::module_payout_needs_signature(
+                authority.is_signer,
+                authority.key.to_bytes(),
+                module_insurance_authority(market_ai.key).map(|k| k.to_bytes()),
+            )
+        {
+            return Err(PercolatorError::ExpectedSigner.into());
+        }
         // F-1: read the authenticated slot up front; fail closed if the clock syscall fails.
         let now_slot = Clock::get()?.slot;
 
@@ -24156,6 +24423,18 @@ pub mod processor {
             // v2.2 D-1 (re-review N-3): value here depends on LP / insurance equity at P_last;
             // while any asset's mark lags its target that value is stale, so wait (21).
             reject_market_price_lagged_view(&group)?;
+            // afr3 NEW-1: no-pool escape (`insurance_auth_freeze_v22::no_pool_escape`). When it opens, the domains
+            // matched are asset 0's (whose keys are the module key `match_key`) and the payee is the signing
+            // `marketauth` (`authority`): its own token account, its own ledger, creator-class units. Otherwise
+            // both are `authority` and every domain is scanned, as before.
+            let escape_module = no_pool_escape_module_key(&group, &cfg, market_ai.key, authority, accounts)?;
+            let (match_key, max_domains) = match escape_module {
+                Some(module) => (module, 2usize),
+                None => (*authority.key, usize::MAX),
+            };
+            if escape_module.is_some() {
+                solana_program::log::sol_log("afr3_no_pool_escape: asset-0 terminal insurance -> marketauth");
+            }
             // GH#654: insurance spent on claims that no longer exist comes back through the
             // terminal claim-free re-credit (CloseSlab's scan, tag 78). On a unitised fund run it
             // for asset 0 before any unit burns, so it is paid to the units that owned the spend
@@ -24164,7 +24443,7 @@ pub mod processor {
             // receipt holds the residual; `LockActive` (not terminal-ready) changes nothing.
             // Tag 41 absorbs no residual, so F-1's all-asset order is not needed here.
             let capacity_before_recredit =
-                terminal_insurance_withdraw_capacity_for_authority_view(&group, &cfg, authority.key)?;
+                terminal_insurance_withdraw_capacity_for_authority_view(&group, &cfg, &match_key, max_domains)?;
             if ins_units_required_view(&group, &cfg)? {
                 match group.recredit_terminal_claim_free_residual_for_asset_not_atomic(0) {
                     Ok(_) | Err(percolator::V16Error::LockActive) => {}
@@ -24174,7 +24453,8 @@ pub mod processor {
             let available_insurance = terminal_insurance_withdraw_capacity_for_authority_view(
                 &group,
                 &cfg,
-                authority.key,
+                &match_key,
+                max_domains,
             )?;
             if group.header.mode != 1
                 || group.header.materialized_portfolio_count.get() != 0
@@ -24244,8 +24524,9 @@ pub mod processor {
             debit_terminal_insurance_budgets_for_authority_view(
                 &mut group,
                 &cfg,
-                authority.key,
+                &match_key,
                 amount,
+                max_domains,
             )?;
             if units_on {
                 ins_units_post_op(units_ai, &group)?;
@@ -26318,7 +26599,7 @@ pub mod processor {
 
     /// W-S1: the market's stake pool PDA is among `accounts`, passes `read_bound_stake_pool`
     /// (pin, owner, bound `vault_auth`, PDA, layout, slab, wrapper program), and is owed nothing
-    /// (`!owed_staker_leg()`). Any miss or failed check is `false` (the leg keeps waiting for tag
+    /// (`!owed_staker_leg()`), or (authfreeze-d5d3ee7) is passed empty and not stake-owned: no pool. Any miss or failed check is `false` (the leg keeps waiting for tag
     /// 87, the pre-W-S1 behaviour): this can only ever re-label a leg tag 87 would refuse forever.
     fn bound_stake_pool_owed_nothing(
         program_id: &Pubkey,
@@ -26340,11 +26621,88 @@ pub mod processor {
             let Some(pool_ai) = accounts.iter().find(|a| *a.key == expected_pool) else {
                 return false;
             };
+            // authfreeze-d5d3ee7: every market is born stake-bound, including one whose creator never
+            // created the pool. No pool => nobody can claim the staker leg through tag 87: re-book it,
+            // as for an unbound market before the freeze (`stake_pool_provably_absent`).
+            if stake_pool_provably_absent(market_ai.key, accounts) {
+                return true;
+            }
             match read_bound_stake_pool(program_id, market_ai, pool_ai, insurance_authority) {
                 Ok(pool) => !pool.owed_staker_leg(),
                 Err(_) => false,
             }
         }
+    }
+
+    /// authfreeze-d5d3ee7: the market's derived stake pool address is among `accounts`, is NOT owned by
+    /// the pinned stake program and holds no data: no pool exists (only the stake program can create an
+    /// account at its PDA; anyone may fund it with lamports, which leaves it system-owned and empty). A
+    /// pool address that is not passed proves nothing (`false`). Every market is born stake-bound
+    /// (InitMarket), so CloseSlab uses this to treat a market whose creator never created the pool like
+    /// an unbound one (staker leg re-booked, InsuranceUnits ledger closed). No pinned stake: `false`.
+    fn stake_pool_provably_absent(market_key: &Pubkey, accounts: &[AccountInfo]) -> bool {
+        #[cfg(not(any(feature = "devnet", feature = "mainnet-ids")))]
+        {
+            let _ = (market_key, accounts);
+            false
+        }
+        #[cfg(any(feature = "devnet", feature = "mainnet-ids"))]
+        {
+            let (expected_pool, _) = Pubkey::find_program_address(
+                &[crate::constants::STAKE_POOL_SEED, market_key.as_ref()],
+                &crate::constants::STAKE_PROGRAM_ID,
+            );
+            accounts.iter().any(|a| {
+                *a.key == expected_pool
+                    && a.owner != &crate::constants::STAKE_PROGRAM_ID
+                    && a.data_is_empty()
+            })
+        }
+    }
+
+    /// afr3 NEW-1: is `key` this market's derived stake pool address (pinned stake program)? No pin: `false`.
+    fn is_derived_stake_pool(market_key: &Pubkey, key: &Pubkey) -> bool {
+        #[cfg(not(any(feature = "devnet", feature = "mainnet-ids")))]
+        {
+            let _ = (market_key, key);
+            false
+        }
+        #[cfg(any(feature = "devnet", feature = "mainnet-ids"))]
+        {
+            let (expected_pool, _) = Pubkey::find_program_address(
+                &[crate::constants::STAKE_POOL_SEED, market_key.as_ref()],
+                &crate::constants::STAKE_PROGRAM_ID,
+            );
+            *key == expected_pool
+        }
+    }
+
+    /// afr3 NEW-1: tag 41's no-pool escape. `Some(module key)` iff the pure rule
+    /// `insurance_auth_freeze_v22::no_pool_escape` opens for `authority` (signing `marketauth`, asset 0 born bound
+    /// to the module key, derived pool provably absent among `accounts`); the caller then settles asset 0's
+    /// terminal reserve (the module key's domains 0/1) into `authority`'s own token account.
+    fn no_pool_escape_module_key(
+        group: &state::MarketViewMutV16<'_>,
+        cfg: &WrapperConfigV16,
+        market_key: &Pubkey,
+        authority: &AccountInfo,
+        accounts: &[AccountInfo],
+    ) -> Result<Option<Pubkey>, ProgramError> {
+        // Cheap checks first: most tag-41 callers are not a signing marketauth.
+        if !authority.is_signer || authority.key.to_bytes() != cfg.marketauth {
+            return Ok(None);
+        }
+        let module = module_insurance_authority(market_key);
+        let auth0 = domain_authorities_from_view(group, cfg, 0)?.insurance_authority;
+        let open = crate::insurance_auth_freeze_v22::no_pool_escape(
+            authority.is_signer,
+            authority.key.to_bytes(),
+            cfg.marketauth,
+            auth0,
+            module.map(|k| k.to_bytes()),
+            stake_pool_provably_absent(market_key, accounts),
+        );
+        Ok(if open { module } else { None })
     }
 
     /// P1 F4: resolved AND no portfolio left -- the only state CloseSlab can proceed from.
@@ -27034,8 +27392,11 @@ pub mod processor {
         // (`v5_read_units_closed`, GH#309) to book the closeout, so closing it here would break
         // that flow. Its rent stays with the ledger until a stake-signalled close exists
         // (departure recorded in the F1 report). Every other market's ledger has no reader left.
+        // authfreeze-d5d3ee7: every market is born bound; one whose pool provably does not exist
+        // (its derived pool address passed empty, `stake_pool_provably_absent`) has no stake reader.
         if aux.ins_units_open
             && insurance_authority_bound_to_stake_pool(market_ai.key, &insurance_authority)
+            && !stake_pool_provably_absent(market_ai.key, accounts)
         {
             aux.ins_units_open = false;
         }
@@ -28165,6 +28526,15 @@ pub mod processor {
         require_asset_generation_view(&group, asset_index, expected_market_id)?;
         let mut profile = read_oracle_profile_from_view(&group, &cfg, asset_index)?;
 
+        // authfreeze-d5d3ee7 (Toly `Market.insuranceAuth` @368 is birth-frozen, Program.lean:958-959):
+        // InitMarket bound asset 0's insurance authority (kind 1) and operator (kind 2) to the market's
+        // stake `vault_auth` and FROZE them. Refused here, BEFORE the holder / asset_admin logic below,
+        // so no signer can get around it. Unknown kinds (round 1's kind 5 included) fall to the
+        // InvalidInstruction arms below.
+        if crate::insurance_auth_freeze_v22::refuses(asset_index, kind) {
+            return Err(PercolatorError::InsuranceAuthorityFrozen.into());
+        }
+
         // The asset's own cold-storage admin may rotate ANY of its authorities, and only the admin
         // authority itself may be burned to 0; otherwise the current holder of THIS authority
         // self-rotates. Scoped to this asset's profile only — it can never act on another asset.
@@ -28290,16 +28660,57 @@ pub mod processor {
         // caller's belief about the CURRENT stored value, not a proposed
         // new one. See `advance_authority_epoch_view`'s own doc comment.
         advance_authority_epoch_view(&mut group, asset_index, authority_epoch)?;
-        match kind {
-            ASSET_AUTH_ADMIN => profile.asset_admin = new_pubkey,
-            ASSET_AUTH_INSURANCE => profile.insurance_authority = new_pubkey,
-            ASSET_AUTH_INSURANCE_OPERATOR => profile.insurance_operator = new_pubkey,
-            ASSET_AUTH_BACKING_BUCKET => profile.backing_bucket_authority = new_pubkey,
-            ASSET_AUTH_ORACLE => profile.oracle_authority = new_pubkey,
-            _ => return Err(PercolatorError::InvalidInstruction.into()),
-        }
+        // authfreeze-d5d3ee7: the write is the pure `insurance_auth_freeze_v22::rotate` (Kani: exactly
+        // the key `kind` names changes; asset 0's insurance pair never does), and ALL five keys are
+        // written back from its result, so the handler cannot move a key the rule did not.
+        let next = crate::insurance_auth_freeze_v22::rotate(
+            asset_index,
+            kind,
+            crate::insurance_auth_freeze_v22::AuthorityKeys {
+                admin: profile.asset_admin,
+                insurance: profile.insurance_authority,
+                operator: profile.insurance_operator,
+                bucket: profile.backing_bucket_authority,
+                oracle: profile.oracle_authority,
+            },
+            new_pubkey,
+        )
+        .map_err(|r| -> ProgramError {
+            match r {
+                crate::insurance_auth_freeze_v22::Refusal::Frozen => {
+                    PercolatorError::InsuranceAuthorityFrozen.into()
+                }
+                crate::insurance_auth_freeze_v22::Refusal::UnknownKind => {
+                    PercolatorError::InvalidInstruction.into()
+                }
+            }
+        })?;
+        profile.asset_admin = next.admin;
+        profile.insurance_authority = next.insurance;
+        profile.insurance_operator = next.operator;
+        profile.backing_bucket_authority = next.bucket;
+        profile.oracle_authority = next.oracle;
         write_oracle_profile_to_view(&mut group, asset_index, &profile)?;
         Ok(())
+    }
+
+    /// authfreeze-d5d3ee7: this market's stake-module insurance key, i.e. the pinned stake program's
+    /// `vault_auth = PDA(["vault_auth", PDA(["stake_pool", market])])` (Toly's InsuranceModule pool PDA
+    /// analogue). `None` when this build pins no stake program: InitMarket then births the creator
+    /// (frozen).
+    fn module_insurance_authority(market: &Pubkey) -> Option<Pubkey> {
+        #[cfg(any(feature = "devnet", feature = "mainnet-ids"))]
+        {
+            let stake = crate::constants::STAKE_PROGRAM_ID;
+            let (pool, _) =
+                Pubkey::find_program_address(&[crate::constants::STAKE_POOL_SEED, market.as_ref()], &stake);
+            Some(Pubkey::find_program_address(&[crate::constants::STAKE_VAULT_AUTHORITY_SEED, pool.as_ref()], &stake).0)
+        }
+        #[cfg(not(any(feature = "devnet", feature = "mainnet-ids")))]
+        {
+            let _ = market;
+            None
+        }
     }
 
     #[inline(never)]
@@ -45892,6 +46303,27 @@ pub mod processor {
 
     fn live_authority_matches(expected: &[u8; 32], signer: &Pubkey) -> bool {
         *expected != [0u8; 32] && *expected == signer.to_bytes()
+    }
+
+    /// authfreeze-d5d3ee7: who may ADD to asset 0's insurance through tag 9 (TopUpInsurance). Asset
+    /// 0's insurance authority is born = the stake `vault_auth` (frozen), so the creator can no longer
+    /// seed it as the authority; `marketauth` may deposit too. That is the creator until stake InitPool
+    /// hands `marketauth` to the pool PDA, i.e. exactly the window in which the pre-freeze flow seeded
+    /// insurance (stake Bind records it as the creator's seed). Deposits only: withdrawals (tag 57) and
+    /// ledger sync (tag 55) and the per-domain top-up (tag 51, kept authority-only: its SBF frame is at the
+    /// gate) stay with the authority/operator. Units minted to `marketauth` are creator
+    /// class, as before (`ins_unit_class_for`). Toly Op 8 DepositInsurance is permissionless; we keep a
+    /// signer gate (the `insurance_top_up` intent lane must not be griefable by strangers).
+    #[inline(never)]
+    fn expect_asset0_insurance_depositor(
+        insurance_authority: &[u8; 32],
+        marketauth: &[u8; 32],
+        signer: &Pubkey,
+    ) -> Result<(), ProgramError> {
+        if live_authority_matches(marketauth, signer) {
+            return Ok(());
+        }
+        expect_live_authority(insurance_authority, signer)
     }
 
     fn expect_portfolio_view_owner(

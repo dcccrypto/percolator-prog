@@ -368,6 +368,21 @@ fn heap_ix() -> Instruction {
     ComputeBudgetInstruction::request_heap_frame(128 * 1024)
 }
 
+/// authfreeze-d5d3ee7 round 2: InitMarket births asset 0's insurance authority + operator = the market's stake
+/// `vault_auth` PDA, FROZEN (tests/v16_five_program_crosscut.rs `authfreeze_*` test that). The vault_auth can only sign
+/// through the stake program, and this file's tests exercise the insurance MECHANICS (domain top-ups, tag 51 policy, tag
+/// 55 ledger, tag 57 withdrawals, cooldowns, CAS lanes, CU), which run the same whichever key holds the authority. So
+/// `V16CuEnv` plants the pre-freeze state (both keys = the creator, FROZEN bit cleared) right after InitMarket.
+fn af_plant_pre_freeze_creator_insurance_authority(svm: &mut LiteSVM, market: &Pubkey, creator: &Pubkey) {
+    let mut acct = svm.get_account(market).unwrap();
+    let mut p = state::read_asset_oracle_profile(&acct.data, 0).unwrap();
+    p.insurance_authority = creator.to_bytes();
+    p.insurance_operator = creator.to_bytes();
+    p._padding0[1] &= !0x10;
+    state::write_asset_oracle_profile(&mut acct.data, 0, &p).unwrap();
+    svm.set_account(*market, acct).unwrap();
+}
+
 struct V16CuEnv {
     svm: LiteSVM,
     program_id: Pubkey,
@@ -605,6 +620,7 @@ impl V16CuEnv {
             let market_after = svm.get_account(&market).map(|a| a.data).unwrap_or_default();
             return Err(InitRefusal { error, market_unchanged: market_before == market_after });
         }
+        af_plant_pre_freeze_creator_insurance_authority(&mut svm, &market, &admin.pubkey());
         Ok(Self {
             svm,
             program_id,
@@ -23494,7 +23510,7 @@ fn v16_bpf_update_asset_authority_rejects_stale_authority_epoch() {
         ProgInstruction::UpdateAssetAuthority {
             market_id: 1,
             asset_index: 0,
-            kind: 2, // ASSET_AUTH_INSURANCE_OPERATOR
+            kind: 3, // ASSET_AUTH_BACKING_BUCKET (authfreeze-d5d3ee7: asset-0 kinds 1/2 may only move to the stake vault_auth, so the CAS vehicle is kind 3)
             new_pubkey: target1.pubkey().to_bytes(),
             authority_epoch: expected0,
         },
@@ -23505,7 +23521,7 @@ fn v16_bpf_update_asset_authority_rejects_stale_authority_epoch() {
         ],
         &[&admin, &target1],
     )
-    .expect("rotate insurance_operator (expected == current)");
+    .expect("rotate backing_bucket_authority (expected == current)");
     assert_eq!(
         env.control_sequences(0).authority_epoch,
         expected0 + 1,
@@ -23513,7 +23529,7 @@ fn v16_bpf_update_asset_authority_rejects_stale_authority_epoch() {
     );
     // `admin`'s asset_admin bypass only applies while the target authority is
     // still the zero bootstrap sentinel (or the LP-vault-closed backing-bucket
-    // case, N/A for this kind); once `insurance_operator` is live (target1),
+    // case, N/A for this kind); once `backing_bucket_authority` is live (target1),
     // ONLY target1 -- the current holder -- can self-rotate it further, per
     // `handle_update_asset_authority`'s inverted allow-list (see its own doc
     // comment). So the second attempt is signed by target1, isolating the
@@ -23531,7 +23547,7 @@ fn v16_bpf_update_asset_authority_rejects_stale_authority_epoch() {
             ProgInstruction::UpdateAssetAuthority {
                 market_id: 1,
                 asset_index: 0,
-                kind: 2,
+                kind: 3, // ASSET_AUTH_BACKING_BUCKET (authfreeze-d5d3ee7)
                 new_pubkey: target2.pubkey().to_bytes(),
                 authority_epoch: expected0,
             },
@@ -23672,7 +23688,7 @@ fn v16_bpf_update_asset_authority_cas_rejects_held_tx_after_intervening_rotation
     let held_ix = ProgInstruction::UpdateAssetAuthority {
         market_id: 1,
         asset_index: 0,
-        kind: 2, // ASSET_AUTH_INSURANCE_OPERATOR
+        kind: 3, // ASSET_AUTH_BACKING_BUCKET (authfreeze-d5d3ee7: asset-0 kinds 1/2 may only move to the stake vault_auth, so the CAS vehicle is kind 3)
         new_pubkey: landmine_target.pubkey().to_bytes(),
         authority_epoch: held_expected,
     };
@@ -23687,7 +23703,7 @@ fn v16_bpf_update_asset_authority_cas_rejects_held_tx_after_intervening_rotation
     //    `authority_epoch` counter. Deliberately a DIFFERENT `kind`
     //    (ASSET_AUTH_ORACLE, not ASSET_AUTH_INSURANCE_OPERATOR) so the
     //    rejection below is isolated to the epoch/CAS mismatch alone --
-    //    `insurance_operator` itself is untouched and stays the zero
+    //    `backing_bucket_authority` itself is untouched and stays the zero
     //    bootstrap sentinel, so `admin`'s bypass for the held tx's kind
     //    would otherwise still be authorized. The held tx above is NOT
     //    submitted here -- it stays "held".
@@ -24295,7 +24311,7 @@ fn v16_bpf_update_base_unit_mints_cas_rejects_held_tx_after_intervening_rotation
         ProgInstruction::UpdateAssetAuthority {
             market_id: 1,
             asset_index: 0,
-            kind: 2, // ASSET_AUTH_INSURANCE_OPERATOR
+            kind: 3, // ASSET_AUTH_BACKING_BUCKET (authfreeze-d5d3ee7: asset-0 kinds 1/2 may only move to the stake vault_auth, so the CAS vehicle is kind 3)
             new_pubkey: legit_target.pubkey().to_bytes(),
             authority_epoch: held_expected,
         },
@@ -24379,7 +24395,7 @@ fn v16_bpf_swap_secondary_for_primary_cas_rejects_held_tx_after_intervening_rota
         ProgInstruction::UpdateAssetAuthority {
             market_id: 1,
             asset_index: 0,
-            kind: 2, // ASSET_AUTH_INSURANCE_OPERATOR
+            kind: 3, // ASSET_AUTH_BACKING_BUCKET (authfreeze-d5d3ee7: asset-0 kinds 1/2 may only move to the stake vault_auth, so the CAS vehicle is kind 3)
             new_pubkey: legit_target.pubkey().to_bytes(),
             authority_epoch: held_expected,
         },
@@ -24466,7 +24482,7 @@ fn v16_bpf_update_asset_lifecycle_cas_rejects_held_tx_after_intervening_rotation
         ProgInstruction::UpdateAssetAuthority {
             market_id: 1,
             asset_index: 0,
-            kind: 2, // ASSET_AUTH_INSURANCE_OPERATOR
+            kind: 3, // ASSET_AUTH_BACKING_BUCKET (authfreeze-d5d3ee7: asset-0 kinds 1/2 may only move to the stake vault_auth, so the CAS vehicle is kind 3)
             new_pubkey: legit_target.pubkey().to_bytes(),
             authority_epoch: held_expected,
         },
