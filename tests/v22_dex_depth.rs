@@ -700,6 +700,7 @@ impl Env {
                 band_max_epoch_slots: 600,
                 band_max_pin_slots: 9_000,
                 band_min_leg_notional: 10_000_000,
+                max_front_bps: 0,
             },
         };
         let admin = env.admin.insecure_clone();

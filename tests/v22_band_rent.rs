@@ -226,6 +226,7 @@ fn phase4(band_bps: u16, rent_max: u32) -> InitMarketPhase4 {
         band_max_epoch_slots: if band_bps != 0 { BAND_E } else { 0 },
         band_max_pin_slots: if band_bps != 0 { BAND_PMAX } else { 0 },
         band_min_leg_notional: if band_bps != 0 { BAND_MIN_LEG } else { 0 },
+        max_front_bps: 0,
     }
 }
 
@@ -7253,4 +7254,82 @@ fn r572_att647r2_resolved_close_with_tagged_occupancy_checkpoint() {
         assert_eq!(w >> 63, 0, "no tagged checkpoint: {w:#x}");
         assert!(*w <= live_slot, "last_fee_slot is a real slot <= now: {w} > {live_slot}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// v22(d5d3ee7): optional bounded insurance fronting — InitMarket `max_front_bps`
+// ---------------------------------------------------------------------------
+
+/// Toly CreateMarket optional bytes 121..123 (Program.lean:903): a trailing 2-byte
+/// `max_front_bps` after rent or rent+band. New trailer lengths {12, 13, 30, 31}; the canonical
+/// form omits an all-zero block (a zero block is refused, like a zero lot byte).
+#[test]
+fn v22_front_init_market_wire_roundtrip_and_canonical() {
+    let base = init_market_ix(&Cfg { slots: 1, phase4: None, r_gap: 400 });
+    let ProgInstruction::InitMarketV19 { market, .. } = base.clone() else { panic!() };
+    let legacy_len = market.encode().len();
+    for (band, lot) in [(0u16, 0u8), (BAND_BPS, 0), (0, 3), (BAND_BPS, 3)] {
+        let mut p = phase4(band, RENT_MAX);
+        p.max_front_bps = 2_500;
+        let ix = ProgInstruction::InitMarketV22 {
+            market: market.clone(),
+            growth_r_gap_bps: if band == 0 { 400 } else { 0 },
+            growth_l_launch_x100: 1_000,
+            lot_exp: lot,
+            phase4: p,
+        };
+        let bytes = ix.encode();
+        let trailer = bytes.len() - legacy_len;
+        let expect = 4 + (lot != 0) as usize + 6 + if band == 0 { 0 } else { 18 } + 2;
+        assert_eq!(trailer, expect);
+        assert!([12, 13, 30, 31].contains(&trailer));
+        assert_eq!(ProgInstruction::decode(&bytes).unwrap(), ix, "roundtrip");
+        // A zero front block is not canonical.
+        let mut zero = bytes.clone();
+        let n = zero.len();
+        zero[n - 2] = 0;
+        zero[n - 1] = 0;
+        assert!(ProgInstruction::decode(&zero).is_err(), "all-zero front block refused");
+    }
+    // Without the block the encoding is byte-identical to before (default 0).
+    let p = phase4(BAND_BPS, RENT_MAX);
+    let ix = ProgInstruction::InitMarketV22 {
+        market: market.clone(),
+        growth_r_gap_bps: 0,
+        growth_l_launch_x100: 1_000,
+        lot_exp: 0,
+        phase4: p,
+    };
+    assert_eq!(ix.encode().len(), legacy_len + 28);
+    // A 4-byte tail after the band block (even, so no lot byte; not a 2-byte front block) is refused.
+    let mut bad = ix.encode();
+    bad.extend_from_slice(&[1, 1, 1, 1]);
+    assert!(ProgInstruction::decode(&bad).is_err());
+}
+
+/// InitMarket writes the cap into engine state once (birth-frozen) and refuses a cap above
+/// 10_000 with the named error 139 (Toly `invalidParams`, Program.lean:906).
+#[test]
+fn v22_front_init_market_writes_cap_and_refuses_above_10000() {
+    let mut c = band_cfg();
+    let mut p = c.phase4.unwrap();
+    p.max_front_bps = 3_000;
+    c.phase4 = Some(p);
+    let env = Env::new(c);
+    // Round 3: the cap is engine state (asset 0's `front_policy_word`), not a profile byte.
+    let mut data = env.svm.get_account(&env.market).unwrap().data;
+    let (_cfg, group) = state::market_view_mut(&mut data).unwrap();
+    assert_eq!(group.stored_front_policy().max_front_bps, 3_000);
+    // Default market: 0, and the engine word stays zero (byte-identical to no fronting).
+    let env0 = Env::new(band_cfg());
+    let mut data0 = env0.svm.get_account(&env0.market).unwrap().data;
+    let (_cfg, group0) = state::market_view_mut(&mut data0).unwrap();
+    assert_eq!(group0.stored_front_policy().max_front_bps, 0);
+    assert_eq!(group0.markets[0].engine.insurance_reservation_long.front_policy_word.get(), 0);
+    // Above 10_000: refused, named.
+    let mut c = band_cfg();
+    let mut p = c.phase4.unwrap();
+    p.max_front_bps = 10_001;
+    c.phase4 = Some(p);
+    assert_err(&Env::try_new(c).map(|_| 0), &code(PercolatorError::MaxFrontBpsInvalid), "front cap");
 }

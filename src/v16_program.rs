@@ -869,6 +869,10 @@ pub mod constants {
     pub const LOT_PRICE_FLOOR_E6: u64 = 10_000_000;
     /// Phase 4: `AssetOracleProfileV16::_padding0[1]` (profile byte +20) holds `p4_flags`.
     pub const PROFILE_P4_FLAGS_IDX: usize = 1;
+    /// v22(d5d3ee7) insurance fronting: Toly `maxFrontBps <= BPS_DEN` (Program.lean:906). The
+    /// market's birth-frozen `max_front_bps` is ENGINE state since round 3 (asset 0's
+    /// `front_policy_word`, written once by InitMarket), so every engine settle reads it.
+    pub const MAX_FRONT_BPS_MAX: u16 = 10_000;
     /// p4_flags bit0 = INS_UNITS_REQUIRED (item 6, Wave D, set only by tag 116) and bit1 =
     /// ORACLE_GRAD_ARMED (item 4) is reserved for its builder and stays refused by the
     /// validator until it lands.
@@ -2088,10 +2092,14 @@ VaultLpMultiAssetMarket,
         /// Custom(138); 137 is prog#816's `CloseSlabAuxRentOpen`; 139 is reserved (front). SDK
         /// agent: `InsuranceAuthorityFrozen = 138`.
         InsuranceAuthorityFrozen = 138,
+        /// v22(d5d3ee7): InitMarket's insurance-fronting cap `max_front_bps` is above 10_000
+        /// (Toly `invalidParams`, Program.lean:906). Custom(139).
+        MaxFrontBpsInvalid = 139,
     }
     const _: () = assert!(PercolatorError::CloseSlabAuxRentOpen as u32 == 137);
     const _: () = assert!(PercolatorError::InsuranceAuthorityFrozen as u32 == 138);
     const _: () = assert!(PercolatorError::CreatorFeePayeeInvalid as u32 == 136);
+    const _: () = assert!(PercolatorError::MaxFrontBpsInvalid as u32 == 139);
     const _: () = assert!(PercolatorError::DepthInputInvalid as u32 == 128);
     const _: () = assert!(PercolatorError::DepthSourceInvalid as u32 == 129);
     const _: () = assert!(PercolatorError::GrowthTierConfigInvalid as u32 == 130);
@@ -3264,6 +3272,8 @@ pub mod state {
         /// sequences`), shrunk from `ef3b1a55`'s original 16B by exactly the
         /// 8B `authority_epoch` carved out above. Total struct size is
         /// unchanged (88B / `ASSET_CONTROL_SEQUENCES_LEN`).
+        /// (v22 fronting round 2: the fronting cooldown is engine state, F-D3; this tail is
+        /// reserved again.)
         pub _reserved: [u8; 8],
     }
 
@@ -5717,7 +5727,7 @@ pub mod state {
             && state.valid_liened_insurance_num.get() == 0
             && state.impaired_liened_insurance_num.get() == 0
             && state.consumed_insurance_num.get() == 0
-            && state.source_credit_epoch.get() == 0
+        // v22 fronting: `front_policy_word` is engine config (asset 0 only), not value.
     }
 
     #[cfg(not(target_os = "solana"))]
@@ -6105,6 +6115,12 @@ pub mod state {
             slot.backing_short = percolator::BackingBucketV16Account::from_runtime(
                 &group.source_backing_buckets[short_domain],
             );
+            // v22 fronting r3: `front_policy_word` is engine config the runtime reservation does
+            // not carry (max_front_bps / G9 mirror on asset 0): keep the stored words.
+            let (policy_long, policy_short) = (
+                slot.insurance_reservation_long.front_policy_word,
+                slot.insurance_reservation_short.front_policy_word,
+            );
             slot.insurance_reservation_long =
                 percolator::InsuranceCreditReservationV16Account::from_runtime(
                     &group.insurance_credit_reservations[long_domain],
@@ -6113,6 +6129,8 @@ pub mod state {
                 percolator::InsuranceCreditReservationV16Account::from_runtime(
                     &group.insurance_credit_reservations[short_domain],
                 );
+            slot.insurance_reservation_long.front_policy_word = policy_long;
+            slot.insurance_reservation_short.front_policy_word = policy_short;
             *asset_slot_wire_mut(data, i)? = slot;
             i += 1;
         }
@@ -9131,6 +9149,9 @@ pub mod ix {
         pub band_max_epoch_slots: u32,
         pub band_max_pin_slots: u32,
         pub band_min_leg_notional: u64,
+        /// v22(d5d3ee7): optional trailing 2-byte insurance-fronting cap (Toly CreateMarket
+        /// optional bytes 121..123, Program.lean:903). 0 = absent (canonical).
+        pub max_front_bps: u16,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -10363,12 +10384,22 @@ pub mod ix {
                                     rent_kink_bps: read_u16(&mut rest)?,
                                     ..Default::default()
                                 };
-                                if !rest.is_empty() {
+                                // v22(d5d3ee7): a trailing 2-byte `max_front_bps` may follow rent
+                                // or rent+band; a band block is 18 B, so a 2-byte remainder here
+                                // is the front block alone.
+                                if rest.len() > 2 {
                                     phase4.band_bps = read_u16(&mut rest)?;
                                     phase4.band_max_epoch_slots = read_u32(&mut rest)?;
                                     phase4.band_max_pin_slots = read_u32(&mut rest)?;
                                     phase4.band_min_leg_notional = read_u64(&mut rest)?;
                                     if phase4.band_bps == 0 {
+                                        return Err(ProgramError::InvalidInstructionData);
+                                    }
+                                }
+                                if rest.len() == 2 {
+                                    phase4.max_front_bps = read_u16(&mut rest)?;
+                                    // canonical: an all-zero front block is the form without it.
+                                    if phase4.max_front_bps == 0 {
                                         return Err(ProgramError::InvalidInstructionData);
                                     }
                                 }
@@ -12155,6 +12186,9 @@ pub mod ix {
                         push_u32(&mut out, phase4.band_max_epoch_slots);
                         push_u32(&mut out, phase4.band_max_pin_slots);
                         push_u64(&mut out, phase4.band_min_leg_notional);
+                    }
+                    if phase4.max_front_bps != 0 {
+                        push_u16(&mut out, phase4.max_front_bps);
                     }
                 }
                 Self::SweepBandDustLeg { asset_index } => {
@@ -17904,7 +17938,28 @@ pub mod processor {
         if lot_exp != 0 {
             init_market_lot_exp(market_ai, lot_exp)?;
         }
+        if let Some(p) = phase4 {
+            if p.max_front_bps != 0 {
+                init_market_max_front_bps(market_ai, p.max_front_bps)?;
+            }
+        }
         Ok(())
+    }
+
+    /// v22(d5d3ee7): write the market's birth-frozen insurance-fronting cap once, at InitMarket
+    /// (Toly CreateMarket, Program.lean:903-935), into ENGINE state (asset 0's
+    /// `front_policy_word`): every engine settle path — crank, trades, liquidation, refresh, ADL
+    /// wind-down, conversion — reads it there, so no settle entry can be missed. Never rewritten.
+    #[inline(never)]
+    fn init_market_max_front_bps(market_ai: &AccountInfo<'_>, bps: u16) -> ProgramResult {
+        if bps > constants::MAX_FRONT_BPS_MAX {
+            return Err(PercolatorError::MaxFrontBpsInvalid.into());
+        }
+        let mut market_data = market_ai.try_borrow_mut_data()?;
+        let (_cfg, mut group) = state::market_view_mut(&mut market_data)?;
+        group
+            .set_front_max_bps_not_atomic(bps)
+            .map_err(|_| ProgramError::from(PercolatorError::MaxFrontBpsInvalid))
     }
 
     /// authfreeze-d5d3ee7: InitMarket's birth write of asset 0's insurance keys
@@ -27068,6 +27123,20 @@ pub mod processor {
         {
             return Err(PercolatorError::EngineLockActive.into());
         }
+        // v22(d5d3ee7): Toly TombstoneMarket requires `insFronted == 0` (Program.lean:2044).
+        // Round 2 (council veto 1): the engine writes every front off at the terminal claim-free
+        // state (Toly sweepResolvedDust); sweep here too so no path to this gate can leave one,
+        // then assert.
+        group
+            .sweep_terminal_fronted_insurance_not_atomic()
+            .map_err(map_v16_error)?;
+        if group
+            .market_fronted_insurance_total_atoms()
+            .map_err(map_v16_error)?
+            != 0
+        {
+            return Err(PercolatorError::EngineLockActive.into());
+        }
         // P1 F4: never burn an owed fee leg. The terminal retirement below SPL-burns (or
         // escheats) ALL unbudgeted insurance, and the four fee legs live exactly there.
         // Refuse until each is claimed: protocol (tag 84) and creator (tag 90) are
@@ -27466,7 +27535,13 @@ pub mod processor {
             {
                 return Err(V16Error::LockActive);
             }
-            let converted = group.convert_released_pnl_to_capital_not_atomic(portfolio)?;
+            // v22(d5d3ee7): optional bounded insurance fronting (off unless the market was
+            // created with max_front_bps > 0; then exactly the plain conversion whenever the
+            // engine's gate / all-or-nothing / cap test does not hold). The policy is engine
+            // state (round 3); default markets read one 8-byte word.
+            let policy = group.stored_front_policy();
+            let converted =
+                group.convert_released_pnl_to_capital_with_front_not_atomic(portfolio, policy)?;
             if converted == 0 || converted > amount {
                 return Err(V16Error::LockActive);
             }
@@ -37107,7 +37182,16 @@ pub mod processor {
             .markets
             .get_mut(asset_index)
             .ok_or(PercolatorError::InvalidInstruction)?;
-        state::asset_vault_lp_draw_to_wrapper_bytes(&mut market.wrapper[..], v)
+        state::asset_vault_lp_draw_to_wrapper_bytes(&mut market.wrapper[..], v)?;
+        // v22(d5d3ee7) fronting r3: the G9 receivable shares asset 0's fronting cap; the engine
+        // keeps a mirror of it next to the policy so every settle can read it (the single writer
+        // of the G9 record is this function). No-op on a market with fronting off.
+        if asset_index == 0 {
+            group
+                .set_front_external_receivable_not_atomic(v.outstanding_mirror_atoms)
+                .map_err(map_v16_error)?;
+        }
+        Ok(())
     }
 
     /// Adjust pot `domain`'s vault-owned counter by `atoms` (saturating on the way down: engine
@@ -42589,11 +42673,16 @@ pub mod processor {
                     }
                     let gross = market_insurance_remaining_view(&group, 0)?;
                     let free = market_insurance_withdraw_capacity_view(&group, 0)?.min(gross);
+                    // v22(d5d3ee7): insurance fronted to winners is a receivable of the same pool;
+                    // G9 and fronting share one origination cap (DESIGN §3 precedence 4).
+                    let fronted = group
+                        .asset_fronted_insurance_atoms(0)
+                        .map_err(map_v16_error)?;
                     let mut amt = crate::p4_rescue_ins::backstop_draw_amount(
                         deficit,
                         free,
                         gross,
-                        outstanding,
+                        outstanding.saturating_add(fronted),
                         crate::p4_rescue_ins::BACKSTOP_CAP_BPS,
                     );
                     // R-1 (2): never more in total than the seniors have already lost to booked
@@ -44305,8 +44394,10 @@ pub mod processor {
         if portfolio_has_lagged_asset_view(&group, &lp)? {
             return Err(PercolatorError::EngineLockActive.into());
         }
+        // v22(d5d3ee7): optional bounded insurance fronting, as tag 28 (engine-stored policy).
+        let policy = group.stored_front_policy();
         let converted = group
-            .convert_released_pnl_to_capital_not_atomic(&mut lp)
+            .convert_released_pnl_to_capital_with_front_not_atomic(&mut lp, policy)
             .map_err(map_v16_error)?;
         if converted == 0 || converted > amount {
             return Err(PercolatorError::EngineLockActive.into());

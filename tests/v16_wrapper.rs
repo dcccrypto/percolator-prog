@@ -30708,6 +30708,168 @@ fn v16_wrapper_recovery_reduction_stays_open_after_the_stale_window() {
     );
 }
 
+// ── v22(d5d3ee7): optional bounded insurance fronting (Khubair decision 2) ───────────────────
+// Toly percolator-lean realizeWinnerPnl branches 2/3 (Program.lean:577-607 @06b4f17). The InitMarket
+// wire form of `max_front_bps` is pinned in tests/v22_band_rent.rs; here the birth-frozen policy is
+// written straight into ENGINE state (asset 0's `front_policy_word`, the same word InitMarketV22
+// writes through `set_front_max_bps_not_atomic`) so the tag 28 / tag 5 handler paths run on the
+// legacy InitMarket fixture.
+
+fn front_set_bps(market: &mut TestAccount, bps: u16) {
+    if bps == 0 {
+        return;
+    }
+    let (_cfg, mut group) = state::market_view_mut(&mut market.data).unwrap();
+    group.set_front_max_bps_not_atomic(bps).unwrap();
+}
+
+/// Market with `ins` atoms of insurance (tag 9 splits it over asset 0's domains) and one
+/// portfolio holding a 40-atom claim on source domain 1 with NO backing behind it.
+fn front_fixture(bps: u16, ins: u64) -> (TestAccount, TestAccount, TestAccount, TestAccount) {
+    let mut admin = signer();
+    let mut market = market_account();
+    let mint = init_market(&mut admin, &mut market);
+    front_set_bps(&mut market, bps);
+    let mut token_program = token_program_account();
+    let mut src = user_token_account(admin.key, mint, ins);
+    let mut vault = vault_token_account(&market, mint, 0);
+    run_ix(
+        Instruction::TopUpInsurance {
+            market_id: 1,
+            intent_id: next_intent_id(),
+            amount: ins as u128,
+            authority_epoch: state::read_asset_control_sequences(&market.data, 0)
+                .unwrap()
+                .authority_epoch,
+        },
+        &mut [&mut admin, &mut market, &mut src, &mut vault, &mut token_program],
+    )
+    .unwrap();
+    let mut owner = signer();
+    let mut portfolio = portfolio_account();
+    init_portfolio(&mut owner, &mut market, &mut portfolio);
+    {
+        let (cfg, mut group) = state::read_market(&market.data).unwrap();
+        let mut account = state::read_portfolio(&portfolio.data).unwrap();
+        group
+            .add_account_source_positive_pnl_not_atomic(&mut account, 1, 40)
+            .unwrap();
+        state::write_market(&mut market.data, &cfg, &group).unwrap();
+        state::write_portfolio(&mut portfolio.data, &account).unwrap();
+    }
+    run_ix(
+        Instruction::PermissionlessCrank {
+            now_slot: 0,
+            observations: vec![CrankObservationHint { asset_index: 0, oracle_accounts: 0 }],
+        },
+        &mut [&mut owner, &mut market, &mut portfolio],
+    )
+    .unwrap();
+    (admin, market, owner, portfolio)
+}
+
+fn front_convert(
+    market: &mut TestAccount,
+    owner: &mut TestAccount,
+    portfolio: &mut TestAccount,
+) -> Result<(), ProgramError> {
+    run_ix(
+        Instruction::ConvertReleasedPnl {
+            portfolio_id: portfolio_identity(portfolio).0,
+            position_epoch: portfolio_identity(portfolio).2,
+            amount: 40,
+        },
+        &mut [owner, market, portfolio],
+    )
+}
+
+/// Default market (`max_front_bps = 0`): the unbacked claim is not convertible (unchanged).
+#[test]
+fn v22_front_off_by_default_tag28_unchanged() {
+    let (_admin, mut market, mut owner, mut portfolio) = front_fixture(0, 1_000);
+    let (_, g0) = state::read_market(&market.data).unwrap();
+    assert!(front_convert(&mut market, &mut owner, &mut portfolio).is_err());
+    let (_, g1) = state::read_market(&market.data).unwrap();
+    assert_eq!(g1.insurance, g0.insurance);
+    assert_eq!(state::read_portfolio(&portfolio.data).unwrap().capital, 0);
+}
+
+/// Round 3 (F-D2, Toly every-settle): with `max_front_bps = 10_000` the fixture's own tag 5
+/// PermissionlessCrank (a settle) already fronts the 40-atom unbacked claim from the winners'
+/// insurance domain (W = 1 ^ 1 = 0) into capital; tag 28 then has nothing left to convert.
+#[test]
+fn v22_front_tag5_crank_settle_fronts_unbacked_claim() {
+    let (_admin, market, _owner, portfolio) = front_fixture(10_000, 1_000);
+    let (_, g1) = state::read_market(&market.data).unwrap();
+    let acct = state::read_portfolio(&portfolio.data).unwrap();
+    assert_eq!(acct.capital, 40, "fronted by the crank's settle");
+    assert_eq!(acct.pnl, 0);
+    assert_eq!(g1.insurance, 1_000 - 40);
+    assert_eq!(
+        g1.insurance_credit_reservations[1].consumed_insurance_num,
+        40 * BOUND_SCALE,
+        "insFronted analogue on source domain 1"
+    );
+    assert_eq!(g1.insurance_domain_spent[0], 40);
+}
+
+/// Tag 28 (conversion) still fronts a pending claim: here the claim was settled while the policy
+/// word was 0 (isolation device: the cap is set right after, not at birth), so it is still pending
+/// when the owner converts.
+#[test]
+fn v22_front_tag28_fronts_pending_claim_from_insurance() {
+    let (_admin, mut market, mut owner, mut portfolio) = front_fixture(0, 1_000);
+    front_set_bps(&mut market, 10_000);
+    let (_, g0) = state::read_market(&market.data).unwrap();
+    front_convert(&mut market, &mut owner, &mut portfolio).expect("fronted conversion");
+    let (_, g1) = state::read_market(&market.data).unwrap();
+    assert_eq!(state::read_portfolio(&portfolio.data).unwrap().capital, 40);
+    assert_eq!(g1.insurance, g0.insurance - 40);
+    assert_eq!(g1.vault, g0.vault, "no token moves");
+    assert_eq!(g1.insurance_credit_reservations[1].consumed_insurance_num, 40 * BOUND_SCALE);
+    assert_eq!(g1.insurance_domain_spent[0], g0.insurance_domain_spent[0] + 40);
+}
+
+/// All-or-nothing under the cap: 1% of a 1_000 pool cannot cover the 40-atom gap: no front.
+#[test]
+fn v22_front_tag28_cap_too_small_is_plain_conversion() {
+    let (_admin, mut market, mut owner, mut portfolio) = front_fixture(100, 1_000);
+    let (_, g0) = state::read_market(&market.data).unwrap();
+    assert!(front_convert(&mut market, &mut owner, &mut portfolio).is_err());
+    let (_, g1) = state::read_market(&market.data).unwrap();
+    assert_eq!(g1.insurance, g0.insurance);
+    assert_eq!(g1.insurance_credit_reservations[1].consumed_insurance_num, 0);
+}
+
+/// Round 3: the fronting cap is ENGINE state, birth-frozen: InitMarket's write is the only one;
+/// a second, different value is refused; > 10_000 is refused; the profile pad is back to zero and a
+/// profile rebuild cannot carry or change a cap; the G9 mirror lands next to it.
+#[test]
+fn v22_front_policy_is_engine_state_and_birth_frozen() {
+    let mut admin = signer();
+    let mut market = market_account();
+    let _ = init_market(&mut admin, &mut market);
+    front_set_bps(&mut market, 7_500);
+    {
+        let (_cfg, mut group) = state::market_view_mut(&mut market.data).unwrap();
+        assert_eq!(group.stored_front_policy().max_front_bps, 7_500);
+        assert!(group.set_front_max_bps_not_atomic(5_000).is_err(), "birth-frozen");
+        assert!(group.set_front_max_bps_not_atomic(10_001).is_err());
+        group.set_front_external_receivable_not_atomic(42).unwrap();
+        assert_eq!(group.stored_front_policy().external_receivable_atoms, 42);
+    }
+    let profile = state::read_asset_oracle_profile(&market.data, 0).unwrap();
+    assert_eq!(profile._padding0[2..], [0u8; 3], "profile pad no longer holds the cap");
+    let mut bad = profile;
+    bad._padding0[2] = 1;
+    assert!(state::validate_asset_oracle_profile(&bad).is_err(), "pad bytes stay reserved");
+    // The host read/write round trip keeps the engine policy words.
+    let (cfg, group) = state::read_market(&market.data).unwrap();
+    state::write_market(&mut market.data, &cfg, &group).unwrap();
+    let (_cfg, group) = state::market_view_mut(&mut market.data).unwrap();
+    assert_eq!(group.stored_front_policy().max_front_bps, 7_500);
+}
+
 /// afr4 signer audit (defence in depth for the round-3 vetoes): the Resolved, UNSIGNED domain payout (tag 50
 /// WithdrawBackingBucket via `verify_domain_withdrawal_preflight`) must not pay a beneficiary that is the module key
 /// (stake `vault_auth`) into a `vault_auth`-owned account a third party opened. Not reachable through tag 65 (the
