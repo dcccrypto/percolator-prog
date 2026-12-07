@@ -84,7 +84,7 @@ fn init_ix(n: u16) -> Instruction {
         h_min, h_max, initial_price, min_nonzero_mm_req, min_nonzero_im_req, max_trading_fee_bps, trade_fee_base_bps,
         liquidation_fee_bps, liquidation_fee_cap, min_liquidation_abs, max_accrual_dt_slots, max_abs_funding_e9_per_slot,
         min_funding_lifetime_slots, max_account_b_settlement_chunks, max_bankrupt_close_chunks,
-        max_bankrupt_close_lifetime_slots, public_b_chunk_atoms, maintenance_fee_per_slot, ..
+        max_bankrupt_close_lifetime_slots, maintenance_fee_per_slot, ..
     } = default_init_market_ix()
     else {
         unreachable!()
@@ -99,7 +99,7 @@ fn init_ix(n: u16) -> Instruction {
         max_price_move_bps_per_slot: 500,
         max_accrual_dt_slots, max_abs_funding_e9_per_slot, min_funding_lifetime_slots,
         max_account_b_settlement_chunks, max_bankrupt_close_chunks, max_bankrupt_close_lifetime_slots,
-        public_b_chunk_atoms, maintenance_fee_per_slot,
+        maintenance_fee_per_slot,
     }
 }
 
