@@ -3866,6 +3866,35 @@ fn exit_and_resolve(w: &mut P3, t: &Keypair, p: Pubkey) {
     w.env.svm.expire_blockhash();
     w.env.resolve();
 }
+/// afr4: stake tag 29 (RecoverTerminalInsurance), the module's own SIGNED terminal tag 41 (invoke_signed with
+/// vault_auth). FIRST_LOSS (risk_mode 1): [9] units PDA + [10] the creator's (admin's) token account; FEE_ONLY: the
+/// creator's token account (+ the units ledger once created) as the optional tail.
+fn stake_29(w: &mut P3, p: &Pool, amount: u64, creator: Pubkey) -> Result<u64, String> {
+    let first_loss = w.env.svm.get_account(&p.pda).unwrap().data[408] == 1;
+    let (m, v, va, pid) = (w.env.market, w.env.vault, w.env.vault_authority, w.env.program_id);
+    let mut metas = vec![
+        AccountMeta::new_readonly(Pubkey::new_unique(), false),
+        AccountMeta::new(p.pda, false),
+        AccountMeta::new(p.vault, false),
+        AccountMeta::new_readonly(p.vault_auth, false),
+        AccountMeta::new(m, false),
+        AccountMeta::new(v, false),
+        AccountMeta::new_readonly(va, false),
+        AccountMeta::new_readonly(spl_token::ID, false),
+        AccountMeta::new_readonly(pid, false),
+    ];
+    if first_loss {
+        metas.push(AccountMeta::new(units_pda(w), false));
+    }
+    metas.push(AccountMeta::new(creator, false));
+    // FEE_ONLY on a unitised market (stake afr4 08ed28db): the units ledger rides in the optional tail.
+    if !first_loss && units(w).is_some() {
+        metas.push(AccountMeta::new(units_pda(w), false));
+    }
+    let mut data = vec![29u8];
+    data.extend_from_slice(&amount.to_le_bytes());
+    stake_send(w, data, metas, &[])
+}
 /// Tag 41 naming `authority`, paid to its token account `dest`, with the units ledger.
 fn withdraw_41(w: &mut P3, authority: Pubkey, signer: Option<&Keypair>, dest: Pubkey, amount: u128) -> Result<u64, String> {
     let mut metas = vec![
@@ -4057,8 +4086,10 @@ fn gh_654_liquidation_penalty_with_no_units_is_paid_to_the_creator() {
 }
 
 /// GH#654, stake-class payee: a FEE_ONLY pool bound and burned, a third party's tag 116, fee
-/// income. The permissionless tag 41 pays it all into the pool vault as creator-class value
-/// (booked in `creator_paid_to_stake_atoms`), and the market closes.
+/// income. Tag 41 pays it all into the pool vault as creator-class value (booked in
+/// `creator_paid_to_stake_atoms`), and the market closes. afr4: the module key must sign tag 41, so
+/// the payout is stake tag 29's signed CPI (a third party's unsigned tag 41 is refused, 6); stake
+/// 08ed28db passes the units ledger on this unitised FEE_ONLY market (before: wrapper 116 for ever).
 #[test]
 fn gh_654_fee_income_with_no_units_reaches_the_bound_stake_pool() {
     let mut w = P3::new();
@@ -4080,7 +4111,10 @@ fn gh_654_fee_income_with_no_units_reaches_the_bound_stake_pool() {
         AccountMeta::new_readonly(spl_token::ID, false),
         AccountMeta::new(ledger, false),
     ];
-    w.send(ProgInstruction::WithdrawInsurance { amount: all }, metas, &[]).expect("unsigned tag 41 to the pool vault");
+    let r = w.send(ProgInstruction::WithdrawInsurance { amount: all }, metas, &[]);
+    assert!(r.as_ref().err().map_or(false, |e| e.contains("Custom(6)")), "afr4: unsigned tag 41 naming vault_auth refused: {r:?}");
+    let creator = w.token(w.env.admin.pubkey(), 0);
+    stake_29(&mut w, &p, all as u64, creator).expect("stake tag 29 (signed tag 41 CPI with the units ledger)");
     let u = units(&w).unwrap();
     assert_eq!((w.tok(&p.vault) as u128, u.creator_paid_to_stake_atoms, u.units_total), (fees, fees, 0));
     close_slab(&mut w).expect("CloseSlab");
@@ -4276,8 +4310,9 @@ fn bad_debt_resolved_world() -> (P3, Pool) {
 
 /// GH#654, bad debt: insurance spent on a bankruptcy while Live is claim-free residual once every
 /// account is closed, and the terminal re-credit returns it. Tag 41 runs that re-credit before it
-/// burns a unit, so the stake and creator classes share it pro rata whichever runs first: an
-/// unsigned tag 41 of the budget as read beforehand (then one for the rest), or CloseSlab's scan,
+/// burns a unit, so the stake and creator classes share it pro rata whichever runs first: a
+/// tag 41 of the budget as read beforehand (then one for the rest; afr4: stake tag 29's signed CPI,
+/// the module key must sign), or CloseSlab's scan,
 /// each followed by CloseSlab until the market closes. Before, a tag 41 first left the re-credit to
 /// land with no unit outstanding: tag 41 116 and CloseSlab 21 forever without the genesis, the
 /// whole re-credit as creator class with it.
@@ -4296,10 +4331,13 @@ fn gh_654_bad_debt_recredit_is_shared_pro_rata_in_either_order() {
             close_slab(&mut w).expect("CloseSlab: the scan re-credits");
             assert!(!closed(&w));
         }
+        let creator = w.token(w.env.admin.pubkey(), 0);
         for _ in 0..3 {
             let all = budget(&w);
             if all != 0 {
-                withdraw_41(&mut w, p.vault_auth, None, p.vault, all).expect("unsigned tag 41 of the budget as read");
+                // afr4: the module key must sign tag 41; stake tag 29 is its signed CPI (FIRST_LOSS: the units
+                // ledger + the creator account; the creator's close-out share is forwarded to `creator`).
+                stake_29(&mut w, &p, all as u64, creator).expect("stake tag 29 of the budget as read");
             }
             // 21 while budget remains (the rest of an unsigned settle read before the re-credit).
             let r = close_slab(&mut w);
@@ -4309,7 +4347,7 @@ fn gh_654_bad_debt_recredit_is_shared_pro_rata_in_either_order() {
             }
         }
         assert!(closed(&w), "the market closes");
-        let paid = (w.tok(&p.vault) - v0) as u128;
+        let paid = (w.tok(&p.vault) + w.tok(&creator) - v0) as u128;
         let creator = units(&w).unwrap().creator_paid_to_stake_atoms;
         eprintln!("GH#654 bad debt (scan first {scan_first}): residual {residual}, pool got {paid}, creator_paid_to_stake {creator}");
         let pro_rata = paid * u0.units_creator / u0.units_total;
@@ -4318,3 +4356,4 @@ fn gh_654_bad_debt_recredit_is_shared_pro_rata_in_either_order() {
     }
     assert_eq!(seen[0], seen[1], "same payout and creator share in either order");
 }
+
