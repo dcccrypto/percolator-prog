@@ -2053,13 +2053,14 @@ VaultLpMultiAssetMarket,
         /// in CloseSlab's trailing accounts (after `[6]`, any order). Pass them and CloseSlab
         /// closes each to `admin_dest`. Custom(137). SDK agent: add `CloseSlabAuxRentOpen = 137`.
         CloseSlabAuxRentOpen = 137,
+        // 138 is reserved by seat authfreeze (prog #819, `InsuranceAuthorityFrozen`).
         /// v22(d5d3ee7): InitMarket's insurance-fronting cap `max_front_bps` is above 10_000
-        /// (Toly `invalidParams`, Program.lean:906). Custom(138).
-        MaxFrontBpsInvalid = 138,
+        /// (Toly `invalidParams`, Program.lean:906). Custom(139).
+        MaxFrontBpsInvalid = 139,
     }
     const _: () = assert!(PercolatorError::CloseSlabAuxRentOpen as u32 == 137);
     const _: () = assert!(PercolatorError::CreatorFeePayeeInvalid as u32 == 136);
-    const _: () = assert!(PercolatorError::MaxFrontBpsInvalid as u32 == 138);
+    const _: () = assert!(PercolatorError::MaxFrontBpsInvalid as u32 == 139);
     const _: () = assert!(PercolatorError::DepthInputInvalid as u32 == 128);
     const _: () = assert!(PercolatorError::DepthSourceInvalid as u32 == 129);
     const _: () = assert!(PercolatorError::GrowthTierConfigInvalid as u32 == 130);

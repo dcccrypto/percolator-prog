@@ -7308,7 +7308,7 @@ fn v22_front_init_market_wire_roundtrip_and_canonical() {
 }
 
 /// InitMarket writes the cap into asset 0's profile once (birth-frozen) and refuses a cap above
-/// 10_000 with the named error 137 (Toly `invalidParams`, Program.lean:906).
+/// 10_000 with the named error 139 (Toly `invalidParams`, Program.lean:906).
 #[test]
 fn v22_front_init_market_writes_cap_and_refuses_above_10000() {
     let mut c = band_cfg();
