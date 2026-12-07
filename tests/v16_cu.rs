@@ -30495,7 +30495,6 @@ fn zl_init_market_ix(program_id: Pubkey, admin: Pubkey, market: Pubkey, mint: Pu
             max_account_b_settlement_chunks: p.max_account_b_settlement_chunks,
             max_bankrupt_close_chunks: p.max_bankrupt_close_chunks,
             max_bankrupt_close_lifetime_slots: p.max_bankrupt_close_lifetime_slots,
-            public_b_chunk_atoms: p.public_b_chunk_atoms,
             maintenance_fee_per_slot: p.maintenance_fee_per_slot,
         }
         .encode(),
