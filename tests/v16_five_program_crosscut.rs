@@ -4394,3 +4394,19 @@ fn authfreeze_init_pool_refuses_market_frozen_to_another_key() {
     }
     env.af_real_init_pool().expect("frozen to its own vault_auth: InitPool passes");
 }
+
+/// Liveness: every market is born bound to its stake vault_auth, so a creator who never created the pool must still be
+/// able to reach the insurance after the market resolves. Stake InitPool + Bind work on a RESOLVED market (the creator
+/// is still marketauth; neither wrapper tag 32 nor InitPool checks the mode), after which the stake terminal recovery
+/// flows apply as for any staked market.
+#[test]
+fn authfreeze_init_pool_and_bind_still_possible_after_resolve() {
+    let mut env = CrosscutEnv::new_single_asset();
+    let admin = env.admin.insecure_clone();
+    env.af_top_up(&admin, 4_000, 1).expect("creator seed as marketauth");
+    env.warp(5);
+    env.resolve_market().expect("resolve");
+    let ctx = env.af_real_init_pool().expect("InitPool on a resolved, born-frozen market");
+    env.stake_bind(&ctx).expect("Bind on a resolved, born-frozen market");
+    assert_eq!(env.af_pool_seed(&ctx), Some(4_000));
+}

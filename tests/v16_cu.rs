@@ -368,6 +368,21 @@ fn heap_ix() -> Instruction {
     ComputeBudgetInstruction::request_heap_frame(128 * 1024)
 }
 
+/// authfreeze-d5d3ee7 round 2: InitMarket births asset 0's insurance authority + operator = the market's stake
+/// `vault_auth` PDA, FROZEN (tests/v16_five_program_crosscut.rs `authfreeze_*` test that). The vault_auth can only sign
+/// through the stake program, and this file's tests exercise the insurance MECHANICS (domain top-ups, tag 51 policy, tag
+/// 55 ledger, tag 57 withdrawals, cooldowns, CAS lanes, CU), which run the same whichever key holds the authority. So
+/// `V16CuEnv` plants the pre-freeze state (both keys = the creator, FROZEN bit cleared) right after InitMarket.
+fn af_plant_pre_freeze_creator_insurance_authority(svm: &mut LiteSVM, market: &Pubkey, creator: &Pubkey) {
+    let mut acct = svm.get_account(market).unwrap();
+    let mut p = state::read_asset_oracle_profile(&acct.data, 0).unwrap();
+    p.insurance_authority = creator.to_bytes();
+    p.insurance_operator = creator.to_bytes();
+    p._padding0[1] &= !0x10;
+    state::write_asset_oracle_profile(&mut acct.data, 0, &p).unwrap();
+    svm.set_account(*market, acct).unwrap();
+}
+
 struct V16CuEnv {
     svm: LiteSVM,
     program_id: Pubkey,
@@ -605,6 +620,7 @@ impl V16CuEnv {
             let market_after = svm.get_account(&market).map(|a| a.data).unwrap_or_default();
             return Err(InitRefusal { error, market_unchanged: market_before == market_after });
         }
+        af_plant_pre_freeze_creator_insurance_authority(&mut svm, &market, &admin.pubkey());
         Ok(Self {
             svm,
             program_id,

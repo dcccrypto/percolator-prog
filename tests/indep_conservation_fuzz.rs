@@ -176,6 +176,12 @@ impl World {
             ..V16CuMarketParams::default()
         };
         let mut env = V16CuEnv::new_with_init_params(params);
+        // authfreeze-d5d3ee7 round 2: InitMarket births asset 0's insurance authority + operator = the stake vault_auth
+        // (FROZEN). This world models a CREATOR-held authority (terminal tag 41, unbound-market CloseSlab liveness), the
+        // pre-freeze state, so it is planted; the opt-in FUZZ_STAKE mode binds a stake pool instead.
+        if std::env::var("FUZZ_STAKE").map_or(true, |v| v != "1") {
+            env.af_plant_pre_freeze_creator_insurance_authority();
+        }
         // Give the mint a large supply so an SPL Burn can be observed as a supply delta.
         let mut mint_acct = env.svm.get_account(&env.mint).unwrap();
         let mut m = Mint::unpack(&mint_acct.data).unwrap();
