@@ -313,15 +313,23 @@ fn default_init_market_ix_with_assets(max_portfolio_assets: u16) -> Instruction 
         max_account_b_settlement_chunks: 1,
         max_bankrupt_close_chunks: 1,
         max_bankrupt_close_lifetime_slots: 100,
-        public_b_chunk_atoms: percolator::MAX_VAULT_TVL,
         maintenance_fee_per_slot: 0,
     }
 }
 
+/// authfreeze-d5d3ee7 round 2: InitMarket births asset 0's insurance authority + operator = the market's stake
+/// vault_auth PDA, FROZEN; that PDA signs only through the stake program. This file's subject is the creator claim vs the
+/// tag-57 backstop spend, which runs the same whichever key is the operator, so the pre-freeze creator-held keys are
+/// planted (FROZEN bit cleared).
 fn init_market(admin: &mut TestAccount, market: &mut TestAccount) -> Pubkey {
     let mut mint = mint_account();
     let mint_key = mint.key;
     run_ix(default_init_market_ix(), &mut [admin, market, &mut mint]).unwrap();
+    let mut p = state::read_asset_oracle_profile(&market.data, 0).unwrap();
+    p.insurance_authority = admin.key.to_bytes();
+    p.insurance_operator = admin.key.to_bytes();
+    p._padding0[1] &= !0x10;
+    state::write_asset_oracle_profile(&mut market.data, 0, &p).unwrap();
     mint_key
 }
 
