@@ -343,6 +343,15 @@ impl Env {
         let (vault_auth, vault_auth_bump) =
             Pubkey::find_program_address(&[b"vault_auth", pool_pda.as_ref()], &STAKE_ID);
         let stake_vault = self.new_token_account(vault_auth, 0);
+        // authfreeze-d5d3ee7: InitMarket births asset 0's insurance keys = this vault_auth (frozen), so the old
+        // "pool exists but unbound" state is unreachable. `bind = false` now means NO POOL AT ALL (the creator
+        // never ran stake InitPool): nothing is planted at the pool address.
+        assert_eq!(self.asset0_profile().insurance_authority, vault_auth.to_bytes(), "born bound");
+        if !bind {
+            self.pool_pda = pool_pda;
+            self.stake_vault = stake_vault;
+            return;
+        }
         let pool_bytes = craft_stake_pool_v4(
             &self.market,
             &self.admin.pubkey(),
@@ -356,13 +365,6 @@ impl Env {
         self.plant(pool_pda, pool_bytes, STAKE_ID);
         self.pool_pda = pool_pda;
         self.stake_vault = stake_vault;
-        if !bind {
-            assert_eq!(
-                self.asset0_profile().insurance_authority,
-                self.admin.pubkey().to_bytes()
-            );
-            return;
-        }
         let admin = self.admin.insecure_clone();
         let payer = self.payer.insecure_clone();
         let ix = Instruction {
@@ -625,19 +627,21 @@ impl Env {
         let admin = self.admin.insecure_clone();
         let dest = self.new_token_account(admin.pubkey(), 0);
         let authority_epoch = self.authority_epoch(0);
-        let res = self.send(
-            ProgInstruction::CloseSlab { authority_epoch }.encode(),
-            vec![
-                AccountMeta::new(admin.pubkey(), true),
-                AccountMeta::new(self.market, false),
-                AccountMeta::new(self.vault, false),
-                AccountMeta::new_readonly(self.vault_authority, false),
-                AccountMeta::new(dest, false),
-                AccountMeta::new_readonly(spl_token_classic_id(), false),
-                AccountMeta::new(self.mint, false),
-            ],
-            &[&admin],
-        );
+        let mut metas = vec![
+            AccountMeta::new(admin.pubkey(), true),
+            AccountMeta::new(self.market, false),
+            AccountMeta::new(self.vault, false),
+            AccountMeta::new_readonly(self.vault_authority, false),
+            AccountMeta::new(dest, false),
+            AccountMeta::new_readonly(spl_token_classic_id(), false),
+            AccountMeta::new(self.mint, false),
+        ];
+        // authfreeze-d5d3ee7: a market with no stake pool passes its (empty) derived pool address so CloseSlab
+        // can see that no pool exists (`stake_pool_provably_absent`).
+        if self.svm.get_account(&self.pool_pda).map_or(true, |a| a.data.is_empty()) {
+            metas.push(AccountMeta::new_readonly(self.pool_pda, false));
+        }
+        let res = self.send(ProgInstruction::CloseSlab { authority_epoch }.encode(), metas, &[&admin]);
         (res, dest)
     }
 
@@ -1015,7 +1019,8 @@ fn p1_f4_tag87_terminal_does_not_fold_lp_leg_when_lp_vault_domain_present() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 5. P1-W1: UNBOUND stake -> CloseSlab re-books staker + LP legs onto protocol.
+// 5. P1-W1: NO stake pool (authfreeze-d5d3ee7: every market is born bound, so "unbound" is now "the creator
+//    never created the pool") -> CloseSlab re-books staker + LP legs onto protocol.
 // ─────────────────────────────────────────────────────────────────────────────
 #[test]
 fn p1_w1_unbound_stake_rebooks_staker_and_lp_legs_to_protocol_then_closes() {
@@ -1025,12 +1030,8 @@ fn p1_w1_unbound_stake_rebooks_staker_and_lp_legs_to_protocol_then_closes() {
     let ins_owed = legs0.ins_accrued - legs0.ins_withdrawn;
     let creator_owed = legs0.creator_owed();
     let supply0 = env.mint_supply();
-    // Unbound: tag 87 has no destination on this market.
-    assert_custom(
-        env.withdraw_to_stake(),
-        56, // StakePoolAuthorityMismatch
-        "tag 87 on an unbound market",
-    );
+    // No pool: tag 87 has no destination on this market.
+    assert!(env.withdraw_to_stake().is_err(), "tag 87 on a market with no stake pool");
 
     // Claim everything claimable first (84 = its own leg, 90 = creator).
     let d = env.withdraw_protocol_fee().expect("tag 84");

@@ -231,6 +231,17 @@ fn af_place_asset0_insurance_keys(market: &mut TestAccount, auth: Option<[u8; 32
     state::write_asset_oracle_profile(&mut market.data, 0, &profile).unwrap();
 }
 
+/// authfreeze-d5d3ee7 round 2: the market's stake `vault_auth`, which InitMarket writes into asset 0's insurance
+/// authority + operator (FROZEN) in this `--features devnet` build.
+fn af_stake_vault_auth(market: &Pubkey) -> [u8; 32] {
+    let stake = percolator_prog::constants::STAKE_PROGRAM_ID;
+    let (pool, _) =
+        Pubkey::find_program_address(&[percolator_prog::constants::STAKE_POOL_SEED, market.as_ref()], &stake);
+    Pubkey::find_program_address(&[percolator_prog::constants::STAKE_VAULT_AUTHORITY_SEED, pool.as_ref()], &stake)
+        .0
+        .to_bytes()
+}
+
 fn market_account() -> TestAccount {
     market_account_with_capacity(percolator_prog::constants::WRAPPER_MAX_PORTFOLIO_ASSETS as usize)
 }
@@ -4492,6 +4503,9 @@ fn v16_wrapper_backing_fee_policy_does_not_floor_trades_without_new_backing_lien
     let mut admin = signer();
     let mut market = market_account();
     init_market(&mut admin, &mut market);
+    // authfreeze-d5d3ee7: tag 51 (backing-fee policy) is gated on asset 0's insurance authority, born = the stake
+    // vault_auth; this test is about the policy rules, so a pre-freeze creator-held authority is planted.
+    af_place_asset0_insurance_keys(&mut market, Some(admin.key.to_bytes()), Some(admin.key.to_bytes()));
     run_ix(
         Instruction::UpdateBackingFeePolicy {
             market_id: 1,
@@ -4563,6 +4577,9 @@ fn backing_fee_trade_fixture(
     let mut admin = signer();
     let mut market = market_account();
     init_market(&mut admin, &mut market);
+    // authfreeze-d5d3ee7: tag 51 is gated on asset 0's insurance authority (born = the stake vault_auth); the
+    // subject here is the policy rules, so a pre-freeze creator-held authority is planted.
+    af_place_asset0_insurance_keys(&mut market, Some(admin.key.to_bytes()), Some(admin.key.to_bytes()));
     // sync/w3b-backing-fee-consent (ADOPT upstream be8516b8): fee terms must be set BEFORE a
     // domain is funded -- `policy_v16::backing_fee_policy_change_allowed` now freezes an
     // already-FUNDED bucket's rate (no depositor consent to change it otherwise). Set the
@@ -4789,6 +4806,9 @@ fn v16_wrapper_backing_fee_rejects_unsafe_charge_and_skips_without_new_lien_nocp
 
     let mut cpi_market = market_account();
     init_market(&mut admin, &mut cpi_market);
+    // authfreeze-d5d3ee7: tag 51 (backing-fee policy) is gated on asset 0's insurance authority, born = the stake
+    // vault_auth; this test is about the policy rules, so a pre-freeze creator-held authority is planted.
+    af_place_asset0_insurance_keys(&mut cpi_market, Some(admin.key.to_bytes()), Some(admin.key.to_bytes()));
     // sync/w3b-backing-fee-consent: policy before funding, same reason as above.
     run_ix(
         Instruction::UpdateBackingFeePolicy {
@@ -7951,19 +7971,10 @@ fn v16_wrapper_update_asset_authority_rejects_after_resolve_to_freeze_terminal_c
     let mut market = market_account();
     let mint = init_market(&mut admin, &mut market);
 
-    run_ix(
-        Instruction::UpdateAssetAuthority {
-            market_id: 1,
-            asset_index: 0,
-            kind: ASSET_AUTH_INSURANCE,
-            new_pubkey: insurance.key.to_bytes(),
-            authority_epoch: state::read_asset_control_sequences(&market.data, 0)
-                .unwrap()
-                .authority_epoch,
-        },
-        &mut [&mut admin, &mut insurance, &mut market],
-    )
-    .unwrap();
+    // authfreeze-d5d3ee7 (council round 1, finding 10): asset 0's insurance authority is born = the stake vault_auth
+    // and tag 65 refuses kind 1 (138), which killed this test in setup. Its subject is the post-resolve freeze of
+    // terminal claims, so the divergent, signable insurance key is placed directly (pre-freeze state).
+    af_place_asset0_insurance_keys(&mut market, Some(insurance.key.to_bytes()), None);
     let mut source = user_token_account(insurance.key, mint, 100);
     let mut vault = vault_token_account(&market, mint, 100);
     let mut token_program = token_program_account();
@@ -10571,19 +10582,11 @@ fn v16_wrapper_withdraw_insurance_limited_is_live_only_and_terminal_uses_authori
 
     let mint = init_market(&mut admin, &mut market);
     // Rotate the insurance_operator for asset-0 to a separate key; admin keeps insurance_authority.
-    run_ix(
-        Instruction::UpdateAssetAuthority {
-            market_id: 1,
-            asset_index: 0,
-            kind: ASSET_AUTH_INSURANCE_OPERATOR,
-            new_pubkey: operator.key.to_bytes(),
-            authority_epoch: state::read_asset_control_sequences(&market.data, 0)
-                .unwrap()
-                .authority_epoch,
-        },
-        &mut [&mut admin, &mut operator, &mut market],
-    )
-    .unwrap();
+    // authfreeze-d5d3ee7 (council round 1, finding 10): asset 0's insurance keys are born = the stake vault_auth and
+    // tag 65 refuses kind 2 (138), which killed this test in setup. Its subject is "only the authority (not the
+    // operator) withdraws at terminal", so the pre-freeze split (authority = admin, operator = a separate key) is
+    // placed directly.
+    af_place_asset0_insurance_keys(&mut market, Some(admin.key.to_bytes()), Some(operator.key.to_bytes()));
     let mut source = user_token_account(admin.key, mint, 50);
     let mut vault = vault_token_account(&market, mint, 50);
     let mut token_program = token_program_account();
@@ -10763,12 +10766,14 @@ fn v16_wrapper_update_authority_rotates_insurance_keys_and_supports_operator_bur
     let mut attacker = signer();
 
     let mint = init_market(&mut admin, &mut market);
-    // At InitMarket, marketauth = admin; asset-0 insurance_authority = insurance_operator = admin.
+    // At InitMarket, marketauth = admin; authfreeze-d5d3ee7 round 2: asset-0 insurance_authority =
+    // insurance_operator = the market's stake vault_auth, FROZEN (p4 bit 4).
     let (cfg, _) = state::read_market(&market.data).unwrap();
     assert_eq!(cfg.marketauth, admin.key.to_bytes());
     let profile = state::read_asset_oracle_profile(&market.data, 0).unwrap();
-    assert_eq!(profile.insurance_authority, admin.key.to_bytes());
-    assert_eq!(profile.insurance_operator, admin.key.to_bytes());
+    assert_eq!(profile.insurance_authority, af_stake_vault_auth(&market.key));
+    assert_eq!(profile.insurance_operator, af_stake_vault_auth(&market.key));
+    assert_eq!(profile._padding0[1] & 0x10, 0x10);
 
     // Rotate insurance_authority and insurance_operator to separate keys via UpdateAssetAuthority.
     // authfreeze-d5d3ee7: tag 65 can no longer move asset 0's insurance keys to a wallet; place the
@@ -10783,22 +10788,24 @@ fn v16_wrapper_update_authority_rotates_insurance_keys_and_supports_operator_bur
     assert_eq!(profile.insurance_operator, operator.key.to_bytes());
 
     // TopUpInsurance requires the current insurance_authority (asset-0) to sign.
-    let mut admin_src = user_token_account(admin.key, mint, 1);
     let mut insurance_src = user_token_account(insurance.key, mint, 1);
     let mut vault = vault_token_account(&market, mint, 0);
     let mut token_program = token_program_account();
     let rotated = market.data.clone();
-    let old_insurance_auth = run_ix(
+    // authfreeze-d5d3ee7: `marketauth` (admin) may also add to asset-0 insurance (tag 9) now that the authority is
+    // born = the stake vault_auth; a stranger still cannot.
+    let mut attacker_src = user_token_account(attacker.key, mint, 1);
+    let stranger_top_up = run_ix(
         Instruction::TopUpInsurance { market_id: 1, intent_id: next_intent_id(), amount: 1, authority_epoch: state::read_asset_control_sequences(&market.data, 0).unwrap().authority_epoch },
         &mut [
-            &mut admin,
+            &mut attacker,
             &mut market,
-            &mut admin_src,
+            &mut attacker_src,
             &mut vault,
             &mut token_program,
         ],
     );
-    assert_err_and_market_unchanged(old_insurance_auth, &market, &rotated);
+    assert_err_and_market_unchanged(stranger_top_up, &market, &rotated);
     run_ix(
         Instruction::TopUpInsurance { market_id: 1, intent_id: next_intent_id(), amount: 1, authority_epoch: state::read_asset_control_sequences(&market.data, 0).unwrap().authority_epoch },
         &mut [
@@ -23154,6 +23161,9 @@ fn v16_wrapper_update_backing_fee_policy_no_longer_enforces_the_two_rate_floor()
     let mut admin = signer();
     let mut market = market_account();
     init_market(&mut admin, &mut market);
+    // authfreeze-d5d3ee7: tag 51 (backing-fee policy) is gated on asset 0's insurance authority, born = the stake
+    // vault_auth; this test is about the policy rules, so a pre-freeze creator-held authority is planted.
+    af_place_asset0_insurance_keys(&mut market, Some(admin.key.to_bytes()), Some(admin.key.to_bytes()));
 
     // 0% insurance at T=20 -- formerly rejected against the 15% floor.
     run_ix(
@@ -23285,6 +23295,9 @@ fn v16_wrapper_legacy_fee_policy_setters_persist_and_leave_the_tag86_split_untou
         let mut admin = signer();
         let mut market = market_account();
         init_market(&mut admin, &mut market);
+        // authfreeze-d5d3ee7: tag 51 (backing-fee policy) is gated on asset 0's insurance authority, born = the stake
+        // vault_auth; this test is about the policy rules, so a pre-freeze creator-held authority is planted.
+        af_place_asset0_insurance_keys(&mut market, Some(admin.key.to_bytes()), Some(admin.key.to_bytes()));
         run_ix(
             Instruction::UpdateTradeFeePolicy {
                 trade_fee_base_bps: 4,
@@ -23336,6 +23349,9 @@ fn v16_wrapper_legacy_fee_policy_setters_persist_and_leave_the_tag86_split_untou
         let mut admin = signer();
         let mut market = market_account();
         init_market(&mut admin, &mut market);
+        // authfreeze-d5d3ee7: tag 51 is gated on asset 0's insurance authority (born = the stake vault_auth); the
+        // subject here is the policy rules, so a pre-freeze creator-held authority is planted.
+        af_place_asset0_insurance_keys(&mut market, Some(admin.key.to_bytes()), Some(admin.key.to_bytes()));
         run_ix(
             Instruction::UpdateTradeFeePolicy {
                 trade_fee_base_bps: 5,

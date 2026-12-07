@@ -1528,6 +1528,22 @@ fn units_pda(w: &P3) -> Pubkey {
 fn units(w: &P3) -> Option<state::InsuranceUnitsV20> {
     w.env.svm.get_account(&units_pda(w)).and_then(|a| state::read_insurance_units(&a.data).ok())
 }
+/// authfreeze-d5d3ee7: InitMarket now births asset 0's insurance authority + operator = the market's stake
+/// `vault_auth` and FROZEN, so a creator-held (wallet) insurance authority is unreachable for new markets and the
+/// creator's insurance income flows through the stake pool. The tests that call this exercise the units /
+/// payout code for a creator-held authority (GH#654, U-2, R2), which still exists for PRE-FREEZE markets: the
+/// state is planted directly (keys = the creator, FROZEN bit cleared) instead of dropping the coverage.
+fn plant_pre_freeze_wallet_authority(w: &mut P3) {
+    let admin = w.env.admin.pubkey().to_bytes();
+    let mut acct = w.env.svm.get_account(&w.env.market).unwrap();
+    let mut p = state::read_asset_oracle_profile(&acct.data, 0).unwrap();
+    p.insurance_authority = admin;
+    p.insurance_operator = admin;
+    p._padding0[1] &= !0x10;
+    state::write_asset_oracle_profile(&mut acct.data, 0, &p).unwrap();
+    w.env.svm.set_account(w.env.market, acct).unwrap();
+}
+
 fn p4_flags(w: &P3) -> u8 {
     let data = w.env.svm.get_account(&w.env.market).unwrap().data;
     state::read_asset_oracle_profile(&data, 0).unwrap()._padding0[1]
@@ -1690,11 +1706,12 @@ fn rescue_bound(w: &mut P3, who: &Keypair, amount: u64) -> Result<u64, String> {
 fn units_init_flag_and_fail_closed_topups() {
     let mut w = P3::new();
     top_up_9(&mut w, 1_000_000, false).expect("tag 9 before units");
-    // merged tree: a new profile carries Wave A's bit2 (EXIT_REQUIRES_LOSS_CURRENT); bit0 only after 116
-    assert_eq!(p4_flags(&w), 4);
+    // merged tree: a new profile carries Wave A's bit2 (EXIT_REQUIRES_LOSS_CURRENT) and (authfreeze-d5d3ee7) bit4
+    // INSURANCE_AUTH_FROZEN from InitMarket; bit0 only after 116
+    assert_eq!(p4_flags(&w), 0x14);
     init_units(&mut w).expect("116 create");
     let u = units(&w).expect("ledger");
-    assert_eq!(p4_flags(&w), 5, "INS_UNITS_REQUIRED (bit0) | EXIT_REQUIRES_LOSS_CURRENT (bit2)");
+    assert_eq!(p4_flags(&w), 0x15, "INS_UNITS_REQUIRED (bit0) | EXIT_REQUIRES_LOSS_CURRENT (bit2) | FROZEN (bit4)");
     assert!(u.units_creator >= 1_000_000 && u.units_stake == 0 && u.units_total == u.units_creator);
     assert_eq!(u.units_total, u.snap_insurance_mint_atoms, "genesis 1:1 at the entry reading");
     // NEGATIVE CONTROL: the units gate is fail-closed.
@@ -1725,6 +1742,7 @@ fn units_init_flag_and_fail_closed_topups() {
 #[test]
 fn units_withdrawal_bounded_by_class() {
     let mut w = P3::new();
+    plant_pre_freeze_wallet_authority(&mut w); // authfreeze-d5d3ee7: pre-freeze creator-held authority
     top_up_9(&mut w, 2_000_000, false).unwrap();
     init_units(&mut w).unwrap();
     // Model a stake class holding half (as if the bound pool had topped up the other half).
@@ -3108,6 +3126,7 @@ fn sec2_inflated_price_mint_bound() {
 #[test]
 fn r2_lossy_burn_refused() {
     let mut w = P3::new();
+    plant_pre_freeze_wallet_authority(&mut w); // authfreeze-d5d3ee7: pre-freeze creator-held authority
     top_up_9(&mut w, 3_000_000, false).unwrap();
     init_units(&mut w).unwrap();
     set_units(&mut w, |u| { u.units_total = 7; u.units_creator = 7; u.units_stake = 0; });
@@ -3916,6 +3935,7 @@ fn gh_654_fee_income_with_no_units_is_paid_to_the_creator() {
     let mut paid = [(0u128, 0u128); 2];
     for (k, unitised) in [false, true].into_iter().enumerate() {
         let mut w = P3::new();
+        plant_pre_freeze_wallet_authority(&mut w); // authfreeze-d5d3ee7: pre-freeze creator-held authority
         if unitised {
             init_units(&mut w).expect("116 on an empty fund");
         }
@@ -3946,6 +3966,7 @@ fn gh_654_fee_income_with_no_units_is_paid_to_the_creator() {
 #[test]
 fn gh_654_fee_income_after_a_full_exit_is_paid_to_the_creator() {
     let mut w = P3::new();
+    plant_pre_freeze_wallet_authority(&mut w); // authfreeze-d5d3ee7: pre-freeze creator-held authority
     top_up_9(&mut w, 1_000_000, false).expect("seed");
     init_units(&mut w).expect("116");
     let (d, r) = withdraw_57(&mut w, 1_000_000, true);
@@ -3966,6 +3987,7 @@ fn gh_654_fee_income_after_a_full_exit_is_paid_to_the_creator() {
 #[test]
 fn gh_654_fee_credited_after_resolve_pays_even_below_the_genesis_minimum() {
     let mut w = P3::new();
+    plant_pre_freeze_wallet_authority(&mut w); // authfreeze-d5d3ee7: pre-freeze creator-held authority
     init_units(&mut w).expect("116 on an empty fund");
     set_maintenance_fee(&mut w, MFEE);
     let (t, p) = w.trader(100_000_000);
@@ -3992,6 +4014,7 @@ fn gh_654_liquidation_penalty_with_no_units_is_paid_to_the_creator() {
     TL_IM.with(|c| c.set(1_000));
     TL_LIQ_BPS.with(|c| c.set(50));
     let mut w = P3::new();
+    plant_pre_freeze_wallet_authority(&mut w); // authfreeze-d5d3ee7: pre-freeze creator-held authority
     init_units(&mut w).expect("116 on an empty fund");
     let (lo, la) = w.trader(10_000_000);
     let (so, sa) = w.trader(150_000);
@@ -4073,6 +4096,7 @@ fn gh_654_fee_income_with_no_units_reaches_the_bound_stake_pool() {
 fn gh_654_live_dust_waits_for_the_genesis_minimum() {
     let min = percolator_prog::p4_rescue_ins::INS_UNITS_GENESIS_MIN_ATOMS;
     let mut w = P3::new();
+    plant_pre_freeze_wallet_authority(&mut w); // authfreeze-d5d3ee7: pre-freeze creator-held authority
     init_units(&mut w).expect("116 on an empty fund");
     set_maintenance_fee(&mut w, MFEE);
     let (t, p) = fee_trader(&mut w, 10_000);
@@ -4090,6 +4114,7 @@ fn gh_654_live_dust_waits_for_the_genesis_minimum() {
     let dest = w.token(admin.pubkey(), 0);
     assert_eq!(pay_out_and_close(&mut w, admin.pubkey(), Some(&admin), dest), min);
     let mut w = P3::new();
+    plant_pre_freeze_wallet_authority(&mut w); // authfreeze-d5d3ee7: pre-freeze creator-held authority
     init_units(&mut w).expect("116 on an empty fund");
     set_maintenance_fee(&mut w, MFEE);
     let (t, p) = fee_trader(&mut w, 20_000);

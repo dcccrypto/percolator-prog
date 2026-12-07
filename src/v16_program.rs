@@ -26300,16 +26300,41 @@ pub mod processor {
                 return false;
             };
             // authfreeze-d5d3ee7: every market is born stake-bound, including one whose creator never
-            // created the pool. The derived pool address passed EMPTY and not stake-owned proves no pool
-            // exists (only the stake program can create an account there), so nobody can claim the
-            // staker leg through tag 87: re-book it, as for an unbound market before the freeze.
-            if pool_ai.owner != &crate::constants::STAKE_PROGRAM_ID && pool_ai.data_is_empty() {
+            // created the pool. No pool => nobody can claim the staker leg through tag 87: re-book it,
+            // as for an unbound market before the freeze (`stake_pool_provably_absent`).
+            if stake_pool_provably_absent(market_ai.key, accounts) {
                 return true;
             }
             match read_bound_stake_pool(program_id, market_ai, pool_ai, insurance_authority) {
                 Ok(pool) => !pool.owed_staker_leg(),
                 Err(_) => false,
             }
+        }
+    }
+
+    /// authfreeze-d5d3ee7: the market's derived stake pool address is among `accounts`, is NOT owned by
+    /// the pinned stake program and holds no data: no pool exists (only the stake program can create an
+    /// account at its PDA; anyone may fund it with lamports, which leaves it system-owned and empty). A
+    /// pool address that is not passed proves nothing (`false`). Every market is born stake-bound
+    /// (InitMarket), so CloseSlab uses this to treat a market whose creator never created the pool like
+    /// an unbound one (staker leg re-booked, InsuranceUnits ledger closed). No pinned stake: `false`.
+    fn stake_pool_provably_absent(market_key: &Pubkey, accounts: &[AccountInfo]) -> bool {
+        #[cfg(not(any(feature = "devnet", feature = "mainnet-ids")))]
+        {
+            let _ = (market_key, accounts);
+            false
+        }
+        #[cfg(any(feature = "devnet", feature = "mainnet-ids"))]
+        {
+            let (expected_pool, _) = Pubkey::find_program_address(
+                &[crate::constants::STAKE_POOL_SEED, market_key.as_ref()],
+                &crate::constants::STAKE_PROGRAM_ID,
+            );
+            accounts.iter().any(|a| {
+                *a.key == expected_pool
+                    && a.owner != &crate::constants::STAKE_PROGRAM_ID
+                    && a.data_is_empty()
+            })
         }
     }
 
@@ -26986,8 +27011,11 @@ pub mod processor {
         // (`v5_read_units_closed`, GH#309) to book the closeout, so closing it here would break
         // that flow. Its rent stays with the ledger until a stake-signalled close exists
         // (departure recorded in the F1 report). Every other market's ledger has no reader left.
+        // authfreeze-d5d3ee7: every market is born bound; one whose pool provably does not exist
+        // (its derived pool address passed empty, `stake_pool_provably_absent`) has no stake reader.
         if aux.ins_units_open
             && insurance_authority_bound_to_stake_pool(market_ai.key, &insurance_authority)
+            && !stake_pool_provably_absent(market_ai.key, accounts)
         {
             aux.ins_units_open = false;
         }
