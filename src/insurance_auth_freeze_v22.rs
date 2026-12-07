@@ -114,14 +114,45 @@ pub fn rotate(
     Ok(next)
 }
 
+/// afr3 NEW-1 (council round 2): the no-pool exit for asset 0's insurance. Every market is born with asset 0's
+/// insurance keys = the stake module key, but a market can be left without a stake pool for ever (stake InitPool
+/// refuses multi-asset markets, 48; or the creator simply never runs it). Then nobody can sign as the module key,
+/// so the terminal reserve (the creator's tag-9 seed, deposited as `marketauth`) was locked and CloseSlab refused
+/// with 21. Tag 41 (terminal, Resolved-only) lets the caller settle asset 0's reserve into its OWN token account
+/// iff ALL of:
+/// * the caller SIGNS and is the market's `marketauth` (the creator until stake InitPool hands it to the pool;
+///   never the zero key);
+/// * asset 0's insurance authority is the module key (a born-bound market in a build that pins a stake program);
+/// * the derived stake pool is provably absent (its address passed, not stake-owned, empty).
+///
+/// No key moves (the freeze is untouched); only the payee of asset 0's terminal reserve is the creator when no
+/// pool exists, which is exactly the pre-freeze payee. A pool created later sits on a Resolved market (stake
+/// deposits refused), so no staker value can be in it.
+pub fn no_pool_escape(
+    caller_signed: bool,
+    caller: [u8; 32],
+    marketauth: [u8; 32],
+    asset0_insurance_authority: [u8; 32],
+    module: Option<[u8; 32]>,
+    pool_provably_absent: bool,
+) -> bool {
+    let bound = match module {
+        Some(m) => m != [0u8; 32] && asset0_insurance_authority == m,
+        None => false,
+    };
+    caller_signed && pool_provably_absent && caller != [0u8; 32] && caller == marketauth && bound
+}
+
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
 
     fn any_key() -> [u8; 32] {
-        // Two symbolic bytes span "zero / equal / different" for every relation used here.
+        // Symbolic bytes span "zero / equal / different" for every relation used here.
+        // afr3 (council round 2, finding 9): a middle byte too, so a mutant that branches on byte 15 is caught.
         let mut k = [0u8; 32];
         k[0] = kani::any();
+        k[15] = kani::any();
         k[31] = kani::any();
         k
     }
@@ -222,6 +253,27 @@ mod kani_proofs {
         }
     }
 
+    /// afr3 NEW-1: the no-pool escape opens ONLY for the signing, non-zero `marketauth`, on a market whose asset-0
+    /// insurance authority is the (non-zero) module key, with the pool provably absent; and it does open then.
+    #[kani::proof]
+    fn kani_iaf_no_pool_escape_exact() {
+        let signed: bool = kani::any();
+        let caller = any_key();
+        let marketauth = any_key();
+        let auth0 = any_key();
+        let module = if kani::any() { Some(any_key()) } else { None };
+        let absent: bool = kani::any();
+        let open = no_pool_escape(signed, caller, marketauth, auth0, module, absent);
+        let expected = signed
+            && absent
+            && caller != [0u8; 32]
+            && caller == marketauth
+            && matches!(module, Some(m) if m != [0u8; 32] && m == auth0);
+        assert_eq!(open, expected);
+        kani::cover!(open, "escape reachable");
+        kani::cover!(!open && signed && absent && caller == marketauth && caller != [0u8; 32], "refused: not bound");
+    }
+
     /// Unknown kinds (5 included: round 1's wallet freeze) are refused on every asset; known kinds off
     /// asset 0 are always allowed by this rule.
     #[kani::proof]
@@ -270,6 +322,18 @@ mod tests {
         assert_eq!(n, AuthorityKeys { insurance: X, ..keys() });
         let n = rotate(2, KIND_INSURANCE_OPERATOR, keys(), X).unwrap();
         assert_eq!(n, AuthorityKeys { operator: X, ..keys() });
+    }
+
+    #[test]
+    fn no_pool_escape_rule() {
+        assert!(no_pool_escape(true, C, C, M, Some(M), true));
+        assert!(!no_pool_escape(false, C, C, M, Some(M), true), "unsigned");
+        assert!(!no_pool_escape(true, X, C, M, Some(M), true), "not marketauth");
+        assert!(!no_pool_escape(true, C, C, M, Some(M), false), "pool not provably absent");
+        assert!(!no_pool_escape(true, C, C, X, Some(M), true), "asset 0 not bound to the module");
+        assert!(!no_pool_escape(true, C, C, C, None, true), "no pinned stake program");
+        assert!(!no_pool_escape(true, [0; 32], [0; 32], M, Some(M), true), "zero marketauth");
+        assert!(!no_pool_escape(true, C, C, [0; 32], Some([0; 32]), true), "zero module");
     }
 
     #[test]

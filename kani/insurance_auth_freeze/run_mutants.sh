@@ -85,5 +85,30 @@ mutate F_setbit_wrong_mask kani_iaf_bit_value_and_isolation \
   '    p4_flags | P4_FLAG_INSURANCE_AUTH_FROZEN' \
   '    p4_flags | 0x08' || rc=1
 # (Round 1's mutants B and C targeted the kind-5 guard, which no longer exists.)
+# afr3 (council round 2 skeptic): kind 0 also overwrites the insurance key when byte 15 of the new key is 7.
+mutate S_midbyte_kind0_moves_insurance kani_iaf_asset0_insurance_pair_never_moves \
+  '        KIND_ADMIN => next.admin = new_pubkey,' \
+  '        KIND_ADMIN => {
+            next.admin = new_pubkey;
+            if new_pubkey[15] == 7 {
+                next.insurance = new_pubkey;
+            }
+        }' || rc=1
+# afr3 NEW-1 escape: the signature is not required.
+mutate N1_escape_unsigned kani_iaf_no_pool_escape_exact \
+  '    caller_signed && pool_provably_absent && caller != [0u8; 32] && caller == marketauth && bound' \
+  '    pool_provably_absent && caller != [0u8; 32] && caller == marketauth && bound' || rc=1
+# the pool does not need to be provably absent.
+mutate N2_escape_pool_ignored kani_iaf_no_pool_escape_exact \
+  '    caller_signed && pool_provably_absent && caller != [0u8; 32] && caller == marketauth && bound' \
+  '    caller_signed && caller != [0u8; 32] && caller == marketauth && bound' || rc=1
+# any signer, not only marketauth.
+mutate N3_escape_any_caller kani_iaf_no_pool_escape_exact \
+  '    caller_signed && pool_provably_absent && caller != [0u8; 32] && caller == marketauth && bound' \
+  '    caller_signed && pool_provably_absent && caller != [0u8; 32] && bound' || rc=1
+# a market not bound to the module (e.g. frozen to another key) also escapes.
+mutate N4_escape_unbound kani_iaf_no_pool_escape_exact \
+  '        Some(m) => m != [0u8; 32] && asset0_insurance_authority == m,' \
+  '        Some(m) => m != [0u8; 32],' || rc=1
 rm -f "$OUT"
 exit $rc

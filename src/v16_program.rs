@@ -15837,10 +15837,12 @@ pub mod processor {
         Ok(capacity.min(global_available).min(group.header.vault.get()))
     }
 
+    /// `max_domains` caps the scan to the first domains (afr3 NEW-1 escape: asset 0 only = 2); `usize::MAX` = all.
     fn terminal_insurance_withdraw_capacity_for_authority_view(
         group: &state::MarketViewMutV16<'_>,
         cfg: &WrapperConfigV16,
         authority: &Pubkey,
+        max_domains: usize,
     ) -> Result<u128, ProgramError> {
         let authority_bytes = authority.to_bytes();
         if authority_bytes == [0u8; 32] {
@@ -15848,7 +15850,8 @@ pub mod processor {
         }
         let domain_count = (group.header.config.max_market_slots.get() as usize)
             .checked_mul(2)
-            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+            .ok_or(PercolatorError::EngineArithmeticOverflow)?
+            .min(max_domains);
         let mut total = 0u128;
         let mut domain = 0usize;
         while domain < domain_count {
@@ -15874,6 +15877,7 @@ pub mod processor {
         cfg: &WrapperConfigV16,
         authority: &Pubkey,
         mut amount: u128,
+        max_domains: usize,
     ) -> ProgramResult {
         if amount == 0 {
             return Ok(());
@@ -15884,7 +15888,8 @@ pub mod processor {
         }
         let domain_count = (group.header.config.max_market_slots.get() as usize)
             .checked_mul(2)
-            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+            .ok_or(PercolatorError::EngineArithmeticOverflow)?
+            .min(max_domains);
         let mut domain = 0usize;
         while domain < domain_count && amount != 0 {
             let authorities = domain_authorities_from_view(group, cfg, domain)?;
@@ -24071,6 +24076,9 @@ pub mod processor {
         let vault_authority_ai = account(accounts, 4)?;
         let token_program = account(accounts, 5)?;
         let (ledger_ai, units_ai) = ins_units_split_tail(program_id, market_ai.key, accounts, 6)?;
+        // afr3 NEW-1: the market's derived stake pool address may ride at [6] (the no-pool escape below); it is
+        // never the insurance ledger.
+        let ledger_ai = ledger_ai.filter(|a| !is_derived_stake_pool(market_ai.key, a.key));
         // W4-PAYOUT (upstream d64cdeeb "make terminal insurance payout permissionless" +
         // 82f44d11/c162d7c7): this is our fork's terminal (tag 41) reserve payout -- it
         // only ever succeeds when `group.header.mode == Resolved` (checked, unconditionally,
@@ -24115,6 +24123,18 @@ pub mod processor {
             // v2.2 D-1 (re-review N-3): value here depends on LP / insurance equity at P_last;
             // while any asset's mark lags its target that value is stale, so wait (21).
             reject_market_price_lagged_view(&group)?;
+            // afr3 NEW-1: no-pool escape (`insurance_auth_freeze_v22::no_pool_escape`). When it opens, the domains
+            // matched are asset 0's (whose keys are the module key `match_key`) and the payee is the signing
+            // `marketauth` (`authority`): its own token account, its own ledger, creator-class units. Otherwise
+            // both are `authority` and every domain is scanned, as before.
+            let escape_module = no_pool_escape_module_key(&group, &cfg, market_ai.key, authority, accounts)?;
+            let (match_key, max_domains) = match escape_module {
+                Some(module) => (module, 2usize),
+                None => (*authority.key, usize::MAX),
+            };
+            if escape_module.is_some() {
+                solana_program::log::sol_log("afr3_no_pool_escape: asset-0 terminal insurance -> marketauth");
+            }
             // GH#654: insurance spent on claims that no longer exist comes back through the
             // terminal claim-free re-credit (CloseSlab's scan, tag 78). On a unitised fund run it
             // for asset 0 before any unit burns, so it is paid to the units that owned the spend
@@ -24123,7 +24143,7 @@ pub mod processor {
             // receipt holds the residual; `LockActive` (not terminal-ready) changes nothing.
             // Tag 41 absorbs no residual, so F-1's all-asset order is not needed here.
             let capacity_before_recredit =
-                terminal_insurance_withdraw_capacity_for_authority_view(&group, &cfg, authority.key)?;
+                terminal_insurance_withdraw_capacity_for_authority_view(&group, &cfg, &match_key, max_domains)?;
             if ins_units_required_view(&group, &cfg)? {
                 match group.recredit_terminal_claim_free_residual_for_asset_not_atomic(0) {
                     Ok(_) | Err(percolator::V16Error::LockActive) => {}
@@ -24133,7 +24153,8 @@ pub mod processor {
             let available_insurance = terminal_insurance_withdraw_capacity_for_authority_view(
                 &group,
                 &cfg,
-                authority.key,
+                &match_key,
+                max_domains,
             )?;
             if group.header.mode != 1
                 || group.header.materialized_portfolio_count.get() != 0
@@ -24203,8 +24224,9 @@ pub mod processor {
             debit_terminal_insurance_budgets_for_authority_view(
                 &mut group,
                 &cfg,
-                authority.key,
+                &match_key,
                 amount,
+                max_domains,
             )?;
             if units_on {
                 ins_units_post_op(units_ai, &group)?;
@@ -26336,6 +26358,51 @@ pub mod processor {
                     && a.data_is_empty()
             })
         }
+    }
+
+    /// afr3 NEW-1: is `key` this market's derived stake pool address (pinned stake program)? No pin: `false`.
+    fn is_derived_stake_pool(market_key: &Pubkey, key: &Pubkey) -> bool {
+        #[cfg(not(any(feature = "devnet", feature = "mainnet-ids")))]
+        {
+            let _ = (market_key, key);
+            false
+        }
+        #[cfg(any(feature = "devnet", feature = "mainnet-ids"))]
+        {
+            let (expected_pool, _) = Pubkey::find_program_address(
+                &[crate::constants::STAKE_POOL_SEED, market_key.as_ref()],
+                &crate::constants::STAKE_PROGRAM_ID,
+            );
+            *key == expected_pool
+        }
+    }
+
+    /// afr3 NEW-1: tag 41's no-pool escape. `Some(module key)` iff the pure rule
+    /// `insurance_auth_freeze_v22::no_pool_escape` opens for `authority` (signing `marketauth`, asset 0 born bound
+    /// to the module key, derived pool provably absent among `accounts`); the caller then settles asset 0's
+    /// terminal reserve (the module key's domains 0/1) into `authority`'s own token account.
+    fn no_pool_escape_module_key(
+        group: &state::MarketViewMutV16<'_>,
+        cfg: &WrapperConfigV16,
+        market_key: &Pubkey,
+        authority: &AccountInfo,
+        accounts: &[AccountInfo],
+    ) -> Result<Option<Pubkey>, ProgramError> {
+        // Cheap checks first: most tag-41 callers are not a signing marketauth.
+        if !authority.is_signer || authority.key.to_bytes() != cfg.marketauth {
+            return Ok(None);
+        }
+        let module = module_insurance_authority(market_key);
+        let auth0 = domain_authorities_from_view(group, cfg, 0)?.insurance_authority;
+        let open = crate::insurance_auth_freeze_v22::no_pool_escape(
+            authority.is_signer,
+            authority.key.to_bytes(),
+            cfg.marketauth,
+            auth0,
+            module.map(|k| k.to_bytes()),
+            stake_pool_provably_absent(market_key, accounts),
+        );
+        Ok(if open { module } else { None })
     }
 
     /// P1 F4: resolved AND no portfolio left -- the only state CloseSlab can proceed from.
