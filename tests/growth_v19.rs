@@ -1682,7 +1682,34 @@ fn legacy_parity_run(so: &PathBuf, deployed_layout: bool, with_cohort: bool) -> 
                         let at = state::asset_growth_range(&raw, i).unwrap().start
                             - percolator_prog::constants::ASSET_GROWTH_OFF
                             + 20;
-                        assert_eq!(raw[at], percolator_prog::constants::P4_FLAG_EXIT_REQUIRES_LOSS_CURRENT);
+                        if i == 0 {
+                            // authfreeze-d5d3ee7 round 2, the SECOND deliberate divergence: InitMarket births asset
+                            // 0's insurance authority + operator (profile +24 / +56) = the market's stake vault_auth
+                            // and sets p4 bit4 FROZEN. Assert exactly that, then restore the v2.1 bootstrap (the
+                            // creator) before the byte comparison.
+                            assert_eq!(
+                                raw[at],
+                                percolator_prog::constants::P4_FLAG_EXIT_REQUIRES_LOSS_CURRENT
+                                    | percolator_prog::constants::P4_FLAG_INSURANCE_AUTH_FROZEN
+                            );
+                            let stake = percolator_prog::constants::STAKE_PROGRAM_ID;
+                            let (pool, _) = Pubkey::find_program_address(
+                                &[percolator_prog::constants::STAKE_POOL_SEED, env.market.as_ref()],
+                                &stake,
+                            );
+                            let (va, _) = Pubkey::find_program_address(
+                                &[percolator_prog::constants::STAKE_VAULT_AUTHORITY_SEED, pool.as_ref()],
+                                &stake,
+                            );
+                            let base = at - 20;
+                            assert_eq!(&raw[base + 24..base + 56], va.as_ref());
+                            assert_eq!(&raw[base + 56..base + 88], va.as_ref());
+                            let creator = seeded_keypair(2).pubkey();
+                            raw[base + 24..base + 56].copy_from_slice(creator.as_ref());
+                            raw[base + 56..base + 88].copy_from_slice(creator.as_ref());
+                        } else {
+                            assert_eq!(raw[at], percolator_prog::constants::P4_FLAG_EXIT_REQUIRES_LOSS_CURRENT);
+                        }
                         raw[at] = 0;
                     }
                 }

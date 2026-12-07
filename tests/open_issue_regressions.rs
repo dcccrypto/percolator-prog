@@ -16,6 +16,7 @@ const ENGINE_LOCK_ACTIVE: u32 = 21;
 
 fn funded_env() -> V16CuEnv {
     let mut env = V16CuEnv::new();
+    env.af_plant_pre_freeze_creator_insurance_authority(); // authfreeze-d5d3ee7: domain top-up/withdraw as the creator
     let admin = env.admin.insecure_clone();
     env.top_up_insurance_domain_with_authority(&admin, 0, 100);
     env.top_up_insurance_domain_with_authority(&admin, 1, 100);

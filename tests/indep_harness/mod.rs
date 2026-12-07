@@ -433,6 +433,22 @@ pub struct InitRefusal {
 }
 
 impl V16CuEnv {
+    /// authfreeze-d5d3ee7 round 2: InitMarket births asset 0's insurance authority + operator = the market's stake
+    /// `vault_auth` PDA, FROZEN (tests/v16_five_program_crosscut.rs `authfreeze_*`). The vault_auth signs only through the
+    /// stake program. Tests whose subject is the insurance MECHANICS with a creator-held authority opt in to the
+    /// pre-freeze state with this (both keys = the creator, FROZEN bit cleared); stake-bind tests do not.
+    #[allow(dead_code)]
+    pub fn af_plant_pre_freeze_creator_insurance_authority(&mut self) {
+        let creator = self.admin.pubkey().to_bytes();
+        let mut acct = self.svm.get_account(&self.market).unwrap();
+        let mut p = state::read_asset_oracle_profile(&acct.data, 0).unwrap();
+        p.insurance_authority = creator;
+        p.insurance_operator = creator;
+        p._padding0[1] &= !0x10;
+        state::write_asset_oracle_profile(&mut acct.data, 0, &p).unwrap();
+        self.svm.set_account(self.market, acct).unwrap();
+    }
+
     pub fn new() -> Self {
         Self::new_with_market_params_and_price_move(1, 10_000, 10_000, 10_000)
     }

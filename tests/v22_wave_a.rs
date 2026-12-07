@@ -366,7 +366,8 @@ fn init_lot_market_records_lot_exp_and_p4_default() {
     init_on_fresh(&mut env, growth_init(50_000_000, Some(LOT_EXP_MAX))).expect("lot 15");
     let p = profile0(&env);
     assert_eq!(state::profile_lot_exp(&p), LOT_EXP_MAX);
-    assert_eq!(state::profile_p4_flags(&p), P4_FLAG_EXIT_REQUIRES_LOSS_CURRENT);
+    // authfreeze-d5d3ee7: InitMarket also sets bit4 INSURANCE_AUTH_FROZEN on asset 0.
+    assert_eq!(state::profile_p4_flags(&p), P4_FLAG_EXIT_REQUIRES_LOSS_CURRENT | percolator_prog::constants::P4_FLAG_INSURANCE_AUTH_FROZEN);
 }
 
 /// I-P1: the lot exponent survives ConfigureAuthMark; an EWMA reconfiguration (a mode that
@@ -384,7 +385,7 @@ fn lot_exp_is_immutable_and_the_floor_binds_the_launch_anchor() {
     let p = profile0(&env);
     assert_eq!(p.oracle_mode, 3, "AuthMark");
     assert_eq!(state::profile_lot_exp(&p), 6, "kept by ConfigureAuthMark");
-    assert_eq!(state::profile_p4_flags(&p), P4_FLAG_EXIT_REQUIRES_LOSS_CURRENT, "p4 kept");
+    assert_eq!(state::profile_p4_flags(&p), P4_FLAG_EXIT_REQUIRES_LOSS_CURRENT | percolator_prog::constants::P4_FLAG_INSURANCE_AUTH_FROZEN, "p4 kept (bit4: authfreeze)");
     // re-anchor below the floor on a growth market
     let seq = env.control_sequences(0).oracle_observation + 1;
     let admin = env.admin.insecure_clone();
