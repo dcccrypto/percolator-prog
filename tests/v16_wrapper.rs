@@ -26199,6 +26199,113 @@ fn cw02_old_defect_tag64_refuses_the_full_size_close() {
     );
 }
 
+/// K3'' tag 130 `CloseRecoveryLegAtMark` on the cw02 Recovery pair, called natively (no Clock
+/// sysvar, so `now_slot` is the authenticated slot).
+fn k3_tag130(
+    cranker: &mut TestAccount,
+    market: &mut TestAccount,
+    portfolio: &mut TestAccount,
+    asset_index: u16,
+    now_slot: u64,
+) -> Result<(), ProgramError> {
+    run_ix(
+        Instruction::CloseRecoveryLegAtMark {
+            asset_index,
+            now_slot,
+        },
+        &mut [cranker, market, portfolio],
+    )
+}
+
+/// Sets the market's `force_close_delay_slots` (the cw02 fixture configured 5) and returns the
+/// asset's shutdown slot (`last_good_oracle_slot`, the tag-130 gate anchor).
+fn k3_set_delay_and_shutdown_slot(market: &mut TestAccount, asset_index: usize, delay: u64) -> u64 {
+    let (mut cfg, group) = state::read_market(&market.data).unwrap();
+    cfg.force_close_delay_slots = delay;
+    state::write_market(&mut market.data, &cfg, &group).unwrap();
+    let shutdown = state::read_asset_oracle_profile(&market.data, asset_index)
+        .unwrap()
+        .last_good_oracle_slot;
+    assert!(shutdown != 0, "asset was shut down at a real slot");
+    shutdown
+}
+
+/// Calls tag 130 at `slot`: expects `Custom(21)` with neither the market nor the portfolio
+/// written (native call, no runtime rollback behind it).
+fn k3_tag130_refused_writes_nothing(
+    cranker: &mut TestAccount,
+    market: &mut TestAccount,
+    portfolio: &mut TestAccount,
+    slot: u64,
+    label: &str,
+) {
+    let (m0, p0) = (market.data.clone(), portfolio.data.clone());
+    let r = k3_tag130(cranker, market, portfolio, 1, slot);
+    assert_eq!(
+        r,
+        Err(percolator_prog::error::PercolatorError::EngineLockActive.into()),
+        "{label}: refused Custom(21)"
+    );
+    assert_eq!(r, Err(ProgramError::Custom(21)), "{label}");
+    assert!(market.data == m0, "{label}: market not written");
+    assert!(portfolio.data == p0, "{label}: portfolio not written");
+}
+
+/// Council 2026-12-07 finding 2: the delay gate is pinned at its boundary. With
+/// `force_close_delay_slots = D` (D >= 10), tag 130 at `shutdown + D - 1` is refused
+/// `Custom(21)` and writes nothing; at exactly `shutdown + D` it closes the leg.
+#[test]
+fn k3_tag130_delay_boundary_refuses_at_delay_minus_one_and_lands_at_delay() {
+    for delay in [10u64, 12, 1_000] {
+        let (mut market, mut long_account, _short, mut cranker, _lo, _, _) =
+            cw02_adl_recovery_pair();
+        let shutdown = k3_set_delay_and_shutdown_slot(&mut market, 1, delay);
+        for early in [shutdown, shutdown + delay - 1] {
+            k3_tag130_refused_writes_nothing(
+                &mut cranker,
+                &mut market,
+                &mut long_account,
+                early,
+                &format!("delay {delay}, slot shutdown+{}", early - shutdown),
+            );
+        }
+        let r = k3_tag130(&mut cranker, &mut market, &mut long_account, 1, shutdown + delay);
+        assert_eq!(r, Ok(()), "delay {delay}: lands at exactly shutdown + delay");
+        let p = state::read_portfolio(&long_account.data).unwrap();
+        if has_active_leg_for_asset(&p, 1) {
+            let leg = active_leg_for_asset(&p, 1);
+            assert_eq!(
+                leg.basis_pos_q, 0,
+                "delay {delay}: the long leg no longer holds basis: {leg:?}"
+            );
+        }
+    }
+}
+
+/// Toly's floor (percolator-lean d5d3ee75 `MIN_EXIT_WINDOW = 10`): whatever the market's
+/// configured delay (1, 5, 9), tag 130 waits at least 10 slots after shutdown. Slot
+/// `shutdown + 9` is refused `Custom(21)` with nothing written, `shutdown + 10` lands.
+#[test]
+fn k3_tag130_exit_window_floor_is_ten_slots() {
+    assert_eq!(percolator_prog::constants::MIN_EXIT_WINDOW_SLOTS, 10);
+    for delay in [1u64, 5, 9] {
+        let (mut market, mut long_account, _short, mut cranker, _lo, _, _) =
+            cw02_adl_recovery_pair();
+        let shutdown = k3_set_delay_and_shutdown_slot(&mut market, 1, delay);
+        for early in [shutdown + delay, shutdown + 9] {
+            k3_tag130_refused_writes_nothing(
+                &mut cranker,
+                &mut market,
+                &mut long_account,
+                early,
+                &format!("configured delay {delay}, slot shutdown+{}", early - shutdown),
+            );
+        }
+        let r = k3_tag130(&mut cranker, &mut market, &mut long_account, 1, shutdown + 10);
+        assert_eq!(r, Ok(()), "configured delay {delay}: lands at shutdown + 10");
+    }
+}
+
 /// Site enumeration, re-pinned. Before B-3 there were FOUR `basis_pos_q.unsigned_abs()`
 /// occurrences: the two tag-64 clamp lines and two signed-position READS. The clamp is
 /// gone, so only the reads remain.

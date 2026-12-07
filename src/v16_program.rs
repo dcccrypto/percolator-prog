@@ -935,6 +935,12 @@ pub mod constants {
     /// defer to. This diverges deliberately.
     pub const MIN_PERMISSIONLESS_RESOLVE_STALE_SLOTS: u64 = 9_000;
     pub const MAX_FORCE_CLOSE_DELAY_SLOTS: u64 = 10_000_000;
+    /// K3'' (sync d5d3ee7): the least exit window the permissionless single-leg close (tag 130)
+    /// waits after an asset's shutdown, whatever `force_close_delay_slots` says. Toly
+    /// percolator-lean d5d3ee75 `MIN_EXIT_WINDOW = 10` (Layout.lean:24, checked Program.lean:911)
+    /// gates Op 13 the same way, so an owner always gets at least 10 slots to exit before a
+    /// stranger can settle the leg at the frozen mark.
+    pub const MIN_EXIT_WINDOW_SLOTS: u64 = 10;
     pub const MIN_INSURANCE_WITHDRAW_FLOOR_UNITS: u128 = 10;
     /// Fork B-11 upper bound on per-asset `max_staleness_secs`. v16 baseline
     /// has no upper bound — an operator could configure unbounded oracle
@@ -20275,7 +20281,8 @@ pub mod processor {
     /// Gates are tag 64's (same mapping of Toly's `windDownSlot + exitWindow` to our
     /// `last_good_oracle_slot + force_close_delay_slots`, Toly :1933-1935): market Live and not
     /// matured into a permissionless resolve, `force_close_delay_slots != 0`, asset lifecycle
-    /// Recovery, delay elapsed (else `EngineLockActive`, Toly `exitWindowActive` 117), frozen mark
+    /// Recovery, delay elapsed -- `max(force_close_delay_slots, MIN_EXIT_WINDOW_SLOTS = 10)`, Toly
+    /// `exitWindow >= MIN_EXIT_WINDOW` -- (else `EngineLockActive`, Toly `exitWindowActive` 117), frozen mark
     /// valid. The engine (`close_recovery_leg_at_mark_not_atomic`) settles the leg's K/F the
     /// ordinary way -- a GAIN is credited and kept as a claim (Toly `creditSatGain` :679,
     /// `freeLegIfEmpty` :395), never forfeited -- and the holder pays its own LOSS (B chunk at the
@@ -20330,9 +20337,14 @@ pub mod processor {
         }
         let profile = read_oracle_profile_from_view(&group, &cfg, asset_index_usize)?;
         let shutdown_slot = profile.last_good_oracle_slot;
+        // Toly's exit window: at least MIN_EXIT_WINDOW_SLOTS (10) even if the market's delay is
+        // configured lower (the config floor stays 1 for tag 64 / CloseResolved; see spec.md).
         if shutdown_slot == 0
             || authenticated_slot < shutdown_slot
-            || authenticated_slot.saturating_sub(shutdown_slot) < cfg.force_close_delay_slots
+            || authenticated_slot.saturating_sub(shutdown_slot)
+                < cfg
+                    .force_close_delay_slots
+                    .max(constants::MIN_EXIT_WINDOW_SLOTS)
         {
             return Err(PercolatorError::EngineLockActive.into());
         }

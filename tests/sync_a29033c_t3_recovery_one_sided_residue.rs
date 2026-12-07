@@ -1143,22 +1143,30 @@ fn recovery_one_sided_residue_exits_without_owner() {
         "L keeps its result at the frozen mark (flat price: nothing lost, nothing forfeited)"
     );
     let a = env.asset();
-    // "Exit" for one asset of a Live multi-asset market: the asset holds no position on either
-    // side (Toly's resolve precondition, Program.lean:1988-1991). Retiring the empty slot is
-    // market-authority housekeeping (slot reuse) and moves nobody's funds.
+    // "Exit" for one asset of a Live multi-asset market, stated exactly (council r1 finding 10):
+    // the asset holds no position on either side -- Toly's resolve precondition
+    // (Program.lean:1988-1991: all OI / raw basis / active legs zero) -- and neither account
+    // still holds a leg on it. Departure (spec.md K3'' (i)): the emptied asset STAYS in
+    // Recovery (Toly resolves permissionlessly; ours leaves RETIRE of the empty slot to the
+    // market authority, which moves no funds). Both facts are asserted, not either/or.
     let empty = a.oi_long == 0
         && a.oi_short == 0
         && a.stored_long == 0
         && a.stored_short == 0
         && a.pending_long == 0
         && a.pending_short == 0;
-    let exited = env.mode() == MarketModeV16::Resolved
-        || a.lifecycle != AssetLifecycleV16::Recovery
-        || empty;
     assert!(
-        exited,
-        "asset 1 emptied / left Recovery or the market resolved without the long owner: {a:?} {:?}",
+        empty,
+        "asset 1 emptied without the long owner: {a:?} {:?}",
         env.mode()
+    );
+    assert!(!env.leg(l).active, "L holds no leg on asset 1");
+    assert!(!env.leg(s).active, "S holds no leg on asset 1");
+    assert_eq!(env.mode(), MarketModeV16::Live, "market stays Live (asset-level exit)");
+    assert_eq!(
+        a.lifecycle,
+        AssetLifecycleV16::Recovery,
+        "documented departure (i): the empty asset stays Recovery until the authority retires it"
     );
     let dest = env.token_account(so.pubkey());
     let cap = env.leg(s).capital;
