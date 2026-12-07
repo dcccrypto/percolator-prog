@@ -7642,3 +7642,92 @@ fn audit660_f4101_crank_never_grows_a_non_portfolio_program_account() {
     let d2 = env.new_depositor();
     env.earn_deposit(&d2, 1_000_000, None).expect("ledger + registry still usable after the attack");
 }
+
+/// #749 (fork-only path): VaultLpSettleResolved (tag 101) is permissionless and its payout goes to
+/// the junior owner's token account. A stranger cannot route that payout to the creator's
+/// secondary mint; the junior owner itself, signing as the caller, may.
+#[test]
+fn issue749_settle_resolved_junior_payout_is_primary_mint_unless_the_junior_signs() {
+    let run = |caller_is_junior: bool| -> Result<(), String> {
+        let mut env = Env::new(Params::default());
+        let admin = env.admin.insecure_clone();
+        // Tag 60 (vault still empty): a secondary mint of the creator's making.
+        let junk = Pubkey::new_unique();
+        env.svm
+            .set_account(
+                junk,
+                Account {
+                    lamports: 1_000_000_000,
+                    data: make_mint_data(),
+                    owner: spl_token::ID,
+                    executable: false,
+                    rent_epoch: 0,
+                },
+            )
+            .unwrap();
+        let authority_epoch =
+            state::read_asset_control_sequences(&env.svm.get_account(&env.market).unwrap().data, 0)
+                .unwrap()
+                .authority_epoch;
+        let mint = env.mint;
+        let market = env.market;
+        env.send(
+            ProgInstruction::UpdateBaseUnitMints {
+                primary_mint: mint.to_bytes(),
+                secondary_mint: junk.to_bytes(),
+                authority_epoch,
+            },
+            vec![
+                AccountMeta::new(admin.pubkey(), true),
+                AccountMeta::new(market, false),
+                AccountMeta::new_readonly(mint, false),
+                AccountMeta::new_readonly(junk, false),
+            ],
+            &[&admin],
+        )
+        .expect("tag 60 on an empty vault");
+        let lp = env.bind(1_000);
+        let d = env.new_depositor();
+        env.earn_deposit(&d, 10_000_000, Some(lp.portfolio)).expect("earn");
+        env.junior_deposit_as(&admin, lp.portfolio, 20_000_000).expect("junior");
+        env.resolve();
+        let junk_vault = canonical_vault_ata(&env.vault_authority, &junk);
+        env.svm
+            .set_account(
+                junk_vault,
+                Account {
+                    lamports: 1_000_000_000,
+                    data: make_token_data(junk, env.vault_authority, 20_000_000),
+                    owner: spl_token::ID,
+                    executable: false,
+                    rent_epoch: 0,
+                },
+            )
+            .unwrap();
+        let junk_dest = env.token_account(junk, admin.pubkey(), 0);
+        let caller = if caller_is_junior { admin.insecure_clone() } else { Keypair::new() };
+        env.svm.airdrop(&caller.pubkey(), 10_000_000_000).unwrap();
+        env.svm.expire_blockhash();
+        env.send(
+            ProgInstruction::VaultLpSettleResolved { topup: 0 },
+            vec![
+                AccountMeta::new(caller.pubkey(), true),
+                AccountMeta::new(env.market, false),
+                AccountMeta::new_readonly(env.registry, false),
+                AccountMeta::new(env.vault_lp, false),
+                AccountMeta::new(lp.portfolio, false),
+                AccountMeta::new(env.ledger, false),
+                AccountMeta::new_readonly(env.sibling, false),
+                AccountMeta::new(junk_dest, false),
+                AccountMeta::new(junk_vault, false),
+                AccountMeta::new_readonly(env.vault_authority, false),
+                AccountMeta::new_readonly(spl_token::ID, false),
+                AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
+            ],
+            &[&caller],
+        )
+    };
+    let stranger = run(false);
+    err_has(&stranger, PercolatorError::InvalidMint);
+    run(true).expect("the junior owner, signing, may name the secondary mint");
+}
