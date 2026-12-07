@@ -30709,16 +30709,18 @@ fn v16_wrapper_recovery_reduction_stays_open_after_the_stale_window() {
 }
 
 // ── v22(d5d3ee7): optional bounded insurance fronting (Khubair decision 2) ───────────────────
-// Toly percolator-lean d5d3ee75 realizeWinnerPnl branch 3 (Program.lean:572-592). The InitMarket
-// wire form of `max_front_bps` is pinned in tests/v22_insurance_fronting_wire.rs; here the
-// birth-frozen byte is written straight into asset 0's profile (the same bytes InitMarketV22
-// writes) so the tag 28 / tag 5 handler paths run on the legacy InitMarket fixture.
+// Toly percolator-lean realizeWinnerPnl branches 2/3 (Program.lean:577-607 @06b4f17). The InitMarket
+// wire form of `max_front_bps` is pinned in tests/v22_band_rent.rs; here the birth-frozen policy is
+// written straight into ENGINE state (asset 0's `front_policy_word`, the same word InitMarketV22
+// writes through `set_front_max_bps_not_atomic`) so the tag 28 / tag 5 handler paths run on the
+// legacy InitMarket fixture.
 
 fn front_set_bps(market: &mut TestAccount, bps: u16) {
-    let mut profile = state::read_asset_oracle_profile(&market.data, 0).unwrap();
-    let i = percolator_prog::constants::PROFILE_MAX_FRONT_BPS_IDX;
-    profile._padding0[i..i + 2].copy_from_slice(&bps.to_le_bytes());
-    state::write_asset_oracle_profile(&mut market.data, 0, &profile).unwrap();
+    if bps == 0 {
+        return;
+    }
+    let (_cfg, mut group) = state::market_view_mut(&mut market.data).unwrap();
+    group.set_front_max_bps_not_atomic(bps).unwrap();
 }
 
 /// Market with `ins` atoms of insurance (tag 9 splits it over asset 0's domains) and one
@@ -30792,22 +30794,39 @@ fn v22_front_off_by_default_tag28_unchanged() {
     assert_eq!(state::read_portfolio(&portfolio.data).unwrap().capital, 0);
 }
 
-/// `max_front_bps = 10_000`: tag 28 pays the 40-atom claim from the winners' insurance domain
-/// (W = 1 ^ 1 = 0) at once; the outstanding front is recorded on source domain 1.
+/// Round 3 (F-D2, Toly every-settle): with `max_front_bps = 10_000` the fixture's own tag 5
+/// PermissionlessCrank (a settle) already fronts the 40-atom unbacked claim from the winners'
+/// insurance domain (W = 1 ^ 1 = 0) into capital; tag 28 then has nothing left to convert.
 #[test]
-fn v22_front_tag28_fronts_unbacked_claim_from_insurance() {
-    let (_admin, mut market, mut owner, mut portfolio) = front_fixture(10_000, 1_000);
+fn v22_front_tag5_crank_settle_fronts_unbacked_claim() {
+    let (_admin, market, _owner, portfolio) = front_fixture(10_000, 1_000);
+    let (_, g1) = state::read_market(&market.data).unwrap();
+    let acct = state::read_portfolio(&portfolio.data).unwrap();
+    assert_eq!(acct.capital, 40, "fronted by the crank's settle");
+    assert_eq!(acct.pnl, 0);
+    assert_eq!(g1.insurance, 1_000 - 40);
+    assert_eq!(
+        g1.insurance_credit_reservations[1].consumed_insurance_num,
+        40 * BOUND_SCALE,
+        "insFronted analogue on source domain 1"
+    );
+    assert_eq!(g1.insurance_domain_spent[0], 40);
+}
+
+/// Tag 28 (conversion) still fronts a pending claim: here the claim was settled while the policy
+/// word was 0 (isolation device: the cap is set right after, not at birth), so it is still pending
+/// when the owner converts.
+#[test]
+fn v22_front_tag28_fronts_pending_claim_from_insurance() {
+    let (_admin, mut market, mut owner, mut portfolio) = front_fixture(0, 1_000);
+    front_set_bps(&mut market, 10_000);
     let (_, g0) = state::read_market(&market.data).unwrap();
     front_convert(&mut market, &mut owner, &mut portfolio).expect("fronted conversion");
     let (_, g1) = state::read_market(&market.data).unwrap();
     assert_eq!(state::read_portfolio(&portfolio.data).unwrap().capital, 40);
     assert_eq!(g1.insurance, g0.insurance - 40);
     assert_eq!(g1.vault, g0.vault, "no token moves");
-    assert_eq!(
-        g1.insurance_credit_reservations[1].consumed_insurance_num,
-        40 * BOUND_SCALE,
-        "insFronted analogue on source domain 1"
-    );
+    assert_eq!(g1.insurance_credit_reservations[1].consumed_insurance_num, 40 * BOUND_SCALE);
     assert_eq!(g1.insurance_domain_spent[0], g0.insurance_domain_spent[0] + 40);
 }
 
@@ -30822,22 +30841,33 @@ fn v22_front_tag28_cap_too_small_is_plain_conversion() {
     assert_eq!(g1.insurance_credit_reservations[1].consumed_insurance_num, 0);
 }
 
-/// The fronting cap is birth-frozen: a profile carrying a value above 10_000 is refused by the
-/// profile validator, and every profile rebuild carries the stored value.
+/// Round 3: the fronting cap is ENGINE state, birth-frozen: InitMarket's write is the only one;
+/// a second, different value is refused; > 10_000 is refused; the profile pad is back to zero and a
+/// profile rebuild cannot carry or change a cap; the G9 mirror lands next to it.
 #[test]
-fn v22_front_profile_validator_bounds_and_carry() {
+fn v22_front_policy_is_engine_state_and_birth_frozen() {
     let mut admin = signer();
     let mut market = market_account();
     let _ = init_market(&mut admin, &mut market);
     front_set_bps(&mut market, 7_500);
+    {
+        let (_cfg, mut group) = state::market_view_mut(&mut market.data).unwrap();
+        assert_eq!(group.stored_front_policy().max_front_bps, 7_500);
+        assert!(group.set_front_max_bps_not_atomic(5_000).is_err(), "birth-frozen");
+        assert!(group.set_front_max_bps_not_atomic(10_001).is_err());
+        group.set_front_external_receivable_not_atomic(42).unwrap();
+        assert_eq!(group.stored_front_policy().external_receivable_atoms, 42);
+    }
     let profile = state::read_asset_oracle_profile(&market.data, 0).unwrap();
-    assert_eq!(state::profile_max_front_bps(&profile), 7_500);
-    let carried = state::carried_profile_padding0(&profile, profile.oracle_mode).unwrap();
-    let i = percolator_prog::constants::PROFILE_MAX_FRONT_BPS_IDX;
-    assert_eq!(u16::from_le_bytes([carried[i], carried[i + 1]]), 7_500);
+    assert_eq!(profile._padding0[2..], [0u8; 3], "profile pad no longer holds the cap");
     let mut bad = profile;
-    bad._padding0[i..i + 2].copy_from_slice(&10_001u16.to_le_bytes());
-    assert!(state::validate_asset_oracle_profile(&bad).is_err());
+    bad._padding0[2] = 1;
+    assert!(state::validate_asset_oracle_profile(&bad).is_err(), "pad bytes stay reserved");
+    // The host read/write round trip keeps the engine policy words.
+    let (cfg, group) = state::read_market(&market.data).unwrap();
+    state::write_market(&mut market.data, &cfg, &group).unwrap();
+    let (_cfg, group) = state::market_view_mut(&mut market.data).unwrap();
+    assert_eq!(group.stored_front_policy().max_front_bps, 7_500);
 }
 
 /// afr4 signer audit (defence in depth for the round-3 vetoes): the Resolved, UNSIGNED domain payout (tag 50

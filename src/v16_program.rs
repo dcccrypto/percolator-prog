@@ -869,12 +869,9 @@ pub mod constants {
     pub const LOT_PRICE_FLOOR_E6: u64 = 10_000_000;
     /// Phase 4: `AssetOracleProfileV16::_padding0[1]` (profile byte +20) holds `p4_flags`.
     pub const PROFILE_P4_FLAGS_IDX: usize = 1;
-    /// v22(d5d3ee7) insurance fronting: `AssetOracleProfileV16::_padding0[2..4]` (profile bytes
-    /// +21..+23, u16 LE) of asset 0 hold the market's birth-frozen `max_front_bps` (Toly
-    /// `Market.maxFrontBps`, Layout.lean:130). Written once by InitMarket, carried by every
-    /// profile rebuild, never rewritten. 0 = fronting off (the default).
-    pub const PROFILE_MAX_FRONT_BPS_IDX: usize = 2;
-    /// Toly `maxFrontBps <= BPS_DEN` (Program.lean:906).
+    /// v22(d5d3ee7) insurance fronting: Toly `maxFrontBps <= BPS_DEN` (Program.lean:906). The
+    /// market's birth-frozen `max_front_bps` is ENGINE state since round 3 (asset 0's
+    /// `front_policy_word`, written once by InitMarket), so every engine settle reads it.
     pub const MAX_FRONT_BPS_MAX: u16 = 10_000;
     /// p4_flags bit0 = INS_UNITS_REQUIRED (item 6, Wave D, set only by tag 116) and bit1 =
     /// ORACLE_GRAD_ARMED (item 4) is reserved for its builder and stays refused by the
@@ -4928,17 +4925,7 @@ pub mod state {
         lot_exp <= crate::constants::LOT_EXP_MAX
             && lot_mode_ok
             && profile_p4_flags(profile) & !crate::constants::P4_FLAGS_KNOWN_MASK == 0
-            && profile_max_front_bps(profile) <= crate::constants::MAX_FRONT_BPS_MAX
-            && profile._padding0[4] == 0
-    }
-
-    const _: () = assert!(core::mem::offset_of!(AssetOracleProfileV16, _padding0) == 19);
-
-    /// v22(d5d3ee7): the market's birth-frozen insurance-fronting cap (asset 0's profile).
-    #[inline]
-    pub fn profile_max_front_bps(profile: &AssetOracleProfileV16) -> u16 {
-        let i = crate::constants::PROFILE_MAX_FRONT_BPS_IDX;
-        u16::from_le_bytes([profile._padding0[i], profile._padding0[i + 1]])
+            && profile._padding0[2..] == [0u8; 3]
     }
 
     /// Phase 4 profile bytes every NEW profile starts with: lot 0, EXIT_REQUIRES_LOSS_CURRENT
@@ -4966,10 +4953,6 @@ pub mod state {
         let mut out = [0u8; 5];
         out[crate::constants::PROFILE_LOT_EXP_IDX] = lot_exp;
         out[crate::constants::PROFILE_P4_FLAGS_IDX] = profile_p4_flags(existing);
-        // v22(d5d3ee7): max_front_bps is birth-frozen; a rebuild carries it unchanged.
-        let i = crate::constants::PROFILE_MAX_FRONT_BPS_IDX;
-        out[i] = existing._padding0[i];
-        out[i + 1] = existing._padding0[i + 1];
         Ok(out)
     }
 
@@ -6132,6 +6115,12 @@ pub mod state {
             slot.backing_short = percolator::BackingBucketV16Account::from_runtime(
                 &group.source_backing_buckets[short_domain],
             );
+            // v22 fronting r3: `front_policy_word` is engine config the runtime reservation does
+            // not carry (max_front_bps / G9 mirror on asset 0): keep the stored words.
+            let (policy_long, policy_short) = (
+                slot.insurance_reservation_long.front_policy_word,
+                slot.insurance_reservation_short.front_policy_word,
+            );
             slot.insurance_reservation_long =
                 percolator::InsuranceCreditReservationV16Account::from_runtime(
                     &group.insurance_credit_reservations[long_domain],
@@ -6140,6 +6129,8 @@ pub mod state {
                 percolator::InsuranceCreditReservationV16Account::from_runtime(
                     &group.insurance_credit_reservations[short_domain],
                 );
+            slot.insurance_reservation_long.front_policy_word = policy_long;
+            slot.insurance_reservation_short.front_policy_word = policy_short;
             *asset_slot_wire_mut(data, i)? = slot;
             i += 1;
         }
@@ -15549,44 +15540,6 @@ pub mod processor {
         Ok(())
     }
 
-    /// v22(d5d3ee7): the engine fronting policy for this market: the birth-frozen `max_front_bps`
-    /// (set at InitMarket, stored in asset 0's profile, applied to every asset's own I and F), and
-    /// the G9 receivable (the fill-time halt mirror, a conservative upper bound of the backstop
-    /// outstanding) sharing asset 0's cap. The 150-slot ramp/bankruptcy cooldown is engine state
-    /// stamped per asset at the event (round 2, F-D3): the wrapper supplies no timer.
-    /// Cheap read (no profile copy) of asset 0's `max_front_bps`: profile `_padding0[2..4]` is
-    /// wrapper-slot bytes +21..+23 (profile at slot +0, `_padding0` at profile +19, const-asserted).
-    #[inline]
-    fn front_bps_raw_view(group: &state::MarketViewMutV16<'_>) -> u16 {
-        let i = 19 + constants::PROFILE_MAX_FRONT_BPS_IDX;
-        group
-            .markets
-            .first()
-            .and_then(|m| m.wrapper.get(i..i + 2))
-            .map(|b| u16::from_le_bytes([b[0], b[1]]))
-            .unwrap_or(0)
-    }
-
-    fn front_policy_view(
-        group: &state::MarketViewMutV16<'_>,
-        cfg: &WrapperConfigV16,
-    ) -> Result<percolator::FrontPolicyV16, ProgramError> {
-        if front_bps_raw_view(group) == 0 {
-            return Ok(percolator::FrontPolicyV16::OFF);
-        }
-        let profile = read_oracle_profile_from_view(group, cfg, 0)?;
-        let bps = state::profile_max_front_bps(&profile);
-        if bps == 0 {
-            return Ok(percolator::FrontPolicyV16::OFF);
-        }
-        let m0 = group.markets.first().ok_or(PercolatorError::InvalidInstruction)?;
-        let draw = state::asset_vault_lp_draw_from_wrapper_bytes(&m0.wrapper)?;
-        Ok(percolator::FrontPolicyV16 {
-            max_front_bps: bps,
-            external_receivable_atoms: draw.outstanding_mirror_atoms,
-        })
-    }
-
     fn advance_control_sequence_view(
         group: &mut state::MarketViewMutV16<'_>,
         asset_index: usize,
@@ -17993,21 +17946,20 @@ pub mod processor {
         Ok(())
     }
 
-    /// v22(d5d3ee7): write asset 0's birth-frozen insurance-fronting cap once, at InitMarket
-    /// (Toly CreateMarket, Program.lean:903-935). Never rewritten afterwards.
+    /// v22(d5d3ee7): write the market's birth-frozen insurance-fronting cap once, at InitMarket
+    /// (Toly CreateMarket, Program.lean:903-935), into ENGINE state (asset 0's
+    /// `front_policy_word`): every engine settle path — crank, trades, liquidation, refresh, ADL
+    /// wind-down, conversion — reads it there, so no settle entry can be missed. Never rewritten.
     #[inline(never)]
     fn init_market_max_front_bps(market_ai: &AccountInfo<'_>, bps: u16) -> ProgramResult {
         if bps > constants::MAX_FRONT_BPS_MAX {
             return Err(PercolatorError::MaxFrontBpsInvalid.into());
         }
         let mut market_data = market_ai.try_borrow_mut_data()?;
-        let (cfg, mut group) = state::market_view_mut(&mut market_data)?;
-        let mut profile = read_oracle_profile_from_view(&group, &cfg, 0)?;
-        let i = constants::PROFILE_MAX_FRONT_BPS_IDX;
-        let b = bps.to_le_bytes();
-        profile._padding0[i] = b[0];
-        profile._padding0[i + 1] = b[1];
-        write_oracle_profile_to_view(&mut group, 0, &profile)
+        let (_cfg, mut group) = state::market_view_mut(&mut market_data)?;
+        group
+            .set_front_max_bps_not_atomic(bps)
+            .map_err(|_| ProgramError::from(PercolatorError::MaxFrontBpsInvalid))
     }
 
     /// authfreeze-d5d3ee7: InitMarket's birth write of asset 0's insurance keys
@@ -27568,13 +27520,9 @@ pub mod processor {
             }
             // v22(d5d3ee7): optional bounded insurance fronting (off unless the market was
             // created with max_front_bps > 0; then exactly the plain conversion whenever the
-            // engine's gate / all-or-nothing / cap test does not hold).
-            // Default markets (bps 0) read two bytes and nothing else: no profile copy.
-            let policy = if front_bps_raw_view(group) == 0 {
-                percolator::FrontPolicyV16::OFF
-            } else {
-                front_policy_view(group, cfg).map_err(|_| V16Error::InvalidConfig)?
-            };
+            // engine's gate / all-or-nothing / cap test does not hold). The policy is engine
+            // state (round 3); default markets read one 8-byte word.
+            let policy = group.stored_front_policy();
             let converted =
                 group.convert_released_pnl_to_capital_with_front_not_atomic(portfolio, policy)?;
             if converted == 0 || converted > amount {
@@ -37212,7 +37160,16 @@ pub mod processor {
             .markets
             .get_mut(asset_index)
             .ok_or(PercolatorError::InvalidInstruction)?;
-        state::asset_vault_lp_draw_to_wrapper_bytes(&mut market.wrapper[..], v)
+        state::asset_vault_lp_draw_to_wrapper_bytes(&mut market.wrapper[..], v)?;
+        // v22(d5d3ee7) fronting r3: the G9 receivable shares asset 0's fronting cap; the engine
+        // keeps a mirror of it next to the policy so every settle can read it (the single writer
+        // of the G9 record is this function). No-op on a market with fronting off.
+        if asset_index == 0 {
+            group
+                .set_front_external_receivable_not_atomic(v.outstanding_mirror_atoms)
+                .map_err(map_v16_error)?;
+        }
+        Ok(())
     }
 
     /// Adjust pot `domain`'s vault-owned counter by `atoms` (saturating on the way down: engine
@@ -44408,12 +44365,8 @@ pub mod processor {
         if portfolio_has_lagged_asset_view(&group, &lp)? {
             return Err(PercolatorError::EngineLockActive.into());
         }
-        // v22(d5d3ee7): optional bounded insurance fronting, as tag 28.
-        let policy = if front_bps_raw_view(&group) == 0 {
-            percolator::FrontPolicyV16::OFF
-        } else {
-            front_policy_view(&group, &cfg)?
-        };
+        // v22(d5d3ee7): optional bounded insurance fronting, as tag 28 (engine-stored policy).
+        let policy = group.stored_front_policy();
         let converted = group
             .convert_released_pnl_to_capital_with_front_not_atomic(&mut lp, policy)
             .map_err(map_v16_error)?;

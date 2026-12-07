@@ -7307,7 +7307,7 @@ fn v22_front_init_market_wire_roundtrip_and_canonical() {
     assert!(ProgInstruction::decode(&bad).is_err());
 }
 
-/// InitMarket writes the cap into asset 0's profile once (birth-frozen) and refuses a cap above
+/// InitMarket writes the cap into engine state once (birth-frozen) and refuses a cap above
 /// 10_000 with the named error 139 (Toly `invalidParams`, Program.lean:906).
 #[test]
 fn v22_front_init_market_writes_cap_and_refuses_above_10000() {
@@ -7316,12 +7316,16 @@ fn v22_front_init_market_writes_cap_and_refuses_above_10000() {
     p.max_front_bps = 3_000;
     c.phase4 = Some(p);
     let env = Env::new(c);
-    let profile = state::read_asset_oracle_profile(&env.svm.get_account(&env.market).unwrap().data, 0).unwrap();
-    assert_eq!(state::profile_max_front_bps(&profile), 3_000);
-    // Default market: 0.
+    // Round 3: the cap is engine state (asset 0's `front_policy_word`), not a profile byte.
+    let mut data = env.svm.get_account(&env.market).unwrap().data;
+    let (_cfg, group) = state::market_view_mut(&mut data).unwrap();
+    assert_eq!(group.stored_front_policy().max_front_bps, 3_000);
+    // Default market: 0, and the engine word stays zero (byte-identical to no fronting).
     let env0 = Env::new(band_cfg());
-    let p0 = state::read_asset_oracle_profile(&env0.svm.get_account(&env0.market).unwrap().data, 0).unwrap();
-    assert_eq!(state::profile_max_front_bps(&p0), 0);
+    let mut data0 = env0.svm.get_account(&env0.market).unwrap().data;
+    let (_cfg, group0) = state::market_view_mut(&mut data0).unwrap();
+    assert_eq!(group0.stored_front_policy().max_front_bps, 0);
+    assert_eq!(group0.markets[0].engine.insurance_reservation_long.front_policy_word.get(), 0);
     // Above 10_000: refused, named.
     let mut c = band_cfg();
     let mut p = c.phase4.unwrap();
