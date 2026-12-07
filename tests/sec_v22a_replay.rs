@@ -85,7 +85,6 @@ fn swordcat() -> LiveMarket {
             max_account_b_settlement_chunks: 10,
             max_bankrupt_close_chunks: 10,
             max_bankrupt_close_lifetime_slots: 500,
-            public_b_chunk_atoms: 1_000_000_000_000,
             maintenance_fee_per_slot: 0,
         },
         // tag 53, 2o6ud5cL…
@@ -142,7 +141,6 @@ fn backpack() -> LiveMarket {
             max_account_b_settlement_chunks: 10,
             max_bankrupt_close_chunks: 10,
             max_bankrupt_close_lifetime_slots: 500,
-            public_b_chunk_atoms: 1_000_000_000_000,
             maintenance_fee_per_slot: 0,
         },
         m_kind: 1,
@@ -1016,7 +1014,6 @@ fn r2_market() -> LiveMarket {
             max_account_b_settlement_chunks: 10,
             max_bankrupt_close_chunks: 10,
             max_bankrupt_close_lifetime_slots: 500,
-            public_b_chunk_atoms: 1_000_000_000_000,
             maintenance_fee_per_slot: 0,
         },
         m_kind: 0,
@@ -2720,11 +2717,13 @@ fn exit_requires_loss_current_is_default_and_survives_reconfiguration() {
         let d = r.env.svm.get_account(&r.env.market).unwrap().data;
         state::profile_p4_flags(&state::read_asset_oracle_profile(&d, 0).unwrap())
     };
-    assert_eq!(flags(&r), bit, "set at InitMarket");
+    // authfreeze-d5d3ee7: InitMarket also sets bit4 INSURANCE_AUTH_FROZEN on asset 0.
+    let frozen = percolator_prog::constants::P4_FLAG_INSURANCE_AUTH_FROZEN;
+    assert_eq!(flags(&r), bit | frozen, "set at InitMarket");
     let s = r.now() + 1;
     r.env.svm.warp_to_slot(s);
     r.env.configure_auth_mark_for_asset_as_admin(0, s, 1_000_000);
-    assert_eq!(flags(&r), bit, "kept by ConfigureAuthMark");
+    assert_eq!(flags(&r), bit | frozen, "kept by ConfigureAuthMark");
 }
 
 // ── I-X1 / I-X2 property: an honest third-party redeemer inside attacker-ordered touches ─────

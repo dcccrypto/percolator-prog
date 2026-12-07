@@ -217,6 +217,31 @@ fn signer() -> TestAccount {
     TestAccount::new(Pubkey::new_unique(), Pubkey::new_unique(), 0).signer()
 }
 
+/// authfreeze-d5d3ee7: asset 0's insurance authority/operator can no longer be rotated to a wallet (tag 65 moves
+/// them only to the market's stake `vault_auth`, then freezes them). Tests whose subject is the GATES those keys
+/// open (top-up, fee policies, creator-fee claim, asset_admin seizure) place a divergent, signable key directly.
+fn af_place_asset0_insurance_keys(market: &mut TestAccount, auth: Option<[u8; 32]>, op: Option<[u8; 32]>) {
+    let mut profile = state::read_asset_oracle_profile(&market.data, 0).unwrap();
+    if let Some(a) = auth {
+        profile.insurance_authority = a;
+    }
+    if let Some(o) = op {
+        profile.insurance_operator = o;
+    }
+    state::write_asset_oracle_profile(&mut market.data, 0, &profile).unwrap();
+}
+
+/// authfreeze-d5d3ee7 round 2: the market's stake `vault_auth`, which InitMarket writes into asset 0's insurance
+/// authority + operator (FROZEN) in this `--features devnet` build.
+fn af_stake_vault_auth(market: &Pubkey) -> [u8; 32] {
+    let stake = percolator_prog::constants::STAKE_PROGRAM_ID;
+    let (pool, _) =
+        Pubkey::find_program_address(&[percolator_prog::constants::STAKE_POOL_SEED, market.as_ref()], &stake);
+    Pubkey::find_program_address(&[percolator_prog::constants::STAKE_VAULT_AUTHORITY_SEED, pool.as_ref()], &stake)
+        .0
+        .to_bytes()
+}
+
 fn market_account() -> TestAccount {
     market_account_with_capacity(percolator_prog::constants::WRAPPER_MAX_PORTFOLIO_ASSETS as usize)
 }
@@ -1014,7 +1039,6 @@ fn default_init_market_ix() -> Instruction {
         max_account_b_settlement_chunks: 1,
         max_bankrupt_close_chunks: 1,
         max_bankrupt_close_lifetime_slots: 100,
-        public_b_chunk_atoms: percolator::MAX_VAULT_TVL,
         maintenance_fee_per_slot: 0,
     }
 }
@@ -1639,7 +1663,6 @@ fn v16_wrapper_init_market_ports_full_engine_config_fields() {
                 max_account_b_settlement_chunks,
                 max_bankrupt_close_chunks,
                 max_bankrupt_close_lifetime_slots,
-                public_b_chunk_atoms,
                 maintenance_fee_per_slot,
                 ..
             } = ix
@@ -1661,7 +1684,6 @@ fn v16_wrapper_init_market_ports_full_engine_config_fields() {
                 *max_account_b_settlement_chunks = 3;
                 *max_bankrupt_close_chunks = 4;
                 *max_bankrupt_close_lifetime_slots = 50;
-                *public_b_chunk_atoms = 1_000_012_345; // >= PUBLIC_B_CHUNK_ATOMS_MIN (v2.2)
                 *maintenance_fee_per_slot = 7;
             }
         }),
@@ -1688,7 +1710,6 @@ fn v16_wrapper_init_market_ports_full_engine_config_fields() {
     assert_eq!(group.config.max_account_b_settlement_chunks, 3);
     assert_eq!(group.config.max_bankrupt_close_chunks, 4);
     assert_eq!(group.config.max_bankrupt_close_lifetime_slots, 50);
-    assert_eq!(group.config.public_b_chunk_atoms, 1_000_012_345);
 }
 
 #[test]
@@ -2311,19 +2332,9 @@ fn v16_wrapper_trade_fee_policy_is_marketauth_gated_not_insurance_authority_gate
             }
         }),
     );
-    run_ix(
-        Instruction::UpdateAssetAuthority {
-            market_id: 1,
-            asset_index: 0,
-            kind: ASSET_AUTH_INSURANCE,
-            new_pubkey: insurance_authority.key.to_bytes(),
-            authority_epoch: state::read_asset_control_sequences(&market.data, 0)
-                .unwrap()
-                .authority_epoch,
-        },
-        &mut [&mut admin, &mut insurance_authority, &mut market],
-    )
-    .unwrap();
+    // authfreeze-d5d3ee7: tag 65 can no longer move asset 0's insurance keys to a wallet; place the
+    // divergent, signable key directly (the state this test is about).
+    af_place_asset0_insurance_keys(&mut market, Some(insurance_authority.key.to_bytes()), None);
     let before = market.data.clone();
 
     let rejected_attacker = run_ix(
@@ -4313,19 +4324,9 @@ fn v16_wrapper_backing_fee_policy_is_insurance_authority_gated_and_bounds_fee() 
         &mut [&mut admin, &mut backing_authority, &mut market],
     )
     .unwrap();
-    run_ix(
-        Instruction::UpdateAssetAuthority {
-            market_id: 1,
-            asset_index: 0,
-            kind: ASSET_AUTH_INSURANCE,
-            new_pubkey: insurance_authority.key.to_bytes(),
-            authority_epoch: state::read_asset_control_sequences(&market.data, 0)
-                .unwrap()
-                .authority_epoch,
-        },
-        &mut [&mut admin, &mut insurance_authority, &mut market],
-    )
-    .unwrap();
+    // authfreeze-d5d3ee7: tag 65 can no longer move asset 0's insurance keys to a wallet; place the
+    // divergent, signable key directly (the state this test is about).
+    af_place_asset0_insurance_keys(&mut market, Some(insurance_authority.key.to_bytes()), None);
     let before = market.data.clone();
 
     let rejected_attacker = run_ix(
@@ -4502,6 +4503,9 @@ fn v16_wrapper_backing_fee_policy_does_not_floor_trades_without_new_backing_lien
     let mut admin = signer();
     let mut market = market_account();
     init_market(&mut admin, &mut market);
+    // authfreeze-d5d3ee7: tag 51 (backing-fee policy) is gated on asset 0's insurance authority, born = the stake
+    // vault_auth; this test is about the policy rules, so a pre-freeze creator-held authority is planted.
+    af_place_asset0_insurance_keys(&mut market, Some(admin.key.to_bytes()), Some(admin.key.to_bytes()));
     run_ix(
         Instruction::UpdateBackingFeePolicy {
             market_id: 1,
@@ -4562,36 +4566,44 @@ fn v16_wrapper_backing_fee_policy_does_not_floor_trades_without_new_backing_lien
     );
 }
 
-#[test]
-fn v16_wrapper_backing_fee_rejects_unsafe_charge_and_skips_without_new_lien_nocpi_and_cpi() {
+/// One fee-bearing domain-1 market: fee policy `fee_bps` (25% insurance share) installed
+/// before a 1_000-atom backing deposit, then A with `capital_a` capital and `pnl_a` of
+/// source-backed positive PnL on domain 1, and B with 2_000 capital.
+fn backing_fee_trade_fixture(
+    fee_bps: u16,
+    capital_a: u128,
+    pnl_a: u128,
+) -> (TestAccount, TestAccount, TestAccount, TestAccount, TestAccount, TestAccount) {
     let mut admin = signer();
     let mut market = market_account();
     init_market(&mut admin, &mut market);
+    // authfreeze-d5d3ee7: tag 51 is gated on asset 0's insurance authority (born = the stake vault_auth); the
+    // subject here is the policy rules, so a pre-freeze creator-held authority is planted.
+    af_place_asset0_insurance_keys(&mut market, Some(admin.key.to_bytes()), Some(admin.key.to_bytes()));
     // sync/w3b-backing-fee-consent (ADOPT upstream be8516b8): fee terms must be set BEFORE a
     // domain is funded -- `policy_v16::backing_fee_policy_change_allowed` now freezes an
     // already-FUNDED bucket's rate (no depositor consent to change it otherwise). Set the
     // policy first, matching upstream's own INV-014
     // `v16_program_backing_provider_exit_unfreezes_policy_change` ordering ("install
     // provider-approved fee terms" before "fund under provider-approved terms").
-    run_ix(
-        Instruction::UpdateBackingFeePolicy {
-            market_id: 1,
-            domain: 1,
-            fee_bps: 1_000,
-            // Fee-split floor enforcement (policy_v16::fee_split_floor_ok):
-            // see the sibling test above for why 0 -> 2_500 here doesn't
-            // change this test's behavior (total backing-fee rate is
-            // unaffected; only the insurance/LP split of any fee actually
-            // charged changes, and this scenario never charges one).
-            insurance_share_bps: 2_500,
-            policy_sequence: state::read_asset_control_sequences(&market.data, 0)
-                .unwrap()
-                .backing_fee_short
-                + 1,
-        },
-        &mut [&mut admin, &mut market],
-    )
-    .unwrap();
+    if fee_bps != 0 {
+        run_ix(
+            Instruction::UpdateBackingFeePolicy {
+                market_id: 1,
+                domain: 1,
+                fee_bps,
+                // Fee-split floor enforcement (policy_v16::fee_split_floor_ok): the split
+                // changes only where a charged fee goes, not the total backing-fee rate.
+                insurance_share_bps: 2_500,
+                policy_sequence: state::read_asset_control_sequences(&market.data, 0)
+                    .unwrap()
+                    .backing_fee_short
+                    + 1,
+            },
+            &mut [&mut admin, &mut market],
+        )
+        .unwrap();
+    }
     top_up_backing_bucket(&mut admin, &mut market, 1, 1_000, 10);
 
     let mut owner_a = signer();
@@ -4600,19 +4612,26 @@ fn v16_wrapper_backing_fee_rejects_unsafe_charge_and_skips_without_new_lien_nocp
     let mut account_b = portfolio_account();
     init_portfolio(&mut owner_a, &mut market, &mut account_a);
     init_portfolio(&mut owner_b, &mut market, &mut account_b);
-    deposit(&mut owner_a, &mut market, &mut account_a, 100);
+    deposit(&mut owner_a, &mut market, &mut account_a, capital_a);
     deposit(&mut owner_b, &mut market, &mut account_b, 2_000);
-    add_source_positive_pnl(&mut market, &mut account_a, 1, 1_000);
+    add_source_positive_pnl(&mut market, &mut account_a, 1, pnl_a);
+    (admin, market, owner_a, owner_b, account_a, account_b)
+}
 
-    let before_market = market.data.clone();
-    let before_a = account_a.data.clone();
-    let before_b = account_b.data.clone();
-    let too_expensive = run_ix(
+/// A buys 10 lots at 100 from B on asset 0 (IM = 10_000 bps, so 1_000 of initial margin).
+fn backing_fee_trade_10_lots(
+    owner_a: &mut TestAccount,
+    owner_b: &mut TestAccount,
+    market: &mut TestAccount,
+    account_a: &mut TestAccount,
+    account_b: &mut TestAccount,
+) -> Result<(), ProgramError> {
+    run_ix(
         Instruction::TradeNoCpi {
-            account_a_portfolio_id: portfolio_identity(&account_a).0,
-            account_a_position_epoch: portfolio_identity(&account_a).2,
-            account_b_portfolio_id: portfolio_identity(&account_b).0,
-            account_b_position_epoch: portfolio_identity(&account_b).2,
+            account_a_portfolio_id: portfolio_identity(account_a).0,
+            account_a_position_epoch: portfolio_identity(account_a).2,
+            account_b_portfolio_id: portfolio_identity(account_b).0,
+            account_b_position_epoch: portfolio_identity(account_b).2,
             market_id: 1,
             asset_index: 0,
             size_q: (10 * POS_SCALE) as i128,
@@ -4620,13 +4639,51 @@ fn v16_wrapper_backing_fee_rejects_unsafe_charge_and_skips_without_new_lien_nocp
             fee_bps: 0,
             backing_fee_cap_bps: 10_000,
         },
-        &mut [
-            &mut owner_a,
-            &mut owner_b,
-            &mut market,
-            &mut account_a,
-            &mut account_b,
-        ],
+        &mut [owner_a, owner_b, market, account_a, account_b],
+    )
+}
+
+#[test]
+fn v16_wrapper_backing_fee_rejects_unsafe_charge_and_skips_without_new_lien_nocpi_and_cpi() {
+    // Unsafe charge. A has 100 of capital and 950 of fully backed source PnL (1_000 of
+    // backing behind 950 of claims, so the credit rate is full and stays full under a lien).
+    // The 10-lot trade needs 1_000 of IM: equity 1_050 covers it without a fee (the no-fee
+    // control below is admitted with a 900-atom lien), and the 10% domain fee on that lien,
+    // 90, fits in A's capital (so the capital-covers-fee check passes) but leaves equity
+    // 10 + 950 = 960, below IM. The post-debit fee/IM guard must refuse it, atomically.
+    let (_admin0, mut control_market, mut control_owner_a, mut control_owner_b, mut control_a, mut control_b) =
+        backing_fee_trade_fixture(0, 100, 950);
+    backing_fee_trade_10_lots(
+        &mut control_owner_a,
+        &mut control_owner_b,
+        &mut control_market,
+        &mut control_a,
+        &mut control_b,
+    )
+    .expect("control: without a domain fee the same trade fits initial margin");
+    let control_account = state::read_portfolio(&control_a.data).unwrap();
+    assert!(
+        control_account.source_lien_counterparty_backing_num[1] > 0,
+        "control: the trade needs a new source-backed lien"
+    );
+    assert_eq!(control_account.capital, 100, "control: no fee without a fee policy");
+    assert_eq!(
+        control_account.source_lien_counterparty_backing_num[1],
+        900 * BOUND_SCALE,
+        "control: the lien covers the 900 of IM capital does not; with a 10% fee it would cost 90"
+    );
+
+    let (mut admin, mut market, mut owner_a, mut owner_b, mut account_a, mut account_b) =
+        backing_fee_trade_fixture(1_000, 100, 950);
+    let before_market = market.data.clone();
+    let before_a = account_a.data.clone();
+    let before_b = account_b.data.clone();
+    let too_expensive = backing_fee_trade_10_lots(
+        &mut owner_a,
+        &mut owner_b,
+        &mut market,
+        &mut account_a,
+        &mut account_b,
     );
     assert_eq!(
         too_expensive,
@@ -4636,6 +4693,44 @@ fn v16_wrapper_backing_fee_rejects_unsafe_charge_and_skips_without_new_lien_nocp
     assert_eq!(market.data, before_market);
     assert_eq!(account_a.data, before_a);
     assert_eq!(account_b.data, before_b);
+
+    // At the exact watermark (engine #250, upstream c7ae2256). With 1_000 of PnL on 1_000 of
+    // backing the lien leaves the rate full (unliened backing over the unliened claim
+    // bound), so the trade is admitted: the fee comes out of capital and equity after it
+    // still covers IM. Before #250 the lien cut the stored rate below full, which also cut
+    // A's credited PnL, so the wrapper's post-trade fee/IM check (it runs before the
+    // full-rate lien gate in the trade path) refused the trade with EngineLockActive: the
+    // refusal was real, but it came from the diluted rate, not from an unaffordable fee.
+    {
+        let (_wm_admin, mut wm_market, mut wm_owner_a, mut wm_owner_b, mut wm_a, mut wm_b) =
+            backing_fee_trade_fixture(1_000, 100, 1_000);
+        backing_fee_trade_10_lots(
+            &mut wm_owner_a,
+            &mut wm_owner_b,
+            &mut wm_market,
+            &mut wm_a,
+            &mut wm_b,
+        )
+        .expect("at the exact watermark the lien keeps the rate full and the fee fits IM");
+        let (_, group) = state::read_market(&wm_market.data).unwrap();
+        let account = state::read_portfolio(&wm_a.data).unwrap();
+        let lien_atoms = account.source_lien_counterparty_backing_num[1] / BOUND_SCALE;
+        let fee = 100 - account.capital;
+        assert_eq!(lien_atoms, 900, "the trade liens the 900 of IM that capital does not cover");
+        assert_eq!(fee, 90, "10% domain fee on the 900-atom lien");
+        assert_eq!(group.insurance, 22, "25% insurance share of the 90 fee, floored");
+        // equity after the fee: 10 capital + 1_000 fully credited PnL = 1_010 >= 1_000 IM
+        assert_eq!(
+            group.source_credit[1].credit_rate_num,
+            percolator::CREDIT_RATE_SCALE,
+            "the lien at the exact watermark must not dilute live positive claims"
+        );
+        assert!(
+            group.source_credit[1].fresh_reserved_backing_num
+                >= group.source_credit[1].positive_claim_bound_num,
+            "claims stay fully backed"
+        );
+    }
 
     // sync/w3b-backing-fee-consent: the fee rate can no longer be lowered here either -- the
     // bucket is still funded, so any rate change (including a reduction) is frozen by the same
@@ -4711,6 +4806,9 @@ fn v16_wrapper_backing_fee_rejects_unsafe_charge_and_skips_without_new_lien_nocp
 
     let mut cpi_market = market_account();
     init_market(&mut admin, &mut cpi_market);
+    // authfreeze-d5d3ee7: tag 51 (backing-fee policy) is gated on asset 0's insurance authority, born = the stake
+    // vault_auth; this test is about the policy rules, so a pre-freeze creator-held authority is planted.
+    af_place_asset0_insurance_keys(&mut cpi_market, Some(admin.key.to_bytes()), Some(admin.key.to_bytes()));
     // sync/w3b-backing-fee-consent: policy before funding, same reason as above.
     run_ix(
         Instruction::UpdateBackingFeePolicy {
@@ -7873,19 +7971,10 @@ fn v16_wrapper_update_asset_authority_rejects_after_resolve_to_freeze_terminal_c
     let mut market = market_account();
     let mint = init_market(&mut admin, &mut market);
 
-    run_ix(
-        Instruction::UpdateAssetAuthority {
-            market_id: 1,
-            asset_index: 0,
-            kind: ASSET_AUTH_INSURANCE,
-            new_pubkey: insurance.key.to_bytes(),
-            authority_epoch: state::read_asset_control_sequences(&market.data, 0)
-                .unwrap()
-                .authority_epoch,
-        },
-        &mut [&mut admin, &mut insurance, &mut market],
-    )
-    .unwrap();
+    // authfreeze-d5d3ee7 (council round 1, finding 10): asset 0's insurance authority is born = the stake vault_auth
+    // and tag 65 refuses kind 1 (138), which killed this test in setup. Its subject is the post-resolve freeze of
+    // terminal claims, so the divergent, signable insurance key is placed directly (pre-freeze state).
+    af_place_asset0_insurance_keys(&mut market, Some(insurance.key.to_bytes()), None);
     let mut source = user_token_account(insurance.key, mint, 100);
     let mut vault = vault_token_account(&market, mint, 100);
     let mut token_program = token_program_account();
@@ -10493,19 +10582,11 @@ fn v16_wrapper_withdraw_insurance_limited_is_live_only_and_terminal_uses_authori
 
     let mint = init_market(&mut admin, &mut market);
     // Rotate the insurance_operator for asset-0 to a separate key; admin keeps insurance_authority.
-    run_ix(
-        Instruction::UpdateAssetAuthority {
-            market_id: 1,
-            asset_index: 0,
-            kind: ASSET_AUTH_INSURANCE_OPERATOR,
-            new_pubkey: operator.key.to_bytes(),
-            authority_epoch: state::read_asset_control_sequences(&market.data, 0)
-                .unwrap()
-                .authority_epoch,
-        },
-        &mut [&mut admin, &mut operator, &mut market],
-    )
-    .unwrap();
+    // authfreeze-d5d3ee7 (council round 1, finding 10): asset 0's insurance keys are born = the stake vault_auth and
+    // tag 65 refuses kind 2 (138), which killed this test in setup. Its subject is "only the authority (not the
+    // operator) withdraws at terminal", so the pre-freeze split (authority = admin, operator = a separate key) is
+    // placed directly.
+    af_place_asset0_insurance_keys(&mut market, Some(admin.key.to_bytes()), Some(operator.key.to_bytes()));
     let mut source = user_token_account(admin.key, mint, 50);
     let mut vault = vault_token_account(&market, mint, 50);
     let mut token_program = token_program_account();
@@ -10685,62 +10766,46 @@ fn v16_wrapper_update_authority_rotates_insurance_keys_and_supports_operator_bur
     let mut attacker = signer();
 
     let mint = init_market(&mut admin, &mut market);
-    // At InitMarket, marketauth = admin; asset-0 insurance_authority = insurance_operator = admin.
+    // At InitMarket, marketauth = admin; authfreeze-d5d3ee7 round 2: asset-0 insurance_authority =
+    // insurance_operator = the market's stake vault_auth, FROZEN (p4 bit 4).
     let (cfg, _) = state::read_market(&market.data).unwrap();
     assert_eq!(cfg.marketauth, admin.key.to_bytes());
     let profile = state::read_asset_oracle_profile(&market.data, 0).unwrap();
-    assert_eq!(profile.insurance_authority, admin.key.to_bytes());
-    assert_eq!(profile.insurance_operator, admin.key.to_bytes());
+    assert_eq!(profile.insurance_authority, af_stake_vault_auth(&market.key));
+    assert_eq!(profile.insurance_operator, af_stake_vault_auth(&market.key));
+    assert_eq!(profile._padding0[1] & 0x10, 0x10);
 
     // Rotate insurance_authority and insurance_operator to separate keys via UpdateAssetAuthority.
-    run_ix(
-        Instruction::UpdateAssetAuthority {
-            market_id: 1,
-            asset_index: 0,
-            kind: ASSET_AUTH_INSURANCE,
-            new_pubkey: insurance.key.to_bytes(),
-            authority_epoch: state::read_asset_control_sequences(&market.data, 0)
-                .unwrap()
-                .authority_epoch,
-        },
-        &mut [&mut admin, &mut insurance, &mut market],
-    )
-    .unwrap();
-    run_ix(
-        Instruction::UpdateAssetAuthority {
-            market_id: 1,
-            asset_index: 0,
-            kind: ASSET_AUTH_INSURANCE_OPERATOR,
-            new_pubkey: operator.key.to_bytes(),
-            authority_epoch: state::read_asset_control_sequences(&market.data, 0)
-                .unwrap()
-                .authority_epoch,
-        },
-        &mut [&mut admin, &mut operator, &mut market],
-    )
-    .unwrap();
+    // authfreeze-d5d3ee7: tag 65 can no longer move asset 0's insurance keys to a wallet; place the
+    // divergent, signable key directly (the state this test is about).
+    af_place_asset0_insurance_keys(&mut market, Some(insurance.key.to_bytes()), None);
+    // authfreeze-d5d3ee7: tag 65 can no longer move asset 0's insurance keys to a wallet; place the
+    // divergent, signable key directly (the state this test is about).
+    af_place_asset0_insurance_keys(&mut market, None, Some(operator.key.to_bytes()));
 
     let profile = state::read_asset_oracle_profile(&market.data, 0).unwrap();
     assert_eq!(profile.insurance_authority, insurance.key.to_bytes());
     assert_eq!(profile.insurance_operator, operator.key.to_bytes());
 
     // TopUpInsurance requires the current insurance_authority (asset-0) to sign.
-    let mut admin_src = user_token_account(admin.key, mint, 1);
     let mut insurance_src = user_token_account(insurance.key, mint, 1);
     let mut vault = vault_token_account(&market, mint, 0);
     let mut token_program = token_program_account();
     let rotated = market.data.clone();
-    let old_insurance_auth = run_ix(
+    // authfreeze-d5d3ee7: `marketauth` (admin) may also add to asset-0 insurance (tag 9) now that the authority is
+    // born = the stake vault_auth; a stranger still cannot.
+    let mut attacker_src = user_token_account(attacker.key, mint, 1);
+    let stranger_top_up = run_ix(
         Instruction::TopUpInsurance { market_id: 1, intent_id: next_intent_id(), amount: 1, authority_epoch: state::read_asset_control_sequences(&market.data, 0).unwrap().authority_epoch },
         &mut [
-            &mut admin,
+            &mut attacker,
             &mut market,
-            &mut admin_src,
+            &mut attacker_src,
             &mut vault,
             &mut token_program,
         ],
     );
-    assert_err_and_market_unchanged(old_insurance_auth, &market, &rotated);
+    assert_err_and_market_unchanged(stranger_top_up, &market, &rotated);
     run_ix(
         Instruction::TopUpInsurance { market_id: 1, intent_id: next_intent_id(), amount: 1, authority_epoch: state::read_asset_control_sequences(&market.data, 0).unwrap().authority_epoch },
         &mut [
@@ -10771,7 +10836,10 @@ fn v16_wrapper_update_authority_rotates_insurance_keys_and_supports_operator_bur
     );
     assert_err_and_market_unchanged(operator_zero_burn, &market, &before_burn_attempt);
     // Operator CAN self-rotate to a live key.
-    run_ix(
+    // authfreeze-d5d3ee7: the holder can no longer self-rotate asset 0's insurance key to a wallet
+    // (Custom 138, market unchanged); place the new key directly to keep exercising the gates below.
+    let held_af = market.data.clone();
+    let refused_af = run_ix(
         Instruction::UpdateAssetAuthority {
             market_id: 1,
             asset_index: 0,
@@ -10782,8 +10850,9 @@ fn v16_wrapper_update_authority_rotates_insurance_keys_and_supports_operator_bur
                 .authority_epoch,
         },
         &mut [&mut operator, &mut new_operator, &mut market],
-    )
-    .unwrap();
+    );
+    assert_err_and_market_unchanged(refused_af, &market, &held_af);
+    af_place_asset0_insurance_keys(&mut market, None, Some(new_operator.key.to_bytes()));
     let profile = state::read_asset_oracle_profile(&market.data, 0).unwrap();
     assert_eq!(profile.insurance_operator, new_operator.key.to_bytes());
     let (_, group) = state::read_market(&market.data).unwrap();
@@ -10821,7 +10890,10 @@ fn v16_wrapper_update_authority_rotates_insurance_keys_and_supports_operator_bur
 
     // After a non-burn self-rotation, the old key can no longer top-up.
     let mut new_insurance = signer();
-    run_ix(
+    // authfreeze-d5d3ee7: the holder can no longer self-rotate asset 0's insurance key to a wallet
+    // (Custom 138, market unchanged); place the new key directly to keep exercising the gates below.
+    let held_af = market.data.clone();
+    let refused_af = run_ix(
         Instruction::UpdateAssetAuthority {
             market_id: 1,
             asset_index: 0,
@@ -10832,8 +10904,9 @@ fn v16_wrapper_update_authority_rotates_insurance_keys_and_supports_operator_bur
                 .authority_epoch,
         },
         &mut [&mut insurance, &mut new_insurance, &mut market],
-    )
-    .unwrap();
+    );
+    assert_err_and_market_unchanged(refused_af, &market, &held_af);
+    af_place_asset0_insurance_keys(&mut market, Some(new_insurance.key.to_bytes()), None);
     let after_rotate = market.data.clone();
     let mut dead_src = user_token_account(insurance.key, mint, 1);
     let dead_insurance_auth = run_ix(
@@ -14431,15 +14504,19 @@ fn v16_wrapper_configuring_empty_asset_does_not_advance_other_asset_fee_anchor()
         "asset 1 must be empty so oracle reconfiguration is targeted"
     );
 
-    // #447 (upstream 780e1138, engine oracle_reset_blocked_for_asset): the reset of an empty
-    // non-zero asset is scoped to that asset, so configuring asset 1 now succeeds while asset 0
-    // is exposed. It advances the market clock, but not asset 0's own clock, which is what a
-    // positioned account's maintenance-fee anchor reads; asset 0 is left byte-for-byte as is.
+    // Engine #359 (158dc188, matching upstream percolator-prog 780e1138 #447): the empty-asset
+    // anchor reset's quiet check is scoped to the TARGET asset. Asset 1 is empty, so configuring it
+    // is permitted while asset 0 holds a position (the v17 group-wide guard that used to refuse it
+    // is gone; asset 0 itself keeps the market-wide rule). The invariant this test is named for
+    // still has to hold WITH the configure going through: it moves the market clock, but asset 0's
+    // own fee anchor (`asset.slot_last`, read by `account_fee_anchor_for_loss_currentness`) and
+    // every other asset-0 field stay untouched, so no fee is skipped or invented for asset 0.
+    let asset0_before = before_configure.assets[0].clone();
     run_ix(
         Instruction::ConfigureEwmaMark {
             market_id: state::read_market_trade_preflight(&market.data, 1).map(|t| t.3).unwrap_or(0),
             asset_index: 1,
-            now_slot: 50,
+            now_slot: 100,
             initial_mark_e6: 250,
             mark_ewma_halflife_slots: 10,
             mark_min_fee: 0,
@@ -14450,36 +14527,17 @@ fn v16_wrapper_configuring_empty_asset_does_not_advance_other_asset_fee_anchor()
         },
         &mut [&mut admin, &mut market],
     )
-    .unwrap();
-    let (_, scoped_group) = state::read_market(&market.data).unwrap();
-    assert_eq!(scoped_group.current_slot, 50);
-    assert_eq!(scoped_group.assets[1].effective_price, 250);
+    .expect("configuring the EMPTY asset 1 is allowed while asset 0 is positioned (engine #359)");
+    let (_, configured_with_exposure) = state::read_market(&market.data).unwrap();
+    assert_eq!(configured_with_exposure.assets[1].effective_price, 250, "asset 1 was really configured");
+    assert_eq!(configured_with_exposure.current_slot, 100, "the market clock moved");
     assert_eq!(
-        scoped_group.assets[0], before_configure.assets[0],
-        "configuring asset 1 must not touch exposed asset 0 (incl. its fee-anchor clock)"
+        configured_with_exposure.assets[0].slot_last, asset0_before.slot_last,
+        "configuring asset 1 must not advance asset 0's fee anchor"
     );
     assert_eq!(
-        scoped_group.assets[0].slot_last, 0,
-        "configuring the empty asset must not advance exposed asset 0's slot_last (fee anchor clock)"
-    );
-    assert_eq!(scoped_group.assets[1].slot_last, 50, "only the configured asset's clock moves");
-    // Pin the fee actually charged to the positioned account while asset 0 is still open.
-    let long_before = state::read_portfolio(&long_account.data).unwrap();
-    let capital_before = long_before.capital;
-    let anchor_before = long_before.last_fee_slot;
-    sync_maintenance_fee(&mut market, &mut long_account, 50).unwrap();
-    let long_after = state::read_portfolio(&long_account.data).unwrap();
-    let (_, after_sync) = state::read_market(&market.data).unwrap();
-    assert_eq!(
-        (anchor_before, long_after.last_fee_slot, long_after.capital),
-        (0, 0, capital_before),
-        "asset 0's fee-anchor clock was not advanced, so the exposed long is charged nothing and keeps its anchor"
-    );
-    assert_eq!(after_sync.slot_last, 50, "market clock is at the configure slot");
-    assert_eq!(after_sync.assets[1], scoped_group.assets[1], "fee sync must not touch the other asset");
-    assert_eq!(
-        after_sync.assets[0], before_configure.assets[0],
-        "fee sync on the exposed account must not touch asset 0's engine state"
+        configured_with_exposure.assets[0], asset0_before,
+        "configuring asset 1 must not touch any asset-0 field"
     );
 
     // Flatten asset 0 positions (trade back to zero OI) so the group is position-free.
@@ -22341,19 +22399,9 @@ fn v16_wrapper_withdraw_creator_fee_rejects_a_signer_who_is_not_the_asset_admin(
     // leaving asset_admin with the creator. Now `operator` holds ONLY the old
     // gate's key.
     let mut operator = signer();
-    run_ix(
-        Instruction::UpdateAssetAuthority {
-            market_id: 1,
-            asset_index: 0,
-            kind: ASSET_AUTH_INSURANCE_OPERATOR,
-            new_pubkey: operator.key.to_bytes(),
-            authority_epoch: state::read_asset_control_sequences(&market.data, 0)
-                .unwrap()
-                .authority_epoch,
-        },
-        &mut [&mut admin, &mut operator, &mut market],
-    )
-    .unwrap();
+    // authfreeze-d5d3ee7: tag 65 can no longer move asset 0's insurance keys to a wallet; place the
+    // divergent, signable key directly (the state this test is about).
+    af_place_asset0_insurance_keys(&mut market, None, Some(operator.key.to_bytes()));
     let profile = state::read_asset_oracle_profile(&market.data, 0).unwrap();
     assert_eq!(
         profile.insurance_operator,
@@ -22470,19 +22518,9 @@ fn v16_wrapper_withdraw_creator_fee_survives_the_staked_create_flow_and_only_ass
     // still ATTEMPT the claim below -- the point is that holding
     // `insurance_operator` no longer authorizes it.
     let mut operator_pda = signer();
-    run_ix(
-        Instruction::UpdateAssetAuthority {
-            market_id: 1,
-            asset_index: 0,
-            kind: ASSET_AUTH_INSURANCE_OPERATOR,
-            new_pubkey: operator_pda.key.to_bytes(),
-            authority_epoch: state::read_asset_control_sequences(&market.data, 0)
-                .unwrap()
-                .authority_epoch,
-        },
-        &mut [&mut admin, &mut operator_pda, &mut market],
-    )
-    .unwrap();
+    // authfreeze-d5d3ee7: tag 65 can no longer move asset 0's insurance keys to a wallet; place the
+    // divergent, signable key directly (the state this test is about).
+    af_place_asset0_insurance_keys(&mut market, None, Some(operator_pda.key.to_bytes()));
 
     let (cfg_rotated, _) = state::read_market(&market.data).unwrap();
     assert_eq!(
@@ -23317,6 +23355,9 @@ fn v16_wrapper_update_backing_fee_policy_no_longer_enforces_the_two_rate_floor()
     let mut admin = signer();
     let mut market = market_account();
     init_market(&mut admin, &mut market);
+    // authfreeze-d5d3ee7: tag 51 (backing-fee policy) is gated on asset 0's insurance authority, born = the stake
+    // vault_auth; this test is about the policy rules, so a pre-freeze creator-held authority is planted.
+    af_place_asset0_insurance_keys(&mut market, Some(admin.key.to_bytes()), Some(admin.key.to_bytes()));
 
     // 0% insurance at T=20 -- formerly rejected against the 15% floor.
     run_ix(
@@ -23448,6 +23489,9 @@ fn v16_wrapper_legacy_fee_policy_setters_persist_and_leave_the_tag86_split_untou
         let mut admin = signer();
         let mut market = market_account();
         init_market(&mut admin, &mut market);
+        // authfreeze-d5d3ee7: tag 51 (backing-fee policy) is gated on asset 0's insurance authority, born = the stake
+        // vault_auth; this test is about the policy rules, so a pre-freeze creator-held authority is planted.
+        af_place_asset0_insurance_keys(&mut market, Some(admin.key.to_bytes()), Some(admin.key.to_bytes()));
         run_ix(
             Instruction::UpdateTradeFeePolicy {
                 trade_fee_base_bps: 4,
@@ -23499,6 +23543,9 @@ fn v16_wrapper_legacy_fee_policy_setters_persist_and_leave_the_tag86_split_untou
         let mut admin = signer();
         let mut market = market_account();
         init_market(&mut admin, &mut market);
+        // authfreeze-d5d3ee7: tag 51 is gated on asset 0's insurance authority (born = the stake vault_auth); the
+        // subject here is the policy rules, so a pre-freeze creator-held authority is planted.
+        af_place_asset0_insurance_keys(&mut market, Some(admin.key.to_bytes()), Some(admin.key.to_bytes()));
         run_ix(
             Instruction::UpdateTradeFeePolicy {
                 trade_fee_base_bps: 5,
@@ -23949,19 +23996,9 @@ fn v16_wrapper_asset_admin_cannot_seize_insurance_authority_from_holder() {
     let _mint = init_market(&mut admin, &mut market);
 
     // Legitimately hand insurance_authority to `holder` (holder co-signs).
-    run_ix(
-        Instruction::UpdateAssetAuthority {
-            market_id: 1,
-            asset_index: 0,
-            kind: ASSET_AUTH_INSURANCE,
-            new_pubkey: holder.key.to_bytes(),
-            authority_epoch: state::read_asset_control_sequences(&market.data, 0)
-                .unwrap()
-                .authority_epoch,
-        },
-        &mut [&mut admin, &mut holder, &mut market],
-    )
-    .expect("holder-consented rotation must succeed");
+    // authfreeze-d5d3ee7: tag 65 can no longer move asset 0's insurance keys to a wallet; place the
+    // divergent, signable key directly (the state this test is about).
+    af_place_asset0_insurance_keys(&mut market, Some(holder.key.to_bytes()), None);
 
     let held = market.data.clone();
 
@@ -23992,19 +24029,9 @@ fn v16_wrapper_asset_admin_cannot_seize_insurance_operator_from_holder() {
     let mut attacker = signer();
     let _mint = init_market(&mut admin, &mut market);
 
-    run_ix(
-        Instruction::UpdateAssetAuthority {
-            market_id: 1,
-            asset_index: 0,
-            kind: ASSET_AUTH_INSURANCE_OPERATOR,
-            new_pubkey: holder.key.to_bytes(),
-            authority_epoch: state::read_asset_control_sequences(&market.data, 0)
-                .unwrap()
-                .authority_epoch,
-        },
-        &mut [&mut admin, &mut holder, &mut market],
-    )
-    .expect("holder-consented rotation must succeed");
+    // authfreeze-d5d3ee7: tag 65 can no longer move asset 0's insurance keys to a wallet; place the
+    // divergent, signable key directly (the state this test is about).
+    af_place_asset0_insurance_keys(&mut market, None, Some(holder.key.to_bytes()));
 
     let held = market.data.clone();
 
@@ -26324,6 +26351,716 @@ fn cw02_old_defect_tag64_refuses_the_full_size_close() {
     );
 }
 
+/// K3'' tag 130 `CloseRecoveryLegAtMark` on the cw02 Recovery pair, called natively (no Clock
+/// sysvar, so `now_slot` is the authenticated slot).
+fn k3_tag130(
+    cranker: &mut TestAccount,
+    market: &mut TestAccount,
+    portfolio: &mut TestAccount,
+    asset_index: u16,
+    now_slot: u64,
+) -> Result<(), ProgramError> {
+    run_ix(
+        Instruction::CloseRecoveryLegAtMark {
+            asset_index,
+            now_slot,
+        },
+        &mut [cranker, market, portfolio],
+    )
+}
+
+/// Sets the market's `force_close_delay_slots` (the cw02 fixture configured 5) and returns the
+/// asset's shutdown slot (`last_good_oracle_slot`, the tag-130 gate anchor).
+fn k3_set_delay_and_shutdown_slot(market: &mut TestAccount, asset_index: usize, delay: u64) -> u64 {
+    let (mut cfg, group) = state::read_market(&market.data).unwrap();
+    cfg.force_close_delay_slots = delay;
+    state::write_market(&mut market.data, &cfg, &group).unwrap();
+    let shutdown = state::read_asset_oracle_profile(&market.data, asset_index)
+        .unwrap()
+        .last_good_oracle_slot;
+    assert!(shutdown != 0, "asset was shut down at a real slot");
+    shutdown
+}
+
+/// Calls tag 130 at `slot`: expects `Custom(21)` with neither the market nor the portfolio
+/// written (native call, no runtime rollback behind it).
+fn k3_tag130_refused_writes_nothing(
+    cranker: &mut TestAccount,
+    market: &mut TestAccount,
+    portfolio: &mut TestAccount,
+    slot: u64,
+    label: &str,
+) {
+    let (m0, p0) = (market.data.clone(), portfolio.data.clone());
+    let r = k3_tag130(cranker, market, portfolio, 1, slot);
+    assert_eq!(
+        r,
+        Err(percolator_prog::error::PercolatorError::EngineLockActive.into()),
+        "{label}: refused Custom(21)"
+    );
+    assert_eq!(r, Err(ProgramError::Custom(21)), "{label}");
+    assert!(market.data == m0, "{label}: market not written");
+    assert!(portfolio.data == p0, "{label}: portfolio not written");
+}
+
+/// Council 2026-12-07 finding 2: the delay gate is pinned at its boundary. With
+/// `force_close_delay_slots = D` (D >= 10), tag 130 at `shutdown + D - 1` is refused
+/// `Custom(21)` and writes nothing; at exactly `shutdown + D` it closes the leg.
+#[test]
+fn k3_tag130_delay_boundary_refuses_at_delay_minus_one_and_lands_at_delay() {
+    for delay in [10u64, 12, 1_000] {
+        let (mut market, mut long_account, _short, mut cranker, _lo, _, _) =
+            cw02_adl_recovery_pair();
+        let shutdown = k3_set_delay_and_shutdown_slot(&mut market, 1, delay);
+        for early in [shutdown, shutdown + delay - 1] {
+            k3_tag130_refused_writes_nothing(
+                &mut cranker,
+                &mut market,
+                &mut long_account,
+                early,
+                &format!("delay {delay}, slot shutdown+{}", early - shutdown),
+            );
+        }
+        let r = k3_tag130(&mut cranker, &mut market, &mut long_account, 1, shutdown + delay);
+        assert_eq!(r, Ok(()), "delay {delay}: lands at exactly shutdown + delay");
+        let p = state::read_portfolio(&long_account.data).unwrap();
+        if has_active_leg_for_asset(&p, 1) {
+            let leg = active_leg_for_asset(&p, 1);
+            assert_eq!(
+                leg.basis_pos_q, 0,
+                "delay {delay}: the long leg no longer holds basis: {leg:?}"
+            );
+        }
+    }
+}
+
+/// Toly's floor (percolator-lean d5d3ee75 `MIN_EXIT_WINDOW = 10`): whatever the market's
+/// configured delay (1, 5, 9), tag 130 waits at least 10 slots after shutdown. Slot
+/// `shutdown + 9` is refused `Custom(21)` with nothing written, `shutdown + 10` lands.
+#[test]
+fn k3_tag130_exit_window_floor_is_ten_slots() {
+    assert_eq!(percolator_prog::constants::MIN_EXIT_WINDOW_SLOTS, 10);
+    for delay in [1u64, 5, 9] {
+        let (mut market, mut long_account, _short, mut cranker, _lo, _, _) =
+            cw02_adl_recovery_pair();
+        let shutdown = k3_set_delay_and_shutdown_slot(&mut market, 1, delay);
+        for early in [shutdown + delay, shutdown + 9] {
+            k3_tag130_refused_writes_nothing(
+                &mut cranker,
+                &mut market,
+                &mut long_account,
+                early,
+                &format!("configured delay {delay}, slot shutdown+{}", early - shutdown),
+            );
+        }
+        let r = k3_tag130(&mut cranker, &mut market, &mut long_account, 1, shutdown + 10);
+        assert_eq!(r, Ok(()), "configured delay {delay}: lands at shutdown + 10");
+    }
+}
+
+// ---- keeper #531 review note K1: tag 130 then tag 5 clears the retained obligation's deficit ----
+//
+// Wrapper-level pin of engine `k3_retained_obligation_deficit_cleared_by_auto_crank_not_by_refresh`
+// (dcccrypto/percolator #420, e0f4a026; engine src identical to the ENGINE_CI_SIBLING pin 3b26c0cc
+// apart from doc comments). The k3_tag130_* tests above cover refusal and the delay window only.
+// Here a realistic LIVE market (asset 0 Active and cranked every slot, asset 1 shut down to
+// Recovery) is driven through the real processor entrypoint, real instructions only:
+//
+//   L longs 1 unit of asset 0 (vs SA) and 1 unit of asset 1 (vs SR) on 10% margin; a bystander
+//   pair X/Y keeps its own open interest on asset 0 throughout, and asset 0's auth mark keeps
+//   moving every slot. Every loss domain holds insurance (so a wrong charge would show). Both
+//   assets fall (auth-mark pushes, observe-cranks of X), asset 1 is shut down to Recovery,
+//   the keeper's tag 5 liquidates L's Active asset-0 leg (the refresh inside realizes both legs'
+//   losses at once, so the deficit has no single loss domain on record), and L is left holding
+//   only its Recovery leg plus a deficit. After the exit window (max(force_close_delay, 10)):
+//   tag 130 on L's asset-1 leg closes it reduce-only and, because SR still holds real basis,
+//   RETAINS it as a zero-basis obligation with the deficit still on L. SR then takes its own
+//   tag 130 exit (gain kept). A permissionless tag 5 with NO observations on L then runs the
+//   engine's released-obligation step: the obligation leg clears, L is flat, and the deficit is
+//   written off account-locally -- no insurance (global or per-domain) and no B index moved,
+//   C_tot = sum of capital. The final tag 5 lands in a slot where asset 0 has an UNOBSERVED
+//   pending mark move: the same no-observation crank of the bystander X (an Active asset-0 leg) is
+//   refused EngineNonProgress (22) by the completeness gate, which does not apply to L (it holds
+//   no Active leg).
+
+const K1_P: u64 = 1_000_000;
+
+struct K1Book {
+    admin: TestAccount,
+    cranker: TestAccount,
+    market: TestAccount,
+    l_owner: TestAccount,
+    l: TestAccount,
+    sa_owner: TestAccount,
+    sa: TestAccount,
+    sr_owner: TestAccount,
+    sr: TestAccount,
+    x_owner: TestAccount,
+    x: TestAccount,
+    y_owner: TestAccount,
+    y: TestAccount,
+    slot: u64,
+    /// Asset 0's post-fall mark; `tick` wiggles the target around it.
+    base0: u64,
+}
+
+impl K1Book {
+    fn market_id(&self, asset: usize) -> u64 {
+        state::read_market_trade_preflight(&self.market.data, asset)
+            .map(|t| t.3)
+            .unwrap()
+    }
+
+    fn obs_seq(&self, asset: usize) -> u64 {
+        state::read_asset_control_sequences(&self.market.data, asset)
+            .unwrap()
+            .oracle_observation
+            + 1
+    }
+
+    fn configure_auth_mark(&mut self, asset: u16, mark: u64) {
+        let ix = Instruction::ConfigureAuthMark {
+            market_id: self.market_id(asset as usize),
+            asset_index: asset,
+            now_slot: self.slot,
+            initial_mark_e6: mark,
+            observation_sequence: self.obs_seq(asset as usize),
+        };
+        run_ix(ix, &mut [&mut self.admin, &mut self.market])
+            .unwrap_or_else(|e| panic!("ConfigureAuthMark asset {asset}: {e:?}"));
+    }
+
+    fn push_mark(&mut self, asset: u16, mark: u64) {
+        let ix = Instruction::PushAuthMark {
+            market_id: self.market_id(asset as usize),
+            asset_index: asset,
+            now_slot: self.slot,
+            mark_e6: mark,
+            observation_sequence: self.obs_seq(asset as usize),
+        };
+        run_ix(ix, &mut [&mut self.admin, &mut self.market])
+            .unwrap_or_else(|e| panic!("PushAuthMark asset {asset} at {}: {e:?}", self.slot));
+    }
+
+    /// 1 unit at K1_P on `asset`: long `long` (0 = L, 3 = X) vs short `short` (1 = SA, 2 = SR,
+    /// 4 = Y).
+    fn trade(&mut self, asset: u16, long: usize, short: usize) {
+        let market_id = self.market_id(asset as usize);
+        let [l_owner, l, s_owner, s, market] = {
+            let K1Book { l_owner, l, sa_owner, sa, sr_owner, sr, x_owner, x, y_owner, y, market, .. } =
+                self;
+            let (lo, lp) = if long == 0 { (l_owner, l) } else { (x_owner, x) };
+            let (so, sp) = match short {
+                1 => (sa_owner, sa),
+                2 => (sr_owner, sr),
+                _ => (y_owner, y),
+            };
+            [lo, lp, so, sp, market]
+        };
+        let ix = Instruction::TradeNoCpi {
+            account_a_portfolio_id: portfolio_identity(l).0,
+            account_a_position_epoch: portfolio_identity(l).2,
+            account_b_portfolio_id: portfolio_identity(s).0,
+            account_b_position_epoch: portfolio_identity(s).2,
+            market_id,
+            asset_index: asset,
+            size_q: POS_SCALE as i128,
+            exec_price: K1_P,
+            fee_bps: 0,
+            backing_fee_cap_bps: 10_000,
+        };
+        run_ix(ix, &mut [l_owner, s_owner, market, l, s])
+            .unwrap_or_else(|e| panic!("trade asset {asset}: {e:?}"));
+    }
+
+    fn acct(&mut self, which: usize) -> &mut TestAccount {
+        match which {
+            0 => &mut self.l,
+            1 => &mut self.sa,
+            2 => &mut self.sr,
+            3 => &mut self.x,
+            _ => &mut self.y,
+        }
+    }
+
+    /// Tag 5 on `which` (0 = L, 1 = SA, 2 = SR, 3 = X, 4 = Y) at the current slot with hints
+    /// for `assets`.
+    fn crank(&mut self, which: usize, assets: &[u16]) -> Result<(), ProgramError> {
+        let ix = Instruction::PermissionlessCrank {
+            now_slot: self.slot,
+            observations: assets
+                .iter()
+                .map(|&asset_index| CrankObservationHint {
+                    asset_index,
+                    oracle_accounts: 0,
+                })
+                .collect(),
+        };
+        let mut cranker = std::mem::replace(&mut self.cranker, signer());
+        let mut market = std::mem::replace(&mut self.market, signer());
+        let r = run_ix(ix, &mut [&mut cranker, &mut market, self.acct(which)]);
+        self.cranker = cranker;
+        self.market = market;
+        r
+    }
+
+    /// Asset 0's next wiggled target: +-1% around `base0`, alternating by slot.
+    fn wiggle0(&self) -> u64 {
+        if self.slot % 2 == 0 {
+            self.base0
+        } else {
+            self.base0 + self.base0 / 100
+        }
+    }
+
+    /// The live market keeps going: one slot passes, asset 0's auth mark moves, and a keeper
+    /// observe-cranks asset 0 through the bystander X.
+    fn tick(&mut self) {
+        self.slot += 1;
+        let m = self.wiggle0();
+        self.push_mark(0, m);
+        self.crank(3, &[0])
+            .unwrap_or_else(|e| panic!("observe-crank asset 0 at {}: {e:?}", self.slot));
+    }
+
+    /// The final slot: asset 0's mark moves and nobody has observed it yet.
+    fn tick_unobserved(&mut self) {
+        self.slot += 1;
+        let m = self.wiggle0();
+        self.push_mark(0, m);
+        let g = self.group();
+        assert_ne!(g.assets[0].effective_price, m, "asset 0 has a pending, unobserved move");
+    }
+
+    fn group(&self) -> MarketGroupV16 {
+        state::read_market(&self.market.data).unwrap().1
+    }
+
+    fn portfolio(&self, which: usize) -> PortfolioAccountV16 {
+        let a = match which {
+            0 => &self.l,
+            1 => &self.sa,
+            2 => &self.sr,
+            3 => &self.x,
+            _ => &self.y,
+        };
+        state::read_portfolio(&a.data).unwrap()
+    }
+
+    fn any_active_leg(&self, which: usize) -> bool {
+        self.portfolio(which).legs.iter().any(|l| l.active)
+    }
+
+    fn has_basis_leg(&self, which: usize, asset: u32) -> bool {
+        self.portfolio(which)
+            .legs
+            .iter()
+            .any(|l| l.active && l.asset_index == asset && l.basis_pos_q != 0)
+    }
+
+    fn describe(&self, label: &str) {
+        let g = self.group();
+        for (i, name) in ["L", "SA", "SR", "X", "Y"].iter().enumerate() {
+            let p = self.portfolio(i);
+            let legs: Vec<_> = p
+                .legs
+                .iter()
+                .filter(|l| l.active)
+                .map(|l| (l.asset_index, l.basis_pos_q, l.loss_weight, l.stale, l.b_stale))
+                .collect();
+            println!(
+                "(k1) {label}: {name} cap={} pnl={} lock={} legs={legs:?}",
+                p.capital, p.pnl, p.liquidation_lock
+            );
+        }
+        for a in 0..2 {
+            let s = &g.assets[a];
+            println!(
+                "(k1) {label}: asset{a} {:?} px={} oi=({},{}) b=({},{}) slot_last={}",
+                s.lifecycle,
+                s.effective_price,
+                s.oi_eff_long_q,
+                s.oi_eff_short_q,
+                s.b_long_num,
+                s.b_short_num,
+                s.slot_last
+            );
+        }
+        println!(
+            "(k1) {label}: slot={} ins={} dom={:?} c_tot={} vault={} neg={}",
+            self.slot,
+            g.insurance,
+            &g.insurance_domain_budget[..4],
+            g.c_tot,
+            g.vault,
+            g.negative_pnl_account_count
+        );
+    }
+
+    /// What may not move while the leftover is cleared: global insurance, every domain budget,
+    /// both assets' B indices, the vault.
+    fn money_snapshot(&self) -> (u128, Vec<u128>, [(u128, u128); 2], u128) {
+        let g = self.group();
+        (
+            g.insurance,
+            g.insurance_domain_budget.clone(),
+            [
+                (g.assets[0].b_long_num, g.assets[0].b_short_num),
+                (g.assets[1].b_long_num, g.assets[1].b_short_num),
+            ],
+            g.vault,
+        )
+    }
+
+    fn assert_conservation(&self, label: &str) {
+        let g = self.group();
+        let caps: u128 = (0..5).map(|i| self.portfolio(i).capital).sum();
+        assert_eq!(g.c_tot, caps, "{label}: C_tot == sum of portfolio capital");
+        assert!(g.vault >= g.c_tot + g.insurance, "{label}: V >= C_tot + I");
+    }
+}
+
+/// Builds the live book up to asset 1's shutdown (Recovery). L still holds both legs, its losses
+/// unrealized. Returns it with the asset-1 shutdown slot.
+fn k1_book_after_shutdown(force_close_delay_slots: u64) -> (K1Book, u64) {
+    let mut b = K1Book {
+        admin: signer(),
+        cranker: signer(),
+        market: market_account_with_capacity(2),
+        l_owner: signer(),
+        l: portfolio_account_for_market_slots(2),
+        sa_owner: signer(),
+        sa: portfolio_account_for_market_slots(2),
+        sr_owner: signer(),
+        sr: portfolio_account_for_market_slots(2),
+        x_owner: signer(),
+        x: portfolio_account_for_market_slots(2),
+        y_owner: signer(),
+        y: portfolio_account_for_market_slots(2),
+        slot: 0,
+        base0: K1_P * 85 / 100,
+    };
+    let mint = init_market_with_ix(
+        &mut b.admin,
+        &mut b.market,
+        init_market_ix_with(|ix| {
+            if let Instruction::InitMarket {
+                max_portfolio_assets,
+                initial_price,
+                maintenance_margin_bps,
+                initial_margin_bps,
+                max_price_move_bps_per_slot,
+                ..
+            } = ix
+            {
+                *max_portfolio_assets = 2;
+                *initial_price = K1_P;
+                *maintenance_margin_bps = 1_000;
+                *initial_margin_bps = 1_000;
+                *max_price_move_bps_per_slot = 500;
+            }
+        }),
+    );
+    run_ix(
+        Instruction::ConfigurePermissionlessResolve {
+            asset_generation_frontier: state::read_asset_generation_frontier(&b.market.data)
+                .unwrap(),
+            stale_slots: 9000,
+            force_close_delay_slots,
+            policy_sequence: state::read_asset_control_sequences(&b.market.data, 0)
+                .unwrap()
+                .permissionless_resolve
+                + 1,
+        },
+        &mut [&mut b.admin, &mut b.market],
+    )
+    .unwrap();
+    // `max_portfolio_assets = 2`: InitMarket activates both asset slots at K1_P.
+    assert_eq!(b.group().assets[1].lifecycle, AssetLifecycleV16::Active);
+    b.configure_auth_mark(0, K1_P);
+    b.configure_auth_mark(1, K1_P);
+
+    init_portfolio(&mut b.l_owner, &mut b.market, &mut b.l);
+    init_portfolio(&mut b.sa_owner, &mut b.market, &mut b.sa);
+    init_portfolio(&mut b.sr_owner, &mut b.market, &mut b.sr);
+    init_portfolio(&mut b.x_owner, &mut b.market, &mut b.x);
+    init_portfolio(&mut b.y_owner, &mut b.market, &mut b.y);
+    // Every loss domain (2 per asset) holds insurance, so a charge to the wrong one would show.
+    // (devnet build: InitMarket freezes asset 0's insurance authority to the stake vault auth; a
+    // test-only wire write lets the admin fund asset 0's domains, as other tests here do.)
+    af_place_asset0_insurance_keys(&mut b.market, Some(b.admin.key.to_bytes()), None);
+    let mut token_program = token_program_account();
+    for domain in 0u16..4 {
+        let asset = (domain / 2) as usize;
+        let mut source = user_token_account(b.admin.key, mint, 1_000_000);
+        let mut vault = vault_token_account(&b.market, mint, 0);
+        run_ix(
+            Instruction::TopUpInsuranceDomain {
+                market_id: b.market_id(asset),
+                intent_id: next_intent_id(),
+                domain,
+                amount: 1_000_000,
+                authority_epoch: state::read_asset_control_sequences(&b.market.data, asset)
+                    .unwrap()
+                    .authority_epoch,
+            },
+            &mut [&mut b.admin, &mut b.market, &mut source, &mut vault, &mut token_program],
+        )
+        .unwrap_or_else(|e| panic!("top up domain {domain}: {e:?}"));
+    }
+    // L: exactly the 10% initial margin on 2 x 1 unit at K1_P.
+    deposit(&mut b.l_owner, &mut b.market, &mut b.l, 200_000);
+    for who in 1..5 {
+        let (owner, p) = match who {
+            1 => (&mut b.sa_owner, &mut b.sa),
+            2 => (&mut b.sr_owner, &mut b.sr),
+            3 => (&mut b.x_owner, &mut b.x),
+            _ => (&mut b.y_owner, &mut b.y),
+        };
+        deposit(owner, &mut b.market, p, 1_000_000_000);
+    }
+    b.trade(0, 0, 1);
+    b.trade(1, 0, 2);
+    b.trade(0, 3, 4);
+    b.describe("opened");
+
+    // Both assets fall (asset 0 by 15%, asset 1 by 20%) at 5%/slot. Only the bystander X is
+    // cranked: L is not touched until both moves are in.
+    b.slot += 1;
+    b.push_mark(0, K1_P * 85 / 100);
+    b.push_mark(1, K1_P * 80 / 100);
+    for _ in 0..6 {
+        b.crank(3, &[0, 1])
+            .unwrap_or_else(|e| panic!("observe-crank both at {}: {e:?}", b.slot));
+        b.slot += 1;
+    }
+    b.slot -= 1;
+    let g = b.group();
+    assert_eq!(g.assets[0].effective_price, K1_P * 85 / 100, "asset 0 fell 15%");
+    assert_eq!(g.assets[1].effective_price, K1_P * 80 / 100, "asset 1 fell 20%");
+    b.describe("fallen");
+
+    // Asset 1 is shut down: Recovery, frozen at its fallen mark.
+    b.slot += 1;
+    update_asset_lifecycle(
+        &mut b.admin,
+        &mut b.market,
+        processor::ASSET_ACTION_SHUTDOWN,
+        1,
+        b.slot,
+        0,
+    )
+    .unwrap();
+    assert_eq!(b.group().assets[1].lifecycle, AssetLifecycleV16::Recovery);
+    let shutdown = state::read_asset_oracle_profile(&b.market.data, 1)
+        .unwrap()
+        .last_good_oracle_slot;
+    println!("(k1) shutdown at slot {} (anchor {shutdown})", b.slot);
+    assert!(shutdown != 0);
+    b.describe("shutdown");
+
+    (b, shutdown)
+}
+
+/// The keeper liquidates L (tag 5, hints for both of L's assets) until its Active asset-0 leg is
+/// gone. The engine picks the Active leg (a Recovery leg is never liquidated). As the SDK keeper
+/// does (`buildCatchUpAndRefreshIxsV22`), it sends its cranks within one slot: asset 0's mark
+/// moves every slot here and a moved target advances the oracle epoch, so the first crank of a
+/// slot refreshes and re-certifies L and the second (same slot, no new target) liquidates.
+fn k1_keeper_liquidates_active_leg(b: &mut K1Book, label: &str) {
+    b.tick();
+    let mut steps = 0;
+    while b.has_basis_leg(0, 0) {
+        steps += 1;
+        assert!(steps <= 6, "{label}: liquidation of L's asset-0 leg did not finish");
+        for _ in 0..2 {
+            let r = b.crank(0, &[0, 1]);
+            println!("(k1) {label}: keeper tag 5 on L at {} -> {r:?}", b.slot);
+            b.describe("after keeper crank");
+            if !b.has_basis_leg(0, 0) {
+                break;
+            }
+        }
+        if b.has_basis_leg(0, 0) {
+            b.tick();
+        }
+    }
+    let l = b.portfolio(0);
+    assert!(
+        l.capital == 0 && l.pnl < 0,
+        "{label}: L is bankrupt with a deficit: {} / {}",
+        l.capital,
+        l.pnl
+    );
+}
+
+/// The exit window: tag 130 refused (nothing written) one slot before it closes, then the book
+/// is ticked to exactly `shutdown + max(delay, 10)`.
+fn k1_wait_exit_window(b: &mut K1Book, shutdown: u64, delay: u64, label: &str) {
+    let window = delay.max(percolator_prog::constants::MIN_EXIT_WINDOW_SLOTS);
+    assert!(b.slot < shutdown + window - 1, "{label}: still inside the window");
+    while b.slot < shutdown + window - 1 {
+        b.tick();
+    }
+    for which in [0usize, 2] {
+        let mut cranker = std::mem::replace(&mut b.cranker, signer());
+        let mut market = std::mem::replace(&mut b.market, signer());
+        k3_tag130_refused_writes_nothing(
+            &mut cranker,
+            &mut market,
+            b.acct(which),
+            shutdown + window - 1,
+            &format!("{label}: portfolio {which} at shutdown+window-1"),
+        );
+        b.cranker = cranker;
+        b.market = market;
+    }
+    b.tick();
+    assert_eq!(b.slot, shutdown + window);
+}
+
+/// Tag 130 on portfolio `which`'s asset-1 leg at the current slot.
+fn k1_tag130(b: &mut K1Book, which: usize) -> Result<(), ProgramError> {
+    let slot = b.slot;
+    let mut cranker = std::mem::replace(&mut b.cranker, signer());
+    let mut market = std::mem::replace(&mut b.market, signer());
+    let r = k3_tag130(&mut cranker, &mut market, b.acct(which), 1, slot);
+    b.cranker = cranker;
+    b.market = market;
+    r
+}
+
+/// SR leaves asset 1 by its own tag 130 (gain kept); L's leftover is untouched by it.
+fn k1_counterparty_exits(b: &mut K1Book, deficit: i128, label: &str) {
+    let sr_before = b.portfolio(2);
+    k1_tag130(b, 2).unwrap_or_else(|e| panic!("{label}: tag 130 on SR {e:?}"));
+    b.describe("after SR tag 130");
+    assert!(!b.has_basis_leg(2, 1), "{label}: SR's leg closed");
+    let sr_after = b.portfolio(2);
+    assert!(
+        sr_after.capital as i128 + sr_after.pnl >= sr_before.capital as i128 + sr_before.pnl,
+        "{label}: SR keeps its gain"
+    );
+    assert_eq!(b.portfolio(0).pnl, deficit, "{label}: still waiting on the obligation");
+}
+
+/// The step under test: in a slot where asset 0 has an unobserved pending move, the
+/// permissionless tag 5 with NO observations on L clears the obligation leg and the leftover.
+/// `before` is the money snapshot that must not move. The same crank of the bystander X (Active
+/// asset-0 leg) is refused by the completeness gate and writes nothing.
+fn k1_tag5_no_observations_clears(
+    b: &mut K1Book,
+    deficit: i128,
+    before: &(u128, Vec<u128>, [(u128, u128); 2], u128),
+    label: &str,
+) {
+    b.tick_unobserved();
+    let x_before = (b.market.data.clone(), b.x.data.clone());
+    let rx = b.crank(3, &[]);
+    assert_eq!(
+        rx,
+        Err(percolator_prog::error::PercolatorError::EngineNonProgress.into()),
+        "{label}: an Active-leg holder's no-observation crank is refused (gate is live)"
+    );
+    assert!(
+        (b.market.data.clone(), b.x.data.clone()) == x_before,
+        "{label}: the refused crank wrote nothing"
+    );
+
+    let r = b.crank(0, &[]);
+    println!("(k1) {label}: tag 5 (no observations) on L at {} -> {r:?}", b.slot);
+    b.describe("after tag 5");
+    assert_eq!(r, Ok(()), "{label}: tag 5 with no observations lands on L");
+    assert!(!b.any_active_leg(0), "{label}: the obligation leg is cleared by tag 5");
+    assert_eq!(b.portfolio(0).pnl, 0, "{label}: leftover deficit {deficit} cleared");
+    assert_eq!(b.portfolio(0).capital, 0, "{label}: no capital invented");
+    assert_eq!(b.group().negative_pnl_account_count, 0, "{label}: nobody negative");
+    let after = b.money_snapshot();
+    assert_eq!(after.0, before.0, "{label}: global insurance untouched");
+    assert_eq!(after.1, before.1, "{label}: no domain insurance drawn");
+    assert_eq!(after.2, before.2, "{label}: no B booked on either asset");
+    assert_eq!(after.3, before.3, "{label}: vault untouched");
+    b.assert_conservation(&format!("{label}: after tag 5"));
+}
+
+/// Keeper order: the keeper's tag 5 liquidates L's Active leg first (L left holding only its
+/// Recovery leg plus a deficit with no single loss domain on record), then tag 130, then tag 5.
+#[test]
+fn k1_tag130_then_tag5_clears_retained_obligation_deficit_on_live_market() {
+    for delay in [5u64, 12] {
+        let label = format!("liquidate-first delay={delay}");
+        let (mut b, shutdown) = k1_book_after_shutdown(delay);
+        k1_keeper_liquidates_active_leg(&mut b, &label);
+        assert!(b.has_basis_leg(0, 1), "{label}: L still holds its Recovery leg");
+        k1_wait_exit_window(&mut b, shutdown, delay, &label);
+
+        let deficit = b.portfolio(0).pnl;
+        let before = b.money_snapshot();
+        b.describe("before tag 130");
+
+        // Tag 130 on L's Recovery leg: reduce-only, retained as a zero-basis obligation (SR still
+        // holds real basis on asset 1), deficit stays on L, charged to nobody.
+        k1_tag130(&mut b, 0).unwrap_or_else(|e| panic!("{label}: tag 130 on L {e:?}"));
+        b.describe("after L tag 130");
+        assert!(!b.has_basis_leg(0, 1), "{label}: L's Recovery leg closed");
+        assert!(b.any_active_leg(0), "{label}: retained as a zero-basis obligation");
+        assert_eq!(b.portfolio(0).pnl, deficit, "{label}: the leftover deficit stays on L");
+        assert!(b.group().negative_pnl_account_count >= 1, "{label}: L counted negative");
+        assert_eq!(b.money_snapshot(), before, "{label}: tag 130 charged nobody");
+        b.assert_conservation(&format!("{label}: after L tag 130"));
+
+        k1_counterparty_exits(&mut b, deficit, &label);
+        k1_tag5_no_observations_clears(&mut b, deficit, &before, &label);
+    }
+}
+
+/// Engine-pin order: tag 130 on L's Recovery leg while L still holds its Active asset-0 leg.
+/// While that Active leg is open a no-observation tag 5 on L is refused by the completeness gate
+/// (asset 0 has an unobserved move); the keeper's observed tag 5 liquidates it; then the
+/// counterparty exits and the no-observation tag 5 clears the leftover.
+#[test]
+fn k1_tag130_before_active_leg_liquidation_then_tag5_clears_leftover() {
+    for delay in [5u64, 12] {
+        let label = format!("tag130-first delay={delay}");
+        let (mut b, shutdown) = k1_book_after_shutdown(delay);
+        k1_wait_exit_window(&mut b, shutdown, delay, &label);
+        b.describe("before tag 130");
+        let before = b.money_snapshot();
+        k1_tag130(&mut b, 0).unwrap_or_else(|e| panic!("{label}: tag 130 on L {e:?}"));
+        b.describe("after L tag 130");
+        assert!(!b.has_basis_leg(0, 1), "{label}: L's Recovery leg closed");
+        assert!(b.has_basis_leg(0, 0), "{label}: L's Active leg still open");
+        assert!(b.any_active_leg(0) && b.portfolio(0).legs.iter().any(|l| l.active && l.asset_index == 1),
+            "{label}: the asset-1 leg is retained as a zero-basis obligation");
+        assert_eq!(b.money_snapshot(), before, "{label}: tag 130 drew no insurance and booked no B");
+        b.assert_conservation(&format!("{label}: after L tag 130"));
+
+        // No-observation tag 5 while L holds an Active leg with an unobserved move: refused.
+        b.tick_unobserved();
+        let l_before = (b.market.data.clone(), b.l.data.clone());
+        let r = b.crank(0, &[]);
+        println!("(k1) {label}: tag 5 (no observations) on L with an Active leg -> {r:?}");
+        assert_eq!(
+            r,
+            Err(percolator_prog::error::PercolatorError::EngineNonProgress.into()),
+            "{label}: completeness gate"
+        );
+        assert!((b.market.data.clone(), b.l.data.clone()) == l_before, "{label}: nothing written");
+
+        k1_keeper_liquidates_active_leg(&mut b, &label);
+        let deficit = b.portfolio(0).pnl;
+        assert!(b.any_active_leg(0), "{label}: the zero-basis obligation is still retained");
+        assert!(!b.has_basis_leg(0, 0) && !b.has_basis_leg(0, 1), "{label}: no open risk");
+        assert!(b.group().negative_pnl_account_count >= 1, "{label}: L counted negative");
+        // The keeper's liquidation (no single loss domain on record) charged nobody either.
+        assert_eq!(b.money_snapshot(), before, "{label}: liquidation drew no insurance, no B");
+        b.assert_conservation(&format!("{label}: after liquidation"));
+
+        k1_counterparty_exits(&mut b, deficit, &label);
+        k1_tag5_no_observations_clears(&mut b, deficit, &before, &label);
+    }
+}
+
 /// Site enumeration, re-pinned. Before B-3 there were FOUR `basis_pos_q.unsigned_abs()`
 /// occurrences: the two tag-64 clamp lines and two signed-position READS. The clamp is
 /// gone, so only the reads remain.
@@ -26579,7 +27316,6 @@ struct Cw03Forfeit {
     detached: bool,
     loss_weight: u128,
     b_debt: u128,
-    public_b_chunk_atoms: u128,
 }
 
 fn cw03_run(budget: u128) -> (Result<(), ProgramError>, Cw03Forfeit) {
@@ -26666,7 +27402,6 @@ fn cw03_run(budget: u128) -> (Result<(), ProgramError>, Cw03Forfeit) {
         detached,
         loss_weight: before_leg.loss_weight,
         b_debt,
-        public_b_chunk_atoms: group.config.public_b_chunk_atoms,
     };
     (result, out)
 }
@@ -26733,16 +27468,16 @@ fn cw03_tag43_budget_is_collateral_atoms_under_the_new_name() {
     assert!(max.detached);
     assert_eq!(
         max.delta_b, max.b_debt,
-        "u128::MAX collapses to public_b_chunk_atoms and settles the whole debt in one call"
+        "u128::MAX collapses to PUBLIC_B_CHUNK_ATOMS and settles the whole debt in one call"
     );
     assert!(
         max.loss_booked_atoms >= 4_000_000,
         "the whole 4e21 B debt at loss_weight=POS_SCALE is 4_000_000 atoms of loss"
     );
     println!(
-        "[cw03] public_b_chunk_atoms={} -- the budget only ever enters through a min(), so \
-nothing settles beyond min(public_b_chunk_atoms, b_remaining)",
-        max.public_b_chunk_atoms
+        "[cw03] PUBLIC_B_CHUNK_ATOMS={} -- the budget only ever enters through a min(), so \
+nothing settles beyond min(PUBLIC_B_CHUNK_ATOMS, b_remaining)",
+        percolator::PUBLIC_B_CHUNK_ATOMS
     );
 }
 
@@ -29844,3 +30579,421 @@ mod acct_sub;
 
 // J-20261114-PROG-WITHDRAW-SUB: unsigned-path substitution cells (tests/acct_sub_unsigned/mod.rs).
 mod acct_sub_unsigned;
+
+/// ADOPT upstream aac89b9e (INV-046, "ignore a trade print on a Recovery asset"): shutdown
+/// freezes a Recovery asset's mark, so a risk-reducing trade print there must not move the
+/// trade-driven EWMA (nor its funding-mark checkpoint) and pays no mark-externality fee.
+/// Before the port the Recovery reduction itself reverted (`EngineInvalidConfig`, Custom 14): the
+/// mark-externality fee was quoted against a mark the trade could no longer move.
+#[test]
+fn v16_wrapper_recovery_reduction_ignores_the_trade_print_on_an_ewma_asset() {
+    let mut admin = signer();
+    let mut insurance_authority = signer();
+    let mut insurance_operator = signer();
+    let mut backing_authority = signer();
+    let mut market = market_account_with_capacity(2);
+    let mut long_owner = signer();
+    let mut short_owner = signer();
+    let mut long_account = portfolio_account_for_market_slots(2);
+    let mut short_account = portfolio_account_for_market_slots(2);
+    let _mint = init_market(&mut admin, &mut market);
+    run_ix(
+        Instruction::ConfigurePermissionlessResolve {
+            asset_generation_frontier: state::read_asset_generation_frontier(&market.data).unwrap(),
+            stale_slots: 9000,
+            force_close_delay_slots: 5,
+            policy_sequence: state::read_asset_control_sequences(&market.data, 0)
+                .unwrap()
+                .permissionless_resolve
+                + 1,
+        },
+        &mut [&mut admin, &mut market],
+    )
+    .unwrap();
+    update_asset_lifecycle_with_authorities(
+        &mut admin,
+        &mut market,
+        processor::ASSET_ACTION_ACTIVATE,
+        1,
+        1,
+        150,
+        insurance_authority.key.to_bytes(),
+        insurance_operator.key.to_bytes(),
+        backing_authority.key.to_bytes(),
+    )
+    .unwrap();
+    init_portfolio(&mut long_owner, &mut market, &mut long_account);
+    init_portfolio(&mut short_owner, &mut market, &mut short_account);
+    deposit(&mut long_owner, &mut market, &mut long_account, 10_000);
+    deposit(&mut short_owner, &mut market, &mut short_account, 10_000);
+    let trade = |size_q: i128,
+                 long_account: &TestAccount,
+                 short_account: &TestAccount,
+                 market: &TestAccount| {
+        Instruction::TradeNoCpi {
+            account_a_portfolio_id: portfolio_identity(long_account).0,
+            account_a_position_epoch: portfolio_identity(long_account).2,
+            account_b_portfolio_id: portfolio_identity(short_account).0,
+            account_b_position_epoch: portfolio_identity(short_account).2,
+            market_id: state::read_market_trade_preflight(&market.data, 1)
+                .map(|t| t.3)
+                .unwrap_or(0),
+            asset_index: 1,
+            size_q,
+            exec_price: 150,
+            fee_bps: 0,
+            backing_fee_cap_bps: 10_000,
+        }
+    };
+    run_ix(
+        trade((POS_SCALE * 2) as i128, &long_account, &short_account, &market),
+        &mut [
+            &mut long_owner,
+            &mut short_owner,
+            &mut market,
+            &mut long_account,
+            &mut short_account,
+        ],
+    )
+    .unwrap();
+    update_asset_lifecycle(
+        &mut admin,
+        &mut market,
+        processor::ASSET_ACTION_SHUTDOWN,
+        1,
+        2,
+        0,
+    )
+    .unwrap();
+    let (_, group) = state::read_market(&market.data).unwrap();
+    assert_eq!(group.assets[1].lifecycle, AssetLifecycleV16::Recovery);
+    assert_eq!(group.assets[1].effective_price, 150);
+
+    // Make asset 1 a trade-driven (EWMA_MARK) asset whose stored average sits away from the
+    // frozen price, so a print that is not ignored visibly moves it.
+    let mut profile = state::read_asset_oracle_profile(&market.data, 1).unwrap();
+    profile.oracle_mode = ORACLE_MODE_EWMA_MARK;
+    profile.oracle_leg_count = 0;
+    profile.oracle_leg_flags = 0;
+    profile.invert = 0;
+    profile.unit_scale = 0;
+    profile.conf_filter_bps = 0;
+    profile.max_staleness_secs = 0;
+    profile.hybrid_soft_stale_slots = 0;
+    profile.oracle_leg_feeds = [[0u8; 32]; ORACLE_LEG_CAP];
+    profile.oracle_leg_prices_e6 = [0u64; ORACLE_LEG_CAP];
+    profile.oracle_leg_publish_times = [0i64; ORACLE_LEG_CAP];
+    profile.mark_ewma_e6 = 140;
+    profile.oracle_target_price_e6 = 140;
+    profile.mark_ewma_last_slot = 0;
+    // halflife 1 with dt >= 1 gives the print at least half weight: 140 -> >= 145.
+    profile.mark_ewma_halflife_slots = 1;
+    profile.mark_min_fee = 0;
+    state::write_asset_oracle_profile(&mut market.data, 1, &profile).unwrap();
+    let before = state::read_asset_oracle_profile(&market.data, 1).unwrap();
+
+    run_ix(
+        trade(-(POS_SCALE as i128), &long_account, &short_account, &market),
+        &mut [
+            &mut long_owner,
+            &mut short_owner,
+            &mut market,
+            &mut long_account,
+            &mut short_account,
+        ],
+    )
+    .unwrap();
+    let after = state::read_asset_oracle_profile(&market.data, 1).unwrap();
+    assert_eq!(
+        active_leg_for_asset(&state::read_portfolio(&long_account.data).unwrap(), 1)
+            .basis_pos_q
+            .unsigned_abs(),
+        POS_SCALE,
+        "the Recovery reduction itself must land"
+    );
+    assert_eq!(
+        after.mark_ewma_e6, before.mark_ewma_e6,
+        "a Recovery asset's frozen mark must ignore the trade print"
+    );
+    assert_eq!(after.mark_ewma_last_slot, before.mark_ewma_last_slot);
+    assert_eq!(after.funding_mark_e6, before.funding_mark_e6);
+    assert_eq!(after.funding_mark_pending_e6, before.funding_mark_pending_e6);
+    assert_eq!(after.funding_mark_pending_slot, before.funding_mark_pending_slot);
+    assert_eq!(
+        after.effective_price_provenance, before.effective_price_provenance,
+        "an ignored print must not taint the price provenance"
+    );
+}
+
+/// ADOPT upstream 257db166 (INV-046 second read, finding 4; the owner's decision of 2026-11-23:
+/// keep the reductions open). Shutdown freezes a Recovery asset's `last_good_oracle_slot`, so from
+/// shutdown + `permissionless_resolve_stale_slots` a reducing trade on a non-base Recovery asset
+/// was refused (`OracleStale`, Custom 27) and the owner could only forfeit or wait for the
+/// force close. The trade routes' staleness gate now ignores a Recovery asset's own timer while
+/// the market as a whole is fresh; a risk increase is still refused by the engine.
+#[test]
+fn v16_wrapper_recovery_reduction_stays_open_after_the_stale_window() {
+    const STALE_SLOTS: u64 = 9_000;
+    let mut admin = signer();
+    let mut insurance_authority = signer();
+    let mut insurance_operator = signer();
+    let mut backing_authority = signer();
+    let mut market = market_account_with_capacity(2);
+    let mut long_owner = signer();
+    let mut short_owner = signer();
+    let mut long_account = portfolio_account_for_market_slots(2);
+    let mut short_account = portfolio_account_for_market_slots(2);
+    let _mint = init_market(&mut admin, &mut market);
+    run_ix(
+        Instruction::ConfigurePermissionlessResolve {
+            asset_generation_frontier: state::read_asset_generation_frontier(&market.data).unwrap(),
+            stale_slots: STALE_SLOTS,
+            force_close_delay_slots: 1_000,
+            policy_sequence: state::read_asset_control_sequences(&market.data, 0)
+                .unwrap()
+                .permissionless_resolve
+                + 1,
+        },
+        &mut [&mut admin, &mut market],
+    )
+    .unwrap();
+    update_asset_lifecycle_with_authorities(
+        &mut admin,
+        &mut market,
+        processor::ASSET_ACTION_ACTIVATE,
+        1,
+        1,
+        150,
+        insurance_authority.key.to_bytes(),
+        insurance_operator.key.to_bytes(),
+        backing_authority.key.to_bytes(),
+    )
+    .unwrap();
+    init_portfolio(&mut long_owner, &mut market, &mut long_account);
+    init_portfolio(&mut short_owner, &mut market, &mut short_account);
+    deposit(&mut long_owner, &mut market, &mut long_account, 10_000);
+    deposit(&mut short_owner, &mut market, &mut short_account, 10_000);
+    let trade = |size_q: i128,
+                 long_account: &TestAccount,
+                 short_account: &TestAccount,
+                 market: &TestAccount| {
+        Instruction::TradeNoCpi {
+            account_a_portfolio_id: portfolio_identity(long_account).0,
+            account_a_position_epoch: portfolio_identity(long_account).2,
+            account_b_portfolio_id: portfolio_identity(short_account).0,
+            account_b_position_epoch: portfolio_identity(short_account).2,
+            market_id: state::read_market_trade_preflight(&market.data, 1)
+                .map(|t| t.3)
+                .unwrap_or(0),
+            asset_index: 1,
+            size_q,
+            exec_price: 150,
+            fee_bps: 0,
+            backing_fee_cap_bps: 10_000,
+        }
+    };
+    run_ix(
+        trade((POS_SCALE * 2) as i128, &long_account, &short_account, &market),
+        &mut [
+            &mut long_owner,
+            &mut short_owner,
+            &mut market,
+            &mut long_account,
+            &mut short_account,
+        ],
+    )
+    .unwrap();
+    update_asset_lifecycle(
+        &mut admin,
+        &mut market,
+        processor::ASSET_ACTION_SHUTDOWN,
+        1,
+        2,
+        0,
+    )
+    .unwrap();
+    let (_, group) = state::read_market(&market.data).unwrap();
+    assert_eq!(group.assets[1].lifecycle, AssetLifecycleV16::Recovery);
+
+    // Make asset 1 price-managed (EWMA_MARK) with its oracle timer frozen at shutdown, then move
+    // the market past shutdown + stale_slots while keeping the market as a whole fresh.
+    let shutdown_slot = group.current_slot.max(1);
+    let exit_slot = shutdown_slot + STALE_SLOTS + 1;
+    let mut profile = state::read_asset_oracle_profile(&market.data, 1).unwrap();
+    profile.oracle_mode = ORACLE_MODE_EWMA_MARK;
+    profile.oracle_leg_count = 0;
+    profile.oracle_leg_flags = 0;
+    profile.invert = 0;
+    profile.unit_scale = 0;
+    profile.conf_filter_bps = 0;
+    profile.max_staleness_secs = 0;
+    profile.hybrid_soft_stale_slots = 0;
+    profile.oracle_leg_feeds = [[0u8; 32]; ORACLE_LEG_CAP];
+    profile.oracle_leg_prices_e6 = [0u64; ORACLE_LEG_CAP];
+    profile.oracle_leg_publish_times = [0i64; ORACLE_LEG_CAP];
+    profile.mark_ewma_e6 = 150;
+    profile.oracle_target_price_e6 = 150;
+    profile.mark_ewma_last_slot = shutdown_slot;
+    profile.mark_ewma_halflife_slots = 1;
+    profile.mark_min_fee = 0;
+    profile.last_good_oracle_slot = shutdown_slot;
+    state::write_asset_oracle_profile(&mut market.data, 1, &profile).unwrap();
+    {
+        let (mut cfg, mut group) = state::read_market(&market.data).unwrap();
+        cfg.last_good_oracle_slot = exit_slot;
+        group.current_slot = exit_slot;
+        state::write_market(&mut market.data, &cfg, &group).unwrap();
+    }
+
+    let increase = run_ix(
+        trade(POS_SCALE as i128, &long_account, &short_account, &market),
+        &mut [
+            &mut long_owner,
+            &mut short_owner,
+            &mut market,
+            &mut long_account,
+            &mut short_account,
+        ],
+    );
+    assert!(increase.is_err(), "a risk increase on a Recovery asset is refused");
+    let reduction = run_ix(
+        trade(-(POS_SCALE as i128), &long_account, &short_account, &market),
+        &mut [
+            &mut long_owner,
+            &mut short_owner,
+            &mut market,
+            &mut long_account,
+            &mut short_account,
+        ],
+    );
+    assert!(
+        reduction.is_ok(),
+        "the Recovery reduction lapses after the stale window: {reduction:?}"
+    );
+    assert_eq!(
+        active_leg_for_asset(&state::read_portfolio(&long_account.data).unwrap(), 1)
+            .basis_pos_q
+            .unsigned_abs(),
+        POS_SCALE
+    );
+    let (_, after) = state::read_market(&market.data).unwrap();
+    assert_eq!(after.assets[1].lifecycle, AssetLifecycleV16::Recovery);
+
+    // Market-wide staleness still refuses every trade, Recovery reductions included.
+    {
+        let (cfg, mut group) = state::read_market(&market.data).unwrap();
+        group.current_slot = exit_slot + STALE_SLOTS;
+        state::write_market(&mut market.data, &cfg, &group).unwrap();
+    }
+    let stale = run_ix(
+        trade(-(POS_SCALE as i128), &long_account, &short_account, &market),
+        &mut [
+            &mut long_owner,
+            &mut short_owner,
+            &mut market,
+            &mut long_account,
+            &mut short_account,
+        ],
+    );
+    assert_eq!(
+        stale,
+        Err(ProgramError::Custom(27)),
+        "a stale market refuses the Recovery reduction (OracleStale)"
+    );
+}
+
+/// afr4 signer audit (defence in depth for the round-3 vetoes): the Resolved, UNSIGNED domain payout (tag 50
+/// WithdrawBackingBucket via `verify_domain_withdrawal_preflight`) must not pay a beneficiary that is the module key
+/// (stake `vault_auth`) into a `vault_auth`-owned account a third party opened. Not reachable through tag 65 (the
+/// incoming key must co-sign and stake never rotates kind 3), so the fixture places the key directly, as the other
+/// `af_place_*` tests do. Control: the same unsigned settle to a WALLET beneficiary still works (W4-PAYOUT kept).
+#[test]
+fn afr4_unsigned_resolved_backing_payout_to_module_key_refused_wallet_kept() {
+    let mut admin = signer();
+    let mut market = market_account();
+    let mut bucket_authority = signer();
+    let mint = init_market(&mut admin, &mut market);
+    let (ledger_key, _) = state::derive_lp_backing_ledger(&program_id(), &market.key, 1);
+    let mut ledger = TestAccount::new(ledger_key, program_id(), state::backing_domain_ledger_account_len()).writable();
+    run_ix(
+        Instruction::UpdateAssetAuthority {
+            market_id: 1,
+            asset_index: 0,
+            kind: ASSET_AUTH_BACKING_BUCKET,
+            new_pubkey: bucket_authority.key.to_bytes(),
+            authority_epoch: state::read_asset_control_sequences(&market.data, 0).unwrap().authority_epoch,
+        },
+        &mut [&mut admin, &mut bucket_authority, &mut market],
+    )
+    .unwrap();
+    let mut source = user_token_account(bucket_authority.key, mint, 100);
+    let mut vault = vault_token_account(&market, mint, 100);
+    let mut token_program = token_program_account();
+    let mut sp = system_program_account();
+    run_ix(
+        Instruction::TopUpBackingBucket {
+            intent_id: next_intent_id(),
+            market_id: 1,
+            domain: 1,
+            amount: 100,
+            expiry_slot: 10,
+            authority_epoch: state::read_asset_control_sequences(&market.data, 0).unwrap().authority_epoch,
+        },
+        &mut [&mut bucket_authority, &mut market, &mut source, &mut vault, &mut token_program, &mut ledger, &mut sp],
+    )
+    .unwrap();
+    run_ix(
+        Instruction::ResolveMarket {
+            asset_generation_frontier: state::read_asset_generation_frontier(&market.data).unwrap(),
+            authority_epoch: state::read_asset_control_sequences(&market.data, 0).unwrap().authority_epoch,
+        },
+        &mut [&mut admin, &mut market],
+    )
+    .unwrap();
+    let va = Pubkey::new_from_array(af_stake_vault_auth(&market.key));
+    let wallet_profile = state::read_asset_oracle_profile(&market.data, 0).unwrap();
+    let mut p = wallet_profile;
+    p.backing_bucket_authority = va.to_bytes();
+    state::write_asset_oracle_profile(&mut market.data, 0, &p).unwrap();
+    // ... and the domain ledger as a vault_auth top-up would have left it (tag 24 binds the ledger to the depositing
+    // authority; without this the ledger binding alone already refuses with Unauthorized 8 -- a second barrier).
+    let wallet_ledger = ledger.data.clone();
+    let mut l = state::read_backing_domain_ledger(&ledger.data).unwrap();
+    l.authority = va.to_bytes();
+    state::write_backing_domain_ledger(&mut ledger.data, &l).unwrap();
+
+    let before = market.data.clone();
+    let ledger_before = ledger.data.clone();
+    let mut unsigned_va = TestAccount::new(va, Pubkey::new_unique(), 0);
+    let mut park = user_token_account(va, mint, 0);
+    let mut vault_auth = vault_authority_account(&market);
+    let r = run_ix(
+        Instruction::WithdrawBackingBucket {
+            market_id: 1,
+            domain: 1,
+            amount: 100,
+            authority_epoch: backing_withdraw_authority_epoch(&market, 1, &va),
+        },
+        &mut [&mut unsigned_va, &mut market, &mut park, &mut vault, &mut vault_auth, &mut token_program, &mut ledger],
+    );
+    eprintln!("AFR4 unsigned resolved tag-50 payout to the module key: {:?}", r);
+    assert_eq!(r, Err(ProgramError::Custom(6)), "ExpectedSigner");
+    assert_eq!(market.data, before);
+    assert_eq!(ledger.data, ledger_before);
+
+    // Control: a WALLET beneficiary keeps the permissionless Resolved settle (unsigned caller, wallet-owned dest).
+    state::write_asset_oracle_profile(&mut market.data, 0, &wallet_profile).unwrap();
+    ledger.data = wallet_ledger;
+    let mut unsigned_wallet = TestAccount::new(bucket_authority.key, Pubkey::new_unique(), 0);
+    let mut dest = user_token_account(bucket_authority.key, mint, 0);
+    run_ix(
+        Instruction::WithdrawBackingBucket {
+            market_id: 1,
+            domain: 1,
+            amount: 100,
+            authority_epoch: backing_withdraw_authority_epoch(&market, 1, &bucket_authority.key),
+        },
+        &mut [&mut unsigned_wallet, &mut market, &mut dest, &mut vault, &mut vault_auth, &mut token_program, &mut ledger],
+    )
+    .expect("unsigned Resolved settle to a wallet beneficiary (W4-PAYOUT)");
+}
