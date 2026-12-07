@@ -7301,11 +7301,9 @@ fn v22_front_init_market_wire_roundtrip_and_canonical() {
         phase4: p,
     };
     assert_eq!(ix.encode().len(), legacy_len + 28);
-    // A 1-byte or 3-byte tail after the band block is refused.
+    // A 4-byte tail after the band block (even, so no lot byte; not a 2-byte front block) is refused.
     let mut bad = ix.encode();
-    bad.push(1);
-    bad.push(1);
-    bad.push(1);
+    bad.extend_from_slice(&[1, 1, 1, 1]);
     assert!(ProgInstruction::decode(&bad).is_err());
 }
 

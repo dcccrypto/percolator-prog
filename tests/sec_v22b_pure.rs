@@ -133,5 +133,5 @@ fn sec3_init_market_trailer_lengths_decode_only_on_the_grammar() {
         if Instruction::decode(&b).is_ok() { ok.push(tl); }
     }
     eprintln!("SEC3 decodable trailer lengths (growth+rent+band, combined grammar incl. the lot byte): {ok:?}; base_len {base_len}, full {}", full.len());
-    assert!(ok.iter().all(|l| [0usize, 4, 5, 10, 11, 28, 29].contains(l)), "only the grammar decodes: {ok:?}");
+    assert!(ok.iter().all(|l| [0usize, 4, 5, 10, 11, 12, 13, 28, 29, 30, 31].contains(l)), "only the grammar decodes: {ok:?}");
 }

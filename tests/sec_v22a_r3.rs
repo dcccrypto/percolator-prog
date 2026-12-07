@@ -3945,8 +3945,24 @@ fn a6_liquidating_refreshes_cu(legs: &[u16]) -> u64 {
     // v2.2 F1: a dust shortfall does not continue into liquidation; one that grew material during the
     // cooldown is liquidated here by its refresh (measured: one cap-leg trader). The test needs at least
     // one INLINE liquidation in the 77 (asserted below). The tag-77 prelude itself has no follow-on.
-    for p in &tr {
-        r.crank_pf(*p);
+    // Engine #412 (F2, 9800c4a2): a liquidation here that moves an ADL A index advances risk_epoch, so
+    // every certificate taken before it in this pass is stale (measured: the cap-leg trader liquidated
+    // here moved A_short and risk_epoch 94 -> 95, leaving the other two at cre 94; under 514e416d they
+    // stayed current). Repeat the plain-refresh pass until a whole pass leaves risk_epoch unchanged, so
+    // the 77 again meets CURRENT liquidatable certificates (one pass, as before, when nothing moves it).
+    let risk_epoch = |r: &Replay| {
+        let mut md = r.env.svm.get_account(&r.env.market).unwrap().data;
+        state::market_view_mut(&mut md).unwrap().1.header.risk_epoch.get()
+    };
+    for pass in 0.. {
+        assert!(pass < 4, "A6 prelude: risk_epoch still moving after {pass} refresh passes");
+        let re0 = risk_epoch(&r);
+        for p in &tr {
+            r.crank_pf(*p);
+        }
+        if risk_epoch(&r) == re0 {
+            break;
+        }
     }
     // a liquidation may be partial (the leg count need not drop): total absolute position must shrink
     let count = |r: &Replay, p: Pubkey| r.env.portfolio_state(p).legs.iter().map(|l| l.basis_pos_q.unsigned_abs()).sum::<u128>();

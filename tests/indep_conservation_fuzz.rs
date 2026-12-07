@@ -1036,9 +1036,22 @@ impl World {
                 AccountMeta::new_readonly(spl_token::ID, false),
                 // [6] primary mint (writable): needed when CloseSlab retires residue.
                 AccountMeta::new(mint, false),
-            ],
+            ]
+            .into_iter()
+            // sync-1ec11db F1: the aux PDAs CloseSlab closes (refuses 137 without them).
+            .chain(self.close_slab_aux_metas())
+            .collect(),
             &[&admin],
         )
+    }
+
+    fn close_slab_aux_metas(&self) -> Vec<AccountMeta> {
+        let data = self.env.svm.get_account(&self.env.market).unwrap().data;
+        percolator_prog::state::close_slab_aux_accounts(&self.env.program_id, &self.env.market, &data)
+            .unwrap()
+            .into_iter()
+            .map(|k| AccountMeta::new(k, false))
+            .collect()
     }
 
     pub fn is_tombstone(&self) -> bool {

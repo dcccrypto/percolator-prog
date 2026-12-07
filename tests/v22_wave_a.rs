@@ -689,7 +689,8 @@ fn combined_init_market_trailer_every_remainder_length_0_to_40() {
     payload.extend_from_slice(&100_000_000u64.to_le_bytes());
     assert_eq!(payload.len(), 24);
     payload.extend(std::iter::repeat_n(1u8, 40));
-    let valid = [0usize, 1, 6, 7, 24, 25];
+    // v22(d5d3ee7): + the optional 2-byte max_front_bps after rent (8/9) or rent+band (26/27).
+    let valid = [0usize, 1, 6, 7, 8, 9, 24, 25, 26, 27];
     for r in 0..=40usize {
         let mut t = head.clone();
         if r % 2 == 1 {
@@ -704,9 +705,10 @@ fn combined_init_market_trailer_every_remainder_length_0_to_40() {
             let lot = match (&ix, r) {
                 (ProgInstruction::InitMarketV19 { .. }, 0) => 0,
                 (ProgInstruction::InitMarketLotV22 { lot_exp, .. }, 1) => *lot_exp,
-                (ProgInstruction::InitMarketV22 { lot_exp, phase4, .. }, 6 | 7 | 24 | 25) => {
+                (ProgInstruction::InitMarketV22 { lot_exp, phase4, .. }, 6 | 7 | 8 | 9 | 24 | 25 | 26 | 27) => {
                     assert_eq!(phase4.rent_max_e9_per_slot, 23);
                     assert_eq!(phase4.band_bps != 0, r >= 24, "band present iff remainder >= 24");
+                    assert_eq!(phase4.max_front_bps != 0, matches!(r, 8 | 9 | 26 | 27), "front block iff +2");
                     *lot_exp
                 }
                 other => panic!("remainder {r}: unexpected variant {other:?}"),
