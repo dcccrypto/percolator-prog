@@ -341,6 +341,11 @@ fn x0_smoke_wrapper_vault_gate_requires_classic_token_program() {
 // ════════════════════════════════════════════════════════════════════════════
 
 const CROSSCUT_MAX_ASSETS: u16 = 1;
+
+thread_local! {
+    /// authfreeze CU probe: compute units of the last `new_single_asset_with` InitMarket on this thread.
+    static AF_LAST_INIT_CU: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 /// Tradable asset index (proven v16_cu pattern: activate+trade asset 1, domain 2).
 const CROSSCUT_ASSET: u16 = 1;
 /// LP-vault domain = long side of the tradable asset (`domain = 2 * asset_index`).
@@ -375,13 +380,18 @@ impl CrosscutEnv {
     /// processor.rs:2322; the bind must happen BEFORE an asset is appended), so every test that
     /// drives the real stake bind starts here and activates asset 1 only afterwards (if at all).
     fn new_single_asset() -> Self {
+        Self::new_single_asset_with(Keypair::new())
+    }
+
+    /// `new_single_asset` with a caller-chosen market keypair (authfreeze CU probe: seeded keys make the
+    /// InitMarket / stake PDA bump searches reproducible). Records InitMarket's compute units in `AF_LAST_INIT_CU`.
+    fn new_single_asset_with(market_kp: Keypair) -> Self {
         let matcher_program = Pubkey::new_unique();
         let mut svm = assemble_five_program_svm(matcher_program);
         let program_id = PERCOLATOR_MAINNET;
 
         let payer = Keypair::new();
         let admin = Keypair::new();
-        let market_kp = Keypair::new();
         let market = market_kp.pubkey();
         let mint = Pubkey::new_unique();
         // PDA derived under MAINNET — the error-prone re-key.
@@ -454,8 +464,7 @@ impl CrosscutEnv {
 
         let admin = env.admin.insecure_clone();
         let market_kp = env.market_kp.insecure_clone();
-        env.try_wrapper(
-            ProgInstruction::InitMarket {
+        let init_data = ProgInstruction::InitMarket {
                 max_portfolio_assets: CROSSCUT_MAX_ASSETS,
                 h_min: 0,
                 h_max: 10,
@@ -477,15 +486,26 @@ impl CrosscutEnv {
                 max_bankrupt_close_chunks: 1,
                 max_bankrupt_close_lifetime_slots: 100,
                 maintenance_fee_per_slot: 0,
-            },
-            vec![
+            }
+        .encode();
+        let init_ix = Instruction {
+            program_id: env.program_id,
+            accounts: vec![
                 AccountMeta::new(admin.pubkey(), true),
                 AccountMeta::new(env.market, true),
                 AccountMeta::new_readonly(env.mint, false),
             ],
-            &[&admin, &market_kp],
-        )
-        .expect("init market @ MAINNET");
+            data: init_data,
+        };
+        env.svm.expire_blockhash();
+        let tx = solana_sdk::transaction::Transaction::new_signed_with_payer(
+            &[heap_ix(), cu_ix(), init_ix],
+            Some(&env.payer.pubkey()),
+            &[&env.payer, &admin, &market_kp],
+            env.svm.latest_blockhash(),
+        );
+        let meta = env.svm.send_transaction(tx).expect("init market @ MAINNET");
+        AF_LAST_INIT_CU.with(|c| c.set(meta.compute_units_consumed));
         env
     }
 
@@ -4159,8 +4179,8 @@ fn authfreeze_fee_only_rotate_refused() {
     assert_eq!(p.insurance_operator, ctx.vault_auth.to_bytes());
 }
 
-/// Bit 4 and the bound keys survive every asset-0 profile REBUILD (ConfigureAuthMark, ConfigureEwmaMark,
-/// RestartAssetOracle all rebuild the profile through `carried_profile_padding0`).
+/// Bit 4 and the bound keys survive asset-0 profile REBUILDS (ConfigureAuthMark -> ConfigureEwmaMark ->
+/// ConfigureAuthMark: each rebuilds the whole profile through `carried_profile_padding0`).
 #[test]
 fn authfreeze_bit4_survives_profile_rebuilds() {
     let mut env = CrosscutEnv::new_single_asset();
@@ -4193,14 +4213,21 @@ fn authfreeze_bit4_survives_profile_rebuilds() {
     env.warp(slot);
     env.svm.expire_blockhash();
     let s = seq(&env);
-    let r = env.try_wrapper(
-        ProgInstruction::RestartAssetOracle { market_id: market_id(), asset_index: 0, now_slot: slot, initial_price: 100, observation_sequence: s },
+    env.try_wrapper(
+        ProgInstruction::ConfigureEwmaMark {
+            market_id: market_id(),
+            asset_index: 0,
+            now_slot: slot,
+            initial_mark_e6: 100,
+            mark_ewma_halflife_slots: 100,
+            mark_min_fee: 0,
+            observation_sequence: s,
+        },
         vec![AccountMeta::new(admin.pubkey(), true), AccountMeta::new(env.market, false)],
         &[&admin],
-    );
-    if r.is_ok() {
-        check(&env, "RestartAssetOracle");
-    }
+    )
+    .expect("ConfigureEwmaMark");
+    check(&env, "ConfigureEwmaMark");
     slot += 10;
     env.warp(slot);
     env.svm.expire_blockhash();
@@ -4210,16 +4237,15 @@ fn authfreeze_bit4_survives_profile_rebuilds() {
         vec![AccountMeta::new(admin.pubkey(), true), AccountMeta::new(env.market, false)],
         &[&admin],
     );
-    if r.is_ok() {
-        check(&env, "ConfigureAuthMark again");
-    }
+    r.expect("ConfigureAuthMark again");
+    check(&env, "ConfigureAuthMark again");
     check(&env, "end");
 }
 
-/// authfreeze CU probe (diagnostic, run explicitly with `--ignored --nocapture`). SEEDED market keys (the PDA bump
-/// searches depend on the market key), so the numbers are reproducible: InitMarket (now derives pool + vault_auth:
-/// two find_program_address) and the stake Bind (verify + seed record, no CPI). Prints `AF_CU <what> <seed> <units>`
-/// and the min/max over the seeds.
+/// authfreeze CU probe (diagnostic, run explicitly with `--ignored --nocapture`). 32 SEEDED market keypairs (the PDA
+/// bump searches depend only on the market key), so the numbers are reproducible: InitMarket (now derives pool +
+/// vault_auth: two find_program_address) and the stake Bind (verify with the stored bump + seed record, no CPI).
+/// Prints one `AF_CU seed=..` line per market and the min/max.
 #[test]
 #[ignore]
 fn authfreeze_cu_probe() {
@@ -4237,12 +4263,18 @@ fn authfreeze_cu_probe() {
         );
         env.svm.send_transaction(tx).ok().map(|m| m.compute_units_consumed)
     }
-    let mut bind_cu = Vec::new();
-    for seed in 0u8..16 {
-        let mut env = CrosscutEnv::new_single_asset();
+    let (mut init_cu, mut bind_cu) = (Vec::new(), Vec::new());
+    for seed in 1u8..=32 {
+        // Seeded market key: the wrapper's two PDA bump searches at InitMarket (pool, then vault_auth) depend only
+        // on it, so every run measures the same 32 markets.
+        let kp = Keypair::from_bytes(&{
+            let sk = solana_sdk::signer::keypair::keypair_from_seed(&[seed; 32]).unwrap();
+            sk.to_bytes()
+        })
+        .unwrap();
+        let mut env = CrosscutEnv::new_single_asset_with(kp);
+        let init_units = AF_LAST_INIT_CU.with(|c| c.get());
         let admin = env.admin.insecure_clone();
-        // Re-key the market deterministically is not possible after InitMarket, so the bump-search cost of
-        // THIS market is reported next to the measured units (`tries` = canonical-bump distance from 255).
         let (pool, pool_bump) = Pubkey::find_program_address(&[b"stake_pool", env.market.as_ref()], &STAKE_ID);
         let (_, va_bump) = Pubkey::find_program_address(&[b"vault_auth", pool.as_ref()], &STAKE_ID);
         let ctx = env.setup_stake_pool(1_000_000);
@@ -4258,10 +4290,107 @@ fn authfreeze_cu_probe() {
             data: vec![19u8],
         };
         let units = cu(&mut env, vec![bind], &[&admin]);
-        println!("AF_CU stake_bind run={seed} pool_tries={} va_tries={} units={units:?}", 256 - pool_bump as u32, 256 - va_bump as u32);
+        println!(
+            "AF_CU seed={seed} market={} pool_tries={} va_tries={} init_market={init_units} stake_bind={units:?}",
+            env.market,
+            256 - pool_bump as u32,
+            256 - va_bump as u32
+        );
+        init_cu.push(init_units);
         if let Some(u) = units {
             bind_cu.push(u);
         }
     }
-    println!("AF_CU stake_bind min={:?} max={:?}", bind_cu.iter().min(), bind_cu.iter().max());
+    println!("AF_CU init_market min={:?} max={:?} n={}", init_cu.iter().min(), init_cu.iter().max(), init_cu.len());
+    println!("AF_CU stake_bind min={:?} max={:?} n={}", bind_cu.iter().min(), bind_cu.iter().max(), bind_cu.len());
+}
+
+impl CrosscutEnv {
+    /// A REAL stake InitPool (tag 0, v5 FEE_ONLY: deploy target 0), which creates the pool PDA, initialises the
+    /// LP mint + vault and CPIs wrapper tag 32 (marketauth -> pool PDA). The LP mint and vault are pre-allocated
+    /// token-program accounts, as the app's create flow does.
+    fn af_real_init_pool(&mut self) -> Result<StakeCtx, TransactionError> {
+        let (pool_pda, _) = Pubkey::find_program_address(&[b"stake_pool", self.market.as_ref()], &STAKE_ID);
+        let (vault_auth, _) = Pubkey::find_program_address(&[b"vault_auth", pool_pda.as_ref()], &STAKE_ID);
+        let lp_mint = Pubkey::new_unique();
+        let stake_vault = Pubkey::new_unique();
+        for (k, len) in [(lp_mint, Mint::LEN), (stake_vault, TokenAccount::LEN)] {
+            self.svm
+                .set_account(
+                    k,
+                    Account { lamports: 1_000_000_000, data: vec![0u8; len], owner: spl_token_classic_id(), executable: false, rent_epoch: 0 },
+                )
+                .unwrap();
+        }
+        let mut data = vec![0u8];
+        data.extend_from_slice(&1_000u64.to_le_bytes()); // cooldown_slots
+        data.extend_from_slice(&0u64.to_le_bytes()); // deposit_cap (0 = uncapped)
+        data.push(AF_STAKE_RISK_MODE_FEE_ONLY);
+        data.extend_from_slice(&0u16.to_le_bytes()); // deploy_target_bps (FEE_ONLY: 0)
+        data.extend_from_slice(&0u16.to_le_bytes()); // liquid_buffer_bps
+        data.extend_from_slice(&0u16.to_le_bytes()); // hysteresis_bps
+        let admin = self.admin.insecure_clone();
+        let ix = Instruction {
+            program_id: STAKE_ID,
+            accounts: vec![
+                AccountMeta::new(admin.pubkey(), true),
+                AccountMeta::new(self.market, false),
+                AccountMeta::new(pool_pda, false),
+                AccountMeta::new(lp_mint, false),
+                AccountMeta::new(stake_vault, false),
+                AccountMeta::new_readonly(vault_auth, false),
+                AccountMeta::new_readonly(self.mint, false),
+                AccountMeta::new_readonly(self.program_id, false),
+                AccountMeta::new_readonly(spl_token_classic_id(), false),
+                AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
+                AccountMeta::new_readonly(solana_sdk::sysvar::rent::ID, false),
+            ],
+            data,
+        };
+        send_ixs(&mut self.svm, &self.payer, vec![ix], &[&admin])?;
+        Ok(StakeCtx { pool_pda, vault_auth, stake_vault })
+    }
+}
+
+/// The full create flow on chain: InitMarket (born bound + frozen) -> creator top-up as marketauth -> REAL stake
+/// InitPool (marketauth -> pool PDA) -> stake Bind (verify + seed). After InitPool the creator is no longer
+/// `marketauth` and cannot top up any more, so the recorded seed is exactly the creator's money.
+#[test]
+fn authfreeze_real_init_pool_then_bind_on_born_frozen_market() {
+    let mut env = CrosscutEnv::new_single_asset();
+    let admin = env.admin.insecure_clone();
+    env.af_top_up(&admin, 9_000, 1).expect("creator seed as marketauth");
+    let ctx = env.af_real_init_pool().expect("real InitPool on a born-frozen market");
+    assert_eq!(ctx.vault_auth, env.af_vault_auth());
+    let cfg = state::read_market(&env.svm.get_account(&env.market).unwrap().data).unwrap().0;
+    assert_eq!(cfg.marketauth, ctx.pool_pda.to_bytes(), "InitPool handed marketauth to the pool");
+    env.svm.expire_blockhash();
+    assert!(env.af_top_up(&admin, 1, 2).is_err(), "the creator can no longer add after InitPool");
+    env.stake_bind(&ctx).expect("bind");
+    assert_eq!(env.af_pool_seed(&ctx), Some(9_000));
+    let p = env.af_profile0();
+    assert_eq!((p.insurance_authority, p.insurance_operator), (ctx.vault_auth.to_bytes(), ctx.vault_auth.to_bytes()));
+    assert!(env.af_frozen());
+}
+
+/// Stake InitPool refuses (50) a market whose asset-0 insurance keys are FROZEN to anything other than this pool's
+/// vault_auth (such a pool could never hold the market's insurance). The frozen-to-foreign state is planted
+/// directly (no freeze-aware wrapper instruction can produce it); a frozen market with the right keys passes.
+#[test]
+fn authfreeze_init_pool_refuses_market_frozen_to_another_key() {
+    let mut env = CrosscutEnv::new_single_asset();
+    let foreign = Pubkey::new_unique().to_bytes();
+    for (auth, op) in [(foreign, env.af_vault_auth().to_bytes()), (env.af_vault_auth().to_bytes(), foreign)] {
+        let mut env = CrosscutEnv::new_single_asset();
+        let mut acct = env.svm.get_account(&env.market).unwrap();
+        let mut p = state::read_asset_oracle_profile(&acct.data, 0).unwrap();
+        p.insurance_authority = if auth == foreign { foreign } else { env.af_vault_auth().to_bytes() };
+        p.insurance_operator = if op == foreign { foreign } else { env.af_vault_auth().to_bytes() };
+        assert!(p._padding0[1] & AF_P4_FLAG_FROZEN != 0);
+        state::write_asset_oracle_profile(&mut acct.data, 0, &p).unwrap();
+        env.svm.set_account(env.market, acct).unwrap();
+        let r = env.af_real_init_pool().map(|_| ());
+        assert_custom(r, AF_STAKE_INSURANCE_AUTH_FROZEN, "InitPool on a market frozen to a foreign key");
+    }
+    env.af_real_init_pool().expect("frozen to its own vault_auth: InitPool passes");
 }

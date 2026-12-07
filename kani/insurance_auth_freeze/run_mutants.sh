@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# authfreeze-d5d3ee7 negative controls: each mutant is one deliberate defect in a copy of the production
+# authfreeze-d5d3ee7 (round 2) negative controls: each mutant is one deliberate defect in a copy of the production
 # file; the named harness must report VERIFICATION FAILED. A mutant whose edit does not apply, or whose
 # harness still passes, makes this script exit non-zero.
 set -uo pipefail
@@ -27,25 +27,63 @@ PY
     echo "MUTANT $name ($harness): no FAILED verdict (build error?) -- see mutants/$name.log"; return 3
   fi
 }
-# frozen check dropped: a frozen market can be re-bound / rotated
-mutate frozen_ignored kani_iaf_frozen_is_final \
-  '    if is_frozen(p4_flags) {
-        return Err(Refusal::Frozen);
-    }' \
-  '' || rc=1
-# any wallet accepted as the target (the pre-freeze rule)
-mutate wallet_target kani_iaf_only_move_is_to_the_module \
-  '        Some(m) if m != [0u8; 32] && new_pubkey == m => m,
-        _ => return Err(Refusal::Frozen),' \
-  '        Some(m) if m != [0u8; 32] && new_pubkey == m => m,
-        _ => new_pubkey,' || rc=1
-# freeze set after the FIRST key instead of both
-mutate freeze_early kani_iaf_bound_iff_frozen \
-  'let flags = if a == m && o == m {' \
-  'let flags = if a == m || o == m {' || rc=1
-# freeze bit never set by the bind
-mutate never_freezes kani_iaf_cover_bind_and_freeze \
-  'let flags = if a == m && o == m { with_frozen_bit(p4_flags) } else { p4_flags };' \
-  'let flags = p4_flags;' || rc=1
+# A2 (council round 1, prover): the kind-2 branch also moves key 1. Must die on the frame harness.
+mutate A2_kind2_moves_both kani_iaf_rotate_frame \
+  '        KIND_INSURANCE_OPERATOR => next.operator = new_pubkey,' \
+  '        KIND_INSURANCE_OPERATOR => {
+            next.operator = new_pubkey;
+            next.insurance = new_pubkey;
+        }' || rc=1
+# A: the kind-1 branch also moves key 2.
+mutate A_kind1_moves_both kani_iaf_rotate_frame \
+  '        KIND_INSURANCE => next.insurance = new_pubkey,' \
+  '        KIND_INSURANCE => {
+            next.insurance = new_pubkey;
+            next.operator = new_pubkey;
+        }' || rc=1
+# a kind writes the wrong key.
+mutate wrong_field kani_iaf_rotate_frame \
+  '        KIND_BACKING_BUCKET => next.bucket = new_pubkey,' \
+  '        KIND_BACKING_BUCKET => next.oracle = new_pubkey,' || rc=1
+# asset 0's operator (kind 2) becomes rotatable again.
+mutate asset0_operator_unfrozen kani_iaf_asset0_insurance_pair_never_moves \
+  '    asset_index == 0 && (kind == KIND_INSURANCE || kind == KIND_INSURANCE_OPERATOR)' \
+  '    asset_index == 0 && kind == KIND_INSURANCE' || rc=1
+# the freeze leaks onto assets 1..N (AF-4 says they keep rotating).
+mutate refuses_every_asset kani_iaf_kind_domain \
+  '    asset_index == 0 && (kind == KIND_INSURANCE || kind == KIND_INSURANCE_OPERATOR)' \
+  '    asset_index < 4 && (kind == KIND_INSURANCE || kind == KIND_INSURANCE_OPERATOR)' || rc=1
+# round 1's kind 5 (or any kind > 4) accepted again.
+mutate kind5_accepted kani_iaf_kind_domain \
+  '    if kind > KIND_ORACLE {
+        return Err(Refusal::UnknownKind);' \
+  '    if kind > 5 {
+        return Err(Refusal::UnknownKind);' || rc=1
+# birth ignores the module (creator born, the pre-round-2 behaviour).
+mutate birth_creator kani_iaf_birth_is_bound_and_frozen \
+  '        Some(m) if m != [0u8; 32] => m,' \
+  '        Some(_) => creator,' || rc=1
+# birth does not freeze.
+mutate birth_unfrozen kani_iaf_birth_is_bound_and_frozen \
+  '    Birth { authority: key, operator: key, p4_flags: with_frozen_bit(p4_flags) }' \
+  '    Birth { authority: key, operator: key, p4_flags }' || rc=1
+# birth binds only the authority.
+mutate birth_operator_creator kani_iaf_birth_is_bound_and_frozen \
+  '    Birth { authority: key, operator: key, p4_flags: with_frozen_bit(p4_flags) }' \
+  '    Birth { authority: key, operator: creator, p4_flags: with_frozen_bit(p4_flags) }' || rc=1
+# D (council round 1): the FROZEN value is not 0x10 (collides with nothing yet, but moves the ABI bit).
+mutate D_bit_value kani_iaf_bit_value_and_isolation \
+  'pub const P4_FLAG_INSURANCE_AUTH_FROZEN: u8 = 0x10;
+const _: () = assert!(P4_FLAG_INSURANCE_AUTH_FROZEN == 1 << 4);' \
+  'pub const P4_FLAG_INSURANCE_AUTH_FROZEN: u8 = 0x20;' || rc=1
+# E: is_frozen reads another bit.
+mutate E_isfrozen_wrong_mask kani_iaf_bit_value_and_isolation \
+  '    p4_flags & P4_FLAG_INSURANCE_AUTH_FROZEN != 0' \
+  '    p4_flags & 0x08 != 0' || rc=1
+# F: with_frozen_bit sets another bit.
+mutate F_setbit_wrong_mask kani_iaf_bit_value_and_isolation \
+  '    p4_flags | P4_FLAG_INSURANCE_AUTH_FROZEN' \
+  '    p4_flags | 0x08' || rc=1
+# (Round 1's mutants B and C targeted the kind-5 guard, which no longer exists.)
 rm -f "$OUT"
 exit $rc
