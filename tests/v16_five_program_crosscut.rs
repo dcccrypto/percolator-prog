@@ -4410,3 +4410,132 @@ fn authfreeze_init_pool_and_bind_still_possible_after_resolve() {
     env.stake_bind(&ctx).expect("Bind on a resolved, born-frozen market");
     assert_eq!(env.af_pool_seed(&ctx), Some(4_000));
 }
+
+impl CrosscutEnv {
+    fn af_token_account(&mut self, owner: Pubkey, amount: u64) -> Pubkey {
+        let k = Pubkey::new_unique();
+        self.svm
+            .set_account(
+                k,
+                Account {
+                    lamports: 1_000_000_000,
+                    data: make_token_data(self.mint, owner, amount),
+                    owner: spl_token_classic_id(),
+                    executable: false,
+                    rent_epoch: 0,
+                },
+            )
+            .unwrap();
+        k
+    }
+    /// stake tag 29 RecoverTerminalInsurance (FEE_ONLY: accounts 0..8 + the creator's token account).
+    fn af_stake_recover_terminal(&mut self, ctx: &StakeCtx, amount: u64, creator_dest: Pubkey) -> Result<(), TransactionError> {
+        let cranker = Keypair::new();
+        self.svm.airdrop(&cranker.pubkey(), 1_000_000_000).unwrap();
+        let mut data = vec![29u8];
+        data.extend_from_slice(&amount.to_le_bytes());
+        let ix = Instruction {
+            program_id: STAKE_ID,
+            accounts: vec![
+                AccountMeta::new_readonly(cranker.pubkey(), false),
+                AccountMeta::new(ctx.pool_pda, false),
+                AccountMeta::new(ctx.stake_vault, false),
+                AccountMeta::new_readonly(ctx.vault_auth, false),
+                AccountMeta::new(self.market, false),
+                AccountMeta::new(self.vault, false),
+                AccountMeta::new_readonly(self.vault_authority, false),
+                AccountMeta::new_readonly(spl_token_classic_id(), false),
+                AccountMeta::new_readonly(self.program_id, false),
+                AccountMeta::new(creator_dest, false),
+            ],
+            data,
+        };
+        self.svm.expire_blockhash();
+        send_ixs(&mut self.svm, &self.payer, vec![ix], &[])
+    }
+    /// stake tag 30 AdminCloseSlab (the 10-account ABI), admin-signed.
+    fn af_stake_admin_close_slab(&mut self, ctx: &StakeCtx, pool_dest: Pubkey) -> Result<(), TransactionError> {
+        let admin = self.admin.insecure_clone();
+        let ix = Instruction {
+            program_id: STAKE_ID,
+            accounts: vec![
+                AccountMeta::new(admin.pubkey(), true),
+                AccountMeta::new(ctx.pool_pda, false),
+                AccountMeta::new(self.market, false),
+                AccountMeta::new(self.vault, false),
+                AccountMeta::new_readonly(self.vault_authority, false),
+                AccountMeta::new(pool_dest, false),
+                AccountMeta::new_readonly(spl_token_classic_id(), false),
+                AccountMeta::new(self.mint, false),
+                AccountMeta::new(ctx.stake_vault, false),
+                AccountMeta::new_readonly(self.program_id, false),
+            ],
+            data: vec![30u8],
+        };
+        self.svm.expire_blockhash();
+        send_ixs(&mut self.svm, &self.payer, vec![ix], &[&admin])
+    }
+}
+
+/// afr3 NEW-1, single-asset no-pool escape END TO END (council round 2: the old test asserted only the seed): the
+/// creator seeds 4,000 as marketauth, never creates the pool, the market resolves; THEN the creator runs the real
+/// stake InitPool + Bind (seed recorded), stake tag 29 pulls the terminal budget into the pool vault and forwards
+/// the seed to the creator's own token account, and stake tag 30 closes the slab. Funds out, slab closed.
+#[test]
+fn afr3_single_asset_no_pool_late_init_pool_bind_recovers_seed_and_closes_slab() {
+    const SEED: u64 = 4_000;
+    let mut env = CrosscutEnv::new_single_asset();
+    let admin = env.admin.insecure_clone();
+    env.af_top_up(&admin, SEED, 1).expect("creator seed as marketauth");
+    assert_eq!(env.token_amount(env.vault), SEED);
+    env.warp(5);
+    env.resolve_market().expect("resolve");
+    let ctx = env.af_real_init_pool().expect("late InitPool on a resolved, born-frozen market");
+    env.stake_bind(&ctx).expect("late Bind");
+    assert_eq!(env.af_pool_seed(&ctx), Some(SEED));
+    let creator_dest = env.af_token_account(admin.pubkey(), 0);
+    env.af_stake_recover_terminal(&ctx, SEED, creator_dest).expect("stake tag 29: terminal budget -> pool vault, seed -> creator");
+    assert_eq!(env.token_amount(creator_dest), SEED, "the creator's seed came back to the creator");
+    assert_eq!(env.token_amount(env.vault), 0, "the wrapper vault is empty");
+    let pool_dest = env.af_token_account(ctx.pool_pda, 0);
+    for _ in 0..3 {
+        if env.svm.get_account(&env.market).map_or(true, |a| a.data.len() <= HEADER_LEN) {
+            break;
+        }
+        env.af_stake_admin_close_slab(&ctx, pool_dest).expect("stake tag 30 AdminCloseSlab");
+    }
+    let closed = env.svm.get_account(&env.market).map_or(true, |a| a.data.len() <= HEADER_LEN);
+    assert!(closed, "the slab closed (tombstone)");
+    assert_eq!(env.token_amount(creator_dest), SEED);
+}
+
+/// afr3 NEW-1, single-asset variant of the wrapper-only escape: with no pool ever created, the creator (still
+/// marketauth) settles the resolved market's seed straight to itself via tag 41, naming the empty pool address.
+#[test]
+fn afr3_single_asset_no_pool_creator_tag41_escape() {
+    const SEED: u64 = 3_000;
+    let mut env = CrosscutEnv::new_single_asset();
+    let admin = env.admin.insecure_clone();
+    env.af_top_up(&admin, SEED, 1).expect("creator seed as marketauth");
+    env.warp(5);
+    env.resolve_market().expect("resolve");
+    let (pool, _) = Pubkey::find_program_address(&[b"stake_pool", env.market.as_ref()], &STAKE_ID);
+    let dest = env.af_token_account(admin.pubkey(), 0);
+    let wix = Instruction {
+        program_id: env.program_id,
+        accounts: vec![
+            AccountMeta::new_readonly(admin.pubkey(), true),
+            AccountMeta::new(env.market, false),
+            AccountMeta::new(dest, false),
+            AccountMeta::new(env.vault, false),
+            AccountMeta::new_readonly(env.vault_authority, false),
+            AccountMeta::new_readonly(spl_token_classic_id(), false),
+            AccountMeta::new_readonly(pool, false),
+        ],
+        data: ProgInstruction::WithdrawInsurance { amount: SEED as u128 }.encode(),
+    };
+    send_ixs(&mut env.svm, &env.payer, vec![wix], &[&admin]).expect("creator escape");
+    assert_eq!(env.token_amount(dest), SEED);
+    assert_eq!(env.token_amount(env.vault), 0);
+    assert!(env.af_frozen());
+}

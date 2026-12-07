@@ -1361,3 +1361,230 @@ fn s2_burned_creator_pot_rebooks_to_protocol_even_with_an_earn_vault_floor() {
     let (res, _) = env.close_slab();
     assert_custom(res, 21, "CloseSlab with the Earn dead-share floor present");
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 9. afr3 NEW-1 (council round 2): every market is born with asset 0's insurance keys frozen to its stake
+//    `vault_auth`. A MULTI-ASSET market can never get a stake pool (stake InitPool refuses it, 48), so before
+//    afr3 the creator's tag-9 seed (deposited as `marketauth`) was locked for ever and CloseSlab refused with 21
+//    while that budget remained. Exit: on a RESOLVED market whose derived stake pool is provably absent, the
+//    signing `marketauth` settles asset 0's terminal insurance (tag 41) into its own token account.
+// ─────────────────────────────────────────────────────────────────────────────
+impl Env {
+    fn max_market_slots(&self) -> u32 {
+        let mut data = self.svm.get_account(&self.market).unwrap().data;
+        let (_, group) = state::market_view_mut(&mut data).unwrap();
+        group.header.config.max_market_slots.get()
+    }
+
+    /// Wrapper tag 9 (TopUpInsurance, asset 0) signed by `who` from a fresh token account holding `amount`.
+    fn top_up_insurance_as(&mut self, who: &Keypair, amount: u64, intent_id: u64) -> Result<(), TransactionError> {
+        let source = self.new_token_account(who.pubkey(), amount);
+        let data = self.svm.get_account(&self.market).unwrap().data;
+        let market_id = state::read_market_trade_preflight(&data, 0).unwrap().3;
+        let authority_epoch = self.authority_epoch(0);
+        self.send(
+            ProgInstruction::TopUpInsurance { market_id, intent_id, authority_epoch, amount: amount as u128 }.encode(),
+            vec![
+                AccountMeta::new(who.pubkey(), true),
+                AccountMeta::new(self.market, false),
+                AccountMeta::new(source, false),
+                AccountMeta::new(self.vault, false),
+                AccountMeta::new_readonly(spl_token_classic_id(), false),
+            ],
+            &[who],
+        )
+    }
+
+    /// A REAL stake InitPool (tag 0, v5 FEE_ONLY) signed by the creator (`marketauth`), with pre-allocated LP mint
+    /// and stake vault token accounts (as the app's create flow does).
+    fn real_stake_init_pool(&mut self) -> Result<(), TransactionError> {
+        let (pool_pda, _) = Pubkey::find_program_address(&[b"stake_pool", self.market.as_ref()], &STAKE_ID);
+        let (vault_auth, _) = Pubkey::find_program_address(&[b"vault_auth", pool_pda.as_ref()], &STAKE_ID);
+        let lp_mint = Pubkey::new_unique();
+        let stake_vault = Pubkey::new_unique();
+        self.plant(lp_mint, vec![0u8; Mint::LEN], spl_token_classic_id());
+        self.plant(stake_vault, vec![0u8; TokenAccount::LEN], spl_token_classic_id());
+        let mut data = vec![0u8];
+        data.extend_from_slice(&1_000u64.to_le_bytes()); // cooldown_slots
+        data.extend_from_slice(&0u64.to_le_bytes()); // deposit_cap
+        data.push(2); // v5 RISK_MODE_FEE_ONLY (InitPool data; legacy 0 is not creatable)
+        data.extend_from_slice(&0u16.to_le_bytes()); // deploy_target_bps
+        data.extend_from_slice(&0u16.to_le_bytes()); // liquid_buffer_bps
+        data.extend_from_slice(&0u16.to_le_bytes()); // hysteresis_bps
+        let admin = self.admin.insecure_clone();
+        let payer = self.payer.insecure_clone();
+        let ix = Instruction {
+            program_id: STAKE_ID,
+            accounts: vec![
+                AccountMeta::new(admin.pubkey(), true),
+                AccountMeta::new(self.market, false),
+                AccountMeta::new(pool_pda, false),
+                AccountMeta::new(lp_mint, false),
+                AccountMeta::new(stake_vault, false),
+                AccountMeta::new_readonly(vault_auth, false),
+                AccountMeta::new_readonly(self.mint, false),
+                AccountMeta::new_readonly(PERCOLATOR_MAINNET, false),
+                AccountMeta::new_readonly(spl_token_classic_id(), false),
+                AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
+                AccountMeta::new_readonly(solana_sdk::sysvar::rent::ID, false),
+            ],
+            data,
+        };
+        send_ixs(&mut self.svm, &payer, vec![ix], &[&admin])
+    }
+
+    /// Wrapper tag 41 (terminal WithdrawInsurance) naming `authority` ([0], signer iff `signed`) as the payee, into
+    /// a fresh token account owned by `authority`. `pass_pool`: append the market's derived stake pool address at
+    /// [6] (read-only). Returns the destination.
+    fn terminal_withdraw_insurance(
+        &mut self,
+        authority: &Keypair,
+        signed: bool,
+        amount: u128,
+        pass_pool: bool,
+    ) -> (Result<(), TransactionError>, Pubkey) {
+        let dest = self.new_token_account(authority.pubkey(), 0);
+        let mut metas = vec![
+            AccountMeta::new_readonly(authority.pubkey(), signed),
+            AccountMeta::new(self.market, false),
+            AccountMeta::new(dest, false),
+            AccountMeta::new(self.vault, false),
+            AccountMeta::new_readonly(self.vault_authority, false),
+            AccountMeta::new_readonly(spl_token_classic_id(), false),
+        ];
+        if pass_pool {
+            metas.push(AccountMeta::new_readonly(self.pool_pda, false));
+        }
+        let signers: Vec<&Keypair> = if signed { vec![authority] } else { vec![] };
+        self.svm.expire_blockhash();
+        (self.send(ProgInstruction::WithdrawInsurance { amount }.encode(), metas, &signers), dest)
+    }
+
+    /// CloseSlab WITHOUT the derived pool address (the "pool address not passed" case).
+    fn close_slab_without_pool(&mut self) -> Result<(), TransactionError> {
+        let admin = self.admin.insecure_clone();
+        let dest = self.new_token_account(admin.pubkey(), 0);
+        let authority_epoch = self.authority_epoch(0);
+        self.send(
+            ProgInstruction::CloseSlab { authority_epoch }.encode(),
+            vec![
+                AccountMeta::new(admin.pubkey(), true),
+                AccountMeta::new(self.market, false),
+                AccountMeta::new(self.vault, false),
+                AccountMeta::new_readonly(self.vault_authority, false),
+                AccountMeta::new(dest, false),
+                AccountMeta::new_readonly(spl_token_classic_id(), false),
+                AccountMeta::new(self.mint, false),
+            ],
+            &[&admin],
+        )
+    }
+}
+
+/// THE NEW-1 case, end to end on chain: a multi-asset market (2 slots from InitMarket) is born frozen to its
+/// stake vault_auth; the creator seeds 6,000 as `marketauth`; stake InitPool refuses the market (48) so no pool can
+/// ever exist; the market resolves. CloseSlab refuses with 21 while the seed is budgeted. Strangers, an unsigned
+/// call and a call without the pool address cannot move it. The signing creator, with the (empty) pool address,
+/// settles the whole budget into its own token account, and then CloseSlab closes the market, burning nothing.
+#[test]
+fn afr3_new1_multi_asset_no_pool_creator_seed_escapes_then_close_slab_closes() {
+    const SEED: u64 = 6_000;
+    let mut env = Env::build(false, false);
+    assert_eq!(env.max_market_slots(), 2, "vacuity: a multi-asset market");
+    let admin = env.admin.insecure_clone();
+    let (ins0, vault0) = env.header_insurance_vault();
+    env.top_up_insurance_as(&admin, SEED, 1).expect("creator seed as marketauth (tag 9)");
+    assert_eq!(env.header_insurance_vault(), (ins0 + SEED as u128, vault0 + SEED as u128));
+    assert_custom(env.real_stake_init_pool(), 48, "stake InitPool on a multi-asset market (MultiAssetMarketNotSupported)");
+    assert!(env.svm.get_account(&env.pool_pda).map_or(true, |a| a.data.is_empty()), "no pool exists");
+    env.resolve();
+    let supply0 = env.mint_supply();
+
+    // Stuck before the escape: the seed is budgeted, so CloseSlab refuses (21) whatever the tail.
+    let (res, _) = env.close_slab();
+    assert_custom(res, 21, "CloseSlab while the creator seed is budgeted");
+    assert!(!env.market_closed());
+
+    // Negative controls: none of these moves a single atom.
+    let stranger = Keypair::new();
+    env.svm.airdrop(&stranger.pubkey(), 1_000_000_000).unwrap();
+    let (res, _) = env.terminal_withdraw_insurance(&stranger, true, SEED as u128, true);
+    assert!(res.is_err(), "a stranger cannot take the no-pool seed");
+    let (res, _) = env.terminal_withdraw_insurance(&admin, false, SEED as u128, true);
+    assert!(res.is_err(), "the escape needs the creator's signature");
+    let (res, _) = env.terminal_withdraw_insurance(&admin, true, SEED as u128, false);
+    assert!(res.is_err(), "without the pool address nothing proves that no pool exists");
+    let (res, _) = env.terminal_withdraw_insurance(&admin, true, SEED as u128 + 1, true);
+    assert!(res.is_err(), "no more than the asset-0 budget");
+    assert_eq!(env.header_insurance_vault(), (ins0 + SEED as u128, vault0 + SEED as u128));
+
+    // The escape: the signing marketauth, pool provably absent, on a resolved market.
+    let (res, dest) = env.terminal_withdraw_insurance(&admin, true, SEED as u128, true);
+    res.expect("no-pool creator escape (tag 41 as marketauth)");
+    assert_eq!(env.token_amount(dest), SEED, "the creator's seed came back to the creator");
+    assert_eq!(env.header_insurance_vault(), (ins0, vault0));
+    let p = env.asset0_profile();
+    let (pool, _) = Pubkey::find_program_address(&[b"stake_pool", env.market.as_ref()], &STAKE_ID);
+    let va = Pubkey::find_program_address(&[b"vault_auth", pool.as_ref()], &STAKE_ID).0;
+    assert_eq!((p.insurance_authority, p.insurance_operator), (va.to_bytes(), va.to_bytes()), "keys never moved");
+    assert!(p._padding0[1] & 0x10 != 0, "still FROZEN");
+
+    // CloseSlab now closes (it may first take a re-book step).
+    for _ in 0..3 {
+        if env.market_closed() {
+            break;
+        }
+        let (res, _) = env.close_slab();
+        res.expect("CloseSlab after the escape");
+    }
+    assert!(env.market_closed(), "the slab closed");
+    assert_eq!(env.mint_supply(), supply0, "nothing burned");
+}
+
+/// The escape needs a PROVABLY absent pool: with a real stake-owned pool at the derived address (here planted and
+/// bound, the creator still `marketauth`), the creator cannot settle asset 0's insurance to itself.
+#[test]
+fn afr3_new1_escape_refused_when_the_stake_pool_exists() {
+    let mut env = Env::build(true, false);
+    let admin = env.admin.insecure_clone();
+    let (ins0, vault0) = env.header_insurance_vault();
+    env.top_up_insurance_as(&admin, 5_000, 1).expect("creator top-up as marketauth");
+    env.resolve();
+    let (res, _) = env.terminal_withdraw_insurance(&admin, true, 5_000, true);
+    assert!(res.is_err(), "a stake pool exists: asset 0's insurance belongs to it");
+    assert_eq!(env.header_insurance_vault(), (ins0 + 5_000, vault0 + 5_000));
+}
+
+/// The escape is terminal-only: on a LIVE market the creator cannot pull the seed back (tag 41 is Resolved-only).
+#[test]
+fn afr3_new1_escape_refused_while_live() {
+    let mut env = Env::build(false, false);
+    let admin = env.admin.insecure_clone();
+    env.top_up_insurance_as(&admin, 5_000, 1).expect("creator top-up");
+    let (ins, vault) = env.header_insurance_vault();
+    let (res, _) = env.terminal_withdraw_insurance(&admin, true, 5_000, true);
+    assert!(res.is_err(), "Live market");
+    assert_eq!(env.header_insurance_vault(), (ins, vault));
+}
+
+/// Round-2 gap: CloseSlab on a no-pool market WITHOUT the pool address does not re-book the staker leg (nothing
+/// proves that no pool exists), so the leg stays owed (71); WITH the address it is re-booked.
+#[test]
+fn afr3_close_slab_no_pool_without_pool_address_keeps_staker_leg() {
+    let (mut env, _fees) = terminal_empty_market_with_fees_in(Env::build(false, false));
+    let legs0 = env.legs();
+    assert!(legs0.ins_accrued > legs0.ins_withdrawn, "vacuity: a staker leg is owed");
+    env.withdraw_protocol_fee().expect("tag 84");
+    env.withdraw_creator_fee(legs0.creator_owed()).expect("tag 90");
+    // The first call may take the LP re-book step (Ok, not closed); the staker leg still wedges it (71).
+    let r = env.close_slab_without_pool();
+    let r = if r.is_ok() { env.close_slab_without_pool() } else { r };
+    assert_custom(r, 71, "CloseSlab without the pool address");
+    assert!(!env.market_closed());
+    let legs1 = env.legs();
+    assert!(legs1.ins_withdrawn < legs1.ins_accrued, "staker leg not re-booked without the pool address");
+    let (res, _) = env.close_slab();
+    res.expect("with the pool address: re-book step");
+    let legs2 = env.legs();
+    assert_eq!(legs2.ins_withdrawn, legs2.ins_accrued, "staker leg re-booked");
+}
