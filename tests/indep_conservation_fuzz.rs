@@ -147,6 +147,8 @@ pub struct World {
     pub lp_vault: Option<(Pubkey, Pubkey, Pubkey)>,
     pub lp_atas: std::collections::BTreeMap<usize, Pubkey>,
     pub stake: Option<(Pubkey, Pubkey, Pubkey)>,
+    /// afr4: the creator's (pool.admin's) token account stake tag 29 forwards the creator seed to (FIRST_LOSS [10]).
+    pub stake_creator_tok: Option<Pubkey>,
     pub nassets: usize,
     pub mark1: u64,
     pub pending_violation: Option<String>,
@@ -238,6 +240,7 @@ impl World {
             lp_vault: None,
             lp_atas: Default::default(),
             stake: None,
+            stake_creator_tok: None,
             nassets,
             mark1: INITIAL_MARK,
             pending_violation: None,
@@ -2565,6 +2568,24 @@ impl World {
             AccountMeta::new_readonly(spl_token::ID, false),
             AccountMeta::new_readonly(pid, false),
         ];
+        // afr4 (council round 3, finding 4): a v5 FIRST_LOSS pool (risk_mode @408 == 1, what `setup_stake` plants)
+        // REQUIRES [9] the wrapper's InsuranceUnitsV20 PDA and [10] the creator's (pool.admin's) token account, then
+        // the optional stray at [11]. Before, the fuzz sent 9 accounts and tag 29 never succeeded (NotEnoughAccountKeys).
+        let first_loss = self.env.svm.get_account(&pool).map_or(false, |a| a.data.get(408) == Some(&1));
+        if first_loss {
+            let (units, _) = Pubkey::find_program_address(&[b"ins_units", m.as_ref()], &pid);
+            accounts.push(AccountMeta::new(units, false));
+            let creator_tok = match self.stake_creator_tok {
+                Some(k) => k,
+                None => {
+                    let admin = self.env.admin.pubkey();
+                    let k = self.new_token(admin, 0);
+                    self.stake_creator_tok = Some(k);
+                    k
+                }
+            };
+            accounts.push(AccountMeta::new(creator_tok, false));
+        }
         if let Some(k) = stray {
             accounts.push(AccountMeta::new(k, false));
         }
@@ -2621,9 +2642,9 @@ fn f9_bound_resolved_world_lp(total_lp_supply: u64) -> (World, u128) {
     (w, g.insurance_domain_budget_remaining_total)
 }
 
-/// F-9 fix, griefing variant 1: a third party pushes the whole terminal budget into
-/// pool.vault with a DIRECT wrapper tag 41 (bypassing stake). Stake tag 29 with
-/// amount 0 must still book it to stakers, and the market must retire.
+/// F-9 griefing variant 1, afr4 (council round 3 vetoes): a third party's DIRECT wrapper tag 41 naming the module
+/// key (vault_auth) is now refused unsigned (ExpectedSigner 6), even into pool.vault; stake tag 29 (which signs via
+/// invoke_signed) still recovers the whole budget and the market retires. Was: the front-run landed unbooked.
 #[test]
 #[ignore]
 fn indep_f9_frontrun_direct_tag41_into_pool_vault_is_still_booked() {
@@ -2631,40 +2652,32 @@ fn indep_f9_frontrun_direct_tag41_into_pool_vault_is_still_booked() {
     let (mut w, budget) = f9_bound_resolved_world();
     assert_eq!(budget, 5_000_000, "vacuity: the full top-up is the terminal budget");
     let sv = w.stake.unwrap().2;
-    let fees0 = w.pool_fields().unwrap().2;
-    w.do_third_party_tag41(budget, sv).expect("tag 41 is permissionless into a vault_auth-owned dest");
-    assert_eq!(w.token_amount(&sv), budget, "front-run landed in pool.vault");
-    assert_eq!(w.pool_fields().unwrap().2, fees0, "PRE: the front-run is unbooked");
-    let r = w.do_stake_recover_terminal(0, None);
-    eprintln!("F-9 frontrun: tag29(0) -> {:?}", r.as_ref().map_err(|e| custom_code(e)));
-    r.expect("stake tag 29 books a surplus pushed by a third party");
-    assert_eq!(w.pool_fields().unwrap().2, fees0 + budget as u64, "stakers credited the full budget");
+    let r = w.do_third_party_tag41(budget, sv);
+    assert_eq!(custom_code(r.as_ref().unwrap_err()), Some(6), "afr4: unsigned tag 41 naming vault_auth refused");
+    assert_eq!(w.token_amount(&sv), 0, "nothing front-ran into pool.vault");
+    let r = w.do_stake_recover_terminal(budget as u64, None);
+    eprintln!("F-9 after refused front-run: tag29(budget) -> {:?}", r.as_ref().map_err(|e| custom_code(e)));
+    r.expect("stake tag 29 recovers the whole budget (signed CPI)");
+    assert_eq!(w.env.market_state().1.insurance_domain_budget_remaining_total, 0);
     let retired = try_retire(&mut w);
     w.check_tokens().unwrap();
-    assert!(retired, "market retires after the front-run + booking");
-    // Idempotent: a second call finds nothing to book (31).
-    assert_eq!(custom_code(&w.do_stake_recover_terminal(0, None).unwrap_err()), Some(31));
+    assert!(retired, "market retires");
 }
 
-/// F-9 fix, griefing variant 2: a third party points the permissionless wrapper tag
-/// 41 at a STRAY token account it created with owner = vault_auth (not pool.vault).
-/// Stake tag 29 sweeps it (account 9) into pool.vault and books it.
+/// F-9 griefing variant 2, afr4: pointing the unsigned tag 41 at a STRAY vault_auth-owned account is refused too
+/// (ExpectedSigner 6); nothing is stranded, stake tag 29 recovers the budget, and the market retires.
 #[test]
 #[ignore]
 fn indep_f9_stray_vault_auth_account_payout_is_swept_and_booked() {
     assert!(std::env::var("INDEP_MAINNET_ID").as_deref() == Ok("1") || std::env::var("INDEP_PROGRAM_ID").is_ok(), "run with INDEP_MAINNET_ID=1 or INDEP_PROGRAM_ID");
     let (mut w, budget) = f9_bound_resolved_world();
-    let (_, va, sv) = w.stake.unwrap();
+    let (_, va, _) = w.stake.unwrap();
     let stray = w.new_token(va, 0);
-    let fees0 = w.pool_fields().unwrap().2;
-    w.do_third_party_tag41(budget, stray).expect("tag 41 into a stray vault_auth-owned account");
-    assert_eq!(w.token_amount(&stray), budget, "PRE: budget stranded in the stray account");
-    // Without the sweep account there is nothing to book (pool.vault is empty): 31.
-    assert_eq!(custom_code(&w.do_stake_recover_terminal(0, None).unwrap_err()), Some(31));
-    w.do_stake_recover_terminal(0, Some(stray)).expect("sweep + book");
-    assert_eq!(w.token_amount(&stray), 0);
-    assert_eq!(w.token_amount(&sv), budget);
-    assert_eq!(w.pool_fields().unwrap().2, fees0 + budget as u64);
+    let r = w.do_third_party_tag41(budget, stray);
+    assert_eq!(custom_code(r.as_ref().unwrap_err()), Some(6), "afr4: unsigned tag 41 naming vault_auth refused");
+    assert_eq!(w.token_amount(&stray), 0, "nothing stranded in the stray");
+    w.do_stake_recover_terminal(budget as u64, Some(stray)).expect("stake tag 29 recovers (empty stray is harmless)");
+    assert_eq!(w.env.market_state().1.insurance_domain_budget_remaining_total, 0);
     w.check_tokens().unwrap();
     assert!(try_retire(&mut w), "market retires");
 }
@@ -2708,10 +2721,15 @@ fn indep_f9_bound_market_insurance_budget_recoverable_after_stale_resolve() {
     let (fees0, sv0) = (w.pool_fields().unwrap().2, w.token_amount(&sv));
     let r29 = w.do_stake_recover_terminal(budget as u64, None);
     eprintln!("F-9: stake tag 29 RecoverTerminalInsurance({budget}) -> {:?}", r29.as_ref().map_err(|e| custom_code(e)));
-    if r29.is_ok() {
-        assert_eq!(w.token_amount(&sv) - sv0, budget, "pool vault receives exactly the released budget");
-        assert_eq!(w.pool_fields().unwrap().2 - fees0, budget as u64, "stakers credited exactly the released budget");
-    }
+    // afr4: tag 29 now really runs (FIRST_LOSS [9]/[10] passed). The released budget is split: the creator seed
+    // recorded at Bind (this world's 5M top-up came before Bind) is forwarded to the creator's account [10]; the rest
+    // lands in pool.vault and is booked to stakers.
+    r29.expect("stake tag 29 RecoverTerminalInsurance");
+    let creator_got = w.stake_creator_tok.map_or(0, |k| w.token_amount(&k)) as u128;
+    let pool_got = (w.token_amount(&sv) - sv0) as u128;
+    eprintln!("F-9: creator forward {creator_got}, pool vault {pool_got}");
+    assert_eq!(creator_got + pool_got, budget, "the whole released budget is paid out (creator + pool vault)");
+    assert_eq!((w.pool_fields().unwrap().2 - fees0) as u128, pool_got, "stakers credited exactly the pool-vault part");
     let retired = try_retire(&mut w);
     let vault = if retired { 0 } else { w.token_amount(&w.env.vault) };
     eprintln!("F-9: retired {retired}; vault left {vault}");
