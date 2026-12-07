@@ -788,3 +788,49 @@ fn c01_nonbound_77_netting_skipped_while_receipts_open() {
     r77.expect("the exit itself (per-pot E3, sibling top-up) still pays");
     assert!(withdrawn > 0);
 }
+
+// ---- testgaps-1207 (#809): boundaries the PR's tests left open ----
+
+/// C-03 exact boundary: the sibling's OWNED atoms fund up to 600_000 (100_000 free at pot 0 +
+/// 500_000 owned at pot 1, the control above). One atom more must refuse with nothing moved: the
+/// cap is `min(free, owned)`, not "owned + a little stray".
+#[test]
+fn tg_c03_one_atom_past_owned_refuses_without_mutation() {
+    let (r, pre, post) = c03_run(600_001);
+    eprintln!("tg C-03 600_001 tag77={:?} pre={:?} post={:?}", r, pre, post);
+    assert!(r.is_err(), "600_001 needs 1 unowned atom from pot 1");
+    assert_eq!(post, pre, "a refused redemption mutates nothing");
+}
+
+/// C-04 authority gate: the non-bound re-stamp is ONLY for pots whose backing authority is this
+/// market's LP-vault registry PDA. The same pot (vault-owned atoms, Fresh, engine horizon not yet
+/// lapsed) under a foreign backing authority keeps its horizon: the normalisation never rewrites
+/// a pot the vault does not control.
+#[test]
+fn tg_c04_foreign_authority_pot_is_not_restamped() {
+    let mut market = c04_market(1_500);
+    set_asset0_backing_auth(&mut market.data, Pubkey::new_unique());
+    let r = run_ix(Instruction::ExpireBackingBucket { domain: 1 }, &mut [&mut market]);
+    eprintln!("tg C-04 foreign auth tag89(domain 1)={:?} pot0={:?}", r, pot_status(&mut market.data, 0));
+    r.expect("tag 89 on the lapsed pot 1 still runs (so the re-stamp hook ran)");
+    assert_eq!(
+        pot_status(&mut market.data, 0),
+        (BackingBucketStatusV16::Fresh, 1_500),
+        "foreign-authority pot keeps its engine horizon"
+    );
+}
+
+/// C-04 repeat: once re-stamped, later instructions leave the sentinel pot exactly as it is (no
+/// drift, no second log-and-write), and its principal stays put.
+#[test]
+fn tg_c04_restamp_is_idempotent() {
+    let mut market = c04_market(1_500);
+    run_ix(Instruction::ExpireBackingBucket { domain: 1 }, &mut [&mut market]).expect("first instruction");
+    assert_eq!(pot_status(&mut market.data, 0), (BackingBucketStatusV16::Fresh, LP_VAULT_BACKING_EXPIRY_SLOT));
+    // A second instruction on the same market (tag 89 on the already-expired pot 1 is refused;
+    // tag 89 on the sentinel pot 0 is refused): neither changes pot 0.
+    let _ = run_ix(Instruction::ExpireBackingBucket { domain: 1 }, &mut [&mut market]);
+    let _ = run_ix(Instruction::ExpireBackingBucket { domain: 0 }, &mut [&mut market]);
+    assert_eq!(pot_status(&mut market.data, 0), (BackingBucketStatusV16::Fresh, LP_VAULT_BACKING_EXPIRY_SLOT));
+    assert_eq!(read_pot_state(&mut market.data, 0), (1_000_000, 1_000_000, 1_000_000));
+}

@@ -30803,3 +30803,226 @@ fn afr4_unsigned_resolved_backing_payout_to_module_key_refused_wallet_kept() {
     )
     .expect("unsigned Resolved settle to a wallet beneficiary (W4-PAYOUT)");
 }
+
+// ---- testgaps-1207: tag 130 (CloseRecoveryLegAtMark, #818/#821/#822) gate coverage ----
+//
+// The k3_tag130_* tests above pin the delay window and the 10-slot floor; the k1_* tests pin the
+// end-to-end deficit path. Every other gate of `handle_close_recovery_leg_at_mark` (signer,
+// writability, ownership, market == portfolio, Live mode, asset index range, lifecycle, delay 0,
+// slot before shutdown, matured permissionless resolve, frozen mark) and the repeat / no-leg /
+// short-side cases had no test. Each refusal below runs through `run_ix_no_rollback`, so "nothing
+// written" is the handler's own fail-closed ordering, not the harness's restore (the
+// `k3_tag130_refused_writes_nothing` helper uses `run_ix`, which restores on Err).
+
+/// The cw02 Recovery pair with `force_close_delay_slots = 10`; returns the fixture plus the first
+/// slot at which tag 130 may land (`shutdown + 10`).
+fn tg_tag130_world() -> (TestAccount, TestAccount, TestAccount, TestAccount, u64) {
+    let (mut market, long_account, short_account, cranker, _lo, _, _) = cw02_adl_recovery_pair();
+    let shutdown = k3_set_delay_and_shutdown_slot(&mut market, 1, 10);
+    (market, long_account, short_account, cranker, shutdown + 10)
+}
+
+fn tg_tag130_raw(
+    cranker: &mut TestAccount,
+    market: &mut TestAccount,
+    portfolio: &mut TestAccount,
+    asset_index: u16,
+    now_slot: u64,
+) -> Result<(), ProgramError> {
+    run_ix_no_rollback(
+        Instruction::CloseRecoveryLegAtMark { asset_index, now_slot },
+        &mut [cranker, market, portfolio],
+    )
+}
+
+/// Asserts `r` is `want` and that neither account was written.
+fn tg_assert_refused_untouched(
+    r: Result<(), ProgramError>,
+    want: ProgramError,
+    market: &TestAccount,
+    m0: &[u8],
+    portfolio: &TestAccount,
+    p0: &[u8],
+    label: &str,
+) {
+    assert_eq!(r, Err(want), "{label}");
+    assert!(market.data == m0, "{label}: market written before the refusal");
+    assert!(portfolio.data == p0, "{label}: portfolio written before the refusal");
+}
+
+fn tg_err(e: percolator_prog::error::PercolatorError) -> ProgramError {
+    e.into()
+}
+
+/// Account-level gates: unsigned cranker, read-only market / portfolio, foreign-owned portfolio.
+/// Each is refused with nothing written, and the same call with the gate satisfied then lands
+/// (so the refusals are not vacuous).
+#[test]
+fn tg_tag130_account_gates_refuse_and_write_nothing() {
+    use percolator_prog::error::PercolatorError as E;
+    let (mut market, mut long_account, _short, mut cranker, ok_slot) = tg_tag130_world();
+    let (m0, p0) = (market.data.clone(), long_account.data.clone());
+
+    cranker.is_signer = false;
+    let r = tg_tag130_raw(&mut cranker, &mut market, &mut long_account, 1, ok_slot);
+    tg_assert_refused_untouched(r, tg_err(E::ExpectedSigner), &market, &m0, &long_account, &p0, "unsigned cranker");
+    cranker.is_signer = true;
+
+    market.is_writable = false;
+    let r = tg_tag130_raw(&mut cranker, &mut market, &mut long_account, 1, ok_slot);
+    tg_assert_refused_untouched(r, tg_err(E::ExpectedWritable), &market, &m0, &long_account, &p0, "read-only market");
+    market.is_writable = true;
+
+    long_account.is_writable = false;
+    let r = tg_tag130_raw(&mut cranker, &mut market, &mut long_account, 1, ok_slot);
+    tg_assert_refused_untouched(r, tg_err(E::ExpectedWritable), &market, &m0, &long_account, &p0, "read-only portfolio");
+    long_account.is_writable = true;
+
+    let real_owner = long_account.owner;
+    long_account.owner = Pubkey::new_unique();
+    let r = tg_tag130_raw(&mut cranker, &mut market, &mut long_account, 1, ok_slot);
+    tg_assert_refused_untouched(r, ProgramError::IncorrectProgramId, &market, &m0, &long_account, &p0, "foreign-owned portfolio");
+    long_account.owner = real_owner;
+
+    // The market account handed in as the portfolio too (same key): refused.
+    let mut market_as_portfolio = TestAccount::new_with_data(market.key, market.owner, market.data.clone()).writable();
+    let r = tg_tag130_raw(&mut cranker, &mut market, &mut market_as_portfolio, 1, ok_slot);
+    tg_assert_refused_untouched(r, tg_err(E::InvalidInstruction), &market, &m0, &market_as_portfolio, &m0, "market == portfolio");
+
+    // Control: every gate satisfied, the leg closes.
+    tg_tag130_raw(&mut cranker, &mut market, &mut long_account, 1, ok_slot).expect("control: tag 130 lands");
+    let p = state::read_portfolio(&long_account.data).unwrap();
+    assert!(
+        !has_active_leg_for_asset(&p, 1) || active_leg_for_asset(&p, 1).basis_pos_q == 0,
+        "control: the long leg holds no basis after tag 130"
+    );
+}
+
+/// Market / asset gates, all `EngineLockActive` (21) with nothing written: an Active asset (asset 0),
+/// an out-of-range asset index (2 on a 2-slot market, u16::MAX), `force_close_delay_slots == 0`,
+/// a slot BEFORE the shutdown slot (incl. now_slot 0), and a Resolved market.
+#[test]
+fn tg_tag130_market_and_asset_gates_refuse_lock_active() {
+    use percolator_prog::error::PercolatorError as E;
+    let (mut market, mut long_account, _short, mut cranker, ok_slot) = tg_tag130_world();
+    let shutdown = ok_slot - 10;
+    let (m0, p0) = (market.data.clone(), long_account.data.clone());
+    for (asset, slot, label) in [
+        (0u16, ok_slot, "Active asset 0"),
+        (2u16, ok_slot, "asset index == max_market_slots"),
+        (u16::MAX, ok_slot, "asset index u16::MAX"),
+        (1u16, shutdown - 1, "slot before the shutdown slot"),
+        (1u16, 0, "now_slot 0"),
+    ] {
+        let r = tg_tag130_raw(&mut cranker, &mut market, &mut long_account, asset, slot);
+        tg_assert_refused_untouched(r, tg_err(E::EngineLockActive), &market, &m0, &long_account, &p0, label);
+    }
+
+    // force_close_delay_slots == 0 disables tag 130 outright (even far past the window).
+    let mut m_zero = TestAccount::new_with_data(market.key, market.owner, market.data.clone()).writable();
+    k3_set_delay_and_shutdown_slot(&mut m_zero, 1, 0);
+    let mz0 = m_zero.data.clone();
+    let r = tg_tag130_raw(&mut cranker, &mut m_zero, &mut long_account, 1, ok_slot + 1_000);
+    tg_assert_refused_untouched(r, tg_err(E::EngineLockActive), &m_zero, &mz0, &long_account, &p0, "force_close_delay_slots 0");
+
+    // A Resolved market: tag 130 is Live-only.
+    let mut m_res = TestAccount::new_with_data(market.key, market.owner, market.data.clone()).writable();
+    {
+        let (cfg, mut group) = state::read_market(&m_res.data).unwrap();
+        group.mode = MarketModeV16::Resolved;
+        group.resolved_slot = group.current_slot;
+        state::write_market(&mut m_res.data, &cfg, &group).unwrap();
+    }
+    let mr0 = m_res.data.clone();
+    let r = tg_tag130_raw(&mut cranker, &mut m_res, &mut long_account, 1, ok_slot);
+    tg_assert_refused_untouched(r, tg_err(E::EngineLockActive), &m_res, &mr0, &long_account, &p0, "Resolved market");
+
+    // Control on the untouched market.
+    tg_tag130_raw(&mut cranker, &mut market, &mut long_account, 1, ok_slot).expect("control: tag 130 lands");
+}
+
+/// A Live market whose permissionless resolve has matured is refused `OracleStale` (the resolve
+/// path owns it from then on), nothing written.
+#[test]
+fn tg_tag130_refused_once_permissionless_resolve_matured() {
+    use percolator_prog::error::PercolatorError as E;
+    let (mut market, mut long_account, _short, mut cranker, ok_slot) = tg_tag130_world();
+    {
+        let (mut cfg, group) = state::read_market(&market.data).unwrap();
+        cfg.permissionless_resolve_stale_slots = 1;
+        cfg.last_good_oracle_slot = 0;
+        assert!(group.current_slot >= 1, "vacuity: the market clock is past the stale window");
+        state::write_market(&mut market.data, &cfg, &group).unwrap();
+    }
+    let (m0, p0) = (market.data.clone(), long_account.data.clone());
+    let r = tg_tag130_raw(&mut cranker, &mut market, &mut long_account, 1, ok_slot);
+    tg_assert_refused_untouched(r, tg_err(E::OracleStale), &market, &m0, &long_account, &p0, "matured permissionless resolve");
+}
+
+/// A zero (or above-MAX) frozen mark on the Recovery asset is refused `OracleInvalid`, nothing written.
+#[test]
+fn tg_tag130_refuses_invalid_frozen_mark() {
+    use percolator_prog::error::PercolatorError as E;
+    for bad in [0u64, percolator::MAX_ORACLE_PRICE + 1] {
+        let (mut market, mut long_account, _short, mut cranker, ok_slot) = tg_tag130_world();
+        {
+            let (cfg, mut group) = state::read_market(&market.data).unwrap();
+            group.assets[1].effective_price = bad;
+            state::write_market(&mut market.data, &cfg, &group).unwrap();
+        }
+        let (m0, p0) = (market.data.clone(), long_account.data.clone());
+        let r = tg_tag130_raw(&mut cranker, &mut market, &mut long_account, 1, ok_slot);
+        tg_assert_refused_untouched(r, tg_err(E::OracleInvalid), &market, &m0, &long_account, &p0, &format!("frozen mark {bad}"));
+    }
+}
+
+/// Repeat and no-leg: after tag 130 closed the long leg, a second tag 130 on the same portfolio is
+/// refused with nothing written (no double settle); a portfolio that never held an asset-1 leg is
+/// refused too.
+#[test]
+fn tg_tag130_repeat_and_no_leg_are_refused_without_writes() {
+    let (mut market, mut long_account, _short, mut cranker, ok_slot) = tg_tag130_world();
+    tg_tag130_raw(&mut cranker, &mut market, &mut long_account, 1, ok_slot).expect("first tag 130");
+    let (m1, p1) = (market.data.clone(), long_account.data.clone());
+    let again = tg_tag130_raw(&mut cranker, &mut market, &mut long_account, 1, ok_slot + 1);
+    println!("(tg) tag 130 repeat -> {again:?}");
+    assert!(again.is_err(), "a second tag 130 on a closed leg is refused");
+    assert!(market.data == m1, "repeat: market not written");
+    assert!(long_account.data == p1, "repeat: portfolio not written");
+
+    // A fresh portfolio with capital but no asset-1 leg.
+    let mut owner = signer();
+    let mut empty = portfolio_account_for_market_slots(2);
+    init_portfolio(&mut owner, &mut market, &mut empty);
+    deposit(&mut owner, &mut market, &mut empty, 1_000);
+    let (m2, e2) = (market.data.clone(), empty.data.clone());
+    let r = tg_tag130_raw(&mut cranker, &mut market, &mut empty, 1, ok_slot + 1);
+    println!("(tg) tag 130 on a portfolio with no asset-1 leg -> {r:?}");
+    assert!(r.is_err(), "no leg to close");
+    assert!(market.data == m2 && empty.data == e2, "no-leg: nothing written");
+}
+
+/// Only the closed leg's side loses OI: tag 130 on the SHORT portfolio drops `oi_eff_short_q` and
+/// leaves `oi_eff_long_q` exactly as it was (Toly `closeSingleLegSide`); then the long closes too.
+#[test]
+fn tg_tag130_short_leg_close_touches_only_short_side_oi() {
+    let (mut market, mut long_account, mut short_account, mut cranker, ok_slot) = tg_tag130_world();
+    let (_, g0) = state::read_market(&market.data).unwrap();
+    let (long0, short0) = (g0.assets[1].oi_eff_long_q, g0.assets[1].oi_eff_short_q);
+    assert!(long0 > 0 && short0 > 0, "vacuity: both sides hold OI");
+
+    tg_tag130_raw(&mut cranker, &mut market, &mut short_account, 1, ok_slot).expect("tag 130 on the short leg");
+    let (_, g1) = state::read_market(&market.data).unwrap();
+    assert_eq!(g1.assets[1].oi_eff_long_q, long0, "long-side OI untouched by a short-leg close");
+    assert!(g1.assets[1].oi_eff_short_q < short0, "short-side OI dropped");
+    let p = state::read_portfolio(&short_account.data).unwrap();
+    assert!(
+        !has_active_leg_for_asset(&p, 1) || active_leg_for_asset(&p, 1).basis_pos_q == 0,
+        "short leg holds no basis"
+    );
+
+    tg_tag130_raw(&mut cranker, &mut market, &mut long_account, 1, ok_slot).expect("tag 130 on the long leg");
+    let (_, g2) = state::read_market(&market.data).unwrap();
+    assert_eq!(g2.assets[1].oi_eff_short_q, g1.assets[1].oi_eff_short_q, "short-side OI untouched by the long close");
+    assert!(g2.assets[1].oi_eff_long_q < long0, "long-side OI dropped");
+}
