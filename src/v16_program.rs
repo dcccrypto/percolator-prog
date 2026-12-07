@@ -938,8 +938,11 @@ pub mod constants {
     /// K3'' (sync d5d3ee7): the least exit window the permissionless single-leg close (tag 130)
     /// waits after an asset's shutdown, whatever `force_close_delay_slots` says. Toly
     /// percolator-lean d5d3ee75 `MIN_EXIT_WINDOW = 10` (Layout.lean:24, checked Program.lean:911)
-    /// gates Op 13 the same way, so an owner always gets at least 10 slots to exit before a
-    /// stranger can settle the leg at the frozen mark.
+    /// gates Op 13 the same way, so an owner gets at least 10 slots to exit before a stranger
+    /// can settle the leg ALONE through tag 130. This floor applies to tag 130 only: tag 64
+    /// (`ForceCloseAbandonedAsset`, the permissionless Recovery pair close) still waits the raw
+    /// configured `force_close_delay_slots` (config floor 1), so with a delay below 10 a pair
+    /// close can settle the leg sooner (spec.md K3'' departures, "window" row; council r2 J3).
     pub const MIN_EXIT_WINDOW_SLOTS: u64 = 10;
     pub const MIN_INSURANCE_WITHDRAW_FLOOR_UNITS: u128 = 10;
     /// Fork B-11 upper bound on per-asset `max_staleness_secs`. v16 baseline
@@ -20287,7 +20290,11 @@ pub mod processor {
     /// ordinary way -- a GAIN is credited and kept as a claim (Toly `creditSatGain` :679,
     /// `freeLegIfEmpty` :395), never forfeited -- and the holder pays its own LOSS (B chunk at the
     /// engine's `PUBLIC_B_CHUNK_ATOMS`, principal, domain insurance, residual). Only the leg's side
-    /// loses OI (Toly `closeSingleLegSide` :1899-1916).
+    /// loses OI (Toly `closeSingleLegSide` :1899-1916). This asset's insurance and B index are
+    /// charged only with a deficit on record as THIS leg's own loss (engine
+    /// `recovery_leg_exit_residual_charge`, the liquidation rule; council r2 veto): a deficit
+    /// realized on another asset or by several loss domains stays on the account (reduce-only), or
+    /// is resolved account-locally once the account is flat.
     ///
     /// C-W-02 reversal (recorded in spec.md K3''): this path spends an absent owner's principal on
     /// the leg's own mark-to-market loss at the frozen mark, which our C-W-02 decision used to
