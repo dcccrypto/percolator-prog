@@ -41,6 +41,12 @@ mod inv_031_live_exit_loss_stale_gate;
 #[path = "invariants/cu/inv_031_provider_exit_principal.rs"]
 mod inv_031_provider_exit_principal;
 
+#[path = "invariants/cu/inv_045_staged_target_cap_anchor.rs"]
+mod inv_045_staged_target_cap_anchor;
+
+#[path = "invariants/cu/inv_031_provider_protection_floor.rs"]
+mod inv_031_provider_protection_floor;
+
 
 thread_local! {
     /// v2.2 fill events: logs of the last transaction (success or failure) sent by this test thread.
@@ -362,6 +368,21 @@ fn heap_ix() -> Instruction {
     ComputeBudgetInstruction::request_heap_frame(128 * 1024)
 }
 
+/// authfreeze-d5d3ee7 round 2: InitMarket births asset 0's insurance authority + operator = the market's stake
+/// `vault_auth` PDA, FROZEN (tests/v16_five_program_crosscut.rs `authfreeze_*` test that). The vault_auth can only sign
+/// through the stake program, and this file's tests exercise the insurance MECHANICS (domain top-ups, tag 51 policy, tag
+/// 55 ledger, tag 57 withdrawals, cooldowns, CAS lanes, CU), which run the same whichever key holds the authority. So
+/// `V16CuEnv` plants the pre-freeze state (both keys = the creator, FROZEN bit cleared) right after InitMarket.
+fn af_plant_pre_freeze_creator_insurance_authority(svm: &mut LiteSVM, market: &Pubkey, creator: &Pubkey) {
+    let mut acct = svm.get_account(market).unwrap();
+    let mut p = state::read_asset_oracle_profile(&acct.data, 0).unwrap();
+    p.insurance_authority = creator.to_bytes();
+    p.insurance_operator = creator.to_bytes();
+    p._padding0[1] &= !0x10;
+    state::write_asset_oracle_profile(&mut acct.data, 0, &p).unwrap();
+    svm.set_account(*market, acct).unwrap();
+}
+
 struct V16CuEnv {
     svm: LiteSVM,
     program_id: Pubkey,
@@ -398,7 +419,6 @@ struct V16CuMarketParams {
     max_account_b_settlement_chunks: u64,
     max_bankrupt_close_chunks: u64,
     max_bankrupt_close_lifetime_slots: u64,
-    public_b_chunk_atoms: u128,
     maintenance_fee_per_slot: u128,
     /// v2.2: create the market account with a REAL top-level system `createAccount` (client path)
     /// instead of injecting it with `svm.set_account`.
@@ -428,7 +448,6 @@ impl Default for V16CuMarketParams {
             max_account_b_settlement_chunks: 1,
             max_bankrupt_close_chunks: 1,
             max_bankrupt_close_lifetime_slots: 100,
-            public_b_chunk_atoms: percolator::MAX_VAULT_TVL,
             maintenance_fee_per_slot: 0,
             system_created_market: false,
         }
@@ -489,31 +508,6 @@ impl V16CuEnv {
     /// Fallible form (S10-X1): InitMarket's error string and whether the market account was left
     /// byte-identical, instead of a panic.
     fn try_new_with_init_params(params: V16CuMarketParams) -> Result<Self, InitRefusal> {
-        // v2.2: InitMarket refuses `public_b_chunk_atoms < PUBLIC_B_CHUNK_ATOMS_MIN`; sub-floor
-        // chunk fixtures init at the floor, then a test-only STATE POKE sets the requested chunk.
-        let floor = percolator_prog::constants::PUBLIC_B_CHUNK_ATOMS_MIN;
-        if params.public_b_chunk_atoms < floor {
-            let env = Self::new_with_init_params(V16CuMarketParams {
-                public_b_chunk_atoms: floor,
-                ..params
-            });
-            let original = env.svm.get_account(&env.market).expect("market");
-            let (cfg, mut g) = state::read_market(&original.data).expect("read market");
-            let mut noop = original.data.clone();
-            state::write_market(&mut noop, &cfg, &g).unwrap();
-            g.config.public_b_chunk_atoms = params.public_b_chunk_atoms;
-            let mut mutated = original.data.clone();
-            state::write_market(&mut mutated, &cfg, &g).unwrap();
-            let mut acct = original;
-            for i in 0..acct.data.len() {
-                if mutated[i] != noop[i] {
-                    acct.data[i] = mutated[i];
-                }
-            }
-            let mut env = env;
-            env.svm.set_account(env.market, acct).unwrap();
-            return Ok(env);
-        }
         let mut svm = LiteSVM::new();
         let program_id = percolator_prog::id();
         let program_bytes = std::fs::read(program_path()).expect("read BPF");
@@ -613,7 +607,6 @@ impl V16CuEnv {
                 max_account_b_settlement_chunks: params.max_account_b_settlement_chunks,
                 max_bankrupt_close_chunks: params.max_bankrupt_close_chunks,
                 max_bankrupt_close_lifetime_slots: params.max_bankrupt_close_lifetime_slots,
-                public_b_chunk_atoms: params.public_b_chunk_atoms,
                 maintenance_fee_per_slot: params.maintenance_fee_per_slot,
             },
             vec![
@@ -627,6 +620,7 @@ impl V16CuEnv {
             let market_after = svm.get_account(&market).map(|a| a.data).unwrap_or_default();
             return Err(InitRefusal { error, market_unchanged: market_before == market_after });
         }
+        af_plant_pre_freeze_creator_insurance_authority(&mut svm, &market, &admin.pubkey());
         Ok(Self {
             svm,
             program_id,
@@ -4635,7 +4629,6 @@ fn v16_bpf_close_slab_then_reinit_same_pubkey_is_rejected() {
             max_account_b_settlement_chunks: 1,
             max_bankrupt_close_chunks: 1,
             max_bankrupt_close_lifetime_slots: 100,
-            public_b_chunk_atoms: percolator::MAX_VAULT_TVL,
             maintenance_fee_per_slot: 0,
         },
         vec![
@@ -7369,9 +7362,15 @@ fn run_source_credit_watermark_trade_case(
             },
         );
     }
+    // Capital below the IM of the +1-lot increase but within it once the fully credited
+    // 100 of PnL counts, so in BOTH directions the increase needs a new source-credit lien on
+    // `winning_domain` and fits margin at the full rate: PositiveSize 260 vs IM 315
+    // (+11 lots asset 1 @95 plus 20 @105), NegativeSize 250 vs IM 306 (-20 @95, -11 @105).
+    // (NegativeSize was 100, which left it under margin at the watermark, so it never reached
+    // the #250 admission or the full-rate lien gate on domain 0.)
     let forced_capital = match direction {
         SourceCreditWatermarkDirection::PositiveSize => 260,
-        SourceCreditWatermarkDirection::NegativeSize => 100,
+        SourceCreditWatermarkDirection::NegativeSize => 250,
     };
     env.force_portfolio_capital_for_benchmark(cross_account, forced_capital);
 
@@ -7421,10 +7420,36 @@ fn run_source_credit_watermark_trade_case(
             Some((ctx, delegate))
         }
     };
-    let before_market = env.svm.get_account(&env.market).unwrap();
-    let before_cross = env.svm.get_account(&cross_account).unwrap();
-    let before_counterparty = env.svm.get_account(&counterparty_account).unwrap();
-    let over_watermark = try_source_credit_watermark_trade(
+    // Under-backed case: one atom of the domain's fresh backing short of its claims, the
+    // credit rate is below full and a trade that raises a lien on the domain must be refused
+    // by the wrapper's full-rate lien gate, atomically. The shortfall is written directly
+    // (backing, engine vault and token vault all down one atom, the stored rate recomputed).
+    // The trader also gets two more atoms of capital than in the exact-watermark case below,
+    // more than the one atom of credit the lower rate takes away, so its margin is strictly
+    // better than there; since both directions are admitted at the exact watermark, the
+    // refusal can only be the under-backed lien (EngineLockActive, Custom 21). The exact-watermark state is put back
+    // afterwards, so the case below runs on the untouched setup.
+    let watermark_market = env.svm.get_account(&env.market).unwrap();
+    let watermark_vault = env.svm.get_account(&env.vault).unwrap();
+    let watermark_cross = env.svm.get_account(&cross_account).unwrap();
+    env.mutate_market(|_cfg, group| {
+        let bucket = &mut group.source_backing_buckets[winning_domain];
+        bucket.fresh_unliened_backing_num -= BOUND_SCALE;
+        let source = &mut group.source_credit[winning_domain];
+        source.fresh_reserved_backing_num -= BOUND_SCALE;
+        assert_eq!(source.valid_liened_backing_num, 0, "no lien before the increase");
+        source.credit_rate_num = source.fresh_reserved_backing_num * percolator::CREDIT_RATE_SCALE
+            / source.positive_claim_bound_num;
+        assert!(source.credit_rate_num < percolator::CREDIT_RATE_SCALE);
+        group.vault -= 1;
+    });
+    env.force_portfolio_capital_for_benchmark(cross_account, forced_capital + 2);
+    let vault_tokens = env.token_amount(env.vault);
+    env.set_token_account_amount(env.vault, env.mint, env.vault_authority, vault_tokens + 1);
+    let under_market = env.svm.get_account(&env.market).unwrap();
+    let under_cross = env.svm.get_account(&cross_account).unwrap();
+    let under_counterparty = env.svm.get_account(&counterparty_account).unwrap();
+    let under_backed = try_source_credit_watermark_trade(
         &mut env,
         path,
         matcher_program,
@@ -7439,28 +7464,77 @@ fn run_source_credit_watermark_trade_case(
         0,
     );
     assert!(
-        over_watermark.is_err(),
-        "{path:?} {direction:?} risk increase must reject at the exact source-credit watermark"
+        matches!(&under_backed, Err(e) if e.contains("Custom(21)")),
+        "{path:?} {direction:?} risk increase on an under-backed source domain must hit the full-rate lien gate (EngineLockActive, Custom 21): {under_backed:?}"
     );
-    assert_eq!(
-        env.svm.get_account(&env.market).unwrap().data,
-        before_market.data
-    );
-    assert_eq!(
-        env.svm.get_account(&cross_account).unwrap().data,
-        before_cross.data
-    );
+    assert_eq!(env.svm.get_account(&env.market).unwrap().data, under_market.data);
+    assert_eq!(env.svm.get_account(&cross_account).unwrap().data, under_cross.data);
     assert_eq!(
         env.svm.get_account(&counterparty_account).unwrap().data,
-        before_counterparty.data
+        under_counterparty.data
     );
+    env.svm.set_account(env.market, watermark_market).unwrap();
+    env.svm.set_account(env.vault, watermark_vault).unwrap();
+    env.svm.set_account(cross_account, watermark_cross).unwrap();
+    env.svm.expire_blockhash();
+
+    // Engine #250 (upstream c7ae2256; prog restatement upstream ca2aaa11). At the exact
+    // watermark the domain is still fully backed, and the lien an increase needs pledges
+    // backing that already stands behind the trader's own face. The rate is unliened backing
+    // over the unliened claim bound, so the lien dilutes nobody and the watermark by itself
+    // no longer rejects the increase. (Before #250 the pledged face stayed in the
+    // denominator, the stored rate fell below full, and the wrapper's full-rate lien gate
+    // refused every direction.)
+    let before_market = env.svm.get_account(&env.market).unwrap();
+    let before_cross = env.svm.get_account(&cross_account).unwrap();
+    let before_counterparty = env.svm.get_account(&counterparty_account).unwrap();
+    let at_watermark = try_source_credit_watermark_trade(
+        &mut env,
+        path,
+        matcher_program,
+        pre_matcher,
+        &cross_owner,
+        cross_account,
+        &counterparty_owner,
+        counterparty_account,
+        1,
+        side_sign * SAFE_INCREASE_Q,
+        asset1_mark,
+        0,
+    );
+    // Admitted in both directions, so #250 is exercised on both winning domains: domain 1
+    // (PositiveSize) and domain 0 (NegativeSize).
+    let _ = (&before_market, &before_cross, &before_counterparty);
+    assert!(
+        at_watermark.is_ok(),
+        "{path:?} {direction:?} risk increase at the exact source-credit watermark failed: {at_watermark:?}"
+    );
+    let (_, at_watermark_group) = env.market_state();
+    let at_watermark_source = at_watermark_group.source_credit[winning_domain];
+    assert_eq!(
+        at_watermark_source.credit_rate_num,
+        percolator::CREDIT_RATE_SCALE,
+        "{path:?} {direction:?} lien at the exact watermark must not dilute live positive claims"
+    );
+    assert_eq!(
+        at_watermark_source.fresh_reserved_backing_num,
+        at_watermark_source.positive_claim_bound_num,
+        "{path:?} {direction:?} claims stay fully backed: the lien pledges existing backing, it neither adds nor removes any"
+    );
+    let lien_at_watermark = env.portfolio_state(cross_account).source_lien_effective_reserved[winning_domain];
+    assert!(
+        lien_at_watermark > 0,
+        "{path:?} {direction:?} the admitted increase must reserve a source-credit lien"
+    );
+    assert!(at_watermark_source.valid_liened_backing_num > 0);
 
     env.top_up_backing_bucket(winning_domain as u16, 5_000, 10);
+    // No new trader capital for the second increase: it must grow the lien (with a deposit
+    // the existing lien would cover it and the lien check below would be vacuous).
     let second_pass_deposit = match direction {
         SourceCreditWatermarkDirection::PositiveSize => 50,
         SourceCreditWatermarkDirection::NegativeSize => 200,
     };
-    env.deposit(&cross_owner, cross_account, second_pass_deposit);
     env.deposit(
         &counterparty_owner,
         counterparty_account,
@@ -7496,8 +7570,67 @@ fn run_source_credit_watermark_trade_case(
         "{path:?} {direction:?} must not dilute live positive claims"
     );
     assert!(
-        cross_after.source_lien_effective_reserved[winning_domain] > 0,
-        "{path:?} {direction:?} must reserve source credit once surplus backing exists"
+        cross_after.source_lien_effective_reserved[winning_domain] > lien_at_watermark,
+        "{path:?} {direction:?} the second increase must grow the source-credit lien (from {lien_at_watermark})"
+    );
+
+    // The watermark binds the provider. Measured here, where provider principal (ledger and
+    // engine mirror, 5_000 from the top-up) is far above the withdrawable surplus, so the
+    // wrapper ledger check and the fix C principal cap both pass and the refusal can only be
+    // the engine's claim watermark (available unliened backing >= claim bound): one atom past
+    // the surplus is refused with EngineLockActive (Custom 21) and writes nothing; exactly the
+    // surplus leaves and lands the domain on the watermark.
+    let (_, g) = env.market_state();
+    let unliened = g.source_backing_buckets[winning_domain].fresh_unliened_backing_num;
+    let claims = g.source_credit[winning_domain].positive_claim_bound_num;
+    assert!(unliened > claims, "{path:?} {direction:?} vacuity: surplus backing exists");
+    let surplus = (unliened - claims) / BOUND_SCALE;
+    let ledger_principal = state::read_backing_domain_ledger(
+        &env
+            .svm
+            .get_account(&state::derive_lp_backing_ledger(&env.program_id, &env.market, winning_domain as u16).0)
+            .unwrap()
+            .data,
+    )
+    .unwrap()
+    .total_principal_atoms;
+    let principal_num = {
+        let mut data = env.svm.get_account(&env.market).unwrap().data;
+        let (_, v) = state::market_view_mut(&mut data).unwrap();
+        let slot = &v.markets[winning_domain / 2].engine;
+        if winning_domain % 2 == 0 {
+            slot.provider_principal_long.get()
+        } else {
+            slot.provider_principal_short.get()
+        }
+    };
+    assert!(surplus + 1 <= ledger_principal, "{path:?} {direction:?} ledger principal covers the probe");
+    assert!((surplus + 1) * BOUND_SCALE <= principal_num, "{path:?} {direction:?} fix C cap covers the probe");
+    let market_before_probe = env.svm.get_account(&env.market).unwrap();
+    env.svm.expire_blockhash();
+    let over_watermark_withdraw = env.try_withdraw_backing_bucket_to_admin_token_with_cu(
+        watermark_withdraw_dest,
+        winning_domain as u16,
+        surplus + 1,
+    );
+    assert!(
+        matches!(&over_watermark_withdraw, Err(e) if e.contains("Custom(21)")),
+        "{path:?} {direction:?} provider withdrawal past the watermark must hit the claim watermark (EngineLockActive, Custom 21): {over_watermark_withdraw:?}"
+    );
+    assert_eq!(env.svm.get_account(&env.market).unwrap().data, market_before_probe.data);
+    env.svm.expire_blockhash();
+    env.try_withdraw_backing_bucket_to_admin_token_with_cu(
+        watermark_withdraw_dest,
+        winning_domain as u16,
+        surplus,
+    )
+    .unwrap_or_else(|e| panic!("{path:?} {direction:?} withdrawing exactly the surplus: {e}"));
+    let (_, g) = env.market_state();
+    assert!(
+        g.source_backing_buckets[winning_domain].fresh_unliened_backing_num
+            - g.source_credit[winning_domain].positive_claim_bound_num
+            < BOUND_SCALE,
+        "{path:?} {direction:?} the exact surplus lands the domain on the watermark"
     );
 }
 
@@ -8105,7 +8238,7 @@ fn v16_bpf_zero_move_funding_accrues_across_trade_without_crank() {
     // `max_delta = INITIAL_PRICE * CAP_BPS * 50 / 10_000 = 125,000`, far more
     // than the ~100,000-atom distance to the pushed mark, so price fully
     // converges in this one call. Because the CHECKPOINT-advance inside
-    // `hybrid_effective_price_for_crank_view` uses the asset's PRE-crank
+    // `hybrid_target_for_crank_view` uses the asset's PRE-crank
     // `slot_last` (0), which is still `< PUSH_SLOT (51)`, the pending mark
     // does NOT promote during this crank -- `funding_mark_e6` stays at
     // INITIAL_PRICE even though `effective_price` has now moved to the new
@@ -8174,6 +8307,7 @@ ProgInstruction::PermissionlessCrank {
         INITIAL_PRICE,
         0,
     );
+    println!("v16 zero-move funding close trade CU: {close_cu}");
     assert_cu_within(
         "zero-move funding settled on close trade (no further crank)",
         close_cu,
@@ -8962,6 +9096,98 @@ ProgInstruction::PermissionlessCrank {
     );
 }
 
+// ── PORT upstream 81a8a8ec (INV-077): a crank whose only work is a due maintenance fee ──
+//
+// Engine #405 (upstream 9cb7d67f / 06b7e5be): a fee sync with nothing to settle that leaves the
+// account healthy KEEPS its current certificate instead of voiding it. The crank collects the due
+// fee before the engine plans, so with the certificate kept the engine may find nothing else to do
+// (NoAction / NonProgress). Before the port the wrapper then failed with EngineNonProgress and the
+// collection rolled back; the cursor move is now progress of its own. On an engine that still voids
+// the certificate on every charge (pin db019142) the engine's refresh is the progress, so this test
+// passes there too; it fails without the wrapper change once the pin carries #405.
+fn j81a_crank(env: &mut V16CuEnv, portfolio: Pubkey, slot: u64) -> Result<u64, String> {
+    env.svm.warp_to_slot(slot);
+    env.svm.expire_blockhash();
+    let payer = env.payer.pubkey();
+    let market = env.market;
+    env.send(
+        ProgInstruction::PermissionlessCrank {
+            now_slot: slot,
+            observations: vec![CrankObservationHint { asset_index: 0, oracle_accounts: 0 }],
+        },
+        vec![
+            AccountMeta::new(payer, true),
+            AccountMeta::new(market, false),
+            AccountMeta::new(portfolio, false),
+        ],
+        &[],
+    )
+}
+
+#[test]
+fn v16_program_crank_whose_only_work_is_a_due_fee_collects_it() {
+    const PRICE: u64 = 100;
+    const START_SLOT: u64 = 1;
+    const COLLECT_SLOT: u64 = 4;
+    const FEE_PER_SLOT: u128 = 37;
+    const DEPOSIT: u128 = 1_000_000;
+    let mut env = V16CuEnv::new_with_market_params_price_move_and_maintenance_fee(
+        1,
+        5_000,
+        10_000,
+        500,
+        FEE_PER_SLOT,
+    );
+    env.svm.warp_to_slot(START_SLOT);
+    env.configure_auth_mark_for_asset_as_admin(0, START_SLOT, PRICE);
+    let owners = [Keypair::new(), Keypair::new()];
+    let portfolios = owners.each_ref().map(|owner| env.create_portfolio(owner));
+    let keeper_owner = Keypair::new();
+    let keeper = env.create_portfolio(&keeper_owner);
+    for party in 0..2 {
+        env.deposit(&owners[party], portfolios[party], DEPOSIT);
+    }
+    env.trade_with_cu(
+        &owners[0],
+        portfolios[0],
+        &owners[1],
+        portfolios[1],
+        POS_SCALE as i128,
+        PRICE,
+        0,
+    );
+    let target = portfolios[0];
+    // Only the empty keeper observes time: the market reaches COLLECT_SLOT, so a crank on a trader
+    // at that slot has no accrual of its own to do.
+    for slot in START_SLOT + 1..=COLLECT_SLOT {
+        j81a_crank(&mut env, keeper, slot).expect("keeper crank accrues the market");
+    }
+    let (_, group_before) = env.market_state();
+    assert_eq!(group_before.assets[0].slot_last, COLLECT_SLOT);
+    let fee_cursor_before = env.portfolio_state(target).last_fee_slot;
+    assert!(fee_cursor_before < COLLECT_SLOT, "the fee is due");
+    let insurance_before = group_before.insurance;
+    let capital_before = env.portfolio_state(target).capital;
+
+    let collect_cu = j81a_crank(&mut env, target, COLLECT_SLOT)
+        .unwrap_or_else(|e| panic!("a crank whose only work is a due fee succeeds: {e}"));
+    assert_cu_within("fee-only crank", collect_cu, CRANK_CU_LIMIT);
+    let (_, group) = env.market_state();
+    let account = env.portfolio_state(target);
+    let fee = FEE_PER_SLOT * u128::from(COLLECT_SLOT - fee_cursor_before);
+    assert_eq!(account.last_fee_slot, COLLECT_SLOT);
+    assert_eq!(account.capital, capital_before - fee);
+    assert_eq!(group.insurance, insurance_before + fee);
+    assert!(account.health_cert.valid, "the healthy account keeps (or is re-issued) its certificate");
+
+    let err = j81a_crank(&mut env, target, COLLECT_SLOT)
+        .expect_err("with the fee collected, the crank has nothing left and is refused");
+    let after = env.portfolio_state(target);
+    assert_eq!(after.capital, account.capital, "the refused crank rolls back exactly");
+    assert_eq!(after.last_fee_slot, account.last_fee_slot);
+    assert!(err.contains("Custom(22)"), "refused with EngineNonProgress, got {err}");
+}
+
 // ── w1-aa84b45dd-v2: ADOPT upstream a84b45dd "collect maintenance before value debits", FOLDED
 // with d1bff017 "crystallize flat first-risk fees" ──
 //
@@ -9116,7 +9342,7 @@ fn v16_bpf_tradenocpi_crystallizes_maintenance_fee_before_opening_first_leg() {
 // this call" case: `collect_maintenance_fee_before_value_debit_view` -> engine
 // `sync_account_fee_to_slot_not_atomic` (percolator `src/v16.rs:20356`) calls
 // `settle_account_side_effects_not_atomic`, which for a B-backlog exceeding one bounded
-// `public_b_chunk_atoms` chunk computes `Ok(AccountBChunk(_))` -- durably marking the account
+// public B chunk computes `Ok(AccountBChunk(_))` -- durably marking the account
 // B-stale and consuming one chunk on the SAME zero-copy view the rest of the instruction uses --
 // but then CONVERTS that outcome into `Err(V16Error::BStale)` (`src/v16.rs:20386-20394`) instead
 // of returning it. The prior code let that `Err` propagate via `?`, reverting the WHOLE
@@ -9124,8 +9350,11 @@ fn v16_bpf_tradenocpi_crystallizes_maintenance_fee_before_opening_first_leg() {
 // chunk progress and the B-stale mark that had already landed. Every subsequent
 // Refresh(0)/Liquidate(1)/SettleB(2) call therefore re-enters with `b_stale_state` still 0,
 // re-hits the identical error, and reverts again -- a PERMANENT LIVELOCK reachable whenever
-// `public_b_chunk_atoms` (an admin knob with no minimum validation) is bounded below an
-// account's B-backlog. An underwater account stuck this way could never be liquidated, because
+// the public B chunk is bounded below an account's B-backlog. (Upstream 083a0d08 made the chunk the
+// engine constant `PUBLIC_B_CHUNK_ATOMS = MAX_VAULT_TVL` = 1e16 atoms, so the backlog that
+// triggers it is now one whose settled LOSS exceeds 1e16 atoms: the fixtures seed a B index
+// debt of `DEBT_B` = 4.5e31 on a 1-unit leg, a loss of 4.5e16 atoms = 4.5 chunks.)
+// An underwater account stuck this way could never be liquidated, because
 // even the crank's own designated remedy action, SettleB(2), was blocked by this SAME shared
 // fee-collection preamble on its very first call.
 //
@@ -9139,22 +9368,28 @@ fn v16_bpf_tradenocpi_crystallizes_maintenance_fee_before_opening_first_leg() {
 // drains, and a genuinely liquidatable account can still be liquidated afterward) with the fix.
 #[test]
 fn v16_bpf_permissionless_crank_progresses_bounded_b_backlog_without_livelock() {
-    // Bounded (NOT `MAX_VAULT_TVL`/u128::MAX) per-call atom budget -- an admin could plausibly
-    // configure a small value like this, and it is exactly the case the old code livelocked on.
-    const CHUNK_ATOMS: u128 = 2;
-    // A LONG/SHORT-domain B-index debt that needs several `CHUNK_ATOMS`-sized chunks to fully
-    // settle (>1 chunk is the whole point -- a single-chunk backlog never diverges between the
-    // old and new code, since `settle_account_side_effects_not_atomic` only returns
-    // `AccountBChunk` when `remaining_after != 0` after one chunk).
-    const DEBT_B: u128 = 7_000_000_000_000_000;
+    // The per-call B chunk is the engine constant (1e16 atoms), no longer an admin knob.
+    let chunk_atoms: u128 = percolator::PUBLIC_B_CHUNK_ATOMS;
+    // A LONG/SHORT-domain B-index debt whose settled loss needs several chunks to fully settle
+    // (>1 chunk is the whole point -- a single-chunk backlog never diverges between the old and
+    // new code, since `settle_account_side_effects_not_atomic` only returns `AccountBChunk` when
+    // `remaining_after != 0` after one chunk). A 1-unit (POS_SCALE) leg has loss weight POS_SCALE,
+    // so a B-index debt of D costs `POS_SCALE * D / SOCIAL_LOSS_DEN` atoms: 4.5e31 -> 4.5e16.
+    const DEBT_B: u128 = 45_000_000_000_000_000_000_000_000_000_000;
+    // Phase 3's backlog (loss 7 atoms, under one chunk).
+    const DEBT_B_SUB_CHUNK: u128 = 7_000_000_000_000_000;
     const MAX_PROGRESS_CALLS: usize = 12;
+    // Non-vacuity of the fixture: the backlog really exceeds one chunk.
+    assert!(
+        (POS_SCALE * DEBT_B / percolator::SOCIAL_LOSS_DEN) > 2 * chunk_atoms,
+        "fixture: the backlog's loss must span more than two chunks"
+    );
 
     // ---- Phase 1: Refresh(0) progresses a b_stale_state==0, backlog-exceeding account
     // instead of reverting on every call. ----
     {
         let mut env = V16CuEnv::new_with_init_params(V16CuMarketParams {
             max_portfolio_assets: 1,
-            public_b_chunk_atoms: CHUNK_ATOMS,
             maintenance_fee_per_slot: 1,
             ..V16CuMarketParams::default()
         });
@@ -9206,9 +9441,11 @@ fn v16_bpf_permissionless_crank_progresses_bounded_b_backlog_without_livelock() 
         );
 
         let mut cleared = false;
+        let mut calls = 0usize;
         for i in 0..MAX_PROGRESS_CALLS {
             let slot = accrual_slot + i as u64;
             env.svm.warp_to_slot(slot);
+            calls += 1;
             let result = env.send(
 ProgInstruction::PermissionlessCrank {
                     now_slot: slot,
@@ -9237,6 +9474,12 @@ ProgInstruction::PermissionlessCrank {
             "Refresh(0) must fully clear the B-backlog within {MAX_PROGRESS_CALLS} calls \
              instead of livelocking"
         );
+        // (a call settles a bounded number of chunks; a 4.5-chunk backlog does not fit in one)
+        assert!(
+            calls >= 2,
+            "non-vacuity: a backlog of {} chunks cannot clear in one crank call, got {calls} call(s)",
+            (POS_SCALE * DEBT_B / percolator::SOCIAL_LOSS_DEN).div_ceil(chunk_atoms)
+        );
         assert_eq!(
             env.portfolio_state(victim).legs[0].b_snap,
             DEBT_B,
@@ -9251,7 +9494,6 @@ ProgInstruction::PermissionlessCrank {
     {
         let mut env = V16CuEnv::new_with_init_params(V16CuMarketParams {
             max_portfolio_assets: 1,
-            public_b_chunk_atoms: CHUNK_ATOMS,
             maintenance_fee_per_slot: 1,
             ..V16CuMarketParams::default()
         });
@@ -9286,9 +9528,11 @@ ProgInstruction::PermissionlessCrank {
         assert!(!env.portfolio_state(victim).b_stale_state);
 
         let mut cleared = false;
+        let mut calls = 0usize;
         for i in 0..MAX_PROGRESS_CALLS {
             let slot = accrual_slot + i as u64;
             env.svm.warp_to_slot(slot);
+            calls += 1;
             let result = env.send(
 ProgInstruction::PermissionlessCrank {
                     now_slot: slot,
@@ -9316,6 +9560,10 @@ ProgInstruction::PermissionlessCrank {
             "SettleB(2) must fully clear the B-backlog within {MAX_PROGRESS_CALLS} calls \
              instead of livelocking"
         );
+        assert!(
+            calls >= 2,
+            "non-vacuity: a multi-chunk backlog cannot clear in one crank call, got {calls} call(s)"
+        );
     }
 
     // ---- Phase 3: a liquidatable account CAN be liquidated. Drains a B-backlog on the SHORT
@@ -9330,7 +9578,6 @@ ProgInstruction::PermissionlessCrank {
     for inject_bankruptcy_debt in [false, true] {
         let mut env = V16CuEnv::new_with_init_params(V16CuMarketParams {
             max_portfolio_assets: 1,
-            public_b_chunk_atoms: CHUNK_ATOMS,
             maintenance_fee_per_slot: 1,
             ..V16CuMarketParams::default()
         });
@@ -9359,10 +9606,12 @@ ProgInstruction::PermissionlessCrank {
                 .accrue_asset_to_not_atomic(0, accrual_slot, 100, 0, true)
                 .unwrap();
         });
-        // Seed a real, outstanding SHORT-domain B debt on the victim's leg, exceeding one
-        // chunk.
+        // Seed a real, outstanding SHORT-domain B debt on the victim's leg. It is deliberately
+        // SUB-chunk (a healthy account cannot carry a multi-chunk backlog: a settled loss above
+        // one chunk, 1e16 atoms, exceeds any capital the vault may hold). The multi-chunk
+        // property is pinned by phases 1 and 2; this phase pins liquidation after the drain.
         env.mutate_market(|_cfg, group| {
-            group.assets[0].b_short_num = DEBT_B;
+            group.assets[0].b_short_num = DEBT_B_SUB_CHUNK;
         });
         assert!(
             !env.portfolio_state(short_account).b_stale_state,
@@ -9403,20 +9652,9 @@ ProgInstruction::PermissionlessCrank {
              account can be meaningfully liquidated"
         );
 
-        // Restore `public_b_chunk_atoms` to its unbounded default before driving the account
-        // bankrupt and liquidating it. A BOUNDED chunk budget is exactly what this phase needed
-        // above to prove the crank drains a real backlog without livelocking; it is orthogonal
-        // to (and, empirically, a confound for) the liquidation-sizing math this phase exercises
-        // next -- with no outstanding B-backlog left (`cleared` above), nothing here still
-        // depends on the bound, so restoring it isolates "does Liquidate(1) still work post-fix"
-        // from that unrelated interaction.
-        env.mutate_market(|_cfg, group| {
-            group.config.public_b_chunk_atoms = percolator::MAX_VAULT_TVL;
-        });
-
         // Drive the account genuinely bankrupt via a SECOND, much larger B-domain debt (same
         // engine-native settlement path already proven above, not a raw pnl/capital write): with
-        // `public_b_chunk_atoms` now unbounded, this settles fully in one crank call and
+        // the chunk being the 1e16-atom engine constant, this settles fully in one crank call and
         // realizes real, conservation-safe loss into pnl via
         // `set_account_pnl_after_domain_first_source_claim_burn` -- unlike a direct pnl poke,
         // this keeps `c_tot` and the domain/insurance ledgers internally consistent, which a raw
@@ -14025,6 +14263,163 @@ fn v16_bpf_composite_oracle_rounds_once_not_per_leg() {
     );
 }
 
+// ---------------------------------------------------------------------------------------------
+// INV-038 composite leg precision (ported from aeyakovenko/percolator-prog b2f3ffe7, PR #486,
+// issue #462; tests/invariants/cu/inv_038_composite_leg_precision.rs). The composite is computed
+// from twelve-decimal legs; the six-decimal value of a leg is what is stored per leg and what
+// decides whether a feed is admissible. This tightens #711, which admitted a leg below one e6
+// tick into a composite. Arithmetic-level halves: tests/inv_038_composite_leg_precision.rs.
+
+fn crank_inv038(env: &mut V16CuEnv, portfolio: Pubkey, slot: u64, oracles: &[Pubkey]) -> u64 {
+    env.svm.expire_blockhash();
+    env.crank_with_oracle_tail(
+        portfolio,
+        ProgInstruction::PermissionlessCrank {
+            now_slot: slot,
+            observations: vec![CrankObservationHint {
+                asset_index: 0,
+                oracle_accounts: oracles.len() as u8,
+            }],
+        },
+        oracles,
+    )
+}
+
+/// A two-leg product whose first leg is below one e6 tick (0.0000005 * 2000 = 0.001) is refused
+/// by ConfigureHybridOracle as OracleInvalid (Custom(26)) and leaves the market untouched. On the
+/// #711 base it was configured with target 1_000.
+#[test]
+fn v16_bpf_composite_leg_below_one_e6_tick_is_rejected() {
+    let mut env = V16CuEnv::new();
+    let (slot, time) = (10u64, 1_000i64);
+    set_test_clock(&mut env, slot, time);
+    let feeds = [[0x47u8; 32], [0x63u8; 32], [0u8; 32]];
+    let reports = [
+        env.set_pyth_price(&feeds[0], 500, -9, time),
+        env.set_pyth_price(&feeds[1], 2_000_000_000, -6, time),
+    ];
+    let before = env.svm.get_account(&env.market).unwrap().data;
+    let err = env
+        .try_configure_hybrid_asset_with_conf_filter_cu(
+            0, 2, 0, feeds, &reports, slot, time, 0, 1, 3, 100,
+        )
+        .expect_err("a composite leg below one e6 tick must be refused");
+    assert!(err.contains("Custom(26)"), "OracleInvalid expected, got: {err}");
+    assert_eq!(env.svm.get_account(&env.market).unwrap().data, before);
+
+    // The same composite with the leg at exactly one tick (0.000001 * 2000) is admitted. The
+    // mantissa is 10^6 at exponent -12 so the harness's confidence of 1 passes the 1% filter.
+    let reports = [
+        env.set_pyth_price(&feeds[0], 1_000_000, -12, time),
+        env.set_pyth_price(&feeds[1], 2_000_000_000, -6, time),
+    ];
+    env.try_configure_hybrid_asset_with_conf_filter_cu(
+        0, 2, 0, feeds, &reports, slot, time, 0, 1, 3, 100,
+    )
+    .expect("a leg of exactly one e6 tick is admissible");
+    assert_eq!(env.market_state().0.oracle_target_price_e6, 2_000);
+}
+
+/// The two #462 tuples through the program: two fully verified Pyth reports per tuple, a two-leg
+/// product configured by ConfigureHybridOracle and observed by a permissionless crank. The stored
+/// target follows the cross-rate, 61,500 and then 61,499; from six-decimal legs it fell to 61,351.
+#[test]
+fn v16_bpf_composite_target_does_not_move_on_the_rounding_of_a_low_priced_leg() {
+    let mut env = V16CuEnv::new();
+    let keeper = Keypair::new();
+    let keeper_portfolio = env.create_portfolio(&keeper);
+    let feeds = [[0x46u8; 32], [0x62u8; 32], [0u8; 32]];
+
+    let (slot, time) = (10u64, 1_000i64);
+    set_test_clock(&mut env, slot, time);
+    let reports = [
+        env.set_pyth_price(&feeds[0], 4_100_000, -10, time),
+        env.set_pyth_price(&feeds[1], 150_000_000, -6, time),
+    ];
+    let configure_cu = env
+        .try_configure_hybrid_asset_with_conf_filter_cu(
+            0, 2, 0, feeds, &reports, slot, time, 0, 1, 3, 100,
+        )
+        .expect("a two-leg product of a low-priced feed and a currency feed");
+    let config = env.market_state().0;
+    assert_eq!(config.oracle_target_price_e6, 61_500);
+    // What is stored per leg is still the six-decimal value.
+    assert_eq!(config.oracle_leg_prices_e6[..2], [410, 150_000_000]);
+
+    let (slot, time) = (slot + 1, time + 1);
+    set_test_clock(&mut env, slot, time);
+    let reports = [
+        env.set_pyth_price(&feeds[0], 4_109_900, -10, time),
+        env.set_pyth_price(&feeds[1], 149_638_677, -6, time),
+    ];
+    let crank_cu = crank_inv038(&mut env, keeper_portfolio, slot, &reports);
+    println!("two-leg #462 composite: configure {configure_cu} CU, crank {crank_cu} CU");
+    let config = env.market_state().0;
+    assert_eq!(config.oracle_target_publish_time, time);
+    assert_eq!(config.oracle_leg_prices_e6[..2], [410, 149_638_677]);
+    assert_eq!(
+        config.oracle_target_price_e6, 61_499,
+        "the cross-rate moved by less than one unit of the sixth decimal"
+    );
+    assert_ne!(config.oracle_target_price_e6, 61_351);
+}
+
+/// What the extra digits cost: the same three-leg composite (2.85 / 150 / 200 = 0.000095) is
+/// observed by a crank from exponent -6 reports and from exponent -10 reports of the same values.
+/// The stored target is the same, and the finer reports cost at most 1,000 CU more.
+#[test]
+fn v16_bpf_composite_from_finer_reports_costs_a_bounded_amount_more() {
+    const VALUES_E6: [i64; 3] = [3_000_000, 150_000_000, 200_000_000];
+    let observe = |exponent: i32| {
+        let scale = 10i64.pow((-6 - exponent) as u32);
+        let mut env = V16CuEnv::new();
+        let keeper = Keypair::new();
+        let keeper_portfolio = env.create_portfolio(&keeper);
+        let feeds = [[0x31u8; 32], [0x32u8; 32], [0x33u8; 32]];
+        let (slot, time) = (10u64, 1_000i64);
+        set_test_clock(&mut env, slot, time);
+        let reports: Vec<Pubkey> = (0..3)
+            .map(|leg| env.set_pyth_price(&feeds[leg], VALUES_E6[leg] * scale, exponent, time))
+            .collect();
+        let configure_cu = env.try_configure_hybrid_asset_with_conf_filter_cu(
+            0,
+            3,
+            ORACLE_LEG_FLAG_DIVIDE_LEG2 | ORACLE_LEG_FLAG_DIVIDE_LEG3,
+            feeds,
+            &reports,
+            slot,
+            time,
+            0,
+            1,
+            3,
+            100,
+        )
+        .expect("a three-leg composite");
+        let (slot, time) = (slot + 1, time + 1);
+        set_test_clock(&mut env, slot, time);
+        let reports: Vec<Pubkey> = (0..3)
+            .map(|leg| {
+                let value = if leg == 0 { 2_850_000 } else { VALUES_E6[leg] };
+                env.set_pyth_price(&feeds[leg], value * scale, exponent, time)
+            })
+            .collect();
+        let cu = crank_inv038(&mut env, keeper_portfolio, slot, &reports);
+        println!("three-leg composite from exponent {exponent}: configure {configure_cu} CU");
+        (env.market_state().0.oracle_target_price_e6, cu)
+    };
+    let (coarse_target, coarse_cu) = observe(-6);
+    let (fine_target, fine_cu) = observe(-10);
+    assert_eq!(coarse_target, 95);
+    assert_eq!(fine_target, coarse_target);
+    println!("three-leg composite crank: {coarse_cu} CU from exponent -6, {fine_cu} from -10");
+    // Two-sided, unlike upstream's `fine >= coarse`: our composer reads every leg at E12 and
+    // runs the same U256 ratio for both, so the finer reports may cost slightly less.
+    assert!(
+        fine_cu.abs_diff(coarse_cu) <= 1_000,
+        "finer reports cost {fine_cu} against {coarse_cu}"
+    );
+}
+
 fn set_test_clock(env: &mut V16CuEnv, slot: u64, unix_timestamp: i64) {
     env.svm.warp_to_slot(slot);
     let mut clock = env.svm.get_sysvar::<Clock>();
@@ -15649,7 +16044,6 @@ fn v16_attack_close_slab_rejects_market_as_lamport_destination() {
             max_account_b_settlement_chunks: params.max_account_b_settlement_chunks,
             max_bankrupt_close_chunks: params.max_bankrupt_close_chunks,
             max_bankrupt_close_lifetime_slots: params.max_bankrupt_close_lifetime_slots,
-            public_b_chunk_atoms: params.public_b_chunk_atoms,
             maintenance_fee_per_slot: params.maintenance_fee_per_slot,
         },
         vec![
@@ -19352,7 +19746,6 @@ fn try_init_market_with(params: V16CuMarketParams) -> Result<Vec<String>, String
             max_account_b_settlement_chunks: params.max_account_b_settlement_chunks,
             max_bankrupt_close_chunks: params.max_bankrupt_close_chunks,
             max_bankrupt_close_lifetime_slots: params.max_bankrupt_close_lifetime_slots,
-            public_b_chunk_atoms: params.public_b_chunk_atoms,
             maintenance_fee_per_slot: params.maintenance_fee_per_slot,
         }
         .encode(),
@@ -19989,12 +20382,53 @@ fn seed_legacy_ledgerless_consumed_backing(
         );
     });
 
+    // The historical deposit was a provider's: all of it is provider principal
+    // (engine S10 mirror). Consumption leaves principal alone, so the mirror
+    // holds the whole deposit, fresh + consumed, the same figure the #433
+    // migration reconstructs as ledger principal. Every market created on the
+    // v2.2 layout records it on deposit; this fixture writes it directly
+    // because it bypasses the deposit path. Engine fix C caps every provider
+    // exit at this mirror (upstream 189ddaf1, whose fixtures seed it the same
+    // way). The runtime group read by `mutate_market` does not carry it, so
+    // it is written through the account view.
+    seed_legacy_provider_principal(env, domain, total_atoms);
+
     env.set_token_account_amount(
         env.vault,
         env.mint,
         env.vault_authority,
         u64::try_from(total_atoms).expect("legacy vault amount fits u64"),
     );
+}
+
+fn legacy_provider_principal_atoms(env: &V16CuEnv, domain: usize) -> u128 {
+    let mut data = env.svm.get_account(&env.market).unwrap().data;
+    let (_, g) = state::market_view_mut(&mut data).unwrap();
+    let slot = &g.markets[domain / 2].engine;
+    let num = if domain % 2 == 0 {
+        slot.provider_principal_long.get()
+    } else {
+        slot.provider_principal_short.get()
+    };
+    num / BOUND_SCALE
+}
+
+fn seed_legacy_provider_principal(env: &mut V16CuEnv, domain: usize, principal_atoms: u128) {
+    let num = principal_atoms
+        .checked_mul(BOUND_SCALE)
+        .expect("legacy principal scale");
+    let mut account = env.svm.get_account(&env.market).expect("market account");
+    {
+        let (_, g) = state::market_view_mut(&mut account.data).unwrap();
+        let slot = &mut g.markets[domain / 2].engine;
+        if domain % 2 == 0 {
+            slot.provider_principal_long = percolator::V16PodU128::new(num);
+        } else {
+            slot.provider_principal_short = percolator::V16PodU128::new(num);
+        }
+    }
+    env.svm.set_account(env.market, account).unwrap();
+    assert_eq!(legacy_provider_principal_atoms(env, domain), principal_atoms);
 }
 
 #[test]
@@ -20073,6 +20507,11 @@ fn v16_bpf_legacy_ledgerless_backing_zero_topup_reconciles_before_withdraw() {
         migrated.total_deposited_atoms, 0,
         "migration must not invent historical lifetime deposit flow"
     );
+    assert_eq!(
+        legacy_provider_principal_atoms(&env, DOMAIN as usize),
+        100,
+        "zero-amount TopUp must not mutate the engine principal mirror"
+    );
 
     // The 60 atoms that are actually fresh must remain withdrawable.
     env.svm.expire_blockhash();
@@ -20112,6 +20551,11 @@ fn v16_bpf_legacy_ledgerless_backing_zero_topup_reconciles_before_withdraw() {
     assert_eq!(ledger_after.total_principal_withdrawn_atoms, 60);
     assert_eq!(ledger_after.cumulative_loss_atoms, 40);
     assert_eq!(ledger_after.cumulative_recovery_atoms, 0);
+    assert_eq!(
+        legacy_provider_principal_atoms(&env, DOMAIN as usize),
+        40,
+        "the withdrawal debits the engine principal mirror like the ledger"
+    );
 }
 
 #[test]
@@ -20498,6 +20942,11 @@ fn v16_bpf_legacy_ledgerless_resolved_zero_topup_reconciles_without_reopening_de
         migrated.total_deposited_atoms, 0,
         "migration must not fabricate historical deposit flow"
     );
+    assert_eq!(
+        legacy_provider_principal_atoms(&env, DOMAIN as usize),
+        100,
+        "zero-amount TopUp must not mutate the engine principal mirror"
+    );
 
     // Existing resolved backing withdrawal must work after reconciliation.
     env.svm.expire_blockhash();
@@ -20536,6 +20985,11 @@ fn v16_bpf_legacy_ledgerless_resolved_zero_topup_reconciles_without_reopening_de
 
     assert_eq!(ledger_after.total_principal_atoms, 60);
     assert_eq!(ledger_after.total_principal_withdrawn_atoms, 40);
+    assert_eq!(
+        legacy_provider_principal_atoms(&env, DOMAIN as usize),
+        60,
+        "the withdrawal debits the engine principal mirror like the ledger"
+    );
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -23056,7 +23510,7 @@ fn v16_bpf_update_asset_authority_rejects_stale_authority_epoch() {
         ProgInstruction::UpdateAssetAuthority {
             market_id: 1,
             asset_index: 0,
-            kind: 2, // ASSET_AUTH_INSURANCE_OPERATOR
+            kind: 3, // ASSET_AUTH_BACKING_BUCKET (authfreeze-d5d3ee7: asset-0 kinds 1/2 may only move to the stake vault_auth, so the CAS vehicle is kind 3)
             new_pubkey: target1.pubkey().to_bytes(),
             authority_epoch: expected0,
         },
@@ -23067,7 +23521,7 @@ fn v16_bpf_update_asset_authority_rejects_stale_authority_epoch() {
         ],
         &[&admin, &target1],
     )
-    .expect("rotate insurance_operator (expected == current)");
+    .expect("rotate backing_bucket_authority (expected == current)");
     assert_eq!(
         env.control_sequences(0).authority_epoch,
         expected0 + 1,
@@ -23075,7 +23529,7 @@ fn v16_bpf_update_asset_authority_rejects_stale_authority_epoch() {
     );
     // `admin`'s asset_admin bypass only applies while the target authority is
     // still the zero bootstrap sentinel (or the LP-vault-closed backing-bucket
-    // case, N/A for this kind); once `insurance_operator` is live (target1),
+    // case, N/A for this kind); once `backing_bucket_authority` is live (target1),
     // ONLY target1 -- the current holder -- can self-rotate it further, per
     // `handle_update_asset_authority`'s inverted allow-list (see its own doc
     // comment). So the second attempt is signed by target1, isolating the
@@ -23093,7 +23547,7 @@ fn v16_bpf_update_asset_authority_rejects_stale_authority_epoch() {
             ProgInstruction::UpdateAssetAuthority {
                 market_id: 1,
                 asset_index: 0,
-                kind: 2,
+                kind: 3, // ASSET_AUTH_BACKING_BUCKET (authfreeze-d5d3ee7)
                 new_pubkey: target2.pubkey().to_bytes(),
                 authority_epoch: expected0,
             },
@@ -23234,7 +23688,7 @@ fn v16_bpf_update_asset_authority_cas_rejects_held_tx_after_intervening_rotation
     let held_ix = ProgInstruction::UpdateAssetAuthority {
         market_id: 1,
         asset_index: 0,
-        kind: 2, // ASSET_AUTH_INSURANCE_OPERATOR
+        kind: 3, // ASSET_AUTH_BACKING_BUCKET (authfreeze-d5d3ee7: asset-0 kinds 1/2 may only move to the stake vault_auth, so the CAS vehicle is kind 3)
         new_pubkey: landmine_target.pubkey().to_bytes(),
         authority_epoch: held_expected,
     };
@@ -23249,7 +23703,7 @@ fn v16_bpf_update_asset_authority_cas_rejects_held_tx_after_intervening_rotation
     //    `authority_epoch` counter. Deliberately a DIFFERENT `kind`
     //    (ASSET_AUTH_ORACLE, not ASSET_AUTH_INSURANCE_OPERATOR) so the
     //    rejection below is isolated to the epoch/CAS mismatch alone --
-    //    `insurance_operator` itself is untouched and stays the zero
+    //    `backing_bucket_authority` itself is untouched and stays the zero
     //    bootstrap sentinel, so `admin`'s bypass for the held tx's kind
     //    would otherwise still be authorized. The held tx above is NOT
     //    submitted here -- it stays "held".
@@ -23857,7 +24311,7 @@ fn v16_bpf_update_base_unit_mints_cas_rejects_held_tx_after_intervening_rotation
         ProgInstruction::UpdateAssetAuthority {
             market_id: 1,
             asset_index: 0,
-            kind: 2, // ASSET_AUTH_INSURANCE_OPERATOR
+            kind: 3, // ASSET_AUTH_BACKING_BUCKET (authfreeze-d5d3ee7: asset-0 kinds 1/2 may only move to the stake vault_auth, so the CAS vehicle is kind 3)
             new_pubkey: legit_target.pubkey().to_bytes(),
             authority_epoch: held_expected,
         },
@@ -23941,7 +24395,7 @@ fn v16_bpf_swap_secondary_for_primary_cas_rejects_held_tx_after_intervening_rota
         ProgInstruction::UpdateAssetAuthority {
             market_id: 1,
             asset_index: 0,
-            kind: 2, // ASSET_AUTH_INSURANCE_OPERATOR
+            kind: 3, // ASSET_AUTH_BACKING_BUCKET (authfreeze-d5d3ee7: asset-0 kinds 1/2 may only move to the stake vault_auth, so the CAS vehicle is kind 3)
             new_pubkey: legit_target.pubkey().to_bytes(),
             authority_epoch: held_expected,
         },
@@ -24028,7 +24482,7 @@ fn v16_bpf_update_asset_lifecycle_cas_rejects_held_tx_after_intervening_rotation
         ProgInstruction::UpdateAssetAuthority {
             market_id: 1,
             asset_index: 0,
-            kind: 2, // ASSET_AUTH_INSURANCE_OPERATOR
+            kind: 3, // ASSET_AUTH_BACKING_BUCKET (authfreeze-d5d3ee7: asset-0 kinds 1/2 may only move to the stake vault_auth, so the CAS vehicle is kind 3)
             new_pubkey: legit_target.pubkey().to_bytes(),
             authority_epoch: held_expected,
         },
@@ -25061,7 +25515,10 @@ fn v16_w2_autocrank_d63c4dc9_liquidation_gated_on_all_active_legs() {
     // Victim opens a leg on asset 0 AND asset 1 (both long, against the same
     // counterparty) -- a genuinely multi-leg portfolio, the precondition d63c4dc9's
     // gate exists for.
-    env.trade_asset_with_cu(0, &victim_owner, victim, &cp_owner, cp, POS_SCALE as i128, 100, 0);
+    // The victim is SHORT asset 0, so the 100 -> 400 push below is a real loss. (It used to be
+    // long, which only read as liquidatable while the unbacked gain was ignored; engine #356
+    // counts the in-flight counterparty backing, and a long here is a solvent hedge.)
+    env.trade_asset_with_cu(0, &victim_owner, victim, &cp_owner, cp, -(POS_SCALE as i128), 100, 0);
     env.trade_asset_with_cu(1, &victim_owner, victim, &cp_owner, cp, POS_SCALE as i128, 100, 0);
 
     // Certify both legs at a healthy baseline first (bounded loop: cert currentness on a
@@ -25177,10 +25634,15 @@ fn v16_w2_autocrank_d63c4dc9_liquidation_gated_on_all_active_legs() {
     // reduced by the follow-on -- never neither (that would mean the complete set re-certified it
     // healthy, i.e. the scenario is vacuous).
     let after_complete = env.portfolio_state(victim);
-    let reduced_in_this_call = active_leg_for_asset(&after_complete, 0)
-        .basis_pos_q
-        .unsigned_abs()
-        < asset0_size_before;
+    // A full close of the toxic leg (it can be bankrupt at this move) removes it: size 0.
+    let asset0_size = |st: &PortfolioAccountV16| {
+        if has_active_leg_for_asset(st, 0) {
+            active_leg_for_asset(st, 0).basis_pos_q.unsigned_abs()
+        } else {
+            0
+        }
+    };
+    let reduced_in_this_call = asset0_size(&after_complete) < asset0_size_before;
     assert!(
         after_complete.health_cert.certified_liq_deficit > 0 || reduced_in_this_call,
         "victim must now be certified as genuinely liquidatable after the complete-observation \
@@ -25235,10 +25697,7 @@ fn v16_w2_autocrank_d63c4dc9_liquidation_gated_on_all_active_legs() {
          bounded number of calls"
     );
     assert!(
-        active_leg_for_asset(&env.portfolio_state(victim), 0)
-            .basis_pos_q
-            .unsigned_abs()
-            < asset0_size_before,
+        asset0_size(&env.portfolio_state(victim)) < asset0_size_before,
         "the engine-selected liquidation must strictly reduce the toxic (asset 0) leg's exposure"
     );
 }
@@ -28554,6 +29013,15 @@ impl V16CuEnv {
             )
             .unwrap();
         let authority_epoch = self.control_sequences(0).authority_epoch;
+        let aux: Vec<AccountMeta> = state::close_slab_aux_accounts(
+            &self.program_id,
+            &self.market,
+            &self.svm.get_account(&self.market).unwrap().data,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|k| AccountMeta::new(k, false))
+        .collect();
         self.svm.expire_blockhash();
         send_tx(
             &mut self.svm,
@@ -28567,7 +29035,13 @@ impl V16CuEnv {
                 AccountMeta::new_readonly(self.vault_authority, false),
                 AccountMeta::new(dest, false),
                 AccountMeta::new_readonly(spl_token::ID, false),
-            ],
+                // [6] primary mint, so the sync-1ec11db F1 aux PDAs below start at [7].
+                AccountMeta::new(self.mint, false),
+            ]
+            .into_iter()
+            // sync-1ec11db F1: the aux PDAs CloseSlab closes (refuses 137 without them).
+            .chain(aux)
+            .collect(),
             &[&self.admin],
         )
     }
@@ -28687,7 +29161,6 @@ fn d26_init_market_and_init_portfolio_refuse_an_account_that_did_not_sign() {
         max_account_b_settlement_chunks: params.max_account_b_settlement_chunks,
         max_bankrupt_close_chunks: params.max_bankrupt_close_chunks,
         max_bankrupt_close_lifetime_slots: params.max_bankrupt_close_lifetime_slots,
-        public_b_chunk_atoms: params.public_b_chunk_atoms,
         maintenance_fee_per_slot: params.maintenance_fee_per_slot,
     };
     let before = svm.get_account(&market).unwrap().data;
@@ -29663,4 +30136,924 @@ fn v16_bpf_push_ewma_mark_target_change_resets_price_move_remainder() {
         0,
         "a target change must not carry the previous target's price-move remainder"
     );
+}
+
+// ── SwapSecondaryForPrimary (tag 60-family) real-path BPF tests ──────────────
+//
+// `handle_swap_secondary_for_primary` (src/v16_program.rs) checks, in order:
+//   signer(authority) / writable(4 token accts) / market owner == program /
+//   verify_token_program (key == spl_token::ID && executable -> InvalidTokenProgram) /
+//   amount == 0 -> InvalidInstruction / amount_to_u64 (> u64::MAX -> InvalidInstruction) /
+//   mode == Live else EngineLockActive / marketauth == signer else Unauthorized /
+//   authority_epoch CAS (EngineStale) / secondary mint configured else InvalidMint /
+//   vault_authority key / primary_source: owner+mint (InvalidMint / InvalidTokenAccount) /
+//   primary_vault + secondary_vault: canonical vault (InvalidMint / InvalidVaultAccount) /
+//   secondary_dest: owner+mint / balance(primary_source) >= amount and
+//   balance(secondary_vault) >= amount else InvalidTokenAccount.
+// The conversion is exactly 1:1 in base units: `amount_u64` moves primary source->vault
+// and the SAME `amount_u64` moves secondary vault->dest. There is no rate and no
+// rounding, so by construction no amount can favour the caller.
+struct SwapAccts {
+    primary_source: Pubkey,
+    primary_vault: Pubkey,
+    secondary_dest: Pubkey,
+    secondary_vault: Pubkey,
+}
+
+fn swap_balances(env: &V16CuEnv, a: &SwapAccts) -> [u64; 4] {
+    [
+        env.token_amount(a.primary_source),
+        env.token_amount(a.primary_vault),
+        env.token_amount(a.secondary_dest),
+        env.token_amount(a.secondary_vault),
+    ]
+}
+
+fn swap_setup(
+    env: &mut V16CuEnv,
+    user_primary: u64,
+    vault_secondary: u64,
+) -> (Pubkey, SwapAccts) {
+    let admin = env.admin.pubkey();
+    let secondary_mint = env.create_mint();
+    env.update_base_unit_mints_with_cu(env.mint, secondary_mint);
+    let primary_source = env.token_account_for_mint(env.mint, admin, user_primary);
+    let secondary_dest = env.token_account_for_mint(secondary_mint, admin, 0);
+    let secondary_vault = env.vault_token_for_mint(secondary_mint, vault_secondary);
+    (
+        secondary_mint,
+        SwapAccts {
+            primary_source,
+            primary_vault: env.vault,
+            secondary_dest,
+            secondary_vault,
+        },
+    )
+}
+
+fn swap_try(
+    env: &mut V16CuEnv,
+    a: &SwapAccts,
+    amount: u128,
+    token_program: Pubkey,
+) -> Result<u64, String> {
+    let authority_epoch = env.control_sequences(0).authority_epoch;
+    let admin = env.admin.insecure_clone();
+    env.svm.expire_blockhash();
+    env.send(
+        ProgInstruction::SwapSecondaryForPrimary {
+            amount,
+            authority_epoch,
+        },
+        vec![
+            AccountMeta::new(admin.pubkey(), true),
+            AccountMeta::new_readonly(env.market, false),
+            AccountMeta::new(a.primary_source, false),
+            AccountMeta::new(a.primary_vault, false),
+            AccountMeta::new(a.secondary_dest, false),
+            AccountMeta::new(a.secondary_vault, false),
+            AccountMeta::new_readonly(env.vault_authority, false),
+            AccountMeta::new_readonly(token_program, false),
+        ],
+        &[&admin],
+    )
+}
+
+/// Assert a refusal with the exact custom error and that neither the market
+/// account bytes nor any of the four token balances changed.
+fn assert_swap_refused(
+    env: &mut V16CuEnv,
+    a: &SwapAccts,
+    amount: u128,
+    token_program: Pubkey,
+    expected: PercolatorError,
+) {
+    let market_before = env.svm.get_account(&env.market).unwrap().data;
+    let bal_before = swap_balances(env, a);
+    let err = swap_try(env, a, amount, token_program).expect_err("swap must be refused");
+    assert_eq!(
+        custom_code(&err),
+        Some(expected.clone() as u32),
+        "expected {expected:?}; got {err}"
+    );
+    assert_eq!(swap_balances(env, a), bal_before, "token balances moved on refusal");
+    assert_eq!(
+        env.svm.get_account(&env.market).unwrap().data,
+        market_before,
+        "market account changed on refusal"
+    );
+}
+
+#[test]
+fn v16_bpf_swap_secondary_for_primary_is_exact_one_to_one_and_conserves_value() {
+    // Round and non-round amounts, incl. 1 (smallest unit), primes and u64-ish values.
+    for amount in [1u64, 2, 7, 50, 1_000, 999_999, 1_000_001, 123_456_789_012_345] {
+        let mut env = V16CuEnv::new();
+        let user_primary = amount + 13;
+        let vault_secondary = amount + 29;
+        let (_m, a) = swap_setup(&mut env, user_primary, vault_secondary);
+        let before = swap_balances(&env, &a);
+        let market_before = env.svm.get_account(&env.market).unwrap().data;
+        swap_try(&mut env, &a, amount as u128, spl_token::ID).expect("swap succeeds");
+        let after = swap_balances(&env, &a);
+        // Exactly `amount` each way: caller gives `amount` primary, gets `amount` secondary.
+        assert_eq!(after[0], before[0] - amount, "primary source debit");
+        assert_eq!(after[1], before[1] + amount, "primary vault credit");
+        assert_eq!(after[2], before[2] + amount, "secondary dest credit");
+        assert_eq!(after[3], before[3] - amount, "secondary vault debit");
+        // Value conservation: per-mint totals are unchanged (no mint, no burn) ...
+        assert_eq!(after[0] + after[1], before[0] + before[1], "primary total");
+        assert_eq!(after[2] + after[3], before[2] + before[3], "secondary total");
+        // ... caller's net primary loss equals their net secondary gain (never favoured),
+        // and the vault's net is the exact mirror image.
+        assert_eq!(before[0] - after[0], after[2] - before[2]);
+        assert_eq!(after[1] - before[1], before[3] - after[3]);
+        // Accounting snapshot (market account bytes) untouched: custody-only move.
+        assert_eq!(
+            env.svm.get_account(&env.market).unwrap().data,
+            market_before,
+            "swap must not touch engine accounting"
+        );
+    }
+}
+
+#[test]
+fn v16_bpf_swap_secondary_for_primary_full_balance_drains_exactly() {
+    let mut env = V16CuEnv::new();
+    let (_m, a) = swap_setup(&mut env, 777, 777);
+    swap_try(&mut env, &a, 777, spl_token::ID).expect("exact-balance swap");
+    assert_eq!(swap_balances(&env, &a), [0, 777, 777, 0]);
+}
+
+#[test]
+fn v16_bpf_swap_secondary_for_primary_rejects_zero_amount() {
+    let mut env = V16CuEnv::new();
+    let (_m, a) = swap_setup(&mut env, 100, 100);
+    assert_swap_refused(&mut env, &a, 0, spl_token::ID, PercolatorError::InvalidInstruction);
+}
+
+#[test]
+fn v16_bpf_swap_secondary_for_primary_rejects_amount_above_u64() {
+    let mut env = V16CuEnv::new();
+    let (_m, a) = swap_setup(&mut env, 100, 100);
+    assert_swap_refused(
+        &mut env,
+        &a,
+        (u64::MAX as u128) + 1,
+        spl_token::ID,
+        PercolatorError::InvalidInstruction,
+    );
+}
+
+#[test]
+fn v16_bpf_swap_secondary_for_primary_rejects_amount_over_caller_primary_balance() {
+    let mut env = V16CuEnv::new();
+    let (_m, a) = swap_setup(&mut env, 99, 1_000);
+    assert_swap_refused(&mut env, &a, 100, spl_token::ID, PercolatorError::InvalidTokenAccount);
+}
+
+#[test]
+fn v16_bpf_swap_secondary_for_primary_rejects_amount_over_secondary_vault_balance() {
+    let mut env = V16CuEnv::new();
+    let (_m, a) = swap_setup(&mut env, 1_000, 99);
+    assert_swap_refused(&mut env, &a, 100, spl_token::ID, PercolatorError::InvalidTokenAccount);
+}
+
+#[test]
+fn v16_bpf_swap_secondary_for_primary_rejects_wrong_mints() {
+    let mut env = V16CuEnv::new();
+    let admin = env.admin.pubkey();
+    let (_m, a) = swap_setup(&mut env, 100, 100);
+    let other_mint = env.create_mint();
+
+    // primary source in an unrelated mint
+    let bad = SwapAccts {
+        primary_source: env.token_account_for_mint(other_mint, admin, 100),
+        ..clone_accts(&a)
+    };
+    assert_swap_refused(&mut env, &bad, 50, spl_token::ID, PercolatorError::InvalidMint);
+
+    // secondary destination in an unrelated mint
+    let bad = SwapAccts {
+        secondary_dest: env.token_account_for_mint(other_mint, admin, 0),
+        ..clone_accts(&a)
+    };
+    assert_swap_refused(&mut env, &bad, 50, spl_token::ID, PercolatorError::InvalidMint);
+
+    // secondary vault is the PRIMARY-mint vault (swap would pay primary out for primary)
+    let bad = SwapAccts {
+        secondary_vault: env.vault,
+        ..clone_accts(&a)
+    };
+    assert_swap_refused(&mut env, &bad, 50, spl_token::ID, PercolatorError::InvalidMint);
+
+    // primary vault slot given the secondary-mint vault
+    let bad = SwapAccts {
+        primary_vault: a.secondary_vault,
+        ..clone_accts(&a)
+    };
+    assert_swap_refused(&mut env, &bad, 50, spl_token::ID, PercolatorError::InvalidMint);
+
+    // user primary source given as the secondary-mint account
+    let bad = SwapAccts {
+        primary_source: a.secondary_dest,
+        ..clone_accts(&a)
+    };
+    assert_swap_refused(&mut env, &bad, 50, spl_token::ID, PercolatorError::InvalidMint);
+}
+
+fn clone_accts(a: &SwapAccts) -> SwapAccts {
+    SwapAccts {
+        primary_source: a.primary_source,
+        primary_vault: a.primary_vault,
+        secondary_dest: a.secondary_dest,
+        secondary_vault: a.secondary_vault,
+    }
+}
+
+#[test]
+fn v16_bpf_swap_secondary_for_primary_rejects_wrong_token_program() {
+    let mut env = V16CuEnv::new();
+    let (_m, a) = swap_setup(&mut env, 100, 100);
+    // An arbitrary key that is not the classic SPL Token program.
+    assert_swap_refused(
+        &mut env,
+        &a,
+        50,
+        Pubkey::new_unique(),
+        PercolatorError::InvalidTokenProgram,
+    );
+    // The system program (executable, but not spl_token::ID).
+    assert_swap_refused(
+        &mut env,
+        &a,
+        50,
+        solana_sdk::system_program::ID,
+        PercolatorError::InvalidTokenProgram,
+    );
+}
+
+#[test]
+fn v16_bpf_swap_secondary_for_primary_rejects_unconfigured_secondary() {
+    let mut env = V16CuEnv::new();
+    let admin = env.admin.pubkey();
+    // No UpdateBaseUnitMints: secondary_collateral_mint stays all-zero.
+    let (cfg, _) = env.market_state();
+    assert_eq!(cfg.secondary_collateral_mint, [0u8; 32]);
+    let phantom_mint = env.create_mint();
+    let a = SwapAccts {
+        primary_source: env.token_account_for_mint(env.mint, admin, 100),
+        primary_vault: env.vault,
+        secondary_dest: env.token_account_for_mint(phantom_mint, admin, 0),
+        secondary_vault: env.vault_token_for_mint(phantom_mint, 100),
+    };
+    assert_swap_refused(&mut env, &a, 50, spl_token::ID, PercolatorError::InvalidMint);
+}
+
+#[test]
+fn v16_bpf_swap_secondary_for_primary_rejects_resolved_market() {
+    let mut env = V16CuEnv::new();
+    let (_m, a) = swap_setup(&mut env, 100, 100);
+    env.resolve();
+    assert_swap_refused(&mut env, &a, 50, spl_token::ID, PercolatorError::EngineLockActive);
+}
+
+#[test]
+fn v16_bpf_swap_secondary_for_primary_rejects_non_authority_signer() {
+    let mut env = V16CuEnv::new();
+    let (_m, a) = swap_setup(&mut env, 100, 100);
+    let intruder = Keypair::new();
+    env.ensure_signer_account(intruder.pubkey());
+    let market_before = env.svm.get_account(&env.market).unwrap().data;
+    let before = swap_balances(&env, &a);
+    let authority_epoch = env.control_sequences(0).authority_epoch;
+    env.svm.expire_blockhash();
+    let err = env
+        .send(
+            ProgInstruction::SwapSecondaryForPrimary {
+                amount: 50,
+                authority_epoch,
+            },
+            vec![
+                AccountMeta::new(intruder.pubkey(), true),
+                AccountMeta::new_readonly(env.market, false),
+                AccountMeta::new(a.primary_source, false),
+                AccountMeta::new(a.primary_vault, false),
+                AccountMeta::new(a.secondary_dest, false),
+                AccountMeta::new(a.secondary_vault, false),
+                AccountMeta::new_readonly(env.vault_authority, false),
+                AccountMeta::new_readonly(spl_token::ID, false),
+            ],
+            &[&intruder],
+        )
+        .expect_err("non-marketauth signer must be refused");
+    assert_eq!(custom_code(&err), Some(PercolatorError::Unauthorized as u32), "{err}");
+    assert_eq!(swap_balances(&env, &a), before);
+    assert_eq!(env.svm.get_account(&env.market).unwrap().data, market_before);
+}
+
+// ADOPT upstream 257db166 (INV-046 second read, finding 1; the owner's rule A of 2026-11-23): a
+// hybrid asset past its soft-stale window whose feed has not advanced, but whose last reading is
+// still within `max_staleness_secs`. The staged target must not depend on who writes: a crank
+// that carries the oracle account, or a trade. Otherwise a permissionless caller picks the target,
+// each pick moves the target-lag penalty from one side to the other, and a crank in the same
+// transaction liquidates the side it chose. Past the window the trade average owns the target
+// until the feed publishes a newer reading.
+// On our fork a trade never stages the engine target, so upstream's crank/trade flip did not
+// reproduce; before the port the crank kept re-staging the already-observed feed reading
+// (1,100,000) while the trade-time accrual (`stored_mark_target_for_zero_move_accrual_view`)
+// priced at the average (~1,010,098). This test fails there on the rule-A assertion.
+fn inv046_hybrid_crank(env: &mut V16CuEnv, portfolio: Pubkey, oracle: Pubkey, slot: u64) {
+    env.svm.expire_blockhash();
+    let accounts = vec![
+        AccountMeta::new(env.payer.pubkey(), true),
+        AccountMeta::new(env.market, false),
+        AccountMeta::new(portfolio, false),
+        AccountMeta::new_readonly(oracle, false),
+    ];
+    env.send(
+        ProgInstruction::PermissionlessCrank {
+            now_slot: slot,
+            observations: vec![CrankObservationHint {
+                asset_index: 0,
+                oracle_accounts: 1,
+            }],
+        },
+        accounts,
+        &[],
+    )
+    .expect("hybrid crank");
+}
+
+#[test]
+fn v16_attack_soft_stale_hybrid_target_does_not_depend_on_the_writer() {
+    const P0: u64 = 1_000_000;
+    const P1: u64 = 1_100_000;
+    const SOFT_STALE_SLOTS: u64 = 3;
+    let mut env = V16CuEnv::new_with_init_params(V16CuMarketParams {
+        initial_price: P0,
+        max_abs_funding_e9_per_slot: 0,
+        ..production_risk_params()
+    });
+    set_test_clock(&mut env, 1, 100);
+    let feed = [0x46; 32];
+    let initial = env.set_pyth_price_with_conf(&feed, P0 as i64, -6, 0, 100);
+    env.try_configure_hybrid_asset_with_conf_filter_cu(
+        0,
+        1,
+        0,
+        [feed, [0; 32], [0; 32]],
+        &[initial],
+        1,
+        100,
+        0,
+        0,
+        SOFT_STALE_SLOTS,
+        0,
+    )
+    .expect("configure the hybrid asset");
+    let owners: [Keypair; 2] = std::array::from_fn(|_| Keypair::new());
+    let portfolios = owners.each_ref().map(|owner| env.create_portfolio(owner));
+    for i in 0..2 {
+        env.deposit(&owners[i], portfolios[i], 1_000_000_000);
+    }
+    env.try_trade_asset_with_cu(
+        0,
+        &owners[0],
+        portfolios[0],
+        &owners[1],
+        portfolios[1],
+        (10 * POS_SCALE) as i128,
+        P0,
+        0,
+    )
+    .expect("open an exposed pair");
+
+    // The feed's last fresh reading: P1, published at unix 101, applied by a crank at slot 2.
+    set_test_clock(&mut env, 2, 101);
+    let oracle = env.set_pyth_price_with_conf(&feed, P1 as i64, -6, 0, 101);
+    inv046_hybrid_crank(&mut env, portfolios[0], oracle, 2);
+    assert_eq!(env.market_state().1.assets[0].raw_oracle_target_price, P1);
+
+    // Past the soft-stale window in slots, the reading still within `max_staleness_secs` in time
+    // and not advanced: every writer must stage the same target.
+    let mut targets = Vec::new();
+    let record = |env: &V16CuEnv, writer: &'static str, targets: &mut Vec<_>| {
+        let (cfg, group) = env.market_state();
+        targets.push((
+            writer,
+            group.assets[0].raw_oracle_target_price,
+            cfg.mark_ewma_e6,
+            group.oracle_epoch,
+        ));
+    };
+    set_test_clock(&mut env, 6, 107);
+    inv046_hybrid_crank(&mut env, portfolios[0], oracle, 6);
+    record(&env, "crank with the feed", &mut targets);
+    // A one-unit reduction of both exposed accounts, in the same slot.
+    let mark = env.market_state().1.assets[0].effective_price;
+    env.try_trade_asset_with_cu(
+        0,
+        &owners[1],
+        portfolios[1],
+        &owners[0],
+        portfolios[0],
+        POS_SCALE as i128,
+        mark,
+        0,
+    )
+    .expect("a one-unit reducing trade");
+    record(&env, "reducing trade", &mut targets);
+    set_test_clock(&mut env, 7, 108);
+    inv046_hybrid_crank(&mut env, portfolios[0], oracle, 7);
+    record(&env, "crank with the feed", &mut targets);
+    assert!(
+        targets.windows(2).all(|pair| pair[0].1 == pair[1].1),
+        "the staged target flips with the writer (writer, target, average, oracle epoch): {targets:?}"
+    );
+    assert!(
+        targets
+            .iter()
+            .all(|(_, target, average, _)| target == average),
+        "past the soft-stale window the target is the trade average: {targets:?}"
+    );
+
+    // A newer reading restores the feed price and restarts the window.
+    set_test_clock(&mut env, 8, 109);
+    let newer = env.set_pyth_price_with_conf(&feed, P1 as i64, -6, 0, 109);
+    inv046_hybrid_crank(&mut env, portfolios[0], newer, 8);
+    assert_eq!(env.market_state().1.assets[0].raw_oracle_target_price, P1);
+}
+
+// ── Low-price pin: a mark with price * cap below one atom, cranked every slot ──────────────
+//
+// At price 50 and a 100 bps cap one slot allows 50 * 100 / 10_000 = 0.5 atoms. The crank
+// priced with `clamp_toward_engine_dt` (floor(price * cap * dt / 10_000), no carry), so with
+// dt = 1 the step was always 0 and the mark never moved, whatever the target did. When that
+// segment cannot move the price the crank now builds the canonical one-slot path and carries
+// the sub-atom remainder in the oracle profile.
+
+const LOW_PIN_PRICE: u64 = 50;
+const LOW_PIN_CAP_BPS: u64 = 100;
+
+/// AUTH_MARK market at 50 with a 100 bps cap and one open long/short pair (the cap only binds
+/// while the asset has open interest). Returns the env, the long account to crank and the
+/// short account.
+fn low_pin_world() -> (V16CuEnv, Pubkey, Pubkey) {
+    let mut env = V16CuEnv::new_with_init_params(V16CuMarketParams {
+        initial_price: LOW_PIN_PRICE,
+        max_price_move_bps_per_slot: LOW_PIN_CAP_BPS,
+        max_accrual_dt_slots: 10,
+        min_funding_lifetime_slots: 10,
+        ..V16CuMarketParams::default()
+    });
+    env.svm.warp_to_slot(0);
+    env.configure_auth_mark_with_cu(0, LOW_PIN_PRICE);
+    let long_owner = Keypair::new();
+    let short_owner = Keypair::new();
+    let long_account = env.create_portfolio(&long_owner);
+    let short_account = env.create_portfolio(&short_owner);
+    env.deposit(&long_owner, long_account, 10_000_000);
+    env.deposit(&short_owner, short_account, 10_000_000);
+    env.trade_with_cu(
+        &long_owner,
+        long_account,
+        &short_owner,
+        short_account,
+        POS_SCALE as i128,
+        LOW_PIN_PRICE,
+        0,
+    );
+    (env, long_account, short_account)
+}
+
+fn low_pin_crank(env: &mut V16CuEnv, portfolio: Pubkey, slot: u64) -> u64 {
+    env.svm.warp_to_slot(slot);
+    env.svm.expire_blockhash();
+    env.crank(
+        portfolio,
+        ProgInstruction::PermissionlessCrank {
+            now_slot: slot,
+            observations: vec![CrankObservationHint {
+                asset_index: 0,
+                oracle_accounts: 0,
+            }],
+        },
+    )
+}
+
+fn low_pin_mark(env: &V16CuEnv) -> u64 {
+    env.market_state().1.assets[0].effective_price
+}
+
+/// Fixed target, one crank per slot. Half an atom per slot must add up to one atom every
+/// second slot (the cap anchor stays at 50 for the life of the target).
+#[test]
+fn v16_bpf_low_mark_fixed_target_moves_under_one_slot_cranks() {
+    let (mut env, account, _) = low_pin_world();
+    env.svm.warp_to_slot(1);
+    env.push_auth_mark_with_cu(1, 2 * LOW_PIN_PRICE);
+    let mut max_cu = 0;
+    for slot in 1..=40 {
+        max_cu = max_cu.max(low_pin_crank(&mut env, account, slot));
+    }
+    println!("v16 low-mark crank, 1-slot gap max CU: {max_cu}");
+    assert_cu_within("low-mark crank, 1-slot gap", max_cu, CRANK_CU_LIMIT);
+    assert_eq!(
+        low_pin_mark(&env),
+        LOW_PIN_PRICE + 20,
+        "40 one-slot cranks at half an atom per slot must move the mark 20 atoms"
+    );
+}
+
+/// A second crank in the same slot (dt = 0) must keep the carry. It takes the path branch with
+/// an empty path; if it took the single-segment branch instead it would drop the carry, and
+/// anyone could hold a low mark in place by cranking twice per slot.
+#[test]
+fn v16_bpf_low_mark_same_slot_recrank_keeps_the_carry() {
+    let (mut env, long_account, short_account) = low_pin_world();
+    env.svm.warp_to_slot(1);
+    env.push_auth_mark_with_cu(1, 2 * LOW_PIN_PRICE);
+    let carry = |env: &V16CuEnv| {
+        state::read_asset_oracle_profile(&env.svm.get_account(&env.market).unwrap().data, 0)
+            .unwrap()
+            .price_move_remainder_bps_num
+    };
+    let mut committed_recranks = 0;
+    for slot in 1..=40u64 {
+        low_pin_crank(&mut env, long_account, slot);
+        let (mark, kept) = (low_pin_mark(&env), carry(&env));
+        // Same slot, the other account: the asset has nothing left to accrue.
+        env.svm.expire_blockhash();
+        let recrank = env.send(
+            ProgInstruction::PermissionlessCrank {
+                now_slot: slot,
+                observations: vec![CrankObservationHint {
+                    asset_index: 0,
+                    oracle_accounts: 0,
+                }],
+            },
+            vec![
+                AccountMeta::new(env.payer.pubkey(), true),
+                AccountMeta::new(env.market, false),
+                AccountMeta::new(short_account, false),
+            ],
+            &[],
+        );
+        committed_recranks += u32::from(recrank.is_ok());
+        assert_eq!(low_pin_mark(&env), mark, "slot {slot}");
+        assert_eq!(carry(&env), kept, "slot {slot}: the re-crank dropped the carry");
+    }
+    assert!(committed_recranks > 0, "no same-slot crank committed");
+    assert_eq!(low_pin_mark(&env), LOW_PIN_PRICE + 20);
+}
+
+/// INV-045 for the path branch: after a long walk on the carry path the engine's cap anchor
+/// (`fund_px_last`) is still the price the walk started at. A reversed target must restart it
+/// at the mark, so the mark then moves by the cap of the mark and no more. Three ways the new
+/// target can be staged: by the next slot's crank, by a second crank in the same slot (dt = 0),
+/// and by a crank after a gap long enough that the single segment could move the price.
+#[test]
+fn v16_bpf_low_mark_reversal_restarts_the_cap_anchor() {
+    const START: u64 = 90;
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Staging {
+        NextSlot,
+        SameSlot,
+        AfterGap,
+    }
+    for staging in [Staging::NextSlot, Staging::SameSlot, Staging::AfterGap] {
+        let mut env = V16CuEnv::new_with_init_params(V16CuMarketParams {
+            initial_price: START,
+            max_price_move_bps_per_slot: LOW_PIN_CAP_BPS,
+            max_accrual_dt_slots: 10,
+            min_funding_lifetime_slots: 10,
+            ..V16CuMarketParams::default()
+        });
+        env.svm.warp_to_slot(0);
+        env.configure_auth_mark_with_cu(0, START);
+        let long_owner = Keypair::new();
+        let short_owner = Keypair::new();
+        let long_account = env.create_portfolio(&long_owner);
+        let short_account = env.create_portfolio(&short_owner);
+        env.deposit(&long_owner, long_account, 10_000_000);
+        env.deposit(&short_owner, short_account, 10_000_000);
+        env.trade_with_cu(
+            &long_owner,
+            long_account,
+            &short_owner,
+            short_account,
+            POS_SCALE as i128,
+            START,
+            0,
+        );
+        // Walk down for 60 slots: 0.9 atoms a slot from the anchor at 90.
+        env.svm.warp_to_slot(1);
+        env.push_auth_mark_with_cu(1, 10);
+        for slot in 1..=60u64 {
+            low_pin_crank(&mut env, long_account, slot);
+        }
+        let walked = env.market_state().1.assets[0];
+        let mark = walked.effective_price;
+        assert_eq!(mark, START - 54, "60 slots at 0.9 atoms a slot");
+        assert_eq!(walked.fund_px_last, START, "the walk keeps its start anchor");
+        let cap_of_mark = |slots: u64| mark * LOW_PIN_CAP_BPS * slots / 10_000;
+
+        // Reverse the target. A kept anchor of 90 would allow 0.9 atoms a slot (one atom by
+        // the second slot); the cap of the mark is 0.36 (one atom only by the third).
+        if staging == Staging::SameSlot {
+            env.svm.expire_blockhash();
+            env.push_auth_mark_with_cu(60, 1_000);
+            // The asset is already at slot 60: this crank only stages the new target.
+            low_pin_crank(&mut env, short_account, 60);
+            let staged = env.market_state().1.assets[0];
+            assert_eq!(staged.raw_oracle_target_price, 1_000);
+            assert_eq!(staged.effective_price, mark);
+            assert_eq!(staged.fund_px_last, mark, "staging a new target restarts the anchor");
+        }
+        // Slots since the walk's last slot at which the mark is checked. After the gap the
+        // single segment could move 3 atoms (36 * 100 * 10 / 10_000); the changed target still
+        // goes through the path accrual because the anchor is off the mark.
+        let checks: [u64; 3] = if staging == Staging::AfterGap {
+            [10, 11, 12]
+        } else {
+            [1, 2, 3]
+        };
+        for (i, n) in checks.into_iter().enumerate() {
+            let slot = 60 + n;
+            if i == 0 && staging != Staging::SameSlot {
+                env.svm.warp_to_slot(slot);
+                env.push_auth_mark_with_cu(slot, 1_000);
+            }
+            low_pin_crank(&mut env, long_account, slot);
+            let asset = env.market_state().1.assets[0];
+            assert_eq!(asset.slot_last, slot, "{staging:?}");
+            assert_eq!(
+                asset.fund_px_last, mark,
+                "{staging:?}: the reversal restarts the anchor at the mark"
+            );
+            assert_eq!(
+                asset.effective_price - mark,
+                cap_of_mark(n),
+                "{staging:?}: {n} slot(s) after the reversal the mark has moved by the cap of \
+                 the mark at the reversal, no more"
+            );
+        }
+    }
+}
+
+/// The oracle keeps rising but reports a new price only every third slot. A new target above
+/// the mark keeps the carry (engine #393), so the mark keeps moving between reports.
+#[test]
+fn v16_bpf_low_mark_moves_while_the_target_changes_every_third_slot() {
+    let (mut env, account, _) = low_pin_world();
+    for slot in 1..=60u64 {
+        env.svm.warp_to_slot(slot);
+        if slot % 3 == 1 {
+            env.svm.expire_blockhash();
+            env.push_auth_mark_with_cu(slot, 2 * LOW_PIN_PRICE + slot);
+        }
+        low_pin_crank(&mut env, account, slot);
+    }
+    let mark = low_pin_mark(&env);
+    assert!(
+        mark >= LOW_PIN_PRICE + 20,
+        "mark {mark} stayed pinned while the target rose every third slot"
+    );
+}
+
+/// The oracle reports a new, higher price every slot. Each change is on the same side of the
+/// mark, so the carry is kept (engine #393): each slot moves the cap of the mark plus the carry,
+/// and the cap anchor restarts at the mark every slot. 60 slots compound 50 to 90.
+#[test]
+fn v16_bpf_low_mark_moves_while_the_target_changes_every_slot() {
+    let (mut env, account, _) = low_pin_world();
+    let mut max_cu = 0;
+    for slot in 1..=60u64 {
+        env.svm.warp_to_slot(slot);
+        env.svm.expire_blockhash();
+        env.push_auth_mark_with_cu(slot, 2 * LOW_PIN_PRICE + slot);
+        max_cu = max_cu.max(low_pin_crank(&mut env, account, slot));
+    }
+    println!("v16 low-mark crank, target changes every slot, max CU: {max_cu}");
+    assert_cu_within("low-mark crank, target changes every slot", max_cu, CRANK_CU_LIMIT);
+    let mark = low_pin_mark(&env);
+    assert_eq!(
+        mark, 90,
+        "mark {mark}: the target rose every slot, the carry must survive each change"
+    );
+}
+
+/// The other half of the carry rule: a target that flips to the other side of the mark
+/// restarts the carry in the path builder. `PushAuthMark` leaves the carry alone, so the builder
+/// alone decides. The engine refuses a carried first step on a reversal, so a builder that kept
+/// it would fail the crank; a restarted carry moves 0 atoms and leaves half an atom.
+#[test]
+fn v16_bpf_low_mark_reversal_restarts_the_carry() {
+    let (mut env, account, _) = low_pin_world();
+    env.svm.warp_to_slot(1);
+    env.push_auth_mark_with_cu(1, 2 * LOW_PIN_PRICE);
+    low_pin_crank(&mut env, account, 1);
+    let carry = |env: &V16CuEnv| {
+        state::read_asset_oracle_profile(&env.svm.get_account(&env.market).unwrap().data, 0)
+            .unwrap()
+            .price_move_remainder_bps_num
+    };
+    assert_eq!(carry(&env), 5_000, "one slot at 50 * 100 bps leaves half an atom");
+    // Target 100 -> 20: now below the mark.
+    env.svm.warp_to_slot(2);
+    env.svm.expire_blockhash();
+    env.push_auth_mark_with_cu(2, 20);
+    assert_eq!(carry(&env), 5_000, "setup: the push does not touch the carry");
+    low_pin_crank(&mut env, account, 2);
+    let asset = env.market_state().1.assets[0];
+    assert_eq!(asset.slot_last, 2);
+    assert_eq!(asset.raw_oracle_target_price, 20);
+    assert_eq!(asset.effective_price, LOW_PIN_PRICE, "a restarted carry moves 0 atoms");
+    assert_eq!(carry(&env), 5_000, "half an atom toward the new target");
+}
+
+/// `PushEwmaMark` drops the carry on a target change unless the new target is on the same side
+/// of the mark as the engine's stored target (the rule the engine and the path builder use).
+#[test]
+fn v16_bpf_low_mark_ewma_push_keeps_the_carry_on_a_same_side_target_change() {
+    let mut env = V16CuEnv::new_with_init_params(V16CuMarketParams {
+        initial_price: LOW_PIN_PRICE,
+        max_price_move_bps_per_slot: LOW_PIN_CAP_BPS,
+        max_accrual_dt_slots: 10,
+        min_funding_lifetime_slots: 10,
+        ..V16CuMarketParams::default()
+    });
+    env.svm.warp_to_slot(0);
+    // Half-life 1: a push one slot later moves the target halfway to the pushed price.
+    env.configure_ewma_mark_with_cu(0, LOW_PIN_PRICE, 1, 0);
+    let long_owner = Keypair::new();
+    let short_owner = Keypair::new();
+    let long_account = env.create_portfolio(&long_owner);
+    let short_account = env.create_portfolio(&short_owner);
+    env.deposit(&long_owner, long_account, 10_000_000);
+    env.deposit(&short_owner, short_account, 10_000_000);
+    env.trade_with_cu(
+        &long_owner,
+        long_account,
+        &short_owner,
+        short_account,
+        POS_SCALE as i128,
+        LOW_PIN_PRICE,
+        0,
+    );
+    let carry = |env: &V16CuEnv| {
+        state::read_asset_oracle_profile(&env.svm.get_account(&env.market).unwrap().data, 0)
+            .unwrap()
+            .price_move_remainder_bps_num
+    };
+    env.svm.warp_to_slot(1);
+    env.push_ewma_mark_with_cu(1, 2 * LOW_PIN_PRICE);
+    low_pin_crank(&mut env, long_account, 1);
+    let target = |env: &V16CuEnv| {
+        state::read_asset_oracle_profile(&env.svm.get_account(&env.market).unwrap().data, 0)
+            .unwrap()
+            .oracle_target_price_e6
+    };
+    let stored = env.market_state().1.assets[0].raw_oracle_target_price;
+    assert_eq!(stored, 75, "setup: the EWMA moved halfway from 50 to 100");
+    assert_eq!(low_pin_mark(&env), LOW_PIN_PRICE, "setup");
+    assert_eq!(carry(&env), 5_000, "setup: half an atom carried");
+    // Stored target 75, new target about 88: both above the mark. Kept.
+    env.svm.warp_to_slot(2);
+    env.svm.expire_blockhash();
+    env.push_ewma_mark_with_cu(2, 2 * LOW_PIN_PRICE + 1);
+    assert!(target(&env) > LOW_PIN_PRICE && target(&env) != stored, "setup");
+    assert_eq!(carry(&env), 5_000, "a same-side target change keeps the carry");
+    // Stored target still 75 (no crank since), new target below the mark. Dropped.
+    env.svm.warp_to_slot(3);
+    env.svm.expire_blockhash();
+    env.push_ewma_mark_with_cu(3, 1);
+    assert!(target(&env) < LOW_PIN_PRICE, "setup: {}", target(&env));
+    assert_eq!(carry(&env), 0, "a reversed target drops the carry");
+}
+
+/// A 1 bps cap at price 50 allows 0.005 atoms per slot, so a crank every 32 slots is stuck too
+/// (floor(50 * 1 * 32 / 10_000) = 0). Each such crank commits the full 32-step path
+/// (`V16_MAX_ACCRUAL_PATH_STEPS`, the most one call does) and carries 1_600 forward; the 7th
+/// crank crosses one atom.
+#[test]
+fn v16_bpf_low_mark_carry_accumulates_across_32_slot_cranks() {
+    let mut env = V16CuEnv::new_with_init_params(V16CuMarketParams {
+        initial_price: LOW_PIN_PRICE,
+        max_price_move_bps_per_slot: 1,
+        max_accrual_dt_slots: 32,
+        min_funding_lifetime_slots: 32,
+        ..V16CuMarketParams::default()
+    });
+    env.svm.warp_to_slot(0);
+    env.configure_auth_mark_with_cu(0, LOW_PIN_PRICE);
+    let long_owner = Keypair::new();
+    let short_owner = Keypair::new();
+    let long_account = env.create_portfolio(&long_owner);
+    let short_account = env.create_portfolio(&short_owner);
+    env.deposit(&long_owner, long_account, 10_000_000);
+    env.deposit(&short_owner, short_account, 10_000_000);
+    env.trade_with_cu(
+        &long_owner,
+        long_account,
+        &short_owner,
+        short_account,
+        POS_SCALE as i128,
+        LOW_PIN_PRICE,
+        0,
+    );
+    env.svm.warp_to_slot(1);
+    env.push_auth_mark_with_cu(1, 2 * LOW_PIN_PRICE);
+    let mut max_cu = 0;
+    for n in 1..=7u64 {
+        let slot = 32 * n;
+        env.svm.warp_to_slot(slot);
+        env.svm.expire_blockhash();
+        // The same mark again: keeps the pushed mark fresh, the target does not change.
+        env.push_auth_mark_with_cu(slot, 2 * LOW_PIN_PRICE);
+        let cu = env.crank(
+            long_account,
+            ProgInstruction::PermissionlessCrank {
+                now_slot: slot,
+                observations: vec![CrankObservationHint {
+                    asset_index: 0,
+                    oracle_accounts: 0,
+                }],
+            },
+        );
+        max_cu = max_cu.max(cu);
+        let (_, group) = env.market_state();
+        assert_eq!(group.assets[0].slot_last, slot, "one crank covers a 32-slot gap");
+    }
+    println!("v16 low-mark crank, 32-slot gap (full path) max CU: {max_cu}");
+    assert_eq!(
+        low_pin_mark(&env),
+        LOW_PIN_PRICE + 1,
+        "224 slots at 0.005 atoms per slot cross one atom"
+    );
+    let carry = state::read_asset_oracle_profile(&env.svm.get_account(&env.market).unwrap().data, 0)
+        .unwrap()
+        .price_move_remainder_bps_num;
+    assert_eq!(carry, 1_200, "50 * 1 * 224 = 11_200: one atom moved, 1_200 carried");
+    assert_cu_within("low-mark crank, 32-slot gap", max_cu, CRANK_CU_LIMIT);
+}
+
+/// Engine pin check for the carry rule the path builder follows. The engine at
+/// `ENGINE_CI_SIBLING` (with engine #393, 69abb997) keeps the carry on the first step after a
+/// target change to the same side of the mark, and still refuses it after a reversal. If a pin
+/// move flips either answer, `canonical_accrual_path_for_target_view` and
+/// `reset_price_move_remainder_on_target_change_view` (`target_change_keeps_price_move_carry`)
+/// must follow.
+#[test]
+fn v16_engine_pin_keeps_the_carry_on_a_same_side_target_change() {
+    let (mut env, account, _) = low_pin_world();
+    env.svm.warp_to_slot(1);
+    env.push_auth_mark_with_cu(1, 2 * LOW_PIN_PRICE);
+    low_pin_crank(&mut env, account, 1);
+    let data = env.svm.get_account(&env.market).unwrap().data;
+    let carry = state::read_asset_oracle_profile(&data, 0)
+        .unwrap()
+        .price_move_remainder_bps_num;
+    assert_eq!(carry, 5_000, "one slot at 50 * 100 bps leaves half an atom");
+    assert_eq!(low_pin_mark(&env), LOW_PIN_PRICE);
+    // Slot 2, target 100 -> 101 (still above the mark). With the carry kept the step is
+    // exactly one atom: (50 * 100 + 5_000) / 10_000.
+    let mut same_side = data.clone();
+    let (_cfg, mut group) = state::market_view_mut(&mut same_side).unwrap();
+    let carried_up = percolator::AccrualStepV16 {
+        effective_price: LOW_PIN_PRICE + 1,
+        funding_rate_e9: 0,
+        price_move_remainder_before_bps_num: carry,
+        price_move_remainder_after_bps_num: 0,
+    };
+    group
+        .accrue_asset_path_to_not_atomic(0, 2, 2 * LOW_PIN_PRICE + 1, &[carried_up], true)
+        .expect("the pinned engine keeps the carry across a same-side target change");
+    // Slot 2, target 100 -> 20 (now below the mark): a carried step is refused, a restarted
+    // one (0 atoms, half an atom left) is accepted.
+    let mut reversal = data.clone();
+    let (_cfg, mut group) = state::market_view_mut(&mut reversal).unwrap();
+    let carried_down = percolator::AccrualStepV16 {
+        effective_price: LOW_PIN_PRICE - 1,
+        funding_rate_e9: 0,
+        price_move_remainder_before_bps_num: carry,
+        price_move_remainder_after_bps_num: 0,
+    };
+    let res = group.accrue_asset_path_to_not_atomic(0, 2, 20, &[carried_down], true);
+    assert!(
+        matches!(res, Err(percolator::V16Error::InvalidConfig)),
+        "the pinned engine must refuse a carry across a reversal: {res:?}"
+    );
+    let mut reversal = data.clone();
+    let (_cfg, mut group) = state::market_view_mut(&mut reversal).unwrap();
+    let restarted = percolator::AccrualStepV16 {
+        effective_price: LOW_PIN_PRICE,
+        funding_rate_e9: 0,
+        price_move_remainder_before_bps_num: 0,
+        price_move_remainder_after_bps_num: carry,
+    };
+    group
+        .accrue_asset_path_to_not_atomic(0, 2, 20, &[restarted], true)
+        .expect("a restarted carry is accepted after a reversal");
 }
