@@ -747,7 +747,6 @@ impl FeeEnv {
                 max_account_b_settlement_chunks: 1,
                 max_bankrupt_close_chunks: 1,
                 max_bankrupt_close_lifetime_slots: 100,
-                public_b_chunk_atoms: percolator::MAX_VAULT_TVL,
                 maintenance_fee_per_slot: 0,
             }
             .encode(),
@@ -1635,8 +1634,13 @@ fn unbound_market_has_creator_key_as_insurance_authority_not_zero() {
 ///
 /// This runs the REAL instruction with REAL signatures both before and after
 /// the burn, so it is not an argument about the code, it is a demonstration.
+///
+/// authfreeze-d5d3ee7 (Toly `Market.insuranceAuth` birth-frozen): the hole this test used to DEMONSTRATE is
+/// now closed. Asset 0's insurance authority may only move to the market's stake `vault_auth`, so neither the
+/// live `asset_admin` nor the post-burn holder can retarget it to a wallet (Custom 138). Renamed from
+/// `burning_asset_admin_does_not_stop_the_creator_rotating_insurance_authority`, which encoded the old rule.
 #[test]
-fn burning_asset_admin_does_not_stop_the_creator_rotating_insurance_authority() {
+fn creator_cannot_rotate_insurance_authority_to_a_wallet_before_or_after_burn() {
     let mut env = FeeEnv::new_with_asset_admin_live(0);
     // Put the market in its true post-InitMarket state: the creator holds
     // insurance_authority (the harness's bind would otherwise have moved it).
@@ -1677,11 +1681,12 @@ fn burning_asset_admin_does_not_stop_the_creator_rotating_insurance_authority() 
     // Before the burn: rotation works (the `admin_signed` branch).
     let first = Keypair::new();
     env.svm.airdrop(&first.pubkey(), 1_000_000_000).unwrap();
-    rotate_to(&mut env, &first).expect("a live asset_admin can retarget insurance_authority");
-    assert_eq!(
-        env.asset0_profile().insurance_authority,
-        first.pubkey().to_bytes()
+    assert_custom(
+        rotate_to(&mut env, &first),
+        138,
+        "authfreeze: a live asset_admin can NOT retarget insurance_authority to a wallet",
     );
+    assert_eq!(env.asset0_profile().insurance_authority, admin.pubkey().to_bytes());
 
     // Hand the authority back to the creator so they are once again the CURRENT
     // holder, then burn `asset_admin` — the supposed lock.
@@ -1699,15 +1704,15 @@ fn burning_asset_admin_does_not_stop_the_creator_rotating_insurance_authority() 
     // holder. This is the branch the burn does not touch.
     let second = Keypair::new();
     env.svm.airdrop(&second.pubkey(), 1_000_000_000).unwrap();
-    rotate_to(&mut env, &second).expect(
-        "THE POINT: burning asset_admin does NOT make insurance_authority \
-         unrotatable — the current holder self-rotates, so the old \
-         'burn the admin' mitigation closed nothing",
+    assert_custom(
+        rotate_to(&mut env, &second),
+        138,
+        "authfreeze: after the burn the current holder can NOT self-rotate to a wallet either",
     );
     assert_eq!(
         env.asset0_profile().insurance_authority,
-        second.pubkey().to_bytes(),
-        "the post-burn rotation really lands"
+        admin.pubkey().to_bytes(),
+        "the insurance authority stays the birth key"
     );
 }
 
@@ -1803,7 +1808,7 @@ fn tag87_blocks_the_creator_forged_stake_pool_exploit() {
     // asset 0's insurance_authority at the forged vault_auth PDA. Written
     // directly because a PDA cannot sign a top-level tx in this harness; the
     // rotation's REACHABILITY is what
-    // `burning_asset_admin_does_not_stop_the_creator_rotating_insurance_authority`
+    // `creator_cannot_rotate_insurance_authority_to_a_wallet_before_or_after_burn`
     // establishes with real signatures.
     let mut profile = env.asset0_profile();
     profile.insurance_authority = forged_vault_auth.to_bytes();

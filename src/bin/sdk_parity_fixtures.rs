@@ -36,9 +36,22 @@
 
 use percolator_prog::ix::Instruction;
 
-/// Highest tag byte probed. Comfortably above the live range so a tag appended at
-/// the tail is picked up without editing this file.
-const MAX_TAG: u8 = 127;
+/// Highest tag byte probed: derived from the program's own `ALL_NAMED_TAGS` (the
+/// compile-time distinct list every new tag is added to), never below the old fixed
+/// probe range. Council 2026-12-07 finding 7: the old fixed `127` silently missed tag
+/// 130 (`CloseRecoveryLegAtMark`).
+const MAX_TAG: u8 = {
+    let tags = percolator_prog::constants::ALL_NAMED_TAGS;
+    let mut max = 127u8;
+    let mut i = 0;
+    while i < tags.len() {
+        if tags[i] > max {
+            max = tags[i];
+        }
+        i += 1;
+    }
+    max
+};
 /// Payload lengths tried per tag, in bytes.
 ///
 /// This MUST exceed the largest instruction body or a live tag is silently
@@ -113,6 +126,7 @@ fn variant_name(ix: &Instruction) -> &'static str {
         // G8: the 44-byte depth form is the same tag 63, same name.
         Instruction::PushAuthMark { .. } | Instruction::PushAuthMarkDepth { .. } => "PushAuthMark",
         Instruction::ForceCloseAbandonedAsset { .. } => "ForceCloseAbandonedAsset",
+        Instruction::CloseRecoveryLegAtMark { .. } => "CloseRecoveryLegAtMark",
         Instruction::RestartAssetOracle { .. } => "RestartAssetOracle",
         Instruction::UpdateAssetLifecycle { .. } => "UpdateAssetLifecycle",
         Instruction::WithdrawInsurance { .. } => "WithdrawInsurance",
@@ -149,6 +163,7 @@ fn variant_name(ix: &Instruction) -> &'static str {
         Instruction::ExpireBackingBucket { .. } => "ExpireBackingBucket",
         Instruction::WithdrawCreatorFee { .. } => "WithdrawCreatorFee",
         Instruction::SetCreatorFeePayee { .. } => "SetCreatorFeePayee",
+        Instruction::MigrateMarketLayout => "MigrateMarketLayout",
         Instruction::SetAssetRiskLimits { .. }
         | Instruction::SetAssetRiskLimitsV19 { .. }
         | Instruction::SetAssetRiskLimitsV22Tiers { .. } => {
@@ -228,6 +243,15 @@ fn main() {
     // Tag 0 is InitMarket, the LARGEST instruction body in the program. If
     // MAX_PAYLOAD ever falls below it, this is the first thing that breaks — and
     // it breaks loudly, rather than quietly moving tag 0 into `gaps`.
+    // The tail must be probed: the highest named tag and tag 130 (`CloseRecoveryLegAtMark`)
+    // decode. (Not every named tag decodes from a zero body -- e.g. 76 is an extended wire form
+    // with its own discriminator -- so only the tail is asserted.)
+    for tag in [MAX_TAG, percolator_prog::constants::TAG_CLOSE_RECOVERY_LEG_AT_MARK] {
+        assert!(
+            live.iter().any(|(t, _)| *t == tag),
+            "tail tag {tag} did not decode -- MAX_TAG ({MAX_TAG}) or MAX_PAYLOAD too small"
+        );
+    }
     assert!(
         live.iter().any(|(t, _)| *t == 0),
         "tag 0 (InitMarket) did not decode — MAX_PAYLOAD ({MAX_PAYLOAD}) is \
