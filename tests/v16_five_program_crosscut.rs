@@ -4539,3 +4539,58 @@ fn afr3_single_asset_no_pool_creator_tag41_escape() {
     assert_eq!(env.token_amount(env.vault), 0);
     assert!(env.af_frozen());
 }
+
+/// afr4 (council round 3 vetoes), SINGLE-ASSET no-pool variant: a third party's UNSIGNED tag 41 naming the module key
+/// (stake `vault_auth`) into a `vault_auth`-owned token account is refused (ExpectedSigner, 6); the creator then
+/// escapes with the whole seed, and the late InitPool + Bind path is untouched (covered above).
+#[test]
+fn afr4_single_asset_unsigned_module_key_settle_refused_then_creator_escapes() {
+    const SEED: u64 = 3_000;
+    let mut env = CrosscutEnv::new_single_asset();
+    let admin = env.admin.insecure_clone();
+    env.af_top_up(&admin, SEED, 1).expect("creator seed as marketauth");
+    env.warp(5);
+    env.resolve_market().expect("resolve");
+    let va = env.af_vault_auth();
+    let park = env.af_token_account(va, 0);
+    let griefer = Keypair::new();
+    env.svm.airdrop(&griefer.pubkey(), 1_000_000_000).unwrap();
+    let grief = Instruction {
+        program_id: env.program_id,
+        accounts: vec![
+            AccountMeta::new_readonly(va, false),
+            AccountMeta::new(env.market, false),
+            AccountMeta::new(park, false),
+            AccountMeta::new(env.vault, false),
+            AccountMeta::new_readonly(env.vault_authority, false),
+            AccountMeta::new_readonly(spl_token_classic_id(), false),
+        ],
+        data: ProgInstruction::WithdrawInsurance { amount: SEED as u128 }.encode(),
+    };
+    env.svm.expire_blockhash();
+    let r = send_ixs(&mut env.svm, &griefer, vec![grief], &[]);
+    eprintln!("AFR4 single-asset griefer unsigned settle to vault_auth: {:?}", r);
+    assert_custom(r, 6, "unsigned tag 41 naming the module key (single asset)");
+    assert_eq!(env.token_amount(park), 0);
+    assert_eq!(env.token_amount(env.vault), SEED);
+    let (pool, _) = Pubkey::find_program_address(&[b"stake_pool", env.market.as_ref()], &STAKE_ID);
+    let dest = env.af_token_account(admin.pubkey(), 0);
+    let wix = Instruction {
+        program_id: env.program_id,
+        accounts: vec![
+            AccountMeta::new_readonly(admin.pubkey(), true),
+            AccountMeta::new(env.market, false),
+            AccountMeta::new(dest, false),
+            AccountMeta::new(env.vault, false),
+            AccountMeta::new_readonly(env.vault_authority, false),
+            AccountMeta::new_readonly(spl_token_classic_id(), false),
+            AccountMeta::new_readonly(pool, false),
+        ],
+        data: ProgInstruction::WithdrawInsurance { amount: SEED as u128 }.encode(),
+    };
+    env.svm.expire_blockhash();
+    send_ixs(&mut env.svm, &env.payer, vec![wix], &[&admin]).expect("creator escape after the refused grief");
+    assert_eq!(env.token_amount(dest), SEED);
+    assert_eq!(env.token_amount(env.vault), 0);
+    assert!(env.af_frozen());
+}
