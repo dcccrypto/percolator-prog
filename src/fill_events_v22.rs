@@ -44,6 +44,8 @@ pub const TAG_RESOLVE_MARKET: u8 = 19;
 pub const TAG_CLOSE_RESOLVED: u8 = 30;
 pub const TAG_RESOLVE_STALE_PERMISSIONLESS: u8 = 39;
 pub const TAG_FORCE_CLOSE_ABANDONED: u8 = 64;
+/// sync d5d3ee7 K3'': tag 130 CloseRecoveryLegAtMark (single-leg Recovery close, no counterparty).
+pub const TAG_CLOSE_RECOVERY_LEG_AT_MARK: u8 = 130;
 
 /// FILL flags.
 /// The requested size was clipped to the LP's headroom before the matcher was called.
@@ -69,6 +71,9 @@ pub const REASON_FORCE_CLOSE_ABANDONED: u8 = 6;
 pub const REASON_RESOLVED_CLOSE: u8 = 7;
 /// v2.2 lev build: the W1 LP stop cut an opposing account to the round's keep-fraction at P_last.
 pub const REASON_LP_STOP: u8 = 8;
+/// sync d5d3ee7 K3'': tag 130, a permissionless cranker closed ONE Recovery leg at the frozen
+/// mark after the force-close delay (no counterparty: the counterparty key is all zeros).
+pub const REASON_CLOSE_RECOVERY_LEG: u8 = 9;
 
 /// MOVE subkinds.
 pub const MOVE_EARN_EXIT: u8 = 1;

@@ -65,6 +65,16 @@ fn fx_wi(resolved: bool) -> SubFx {
     let mut admin = signer();
     let mut market = market_account();
     let mint = init_market(&mut admin, &mut market);
+    // authfreeze-d5d3ee7: InitMarket births asset 0's insurance authority = the market's stake vault_auth
+    // (FROZEN). Tag 41 pays an authority's reserve; this matrix is about its ACCOUNTS, not who the authority
+    // is, so a pre-freeze creator-held authority is planted (the stake vault_auth cannot sign in this native
+    // harness).
+    {
+        let mut p = state::read_asset_oracle_profile(&market.data, 0).unwrap();
+        p.insurance_authority = admin.key.to_bytes();
+        p.insurance_operator = admin.key.to_bytes();
+        state::write_asset_oracle_profile(&mut market.data, 0, &p).unwrap();
+    }
     let mut source = user_token_account(admin.key, mint, RESERVE as u64);
     let mut vault = vault_token_account(&market, mint, 0);
     let mut tp = token_program_account();
