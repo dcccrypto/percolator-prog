@@ -20360,9 +20360,15 @@ pub mod processor {
     /// engine's `PUBLIC_B_CHUNK_ATOMS`, principal, domain insurance, residual). Only the leg's side
     /// loses OI (Toly `closeSingleLegSide` :1899-1916). This asset's insurance and B index are
     /// charged only with a deficit on record as THIS leg's own loss (engine
-    /// `recovery_leg_exit_residual_charge`, the liquidation rule; council r2 veto): a deficit
-    /// realized on another asset or by several loss domains stays on the account (reduce-only), or
-    /// is resolved account-locally once the account is flat.
+    /// `recovery_leg_exit_residual_charge`: liquidation's ATTRIBUTION rule; council r2 veto): a
+    /// deficit realized on another asset or by several loss domains stays on the account
+    /// (reduce-only), or is resolved account-locally once the account is flat. The AMOUNT is not
+    /// liquidation's: a locked liquidation charges its recorded domain one step of capacity and
+    /// never declares Recovery, while this exit runs the full waterfall (CommitRecovery included).
+    /// As in liquidation (accepted #299 crank timing), a leg's own loss realized together with
+    /// another domain's is `Unattributable` and is written off account-locally. A deficit left on
+    /// a retained zero-basis obligation waits for the permissionless auto-crank (a refresh alone
+    /// does not clear it).
     ///
     /// C-W-02 reversal (recorded in spec.md K3''): this path spends an absent owner's principal on
     /// the leg's own mark-to-market loss at the frozen mark, which our C-W-02 decision used to
