@@ -270,7 +270,8 @@ impl World {
     }
 
     fn setup_stake(&mut self, total_lp_supply: u64) {
-        let stake_id: Pubkey = "GCHhcgwPyrai8SWHEVWw3odedguFXEtJobNnWSfWBCU3".parse().unwrap();
+        // afr3: the PINNED stake id (born-frozen markets are bound to its vault_auth at InitMarket), as p3_resolved_lock.
+        let stake_id: Pubkey = Pubkey::new_from_array(percolator_prog::constants::STAKE_PROGRAM_ID.to_bytes());
         assert!(self.env.program_id.to_string() == "ESa89R5Es3rJ5mnwGybVRG1GrNt9etP11Z5V2QWD4edv" || std::env::var("INDEP_PROGRAM_ID").is_ok(), "FUZZ_STAKE needs INDEP_MAINNET_ID=1 (plain stake) or INDEP_PROGRAM_ID=<id the stake build allowlists>");
         let so = std::env::var("INDEP_STAKE_SO").unwrap_or_else(|_| format!("{}/wt-indep/so/stake-e0ace2c-plain.so", std::env::var("HOME").unwrap()));
         if self.env.svm.get_account(&stake_id).map_or(true, |a| !a.executable) {
@@ -280,7 +281,8 @@ impl World {
         let (pool, _) = Pubkey::find_program_address(&[b"stake_pool", m.as_ref()], &stake_id);
         let (va, va_bump) = Pubkey::find_program_address(&[b"vault_auth", pool.as_ref()], &stake_id);
         let sv = self.new_token(va, 0);
-        let mut d = vec![0u8; 408];
+        // afr3: the v5 pool layout (480 B, risk_mode @408) the pinned stake requires (a v4 408 B pool is refused, 16).
+        let mut d = vec![0u8; 480];
         d[0] = 1; d[1] = 255; d[2] = va_bump;
         d[8..40].copy_from_slice(m.as_ref());
         d[40..72].copy_from_slice(self.env.admin.pubkey().as_ref());
@@ -290,7 +292,8 @@ impl World {
         d[176..184].copy_from_slice(&total_lp_supply.to_le_bytes());
         d[224..256].copy_from_slice(self.env.program_id.as_ref());
         d[320..328].copy_from_slice(b"SPOOL_V1");
-        d[328] = 4;
+        d[328] = 5;
+        d[408] = 1; // v5 RISK_MODE_FIRST_LOSS (tag 87 pays first-loss pools only)
         self.env.svm.set_account(pool, Account { lamports: 1_000_000_000, data: d, owner: stake_id, executable: false, rent_epoch: 0 }).unwrap();
         let admin = self.env.admin.insecure_clone();
         let pid = self.env.program_id;
@@ -320,7 +323,8 @@ impl World {
 
     fn do_stake87_accrue(&mut self) -> Result<u64, String> {
         let (pool, _va, sv) = self.stake.ok_or("no stake pool")?;
-        let stake_id: Pubkey = "GCHhcgwPyrai8SWHEVWw3odedguFXEtJobNnWSfWBCU3".parse().unwrap();
+        // afr3: the PINNED stake id (born-frozen markets are bound to its vault_auth at InitMarket), as p3_resolved_lock.
+        let stake_id: Pubkey = Pubkey::new_from_array(percolator_prog::constants::STAKE_PROGRAM_ID.to_bytes());
         let payer = self.env.payer.pubkey();
         let (m, v, va) = (self.env.market, self.env.vault, self.env.vault_authority);
         let r87 = self.send(
@@ -2547,7 +2551,8 @@ impl World {
     /// account-9 vault_auth-owned token account to sweep.
     fn do_stake_recover_terminal(&mut self, amount: u64, stray: Option<Pubkey>) -> Result<u64, String> {
         let (pool, va, sv) = self.stake.ok_or("no stake pool")?;
-        let stake_id: Pubkey = "GCHhcgwPyrai8SWHEVWw3odedguFXEtJobNnWSfWBCU3".parse().unwrap();
+        // afr3: the PINNED stake id (born-frozen markets are bound to its vault_auth at InitMarket), as p3_resolved_lock.
+        let stake_id: Pubkey = Pubkey::new_from_array(percolator_prog::constants::STAKE_PROGRAM_ID.to_bytes());
         let (m, v, wva, pid) = (self.env.market, self.env.vault, self.env.vault_authority, self.env.program_id);
         let mut accounts = vec![
             AccountMeta::new_readonly(self.env.payer.pubkey(), false),
