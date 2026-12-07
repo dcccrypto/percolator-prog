@@ -85,7 +85,6 @@ fn swordcat() -> LiveMarket {
             max_account_b_settlement_chunks: 10,
             max_bankrupt_close_chunks: 10,
             max_bankrupt_close_lifetime_slots: 500,
-            public_b_chunk_atoms: 1_000_000_000_000,
             maintenance_fee_per_slot: 0,
         },
         // tag 53, 2o6ud5cL…
@@ -142,7 +141,6 @@ fn backpack() -> LiveMarket {
             max_account_b_settlement_chunks: 10,
             max_bankrupt_close_chunks: 10,
             max_bankrupt_close_lifetime_slots: 500,
-            public_b_chunk_atoms: 1_000_000_000_000,
             maintenance_fee_per_slot: 0,
         },
         m_kind: 1,
@@ -1016,7 +1014,6 @@ fn r2_market() -> LiveMarket {
             max_account_b_settlement_chunks: 10,
             max_bankrupt_close_chunks: 10,
             max_bankrupt_close_lifetime_slots: 500,
-            public_b_chunk_atoms: 1_000_000_000_000,
             maintenance_fee_per_slot: 0,
         },
         m_kind: 0,
@@ -2721,11 +2718,13 @@ fn exit_requires_loss_current_is_default_and_survives_reconfiguration() {
         let d = r.env.svm.get_account(&r.env.market).unwrap().data;
         state::profile_p4_flags(&state::read_asset_oracle_profile(&d, 0).unwrap())
     };
-    assert_eq!(flags(&r), bit, "set at InitMarket");
+    // authfreeze-d5d3ee7: InitMarket also sets bit4 INSURANCE_AUTH_FROZEN on asset 0.
+    let frozen = percolator_prog::constants::P4_FLAG_INSURANCE_AUTH_FROZEN;
+    assert_eq!(flags(&r), bit | frozen, "set at InitMarket");
     let s = r.now() + 1;
     r.env.svm.warp_to_slot(s);
     r.env.configure_auth_mark_for_asset_as_admin(0, s, 1_000_000);
-    assert_eq!(flags(&r), bit, "kept by ConfigureAuthMark");
+    assert_eq!(flags(&r), bit | frozen, "kept by ConfigureAuthMark");
 }
 
 // ── I-X1 / I-X2 property: an honest third-party redeemer inside attacker-ordered touches ─────
@@ -3418,17 +3417,19 @@ fn sec_s6_cu_eight_liquidating_refreshes() {
     }
 }
 
-/// Market whose bankruptcy residuals and per-account B settlement move in 1-USDC chunks, so a
-/// real bust leaves pending socialized-loss settlement across several touches.
-fn chunked_b_market() -> LiveMarket {
-    let mut lm = r2_market();
-    lm.params.public_b_chunk_atoms = std::env::var("A5X_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(percolator_prog::constants::PUBLIC_B_CHUNK_ATOMS_MIN);
-    lm
-}
-
-/// A bust sized so its residual exceeds a FLOOR chunk (1e9 atoms): 9.5x on 4,000 USDC.
-const BUST_CAPITAL: u64 = 4_000_000_000;
-const BUST_NOTIONAL: i128 = 38_000_000_000;
+// ---------------------------------------------------------------------------------------------
+// Bankrupt-close scenarios at the real public B chunk.
+//
+// Upstream 083a0d08 / prog c8ddbb6e: the public B chunk is the engine constant
+// `PUBLIC_B_CHUNK_ATOMS = MAX_VAULT_TVL` (1e16 atoms), no longer a market field. A bust is
+// socialised in ONE step and the market stays Live unless its unpaid residual exceeds that
+// constant (or the B index lacks headroom), in which case the crank declares permissionless
+// Recovery (`ActiveBankruptCloseCannotProgress`). The old 1,700 USDC bust (residual 1.7e9) is far
+// below the chunk now, so the Recovery scenarios run in a market scaled to the chunk: price 1e11
+// (so a position within MAX_POSITION_ABS_Q reaches ~5e16 notional), 2% margin (50x), 0.4% mark
+// moves per slot, 1e15 atoms (1e9 USDC) of trader capital and a 5e15 LP. A 30% walk then leaves a residual
+// of ~1.37e16 > PUBLIC_B_CHUNK_ATOMS; a 20% walk leaves ~8.8e15 < PUBLIC_B_CHUNK_ATOMS (the control).
+// ---------------------------------------------------------------------------------------------
 
 impl Replay {
     fn loss_snapshot(&self) -> String {
@@ -3444,91 +3445,122 @@ impl Replay {
     }
 }
 
-/// A5 exploration (corrected 2026-10-06, ledger/finding-bankrupt-chunk-wedge-2026-10-06.md): a
-/// bust whose residual (~1,700 USDC) exceeds `public_b_chunk_atoms` (the 1e9 floor = 1,000 USDC). Prints the market MODE
-/// and the loss counters per crank and stops once the market is Resolved. Measured: crank 0 leaves
-/// the market Live with `negative_pnl_account_count = 1`; crank 1 declares permissionless Recovery
-/// (`ActiveBankruptCloseCannotProgress`); crank 2 finalises Recovery -> Resolved. Later Live-style
-/// cranks fail Custom(14) only because the market is TERMINAL; it is not a wedge (the first
-/// version of this test swallowed the crank errors and never printed the mode). Terminal close is
-/// `CloseResolved`, pinned by `wedge_residual_above_chunk_goes_recovery_then_resolved_and_closes`.
+const BIG_PRICE: u64 = 100_000_000_000;
+const BIG_BUST_CAPITAL: u64 = 1_000_000_000_000_000;
+/// 49x on `BIG_BUST_CAPITAL` (inside the 2% initial margin).
+const BIG_BUST_NOTIONAL: i128 = 49_000_000_000_000_000;
+/// The trader's loss is `notional * walk`, its unpaid residual that minus its capital.
+const BIG_BUST_WALK_RECOVERY_PCT: u64 = 70; // -30%: residual 1.37e16 > the chunk
+const BIG_BUST_WALK_SOCIALISED_PCT: u64 = 80; // -20%: residual 8.8e15 < the chunk
+
+fn big_bust_market() -> LiveMarket {
+    let mut lm = r2_market();
+    lm.params.initial_price = BIG_PRICE;
+    lm.params.initial_margin_bps = 200;
+    lm.params.maintenance_margin_bps = 200;
+    // admission: price budget (move x dt) must fit inside the margin
+    lm.params.max_price_move_bps_per_slot = 40;
+    lm.params.max_accrual_dt_slots = 4;
+    lm.open_price_e6 = BIG_PRICE;
+    lm.lp_capital = 5_000_000_000_000_000;
+    lm
+}
+
+/// A fully opened bust world: an LP vault deposit `h` (so exits exist), three small shorts, and a
+/// ~49x levered long `bk`/`bp`, all against the LP. The mark has not moved yet.
+struct BigBust {
+    r: Replay,
+    h: Keypair,
+    h_ata: Pubkey,
+    bk: Keypair,
+    bp: Pubkey,
+    shorts: Vec<(Keypair, Pubkey)>,
+    p0: u64,
+}
+
+fn big_bust_open() -> BigBust {
+    let mut r = Replay::new(big_bust_market());
+    let h = Keypair::new();
+    let (h_ata, _) = r.deposit_shares(&h, R3M1_DEPOSIT, 0).expect("H 75");
+    let q: i128 = 1_000_000_000;
+    let mut shorts = vec![];
+    for _ in 0..3 {
+        let (k, p) = r.new_trader(10_000_000_000_000);
+        r.trade(&k, p, -q).expect("short");
+        shorts.push((k, p));
+    }
+    let p0 = r.env.market_state().1.assets[0].effective_price as i128;
+    assert_eq!(p0 as u64, BIG_PRICE);
+    let qb = BIG_BUST_NOTIONAL * percolator::POS_SCALE as i128 / p0;
+    let (bk, bp) = r.new_trader(BIG_BUST_CAPITAL);
+    r.trade(&bk, bp, qb).expect("49x levered long");
+    BigBust { r, h, h_ata, bk, bp, shorts, p0: p0 as u64 }
+}
+
+impl BigBust {
+    /// Walk the mark to `pct`% of the opening price, cranking only the LP (the bust goes stale).
+    fn walk(&mut self, pct: u64) {
+        let lp = self.r.lp;
+        walk_only(&mut self.r, self.p0 * pct / 100, &[lp]);
+    }
+    fn mode(&self) -> String {
+        format!("{:?}", self.r.env.market_state().1.mode)
+    }
+}
+
+/// A5 exploration: the bust whose residual (~1.37e16) exceeds `PUBLIC_B_CHUNK_ATOMS`. Prints the
+/// market MODE and the loss counters per crank and stops once the market is Resolved. The bust's
+/// first crank refreshes AND takes the liquidation step, which declares permissionless Recovery
+/// (`ActiveBankruptCloseCannotProgress`); the second finalises Recovery -> Resolved. Later
+/// Live-style cranks fail Custom(14) only because the market is TERMINAL; it is not a wedge.
+/// Terminal close is `CloseResolved`, pinned by
+/// `wedge_residual_above_chunk_goes_recovery_then_resolved_and_closes`.
 #[test]
 fn a5_explore_real_chunked_bankruptcy() {
-    let mut r = Replay::new(chunked_b_market());
-    let h = Keypair::new();
-    let (_h_ata, _) = r.deposit_shares(&h, R3M1_DEPOSIT, 0).expect("H 75");
-    let q: i128 = 10 * percolator::POS_SCALE as i128;
-    for _ in 0..3 {
-        let (k, p) = r.new_trader(100_000_000);
-        r.trade(&k, p, -q).expect("short");
-    }
-    let lp = r.lp;
-    let p0 = r.env.market_state().1.assets[0].effective_price as i128;
-    // v2.2 chunk floor (1e9): the bust is scaled x200 (4,000 USDC capital, 38,000 notional) so its
-    // residual (~1,700 USDC) still exceeds a FLOOR chunk; no config poke.
-    let qb = BUST_NOTIONAL * percolator::POS_SCALE as i128 / p0;
-    let (bk, bp) = r.new_trader(BUST_CAPITAL);
-    r.trade(&bk, bp, qb).expect("levered long");
-    let mode = |r: &Replay| format!("{:?}", r.env.market_state().1.mode);
-    eprintln!("A5X open [{}]: {}", mode(&r), r.loss_snapshot());
-    walk_only(&mut r, (p0 as u64) * 85 / 100, &[lp]);
-    eprintln!("A5X after walk [{}]: {}", mode(&r), r.loss_snapshot());
+    let mut w = big_bust_open();
+    eprintln!("A5X open [{}]: {}", w.mode(), w.r.loss_snapshot());
+    w.walk(BIG_BUST_WALK_RECOVERY_PCT);
+    eprintln!("A5X after walk [{}]: {}", w.mode(), w.r.loss_snapshot());
+    assert_eq!(w.mode(), "Live", "non-vacuity: Live before the bust crank");
+    let bp = w.bp;
     let mut modes = vec![];
     for i in 0..6 {
-        r.crank_pf(bp);
-        let m = mode(&r);
-        eprintln!("A5X bust crank {i} [{m}]: {}", r.loss_snapshot());
+        w.r.crank_pf(bp);
+        let m = w.mode();
+        eprintln!("A5X bust crank {i} [{m}]: {}", w.r.loss_snapshot());
         modes.push(m.clone());
         if m == "Resolved" {
             break;
         }
     }
-    // v2.2 F1: the bust's FIRST crank now refreshes AND takes the liquidation step (equity <= 0 always
-    // continues), which declares Recovery; the next finalises it. Same path, one crank earlier.
     assert_eq!(modes, vec!["Recovery", "Resolved"], "Live -> Recovery -> Resolved within 2 cranks: {modes:?}");
-    let _ = bk;
 }
 
-
 /// Wedge finding 2026-10-06 (ledger/finding-bankrupt-chunk-wedge-2026-10-06.md): a bankruptcy
-/// residual larger than `public_b_chunk_atoms` is NOT a liveness wedge. The Live crank declares
+/// residual larger than the public B chunk is NOT a liveness wedge. The Live crank declares
 /// permissionless Recovery (`ActiveBankruptCloseCannotProgress`, committed through
 /// `kernel_commit_declared_liquidation_recovery`), the next crank finalises Recovery -> Resolved,
 /// and every later Live-style `PermissionlessCrank` fails Custom(14) BECAUSE the market is
 /// terminal (not because it is stuck). Terminal progress is `CloseResolved` (tag 30), one chunk
 /// of the residual per call, then the winners are paid.
-fn chunk_bust_world(chunk: u128) -> (Replay, Pubkey, Keypair, Vec<(Keypair, Pubkey)>) {
-    let mut lm = r2_market();
-    lm.params.public_b_chunk_atoms = chunk;
-    let mut r = Replay::new(lm);
-    let h = Keypair::new();
-    r.deposit_shares(&h, R3M1_DEPOSIT, 0).expect("H 75");
-    let q: i128 = 10 * percolator::POS_SCALE as i128;
-    let mut shorts = vec![];
-    for _ in 0..3 {
-        let (k, p) = r.new_trader(100_000_000);
-        r.trade(&k, p, -q).expect("short");
-        shorts.push((k, p));
-    }
-    let lp = r.lp;
-    let p0 = r.env.market_state().1.assets[0].effective_price as i128;
-    // v2.2 chunk floor (1e9): the bust is scaled x200 (4,000 USDC capital, 38,000 notional) so its
-    // residual (~1,700 USDC) still exceeds a FLOOR chunk; no config poke.
-    let qb = BUST_NOTIONAL * percolator::POS_SCALE as i128 / p0;
-    let (bk, bp) = r.new_trader(BUST_CAPITAL);
-    r.trade(&bk, bp, qb).expect("levered long");
-    walk_only(&mut r, (p0 as u64) * 85 / 100, &[lp]);
-    (r, bp, bk, shorts)
+fn chunk_bust_world(walk_pct: u64) -> (Replay, Pubkey, Keypair, Vec<(Keypair, Pubkey)>) {
+    let mut w = big_bust_open();
+    w.walk(walk_pct);
+    (w.r, w.bp, w.bk, w.shorts)
 }
 
 #[test]
 fn wedge_residual_above_chunk_goes_recovery_then_resolved_and_closes() {
-    let (mut r, bp, bk, shorts) = chunk_bust_world(percolator_prog::constants::PUBLIC_B_CHUNK_ATOMS_MIN);
+    let (mut r, bp, bk, shorts) = chunk_bust_world(BIG_BUST_WALK_RECOVERY_PCT);
     let mode = |r: &Replay| format!("{:?}", r.env.market_state().1.mode);
     assert_eq!(mode(&r), "Live", "non-vacuity: Live before the bust crank");
+    // non-vacuity: the unpaid loss really exceeds the engine's B chunk (the bust leg's mark loss,
+    // less its capital, from the walk the fixture made)
+    let loss = (BIG_BUST_NOTIONAL as u128) * 30 / 100;
+    assert!(loss - BIG_BUST_CAPITAL as u128 > percolator::PUBLIC_B_CHUNK_ATOMS, "fixture: residual above the chunk");
     let mut seen = vec![];
-    // v2.2 F1: the first crank refreshes AND declares Recovery (its follow-on liquidation step); the
-    // second finalises. The sequence is the same, one crank earlier.
+    // the first crank refreshes AND declares Recovery (its follow-on liquidation step); the
+    // second finalises
     for _ in 0..2 {
         r.crank_pf(bp);
         seen.push(mode(&r));
@@ -3547,7 +3579,7 @@ fn wedge_residual_above_chunk_goes_recovery_then_resolved_and_closes() {
         &[],
     );
     assert_eq!(res.as_ref().err().and_then(|e| custom_code(e)), Some(14), "{res:?}");
-    // terminal progress: CloseResolved drains the residual one chunk per call (8.5 USDC / 1 USDC)
+    // terminal progress: CloseResolved drains the residual one chunk per call
     let mut owners: Vec<(Pubkey, Pubkey)> = vec![(bk.pubkey(), bp), (r.lp_owner.pubkey(), r.lp)];
     owners.extend(shorts.iter().map(|(k, p)| (k.pubkey(), *p)));
     for _pass in 0..2 {
@@ -3566,16 +3598,27 @@ fn wedge_residual_above_chunk_goes_recovery_then_resolved_and_closes() {
     }
 }
 
-/// NEGATIVE CONTROL: the same bust with the default (huge) chunk is socialised at once; the
-/// market never leaves Live. Proves the Recovery above is caused by residual > chunk.
+/// NEGATIVE CONTROL: the SAME world and the same bust, walked to -20% instead of -30% so the
+/// residual (~8.8e15) is below `PUBLIC_B_CHUNK_ATOMS`: it is socialised in one step and the market
+/// never leaves Live. Proves the Recovery above is caused by residual > chunk (the only difference
+/// is the walk depth).
 #[test]
 fn wedge_negative_control_residual_below_chunk_stays_live() {
-    let (mut r, bp, _bk, _s) = chunk_bust_world(1_000_000_000_000);
+    let (mut r, bp, _bk, _s) = chunk_bust_world(BIG_BUST_WALK_SOCIALISED_PCT);
+    let residual = (BIG_BUST_NOTIONAL as u128) * 20 / 100 - BIG_BUST_CAPITAL as u128;
+    assert!(residual > 0 && residual < percolator::PUBLIC_B_CHUNK_ATOMS, "fixture: a real bust below the chunk");
     for _ in 0..4 {
         r.crank_pf(bp);
         assert_eq!(format!("{:?}", r.env.market_state().1.mode), "Live", "residual <= chunk must not declare Recovery");
     }
     assert_eq!(r.env.market_state().1.negative_pnl_account_count, 0);
+    // non-vacuity: the bust really happened and its whole residual was booked as a social loss in
+    // ONE step (a finalized close ledger with the full gross loss booked, nothing left over)
+    let s = r.env.portfolio_state(bp);
+    assert_eq!((s.capital, s.pnl), (0, 0), "the busted account was closed out");
+    let cp = s.close_progress;
+    assert!(cp.finalized && !cp.canceled, "{cp:?}");
+    assert_eq!((cp.gross_loss_at_close_start, cp.b_loss_booked, cp.residual_remaining), (residual, residual, 0), "{cp:?}");
 }
 
 /// A6 round 2: two 14-leg portfolios that are LIQUIDATABLE after an asset-0 drop (a 100-token
@@ -3703,58 +3746,58 @@ fn a6_hybrid_oracle_tail_eight_refreshes_cu() {
     assert!(cu <= 1_260_000, "A6 hybrid: {cu} CU leaves < 10% headroom under 1.4M");
 }
 
-/// A5 round 2, REAL repro (no state poke): a 9.5x-levered long busts on a 15% walk in a market
-/// whose bankruptcy residual (~1,700 USDC) exceeds `public_b_chunk_atoms` (the 1e9 floor). After the bust's crank the
-/// account's unabsorbed deficit is pending (`negative_pnl_account_count` = 1) and the shorts are
-/// K/F-stale; the redeemer-SIGNED exit, which would otherwise take the dip fallback, is refused
-/// with 118 and nothing moves.
+/// A5 round 2, REAL repro (no state poke): a 49x-levered long busts on a 30% walk in a market
+/// whose bankruptcy residual (~1.37e16) exceeds `PUBLIC_B_CHUNK_ATOMS` (the engine constant, see
+/// `big_bust_market`). The bust's crank declares permissionless Recovery
+/// (`a5_explore_real_chunked_bankruptcy` prints the sequence; the next crank resolves the market;
+/// there is NO wedge, the later Custom(14) is a terminal market). With the loss unabsorbed the
+/// redeemer-SIGNED exit, which would otherwise take the dip fallback, is refused by the engine lock
+/// (21) and nothing moves.
 ///
-/// The exit is attempted after the bust's FIRST crank, while the market is still Live with the
-/// unabsorbed deficit pending (`a5_explore_real_chunked_bankruptcy` prints the sequence: the next
-/// crank declares Recovery, the one after resolves the market; corrected 2026-10-06, see
-/// ledger/finding-bankrupt-chunk-wedge-2026-10-06.md -- there is NO wedge, the later Custom(14) is
-/// a terminal market). Why not `b_stale_account_count`: in LIVE mode it is not reachable in this
-/// harness -- a residual > `public_b_chunk_atoms` takes the market to Recovery -> Resolved (where
-/// B settlement is chunk-stepped by CloseResolved, outside the Live exit path), and a residual <=
-/// the chunk is socialised at once, so every account settles its B share in one touch. The
-/// pending Live state that IS reachable is the unabsorbed negative PnL, which the gate includes.
+/// Why not the old Live-with-pending-deficit window (`negative_pnl_account_count` = 1 while Live):
+/// a bust is now either socialised at once (residual <= chunk, see
+/// `a5_socialised_bust_refuses_on_loss_currency_not_the_recovery_lock` below) or goes straight to Recovery in its own
+/// crank. The same applies to `b_stale_account_count`: in LIVE mode it is not reachable in this
+/// harness.
 #[test]
 fn a5_real_bust_pending_negative_pnl_refuses_the_signed_fallback() {
-    let mut lm = r2_market();
-    lm.params.public_b_chunk_atoms = percolator_prog::constants::PUBLIC_B_CHUNK_ATOMS_MIN;
-    let mut r = Replay::new(lm);
-    let h = Keypair::new();
-    let (h_ata, _) = r.deposit_shares(&h, R3M1_DEPOSIT, 0).expect("H 75");
-    let q: i128 = 10 * percolator::POS_SCALE as i128;
-    for _ in 0..3 {
-        let (k, p) = r.new_trader(100_000_000);
-        r.trade(&k, p, -q).expect("short");
-    }
-    let lp = r.lp;
-    let p0 = r.env.market_state().1.assets[0].effective_price as i128;
-    // v2.2 chunk floor (1e9): the bust is scaled x200 (4,000 USDC capital, 38,000 notional) so its
-    // residual (~1,700 USDC) still exceeds a FLOOR chunk; no config poke.
-    let qb = BUST_NOTIONAL * percolator::POS_SCALE as i128 / p0;
-    let (bk, bp) = r.new_trader(BUST_CAPITAL);
-    r.trade(&bk, bp, qb).expect("levered long");
-    r.request_76(&h, h_ata, None).expect("H 76");
-    walk_only(&mut r, (p0 as u64) * 85 / 100, &[lp]);
-    // v2.2 F1: the bust's crank now refreshes AND takes the liquidation step (equity <= 0 always
-    // continues), whose residual exceeds a single step: the market goes Live -> Recovery in this crank
-    // (`a5_explore_real_chunked_bankruptcy`). The Live-with-pending-deficit window this test used to
-    // probe no longer exists for a tag-5 crank; the property under test is unchanged: with the loss
-    // unabsorbed (now in Recovery) the redeemer-signed exit is refused 118 and nothing moves.
-    r.crank_pf(bp);
-    eprintln!("A5 real: {}", r.loss_snapshot());
-    let (_, g) = r.env.market_state();
-    assert_eq!(format!("{:?}", g.mode), "Recovery", "F1: the bust's crank declared Recovery");
-    assert!(!r.no_genuine_loss_now());
-    let before = r.exit_state(&h.pubkey());
-    let res = r.execute_77(&h, None, true);
-    // v2.2 F1: in Recovery the exit is refused one gate earlier, by the engine lock (21
-    // EngineLockActive), not by the loss-current gate (118): no exit of any kind, so no dip fallback.
+    let mut w = big_bust_open();
+    w.r.request_76(&w.h, w.h_ata, None).expect("H 76");
+    w.walk(BIG_BUST_WALK_RECOVERY_PCT);
+    assert_eq!(w.mode(), "Live", "non-vacuity: Live before the bust crank");
+    let bp = w.bp;
+    w.r.crank_pf(bp);
+    eprintln!("A5 real: {}", w.r.loss_snapshot());
+    assert_eq!(w.mode(), "Recovery", "the bust's crank declared Recovery (residual > the chunk)");
+    assert!(!w.r.no_genuine_loss_now());
+    let before = w.r.exit_state(&w.h.pubkey());
+    let h = w.h.insecure_clone();
+    let res = w.r.execute_77(&h, None, true);
+    // in Recovery the exit is refused by the engine lock (21 EngineLockActive): no exit of any
+    // kind, so no dip fallback
     assert_eq!(code(&res), Some(21), "A5 real: {res:?}");
-    assert_eq!(r.exit_state(&h.pubkey()), before);
+    assert_eq!(w.r.exit_state(&h.pubkey()), before);
+}
+
+/// The other side of the A5 split: the same world with a residual BELOW the chunk (walk -20%). The
+/// bust is socialised in its own crank and the market stays Live with nothing pending, so the
+/// engine lock never engages: the redeemer-signed exit is refused by the loss-current gate (118,
+/// the three shorts are still K/F-stale) and NOT by the Recovery lock (21) that
+/// `a5_real_bust_pending_negative_pnl_refuses_the_signed_fallback` gets above the chunk.
+#[test]
+fn a5_socialised_bust_refuses_on_loss_currency_not_the_recovery_lock() {
+    let mut w = big_bust_open();
+    w.r.request_76(&w.h, w.h_ata, None).expect("H 76");
+    w.walk(BIG_BUST_WALK_SOCIALISED_PCT);
+    let bp = w.bp;
+    w.r.crank_pf(bp);
+    assert_eq!(w.mode(), "Live", "residual below the chunk: socialised, still Live");
+    assert_eq!(w.r.env.market_state().1.negative_pnl_account_count, 0, "nothing left pending");
+    let before = w.r.exit_state(&w.h.pubkey());
+    let h = w.h.insecure_clone();
+    let res = w.r.execute_77(&h, None, true);
+    assert_eq!(code(&res), Some(ERR_NOT_LOSS_CURRENT), "stale shorts, no Recovery lock: {res:?}");
+    assert_eq!(w.r.exit_state(&h.pubkey()), before);
 }
 
 /// Round 2 multi-asset: the vault (asset 0) is loss-current, asset 1 is not (a trader holds
@@ -3920,13 +3963,10 @@ fn sec_d1_rescue_refused_on_a_solvent_vault() {
     eprintln!("SEC-D1 pots after {:?}; E3 NAV after {} (principal {})", r.sec_pots(), s2.earn_nav, s2.earn_principal);
 }
 
-/// SEC-D1b regression (W-3): the exact Wave-A-review A3 seed (E3 per-pot cap wedge: the per-pot
-/// E3 reads 0.87% below par although the pots' physical nets sum to par). The rescue is now priced
-/// and admitted on the combined-pot reading `min(ΣP, Σphys)` = par, so it is refused (114).
-/// Control (non-vacuity): the wedge is present (E3 < par while Σphys >= par), i.e. the old per-pot
-/// reading would have admitted it (the reviewer's GREEN run).
-#[test]
-fn sec_d1b_rescue_refused_on_the_a3_wedge_seed() {
+/// The Wave-A-review A3 seed (a hedged A1/A2 pair against the vault LP, A1 converts, price
+/// reverses): before the #402 netting chain it left 26.08 of consumed backing in a pot, so the
+/// per-pot E3 read 0.87% below par although the pots' physical nets summed to par.
+fn sec_d1b_seed() -> (Replay, u64) {
     let mut r = Replay::new(r2_market());
     let q: i128 = 1_000 * percolator::POS_SCALE as i128;
     let h = Keypair::new();
@@ -3948,12 +3988,77 @@ fn sec_d1b_rescue_refused_on_the_a3_wedge_seed() {
     for p in [a1, a2, lp] {
         r.crank_pf(p);
     }
+    (r, h_shares)
+}
+
+/// The A3 wedge size on the old engine pin (e474de3d): 26.08 of 3,000 below par.
+const SEC_D1B_WEDGE_ATOMS: u128 = 26_080_000;
+
+impl Replay {
+    /// Test-only surgery: move `atoms` of idle (fresh, unliened) backing from pot `from` to pot
+    /// `to`. Physical totals are unchanged (bucket fresh + per-domain fresh reservation move
+    /// together; the header fresh total is untouched), so the vault stays exactly solvent while
+    /// one pot sits above its principal and the other below it: the A3 cross-pot wedge.
+    fn sec_move_idle_backing(&mut self, from: usize, to: usize, atoms: u128) {
+        let n = atoms * BOUND_SCALE;
+        mutate_market_surgical(self, |g| {
+            assert!(g.source_backing_buckets[from].fresh_unliened_backing_num >= n, "surgery: pot {from} holds {atoms}");
+            g.source_backing_buckets[from].fresh_unliened_backing_num -= n;
+            g.source_backing_buckets[to].fresh_unliened_backing_num += n;
+            g.source_credit[from].fresh_reserved_backing_num -= n;
+            g.source_credit[to].fresh_reserved_backing_num += n;
+        });
+    }
+
+    /// Test-only surgery: a REAL impairment of pot `d` by `atoms` (fresh backing paid a winner who
+    /// withdrew it: fresh -> consumed lien + provider receivable, as `nonbound_nav_floor`'s
+    /// `consume_pot_backing`). Positive control for the rescue admission.
+    fn sec_consume_pot_backing(&mut self, d: usize, atoms: u128) {
+        let n = atoms * BOUND_SCALE;
+        mutate_market_surgical(self, |g| {
+            g.source_backing_buckets[d].fresh_unliened_backing_num -= n;
+            g.source_backing_buckets[d].consumed_liened_backing_num += n;
+            g.source_credit[d].fresh_reserved_backing_num -= n;
+            g.source_credit[d].spent_backing_num += n;
+            g.source_credit[d].provider_receivable_num += n;
+            g.source_fresh_backing_total_num -= n;
+        });
+    }
+}
+
+/// SEC-D1b regression (W-3): a per-pot E3 cross-pot wedge (one pot above its principal, the other
+/// below, the pots' physical nets summing to par) must not make a SOLVENT vault look impaired: the
+/// rescue is priced and admitted on the combined-pot reading `min(ΣP, Σphys)` = par, so it is
+/// refused (114).
+///
+/// Restated 2026-12-05 for engine 514e416d: the #402 netting chain (S1) nets the A3 seed's hedged
+/// pair at the source, so the seed no longer leaves a wedge (NAV = par, consumed 0; the rescue is
+/// still refused). The wedge is therefore re-created by test-only surgery on that same seed (26.08
+/// of idle backing moved from d1 to d0, physical totals unchanged), and a positive control (the same
+/// seed with a REAL 26.08 impairment) shows the rescue is admitted there, so the 114 on the wedge is
+/// the W-3 combined reading and not an unrelated gate.
+#[test]
+fn sec_d1b_rescue_refused_on_the_a3_wedge_seed() {
+    // (0) The seed itself on this engine: no wedge, rescue refused.
+    let (mut r0, _) = sec_d1b_seed();
+    let s0 = r0.snap();
+    eprintln!("SEC-D1b seed (no surgery): principal {} E3 NAV {} pots {:?}", s0.earn_principal, s0.earn_nav, r0.sec_pots());
+    assert_eq!(s0.earn_nav, s0.earn_principal, "#402 netting: the A3 seed no longer leaves a per-pot wedge");
+    let (_, res0) = r0.sec_rescue(&Keypair::new(), ((10 * s0.earn_nav) / 11) as u64, 1);
+    assert_eq!(res0.as_ref().err().and_then(|e| custom_code(e)), Some(114), "seed at par: rescue refused: {res0:?}");
+
+    // (1) The wedge (surgery): per-pot E3 < par while the pots physically hold par.
+    let (mut r, h_shares) = sec_d1b_seed();
+    r.sec_move_idle_backing(1, 0, SEC_D1B_WEDGE_ATOMS);
     let s = r.snap();
-    s.print("SEC-D1b pre-rescue");
+    s.print("SEC-D1b pre-rescue (wedge)");
     let pots = r.sec_pots();
     eprintln!("SEC-D1b pots (ledger principal, physical net of claims) {:?}; principal {} E3 NAV {}; stale {}", pots, s.earn_principal, s.earn_nav, r.stale_total());
     let (par, v) = (s.earn_principal, s.earn_nav);
     eprintln!("SEC-D1b par {par} v {v} => {:.4}% below par; sum of physical nets {}", (par as f64 - v as f64) / par as f64 * 100.0, pots.iter().map(|p| p.1).sum::<i128>());
+    assert!(v < par, "control: the per-pot E3 wedge reads below par");
+    assert_eq!(par - v, SEC_D1B_WEDGE_ATOMS, "control: the wedge is exactly the moved backing");
+    assert!(pots.iter().map(|p| p.1).sum::<i128>() >= par as i128, "control: the pots physically hold par");
     let rr = Keypair::new();
     let x = ((10 * v) / 11).min(u64::MAX as u128) as u64;
     let (r_ata, res) = r.sec_rescue(&rr, x, 1);
@@ -3963,11 +4068,23 @@ fn sec_d1b_rescue_refused_on_the_a3_wedge_seed() {
     eprintln!("SEC-D1b minted {minted}; par-priced entry would mint {}; S before {s_before}", (x as u128) * s_before / par);
     let s2 = r.snap();
     eprintln!("SEC-D1b after: principal {} E3 NAV {} pots {:?}", s2.earn_principal, s2.earn_nav, r.sec_pots());
-    assert!(v < par, "control: the per-pot E3 wedge reads below par");
-    assert!(pots.iter().map(|p| p.1).sum::<i128>() >= par as i128, "control: the pots physically hold par");
     assert_eq!(res.as_ref().err().and_then(|e| custom_code(e)), Some(114), "W-3: rescue on the wedge refused: {res:?}");
     assert_eq!(minted, 0, "no shares minted");
     assert_eq!((s2.earn_principal, s2.earn_nav), (s.earn_principal, s.earn_nav), "nothing moved");
+
+    // (2) Positive control: the same seed REALLY impaired by the same amount -> admitted.
+    let (mut rc, _) = sec_d1b_seed();
+    rc.sec_consume_pot_backing(1, SEC_D1B_WEDGE_ATOMS);
+    let sc = rc.snap();
+    let pc = rc.sec_pots();
+    eprintln!("SEC-D1b control (real impairment): principal {} E3 NAV {} pots {:?}", sc.earn_principal, sc.earn_nav, pc);
+    assert!(pc.iter().map(|p| p.1).sum::<i128>() < sc.earn_principal as i128, "control: the pots really hold less than par");
+    let xc = ((10 * sc.earn_nav) / 11) as u64;
+    let rrc = Keypair::new();
+    let (rc_ata, resc) = rc.sec_rescue(&rrc, xc, 1);
+    let mintedc = rc.env.token_amount(rc_ata);
+    eprintln!("SEC-D1b control rescue x={xc} -> {:?}; minted {mintedc}", resc.as_ref().map_err(|e| e.chars().take(120).collect::<String>()));
+    assert!(resc.is_ok() && mintedc > 0, "control: a really impaired vault admits the rescue (else the 114 above is vacuous): {resc:?}");
 }
 
 impl Replay {
@@ -4113,8 +4230,24 @@ fn a6_liquidating_refreshes_cu(legs: &[u16]) -> u64 {
     // v2.2 F1: a dust shortfall does not continue into liquidation; one that grew material during the
     // cooldown is liquidated here by its refresh (measured: one cap-leg trader). The test needs at least
     // one INLINE liquidation in the 77 (asserted below). The tag-77 prelude itself has no follow-on.
-    for p in &tr {
-        r.crank_pf(*p);
+    // Engine #412 (F2, 9800c4a2): a liquidation here that moves an ADL A index advances risk_epoch, so
+    // every certificate taken before it in this pass is stale (measured: the cap-leg trader liquidated
+    // here moved A_short and risk_epoch 94 -> 95, leaving the other two at cre 94; under 514e416d they
+    // stayed current). Repeat the plain-refresh pass until a whole pass leaves risk_epoch unchanged, so
+    // the 77 again meets CURRENT liquidatable certificates (one pass, as before, when nothing moves it).
+    let risk_epoch = |r: &Replay| {
+        let mut md = r.env.svm.get_account(&r.env.market).unwrap().data;
+        state::market_view_mut(&mut md).unwrap().1.header.risk_epoch.get()
+    };
+    for pass in 0.. {
+        assert!(pass < 4, "A6 prelude: risk_epoch still moving after {pass} refresh passes");
+        let re0 = risk_epoch(&r);
+        for p in &tr {
+            r.crank_pf(*p);
+        }
+        if risk_epoch(&r) == re0 {
+            break;
+        }
     }
     // a liquidation may be partial (the leg count need not drop): total absolute position must shrink
     let count = |r: &Replay, p: Pubkey| r.env.portfolio_state(p).legs.iter().map(|l| l.basis_pos_q.unsigned_abs()).sum::<u128>();
@@ -4186,3 +4319,4 @@ fn walk_to_dust_crossing(r: &mut Replay, tr: &[Pubkey], lp: Pubkey) {
     }
     panic!("walk_to_dust_crossing did not cross");
 }
+

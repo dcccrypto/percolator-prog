@@ -277,7 +277,6 @@ impl Env {
                 max_account_b_settlement_chunks: 1,
                 max_bankrupt_close_chunks: 1,
                 max_bankrupt_close_lifetime_slots: 100,
-                public_b_chunk_atoms: percolator::MAX_VAULT_TVL,
                 maintenance_fee_per_slot: 0,
             }
             .encode(),
@@ -352,10 +351,9 @@ impl Env {
         self.pool_pda = pool_pda;
         self.stake_vault = stake_vault;
         if !bind {
-            assert_eq!(
-                self.asset0_profile().insurance_authority,
-                self.admin.pubkey().to_bytes()
-            );
+            // authfreeze-d5d3ee7: InitMarket births asset 0's insurance authority = this vault_auth (frozen); "not
+            // bound" now only means stake Bind (the seed record) has not run.
+            assert_eq!(self.asset0_profile().insurance_authority, vault_auth.to_bytes());
             return;
         }
         let admin = self.admin.insecure_clone();
@@ -630,7 +628,20 @@ impl Env {
                 AccountMeta::new(dest, false),
                 AccountMeta::new_readonly(spl_token_classic_id(), false),
                 AccountMeta::new(self.mint, false),
-            ],
+            ]
+            .into_iter()
+            // sync-1ec11db F1: the aux PDAs CloseSlab closes (refuses 137 without them).
+            .chain(
+                percolator_prog::state::close_slab_aux_accounts(
+                    &PERCOLATOR_MAINNET,
+                    &self.market,
+                    &self.svm.get_account(&self.market).unwrap().data,
+                )
+                .unwrap()
+                .into_iter()
+                .map(|k| AccountMeta::new(k, false)),
+            )
+            .collect(),
             &[&admin],
         );
         (res, dest)

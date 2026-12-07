@@ -653,15 +653,15 @@ fn market_params() -> V16CuMarketParams {
             max_accrual_dt_slots: 20,
             max_abs_funding_e9_per_slot: 1_000,
             min_funding_lifetime_slots: 10_000_000,
-            public_b_chunk_atoms: TL_BCHUNK.with(|c| c.get()),
             ..V16CuMarketParams::default()
         }
     }
 }
-// (Anvil, copy only) C-7: the seeded market's small public B chunk makes a large bankrupt
-// residual exceed the single-step capacity, which is the engine's IMMEDIATE-Recovery path.
-thread_local! { static C7_BCHUNK: std::cell::Cell<u128> = const { std::cell::Cell::new(50_000) }; }
-thread_local! { static TL_BCHUNK: std::cell::Cell<u128> = const { std::cell::Cell::new(percolator::MAX_VAULT_TVL) }; }
+// (Anvil, copy only) C-7 note: this copy of the P3 harness once seeded a small public B chunk
+// (50_000 atoms) for the C-7 wind-down fixtures; upstream 083a0d08 made the chunk the engine
+// constant `PUBLIC_B_CHUNK_ATOMS` (1e16 atoms) and the seed (and its thread-locals) is gone. No test
+// in this file reaches the immediate-Recovery path through a chunk; that path is pinned at chunk
+// scale in `earn_drain_replay` (wedge_residual_above_chunk_*).
 
 impl P3 {
     /// 75 into an explicit domain (0 or 1).
@@ -1528,6 +1528,22 @@ fn units_pda(w: &P3) -> Pubkey {
 fn units(w: &P3) -> Option<state::InsuranceUnitsV20> {
     w.env.svm.get_account(&units_pda(w)).and_then(|a| state::read_insurance_units(&a.data).ok())
 }
+/// authfreeze-d5d3ee7: InitMarket now births asset 0's insurance authority + operator = the market's stake
+/// `vault_auth` and FROZEN, so a creator-held (wallet) insurance authority is unreachable for new markets and the
+/// creator's insurance income flows through the stake pool. The tests that call this exercise the units /
+/// payout code for a creator-held authority (GH#654, U-2, R2), which still exists for PRE-FREEZE markets: the
+/// state is planted directly (keys = the creator, FROZEN bit cleared) instead of dropping the coverage.
+fn plant_pre_freeze_wallet_authority(w: &mut P3) {
+    let admin = w.env.admin.pubkey().to_bytes();
+    let mut acct = w.env.svm.get_account(&w.env.market).unwrap();
+    let mut p = state::read_asset_oracle_profile(&acct.data, 0).unwrap();
+    p.insurance_authority = admin;
+    p.insurance_operator = admin;
+    p._padding0[1] &= !0x10;
+    state::write_asset_oracle_profile(&mut acct.data, 0, &p).unwrap();
+    w.env.svm.set_account(w.env.market, acct).unwrap();
+}
+
 fn p4_flags(w: &P3) -> u8 {
     let data = w.env.svm.get_account(&w.env.market).unwrap().data;
     state::read_asset_oracle_profile(&data, 0).unwrap()._padding0[1]
@@ -1690,11 +1706,12 @@ fn rescue_bound(w: &mut P3, who: &Keypair, amount: u64) -> Result<u64, String> {
 fn units_init_flag_and_fail_closed_topups() {
     let mut w = P3::new();
     top_up_9(&mut w, 1_000_000, false).expect("tag 9 before units");
-    // merged tree: a new profile carries Wave A's bit2 (EXIT_REQUIRES_LOSS_CURRENT); bit0 only after 116
-    assert_eq!(p4_flags(&w), 4);
+    // merged tree: a new profile carries Wave A's bit2 (EXIT_REQUIRES_LOSS_CURRENT) and (authfreeze-d5d3ee7) bit4
+    // INSURANCE_AUTH_FROZEN from InitMarket; bit0 only after 116
+    assert_eq!(p4_flags(&w), 0x14);
     init_units(&mut w).expect("116 create");
     let u = units(&w).expect("ledger");
-    assert_eq!(p4_flags(&w), 5, "INS_UNITS_REQUIRED (bit0) | EXIT_REQUIRES_LOSS_CURRENT (bit2)");
+    assert_eq!(p4_flags(&w), 0x15, "INS_UNITS_REQUIRED (bit0) | EXIT_REQUIRES_LOSS_CURRENT (bit2) | FROZEN (bit4)");
     assert!(u.units_creator >= 1_000_000 && u.units_stake == 0 && u.units_total == u.units_creator);
     assert_eq!(u.units_total, u.snap_insurance_mint_atoms, "genesis 1:1 at the entry reading");
     // NEGATIVE CONTROL: the units gate is fail-closed.
@@ -1725,6 +1742,7 @@ fn units_init_flag_and_fail_closed_topups() {
 #[test]
 fn units_withdrawal_bounded_by_class() {
     let mut w = P3::new();
+    plant_pre_freeze_wallet_authority(&mut w); // authfreeze-d5d3ee7: pre-freeze creator-held authority
     top_up_9(&mut w, 2_000_000, false).unwrap();
     init_units(&mut w).unwrap();
     // Model a stake class holding half (as if the bound pool had topped up the other half).
@@ -3108,6 +3126,7 @@ fn sec2_inflated_price_mint_bound() {
 #[test]
 fn r2_lossy_burn_refused() {
     let mut w = P3::new();
+    plant_pre_freeze_wallet_authority(&mut w); // authfreeze-d5d3ee7: pre-freeze creator-held authority
     top_up_9(&mut w, 3_000_000, false).unwrap();
     init_units(&mut w).unwrap();
     set_units(&mut w, |u| { u.units_total = 7; u.units_creator = 7; u.units_stake = 0; });
@@ -3847,6 +3866,35 @@ fn exit_and_resolve(w: &mut P3, t: &Keypair, p: Pubkey) {
     w.env.svm.expire_blockhash();
     w.env.resolve();
 }
+/// afr4: stake tag 29 (RecoverTerminalInsurance), the module's own SIGNED terminal tag 41 (invoke_signed with
+/// vault_auth). FIRST_LOSS (risk_mode 1): [9] units PDA + [10] the creator's (admin's) token account; FEE_ONLY: the
+/// creator's token account (+ the units ledger once created) as the optional tail.
+fn stake_29(w: &mut P3, p: &Pool, amount: u64, creator: Pubkey) -> Result<u64, String> {
+    let first_loss = w.env.svm.get_account(&p.pda).unwrap().data[408] == 1;
+    let (m, v, va, pid) = (w.env.market, w.env.vault, w.env.vault_authority, w.env.program_id);
+    let mut metas = vec![
+        AccountMeta::new_readonly(Pubkey::new_unique(), false),
+        AccountMeta::new(p.pda, false),
+        AccountMeta::new(p.vault, false),
+        AccountMeta::new_readonly(p.vault_auth, false),
+        AccountMeta::new(m, false),
+        AccountMeta::new(v, false),
+        AccountMeta::new_readonly(va, false),
+        AccountMeta::new_readonly(spl_token::ID, false),
+        AccountMeta::new_readonly(pid, false),
+    ];
+    if first_loss {
+        metas.push(AccountMeta::new(units_pda(w), false));
+    }
+    metas.push(AccountMeta::new(creator, false));
+    // FEE_ONLY on a unitised market (stake afr4 08ed28db): the units ledger rides in the optional tail.
+    if !first_loss && units(w).is_some() {
+        metas.push(AccountMeta::new(units_pda(w), false));
+    }
+    let mut data = vec![29u8];
+    data.extend_from_slice(&amount.to_le_bytes());
+    stake_send(w, data, metas, &[])
+}
 /// Tag 41 naming `authority`, paid to its token account `dest`, with the units ledger.
 fn withdraw_41(w: &mut P3, authority: Pubkey, signer: Option<&Keypair>, dest: Pubkey, amount: u128) -> Result<u64, String> {
     let mut metas = vec![
@@ -3877,6 +3925,15 @@ fn close_slab(w: &mut P3) -> Result<u64, String> {
         AccountMeta::new_readonly(spl_token::ID, false),
         AccountMeta::new(w.env.mint, false),
     ];
+    // sync-1ec11db F1: the aux PDAs CloseSlab closes (refuses 137 without them).
+    let mut metas = metas;
+    let data = w.env.svm.get_account(&w.env.market).unwrap().data;
+    metas.extend(
+        percolator_prog::state::close_slab_aux_accounts(&w.env.program_id, &w.env.market, &data)
+            .unwrap()
+            .into_iter()
+            .map(|k| AccountMeta::new(k, false)),
+    );
     w.send(ProgInstruction::CloseSlab { authority_epoch }, metas, &[&admin])
 }
 fn closed(w: &P3) -> bool {
@@ -3907,6 +3964,7 @@ fn gh_654_fee_income_with_no_units_is_paid_to_the_creator() {
     let mut paid = [(0u128, 0u128); 2];
     for (k, unitised) in [false, true].into_iter().enumerate() {
         let mut w = P3::new();
+        plant_pre_freeze_wallet_authority(&mut w); // authfreeze-d5d3ee7: pre-freeze creator-held authority
         if unitised {
             init_units(&mut w).expect("116 on an empty fund");
         }
@@ -3937,6 +3995,7 @@ fn gh_654_fee_income_with_no_units_is_paid_to_the_creator() {
 #[test]
 fn gh_654_fee_income_after_a_full_exit_is_paid_to_the_creator() {
     let mut w = P3::new();
+    plant_pre_freeze_wallet_authority(&mut w); // authfreeze-d5d3ee7: pre-freeze creator-held authority
     top_up_9(&mut w, 1_000_000, false).expect("seed");
     init_units(&mut w).expect("116");
     let (d, r) = withdraw_57(&mut w, 1_000_000, true);
@@ -3957,6 +4016,7 @@ fn gh_654_fee_income_after_a_full_exit_is_paid_to_the_creator() {
 #[test]
 fn gh_654_fee_credited_after_resolve_pays_even_below_the_genesis_minimum() {
     let mut w = P3::new();
+    plant_pre_freeze_wallet_authority(&mut w); // authfreeze-d5d3ee7: pre-freeze creator-held authority
     init_units(&mut w).expect("116 on an empty fund");
     set_maintenance_fee(&mut w, MFEE);
     let (t, p) = w.trader(100_000_000);
@@ -3983,6 +4043,7 @@ fn gh_654_liquidation_penalty_with_no_units_is_paid_to_the_creator() {
     TL_IM.with(|c| c.set(1_000));
     TL_LIQ_BPS.with(|c| c.set(50));
     let mut w = P3::new();
+    plant_pre_freeze_wallet_authority(&mut w); // authfreeze-d5d3ee7: pre-freeze creator-held authority
     init_units(&mut w).expect("116 on an empty fund");
     let (lo, la) = w.trader(10_000_000);
     let (so, sa) = w.trader(150_000);
@@ -4025,8 +4086,10 @@ fn gh_654_liquidation_penalty_with_no_units_is_paid_to_the_creator() {
 }
 
 /// GH#654, stake-class payee: a FEE_ONLY pool bound and burned, a third party's tag 116, fee
-/// income. The permissionless tag 41 pays it all into the pool vault as creator-class value
-/// (booked in `creator_paid_to_stake_atoms`), and the market closes.
+/// income. Tag 41 pays it all into the pool vault as creator-class value (booked in
+/// `creator_paid_to_stake_atoms`), and the market closes. afr4: the module key must sign tag 41, so
+/// the payout is stake tag 29's signed CPI (a third party's unsigned tag 41 is refused, 6); stake
+/// 08ed28db passes the units ledger on this unitised FEE_ONLY market (before: wrapper 116 for ever).
 #[test]
 fn gh_654_fee_income_with_no_units_reaches_the_bound_stake_pool() {
     let mut w = P3::new();
@@ -4048,7 +4111,10 @@ fn gh_654_fee_income_with_no_units_reaches_the_bound_stake_pool() {
         AccountMeta::new_readonly(spl_token::ID, false),
         AccountMeta::new(ledger, false),
     ];
-    w.send(ProgInstruction::WithdrawInsurance { amount: all }, metas, &[]).expect("unsigned tag 41 to the pool vault");
+    let r = w.send(ProgInstruction::WithdrawInsurance { amount: all }, metas, &[]);
+    assert!(r.as_ref().err().map_or(false, |e| e.contains("Custom(6)")), "afr4: unsigned tag 41 naming vault_auth refused: {r:?}");
+    let creator = w.token(w.env.admin.pubkey(), 0);
+    stake_29(&mut w, &p, all as u64, creator).expect("stake tag 29 (signed tag 41 CPI with the units ledger)");
     let u = units(&w).unwrap();
     assert_eq!((w.tok(&p.vault) as u128, u.creator_paid_to_stake_atoms, u.units_total), (fees, fees, 0));
     close_slab(&mut w).expect("CloseSlab");
@@ -4064,6 +4130,7 @@ fn gh_654_fee_income_with_no_units_reaches_the_bound_stake_pool() {
 fn gh_654_live_dust_waits_for_the_genesis_minimum() {
     let min = percolator_prog::p4_rescue_ins::INS_UNITS_GENESIS_MIN_ATOMS;
     let mut w = P3::new();
+    plant_pre_freeze_wallet_authority(&mut w); // authfreeze-d5d3ee7: pre-freeze creator-held authority
     init_units(&mut w).expect("116 on an empty fund");
     set_maintenance_fee(&mut w, MFEE);
     let (t, p) = fee_trader(&mut w, 10_000);
@@ -4081,6 +4148,7 @@ fn gh_654_live_dust_waits_for_the_genesis_minimum() {
     let dest = w.token(admin.pubkey(), 0);
     assert_eq!(pay_out_and_close(&mut w, admin.pubkey(), Some(&admin), dest), min);
     let mut w = P3::new();
+    plant_pre_freeze_wallet_authority(&mut w); // authfreeze-d5d3ee7: pre-freeze creator-held authority
     init_units(&mut w).expect("116 on an empty fund");
     set_maintenance_fee(&mut w, MFEE);
     let (t, p) = fee_trader(&mut w, 20_000);
@@ -4242,8 +4310,9 @@ fn bad_debt_resolved_world() -> (P3, Pool) {
 
 /// GH#654, bad debt: insurance spent on a bankruptcy while Live is claim-free residual once every
 /// account is closed, and the terminal re-credit returns it. Tag 41 runs that re-credit before it
-/// burns a unit, so the stake and creator classes share it pro rata whichever runs first: an
-/// unsigned tag 41 of the budget as read beforehand (then one for the rest), or CloseSlab's scan,
+/// burns a unit, so the stake and creator classes share it pro rata whichever runs first: a
+/// tag 41 of the budget as read beforehand (then one for the rest; afr4: stake tag 29's signed CPI,
+/// the module key must sign), or CloseSlab's scan,
 /// each followed by CloseSlab until the market closes. Before, a tag 41 first left the re-credit to
 /// land with no unit outstanding: tag 41 116 and CloseSlab 21 forever without the genesis, the
 /// whole re-credit as creator class with it.
@@ -4262,10 +4331,13 @@ fn gh_654_bad_debt_recredit_is_shared_pro_rata_in_either_order() {
             close_slab(&mut w).expect("CloseSlab: the scan re-credits");
             assert!(!closed(&w));
         }
+        let creator = w.token(w.env.admin.pubkey(), 0);
         for _ in 0..3 {
             let all = budget(&w);
             if all != 0 {
-                withdraw_41(&mut w, p.vault_auth, None, p.vault, all).expect("unsigned tag 41 of the budget as read");
+                // afr4: the module key must sign tag 41; stake tag 29 is its signed CPI (FIRST_LOSS: the units
+                // ledger + the creator account; the creator's close-out share is forwarded to `creator`).
+                stake_29(&mut w, &p, all as u64, creator).expect("stake tag 29 of the budget as read");
             }
             // 21 while budget remains (the rest of an unsigned settle read before the re-credit).
             let r = close_slab(&mut w);
@@ -4275,7 +4347,7 @@ fn gh_654_bad_debt_recredit_is_shared_pro_rata_in_either_order() {
             }
         }
         assert!(closed(&w), "the market closes");
-        let paid = (w.tok(&p.vault) - v0) as u128;
+        let paid = (w.tok(&p.vault) + w.tok(&creator) - v0) as u128;
         let creator = units(&w).unwrap().creator_paid_to_stake_atoms;
         eprintln!("GH#654 bad debt (scan first {scan_first}): residual {residual}, pool got {paid}, creator_paid_to_stake {creator}");
         let pro_rata = paid * u0.units_creator / u0.units_total;
@@ -4284,3 +4356,4 @@ fn gh_654_bad_debt_recredit_is_shared_pro_rata_in_either_order() {
     }
     assert_eq!(seen[0], seen[1], "same payout and creator share in either order");
 }
+
