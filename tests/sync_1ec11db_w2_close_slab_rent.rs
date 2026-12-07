@@ -707,3 +707,28 @@ fn f1r2_marker_survives_asset0_oracle_rebuilds() {
         .expect("RestartAssetOracle must succeed for this pin to be meaningful");
     assert_eq!(w.aux_marker(), m, "RestartAssetOracle rebuild");
 }
+
+// ── v22(d5d3ee7) fronting round 2 (seat frr2, council veto 1) ────────────────────────────────
+
+/// An outstanding insurance front must never lock CloseSlab: every terminal state carries F == 0
+/// (Toly sweepResolvedDust). The engine sweeps at the terminal claim-free state and the CloseSlab
+/// gate sweeps before asserting. The orphan front is injected into the engine's front counter of
+/// the short-losers' source domain (the only hand-set field; it is what a cross-margin bankrupt
+/// charged to another asset's insurance would leave) before resolve; CloseSlab must still close.
+#[test]
+fn frr2_close_slab_writes_off_orphan_front_instead_of_locking() {
+    let mut w = W::new();
+    {
+        let mut acct = w.env.svm.get_account(&w.env.market).unwrap();
+        {
+            let (_cfg, mut group) = state::market_view_mut(&mut acct.data).unwrap();
+            group.markets[0].engine.insurance_reservation_short.consumed_insurance_num =
+                percolator::V16PodU128::new(12_345 * percolator::BOUND_SCALE);
+            assert_eq!(group.market_fronted_insurance_total_atoms().unwrap(), 12_345);
+        }
+        w.env.svm.set_account(w.env.market, acct).unwrap();
+    }
+    w.resolve_and_close_slab()
+        .expect("CloseSlab must write an uncollectible front off, not lock forever");
+    assert!(w.market_is_tombstone());
+}

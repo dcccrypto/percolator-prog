@@ -30154,14 +30154,23 @@ fn v22_front_tag28_cap_too_small_is_plain_conversion() {
     assert_eq!(g1.insurance_credit_reservations[1].consumed_insurance_num, 0);
 }
 
-/// Cooldown (Toly RAMP_FRONT_COOLDOWN = 150): a pause stamped at the current slot blocks the
-/// front; it is the asset-0 control-sequence word the crank stamps.
+/// Cooldown (Toly RAMP_FRONT_COOLDOWN = 150), round 2 F-D3: the ENGINE's per-asset
+/// `front_last_ramp_slot` (stamped at a saturated move / bankruptcy) blocks the front for 150
+/// slots; no wrapper word is involved.
 #[test]
 fn v22_front_tag28_refused_inside_cooldown() {
     let (_admin, mut market, mut owner, mut portfolio) = front_fixture(10_000, 1_000);
-    let mut seq = state::read_asset_control_sequences(&market.data, 0).unwrap();
-    seq.front_pause_slot = 1; // the native harness clock is slot 0..; 0 + 150 not yet past
-    state::write_asset_control_sequences(&mut market.data, 0, &seq).unwrap();
+    {
+        let (_cfg, mut group) = state::market_view_mut(&mut market.data).unwrap();
+        // The native harness runs at engine slot 0, and 0 is the "never stamped" value; move the
+        // engine clock to 1 so the stamp sits exactly at the current slot (`cur - last = 0`).
+        if group.header.current_slot.get() == 0 {
+            group.header.current_slot = percolator::V16PodU64::new(1);
+        }
+        let now = group.header.current_slot.get();
+        group.markets[0].engine.insurance_reservation_long.front_last_ramp_slot =
+            percolator::V16PodU64::new(now);
+    }
     assert!(front_convert(&mut market, &mut owner, &mut portfolio).is_err());
     let (_, g1) = state::read_market(&market.data).unwrap();
     assert_eq!(g1.insurance_credit_reservations[1].consumed_insurance_num, 0);
