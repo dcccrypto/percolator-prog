@@ -29997,3 +29997,99 @@ fn v16_wrapper_recovery_reduction_stays_open_after_the_stale_window() {
         "a stale market refuses the Recovery reduction (OracleStale)"
     );
 }
+
+/// afr4 signer audit (defence in depth for the round-3 vetoes): the Resolved, UNSIGNED domain payout (tag 50
+/// WithdrawBackingBucket via `verify_domain_withdrawal_preflight`) must not pay a beneficiary that is the module key
+/// (stake `vault_auth`) into a `vault_auth`-owned account a third party opened. Not reachable through tag 65 (the
+/// incoming key must co-sign and stake never rotates kind 3), so the fixture places the key directly, as the other
+/// `af_place_*` tests do. Control: the same unsigned settle to a WALLET beneficiary still works (W4-PAYOUT kept).
+#[test]
+fn afr4_unsigned_resolved_backing_payout_to_module_key_refused_wallet_kept() {
+    let mut admin = signer();
+    let mut market = market_account();
+    let mut bucket_authority = signer();
+    let mint = init_market(&mut admin, &mut market);
+    let (ledger_key, _) = state::derive_lp_backing_ledger(&program_id(), &market.key, 1);
+    let mut ledger = TestAccount::new(ledger_key, program_id(), state::backing_domain_ledger_account_len()).writable();
+    run_ix(
+        Instruction::UpdateAssetAuthority {
+            market_id: 1,
+            asset_index: 0,
+            kind: ASSET_AUTH_BACKING_BUCKET,
+            new_pubkey: bucket_authority.key.to_bytes(),
+            authority_epoch: state::read_asset_control_sequences(&market.data, 0).unwrap().authority_epoch,
+        },
+        &mut [&mut admin, &mut bucket_authority, &mut market],
+    )
+    .unwrap();
+    let mut source = user_token_account(bucket_authority.key, mint, 100);
+    let mut vault = vault_token_account(&market, mint, 100);
+    let mut token_program = token_program_account();
+    let mut sp = system_program_account();
+    run_ix(
+        Instruction::TopUpBackingBucket {
+            intent_id: next_intent_id(),
+            market_id: 1,
+            domain: 1,
+            amount: 100,
+            expiry_slot: 10,
+            authority_epoch: state::read_asset_control_sequences(&market.data, 0).unwrap().authority_epoch,
+        },
+        &mut [&mut bucket_authority, &mut market, &mut source, &mut vault, &mut token_program, &mut ledger, &mut sp],
+    )
+    .unwrap();
+    run_ix(
+        Instruction::ResolveMarket {
+            asset_generation_frontier: state::read_asset_generation_frontier(&market.data).unwrap(),
+            authority_epoch: state::read_asset_control_sequences(&market.data, 0).unwrap().authority_epoch,
+        },
+        &mut [&mut admin, &mut market],
+    )
+    .unwrap();
+    let va = Pubkey::new_from_array(af_stake_vault_auth(&market.key));
+    let wallet_profile = state::read_asset_oracle_profile(&market.data, 0).unwrap();
+    let mut p = wallet_profile;
+    p.backing_bucket_authority = va.to_bytes();
+    state::write_asset_oracle_profile(&mut market.data, 0, &p).unwrap();
+    // ... and the domain ledger as a vault_auth top-up would have left it (tag 24 binds the ledger to the depositing
+    // authority; without this the ledger binding alone already refuses with Unauthorized 8 -- a second barrier).
+    let wallet_ledger = ledger.data.clone();
+    let mut l = state::read_backing_domain_ledger(&ledger.data).unwrap();
+    l.authority = va.to_bytes();
+    state::write_backing_domain_ledger(&mut ledger.data, &l).unwrap();
+
+    let before = market.data.clone();
+    let ledger_before = ledger.data.clone();
+    let mut unsigned_va = TestAccount::new(va, Pubkey::new_unique(), 0);
+    let mut park = user_token_account(va, mint, 0);
+    let mut vault_auth = vault_authority_account(&market);
+    let r = run_ix(
+        Instruction::WithdrawBackingBucket {
+            market_id: 1,
+            domain: 1,
+            amount: 100,
+            authority_epoch: backing_withdraw_authority_epoch(&market, 1, &va),
+        },
+        &mut [&mut unsigned_va, &mut market, &mut park, &mut vault, &mut vault_auth, &mut token_program, &mut ledger],
+    );
+    eprintln!("AFR4 unsigned resolved tag-50 payout to the module key: {:?}", r);
+    assert_eq!(r, Err(ProgramError::Custom(6)), "ExpectedSigner");
+    assert_eq!(market.data, before);
+    assert_eq!(ledger.data, ledger_before);
+
+    // Control: a WALLET beneficiary keeps the permissionless Resolved settle (unsigned caller, wallet-owned dest).
+    state::write_asset_oracle_profile(&mut market.data, 0, &wallet_profile).unwrap();
+    ledger.data = wallet_ledger;
+    let mut unsigned_wallet = TestAccount::new(bucket_authority.key, Pubkey::new_unique(), 0);
+    let mut dest = user_token_account(bucket_authority.key, mint, 0);
+    run_ix(
+        Instruction::WithdrawBackingBucket {
+            market_id: 1,
+            domain: 1,
+            amount: 100,
+            authority_epoch: backing_withdraw_authority_epoch(&market, 1, &bucket_authority.key),
+        },
+        &mut [&mut unsigned_wallet, &mut market, &mut dest, &mut vault, &mut vault_auth, &mut token_program, &mut ledger],
+    )
+    .expect("unsigned Resolved settle to a wallet beneficiary (W4-PAYOUT)");
+}

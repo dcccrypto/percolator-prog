@@ -1722,10 +1722,11 @@ fn afr4_stale_resolve_and_unsigned_module_settle_in_one_tx_refused() {
     let r = env.afr4_send_as_griefer(vec![resolve_ix.clone(), settle_ix]);
     eprintln!("AFR4 griefer [stale resolve + unsigned settle] one tx: {:?}", r);
     match &r {
-        Err(TransactionError::InstructionError(1, solana_sdk::instruction::InstructionError::Custom(c))) => {
-            assert_eq!(*c, AFR4_EXPECTED_SIGNER, "the settle (ix 1) is what fails")
+        // `send_ixs` prepends heap + CU budget (ixs 0, 1): the resolve is ix 2, the settle ix 3.
+        Err(TransactionError::InstructionError(3, solana_sdk::instruction::InstructionError::Custom(c))) => {
+            assert_eq!(*c, AFR4_EXPECTED_SIGNER, "the settle (ix 3) is what fails")
         }
-        other => panic!("expected ix 1 Custom(6), got {other:?}"),
+        other => panic!("expected the settle (ix 3) to fail with Custom(6), got {other:?}"),
     }
     assert_eq!(env.token_amount(park), 0);
     // Vacuity: the resolve alone works (so the grief tx failed only on the settle), then the creator exits.

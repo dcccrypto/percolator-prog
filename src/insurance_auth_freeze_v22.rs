@@ -143,6 +143,26 @@ pub fn no_pool_escape(
     caller_signed && pool_provably_absent && caller != [0u8; 32] && caller == marketauth && bound
 }
 
+/// afr4 (authfreeze council round 3, vetoes V1 = V2): a payout to the MODULE KEY needs the module key's signature.
+///
+/// Tag 41's terminal settle is permissionless for wallet authorities (our W4-PAYOUT departure from Lean Op 9, whose
+/// `requireSigner insAuth` is unconditional, Program.lean:1188 @d5d3ee75): any cranker may settle a cold wallet's
+/// reserve into a token account that wallet owns. The module key is not a wallet. It is the stake `vault_auth` PDA,
+/// which only the stake program can sign for, and only for ITS OWN pool vault (stake 29's `invoke_signed` CPI). An
+/// unsigned settle naming the module key could pay a `vault_auth`-owned token account opened by anyone; on a market
+/// whose pool never exists (every multi-asset market, stake InitPool 48) nobody could ever move it again, and the
+/// creator's no-pool escape found an empty budget (21). So, exactly as Lean's InsuranceModule does
+/// (InsuranceModule.lean:26/:278/:568: PDA-signed CPI into Op 9), the module key is paid only when it signs.
+///
+/// `true` = refuse (`ExpectedSigner`). Wallet payees (and builds with no pinned stake program) are unaffected.
+pub fn module_payout_needs_signature(payee_signed: bool, payee: [u8; 32], module: Option<[u8; 32]>) -> bool {
+    let is_module = match module {
+        Some(m) => m != [0u8; 32] && payee == m,
+        None => false,
+    };
+    is_module && !payee_signed
+}
+
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
@@ -150,11 +170,9 @@ mod kani_proofs {
     fn any_key() -> [u8; 32] {
         // Symbolic bytes span "zero / equal / different" for every relation used here.
         // afr3 (council round 2, finding 9): a middle byte too, so a mutant that branches on byte 15 is caught.
-        let mut k = [0u8; 32];
-        k[0] = kani::any();
-        k[15] = kani::any();
-        k[31] = kani::any();
-        k
+        // afr4 (council round 3, finding 9): EVERY byte symbolic, so a mutant that branches on any byte (the Prover's
+        // byte-7 mutants P1/P2 survived bytes {0,15,31}) is caught.
+        kani::any::<[u8; 32]>()
     }
 
     fn any_keys() -> AuthorityKeys {
@@ -274,6 +292,22 @@ mod kani_proofs {
         kani::cover!(!open && signed && absent && caller == marketauth && caller != [0u8; 32], "refused: not bound");
     }
 
+    /// afr4: a payout to the (non-zero) module key is refused iff the module key did not sign; nothing else is.
+    #[kani::proof]
+    fn kani_iaf_module_payout_needs_signature_exact() {
+        let signed: bool = kani::any();
+        let payee = any_key();
+        let module = if kani::any() { Some(any_key()) } else { None };
+        let refused = module_payout_needs_signature(signed, payee, module);
+        let expected = !signed && matches!(module, Some(m) if m != [0u8; 32] && m == payee);
+        assert_eq!(refused, expected);
+        if signed {
+            assert!(!refused, "a signing module key (stake 29's invoke_signed) is never refused");
+        }
+        kani::cover!(refused, "unsigned module payout refused");
+        kani::cover!(!refused && !signed && module.is_some(), "unsigned wallet payout still permissionless");
+    }
+
     /// Unknown kinds (5 included: round 1's wallet freeze) are refused on every asset; known kinds off
     /// asset 0 are always allowed by this rule.
     #[kani::proof]
@@ -334,6 +368,18 @@ mod tests {
         assert!(!no_pool_escape(true, C, C, C, None, true), "no pinned stake program");
         assert!(!no_pool_escape(true, [0; 32], [0; 32], M, Some(M), true), "zero marketauth");
         assert!(!no_pool_escape(true, C, C, [0; 32], Some([0; 32]), true), "zero module");
+    }
+
+    #[test]
+    fn module_payout_needs_signature_rule() {
+        assert!(module_payout_needs_signature(false, M, Some(M)), "unsigned module payee");
+        assert!(!module_payout_needs_signature(true, M, Some(M)), "module signs (stake CPI)");
+        assert!(!module_payout_needs_signature(false, C, Some(M)), "wallet payee: permissionless settle kept");
+        assert!(!module_payout_needs_signature(false, M, None), "no pinned stake program");
+        assert!(!module_payout_needs_signature(false, [0; 32], Some([0; 32])), "zero module");
+        let mut m7 = M;
+        m7[7] ^= 1;
+        assert!(!module_payout_needs_signature(false, m7, Some(M)), "differs only in byte 7");
     }
 
     #[test]

@@ -23315,6 +23315,19 @@ pub mod processor {
         if !local_authorized && !live_authority_matches(&cfg.marketauth, authority.key) {
             return Err(PercolatorError::Unauthorized.into());
         }
+        // afr4 (defence in depth, signer audit): an UNSIGNED Resolved payout whose recorded beneficiary is the
+        // module key (stake `vault_auth`) is refused, exactly as tag 41 refuses it: only stake can sign for that
+        // key, and only for its own pool vault. Not reachable as shipped (asset 0's backing authority is born
+        // `marketauth`; stake never rotates kind 3; tag 57 is signed + Live), so no legit flow changes.
+        if !authority.is_signer
+            && crate::insurance_auth_freeze_v22::module_payout_needs_signature(
+                authority.is_signer,
+                beneficiary,
+                module_insurance_authority(market_ai.key).map(|k| k.to_bytes()),
+            )
+        {
+            return Err(PercolatorError::ExpectedSigner.into());
+        }
         let (vault_authority, bump) = derive_vault_authority(program_id, market_ai.key);
         expect_key(vault_authority_ai, &vault_authority)?;
         // Fork hardening (W5 / upstream b7b6688e / #154): a payout that can complete
@@ -24102,6 +24115,9 @@ pub mod processor {
         // authority's reserve into that authority's own token account, but cannot name a
         // different destination or redirect to itself -- it would just debit zero (both
         // helpers reject the zero key and any key that owns no domain's insurance_authority).
+        // afr4: "that authority's own token account" holds only for a WALLET, which can spend any account it owns.
+        // The module key (stake `vault_auth`) can spend only its pool vault, so an unsigned settle naming it is
+        // refused below (round-3 vetoes: third-party park on no-pool markets).
         expect_writable(market_ai)?;
         expect_writable(dest_token)?;
         expect_writable(vault_token)?;
@@ -24113,6 +24129,22 @@ pub mod processor {
         verify_token_program(token_program)?;
         if amount == 0 {
             return Err(PercolatorError::InvalidInstruction.into());
+        }
+        // afr4 (authfreeze council round 3, vetoes V1 = V2): the permissionless settle below is for WALLET
+        // authorities. Naming the MODULE KEY (stake `vault_auth`, a PDA only stake can sign for, and only for its own
+        // pool vault) needs that key's signature, as Lean Op 9 always does (`requireSigner insAuth`,
+        // Program.lean:1188 @d5d3ee75; the InsuranceModule signs via invoke_signed, as stake 29 does here). Without
+        // this a third party could park any reserve bound to the module key in a `vault_auth`-owned account it
+        // opened, unspendable for ever on a no-pool market. Checked before any state is read; signed callers skip
+        // the PDA derivation.
+        if !authority.is_signer
+            && crate::insurance_auth_freeze_v22::module_payout_needs_signature(
+                authority.is_signer,
+                authority.key.to_bytes(),
+                module_insurance_authority(market_ai.key).map(|k| k.to_bytes()),
+            )
+        {
+            return Err(PercolatorError::ExpectedSigner.into());
         }
         // F-1: read the authenticated slot up front; fail closed if the clock syscall fails.
         let now_slot = Clock::get()?.slot;
