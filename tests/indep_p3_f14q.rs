@@ -728,7 +728,6 @@ fn market_params() -> V16CuMarketParams {
             max_bankrupt_close_chunks: 10,
             max_bankrupt_close_lifetime_slots: 500,
             // rehearse.sh seeds the h-lock market with SEED_PUBLIC_B_CHUNK_ATOMS=1_000_000 (HLOCK_B_CHUNK).
-            public_b_chunk_atoms: 1_000,
             maintenance_fee_per_slot: 0,
         };
     }
@@ -1697,65 +1696,82 @@ fn c7_to_terminal(w: &mut P3, lp: Pubkey) {
 /// C-7 (rehearsal-22 TRUMP h-lock drill, real validator, wrapper 58e379f1 built elsewhere):
 /// the vault LP's whole loss (-331,920 beyond a 300k junior, 1/1000 scale) is realised in ONE
 /// liquidating crank after +450 bps x9 pushes that cranked only the trader; with a small public
-/// B chunk the engine goes straight to Recovery (no bankrupt close), a stranger crank takes it to
+/// B chunk the engine went straight to Recovery (no bankrupt close), a stranger crank took it to
 /// Resolved, and the documented wind-down must then pay everyone (new loss rule: winner in full,
 /// seniors absorb exactly the shortfall pro rata, <= dust left).
+/// 2026-11 (upstream 083a0d08): the public B chunk is the engine constant PUBLIC_B_CHUNK_ATOMS
+/// (1e16 atoms), so this 1/1000-scale loss (331,920 atoms) is booked in one step and the engine does
+/// NOT go to Recovery on the liquidating crank any more; `c7_to_terminal` then resolves the market
+/// (admin or stranger) and the same wind-down must pay everyone. The immediate-Recovery path cannot
+/// be reached at this scale (it needs a residual above 1e16 atoms); it is pinned at chunk scale in
+/// `earn_drain_replay` (`wedge_residual_above_chunk_goes_recovery_then_resolved_and_closes`).
 /// Reproduces the rehearsal exactly on 58e379f1 (NEGATIVE CONTROL, fails): 101 Ok, tag 8 on the
 /// vault LP and the winner -> 21, 78 -> 21, 77 -> 84 in both domains, 102 -> 21; 12,300,000 locked.
 #[test]
-fn c7_immediate_recovery_winddown_pays_everyone() { c7_winddown(5_000_000); }
+fn c7_winddown_after_the_lp_loss_pays_everyone() { c7_winddown(5_000_000); }
 
 /// C-7, seniors-exhausted variant: seniors 50k + 50k (C 100k) < the 331,920 loss beyond the
-/// 300k junior, so the draw cannot cover it and the bankrupt/Recovery path (chunked, 1,000-atom
-/// public B chunk) is exercised. The chunked wind-down must COMPLETE when calls repeat: every
-/// portfolio closes, the winner gets capital + junior + all of C, seniors 0, <= dust left.
+/// 300k junior, so the draw cannot cover it and the bankrupt close is booked past the seniors. The
+/// wind-down must COMPLETE: every portfolio closes, the winner gets capital + junior + all of C,
+/// seniors 0, <= dust left. (Before 083a0d08 this ran with a 1,000-atom public B chunk and needed
+/// ~330 calls per step; the chunk is now the 1e16-atom engine constant, so each step is one call
+/// and this no longer exercises a multi-chunk wind-down -- that is unreachable at this scale.)
 #[test]
-fn c7_seniors_exhausted_chunked_winddown_completes() { c7_winddown(50_000); }
+fn c7_seniors_exhausted_winddown_completes() { c7_winddown(50_000); }
 
 struct C7Out { winner_paid: u128, per: Vec<u128>, r77s: Vec<Result<u64, Option<u32>>>, left: u128, closed: bool, v0: u128, acct: (u128, u128, u128, u128) }
 
 /// The looped terminal wind-down of a Resolved C-7 world; `seniors` = (keypair, share ATA, domain).
 fn c7_finish(w: &mut P3, admin: &Keypair, t: &Keypair, tp: Pubkey, seed: &Keypair, seedp: Pubkey, lp: Pubkey, seniors: &[(&Keypair, Pubkey, u16)], v0: u128) -> C7Out {
     let mut w = w;
-    // Documented wind-down, in the rehearsal order -- but each chunked step is REPEATED until it
-    // is done (bounded). The drill called 101 once and CloseResolved 4x; with the h-lock market's
-    // public_b_chunk_atoms (1e6 on-chain, 1_000 here) the vault LP's residual needs ~332 calls of
-    // 101 and the winner ~329 CloseResolved calls (each advances one public B chunk). Bound 1,000.
+    // Documented wind-down, in the rehearsal order -- the resolved closes are REPEATED
+    // round-robin until every account is done (bounded 64 rounds; see below). The drill called 101
+    // once and CloseResolved 4x. The drill's market had a small public B chunk (1e6 on-chain) and
+    // needed ~332 calls of 101 and ~329 CloseResolved; with the engine-constant chunk (1e16 atoms)
+    // each step finishes in one call, so the loop normally runs one or two rounds.
     let jo = admin.pubkey();
     let lp_flat = |w: &P3| w.env.svm.get_account(&lp).and_then(|a| state::read_portfolio(&a.data).ok()).map_or(true, |x| x.pnl >= 0 && x.legs.iter().all(|l| !l.active));
-    let mut n101 = 0u32;
-    while !lp_flat(&w) && n101 < 1_000 {
-        let (_, r101) = w.settle_resolved(jo, 0);
-        if n101 == 0 { eprintln!("C7 101 #1 -> {:?}", r101.as_ref().map_err(|e| code(e))); }
-        n101 += 1;
-        if r101.is_err() && n101 > 3 { break; }
-    }
-    let r8lp = w.close_portfolio_permissionless(lp, w.registry);
-    eprintln!("C7 101 x{n101} (vault LP flat {}); tag 8 vault LP -> {:?}", lp_flat(&w), r8lp.as_ref().map_err(|e| code(e)));
     let m = w.env.market;
     let nft = Pubkey::find_program_address(&[b"nft_registry", m.as_ref()], &w.env.program_id).0;
-    let paid = |w: &mut P3, k: &Keypair, p: Pubkey| -> (u128, u32) {
-        let mut tot = 0u128;
-        let mut n = 0u32;
-        while n < 1_000 {
-            let dest = w.token(k.pubkey(), 0);
-            // Owner-signed (the seeded markets set force_close_delay_slots, so a non-owner close of
-            // an open position waits for the delay; the owner can always close).
-            let r = w.send(ProgInstruction::CloseResolved { fee_rate_per_slot: 0 }, vec![
-                AccountMeta::new_readonly(k.pubkey(), true), AccountMeta::new(m, false), AccountMeta::new(p, false),
-                AccountMeta::new(dest, false), AccountMeta::new(w.env.vault, false), AccountMeta::new_readonly(w.env.vault_authority, false),
-                AccountMeta::new_readonly(spl_token::ID, false), AccountMeta::new_readonly(nft, false)], &[k]);
-            n += 1;
-            let got = w.tok(&dest) as u128;
-            tot += got;
-            if r.is_err() && n > 3 { eprintln!("C7 CloseResolved refused: {:?} {}", r.as_ref().map_err(|e| code(e)), r.as_ref().err().map(|e| e.chars().rev().take(200).collect::<String>().chars().rev().collect::<String>()).unwrap_or_default()); }
-            if got > 0 || (r.is_err() && n > 3) { break; }
-        }
-        (tot, n)
+    // A trader is done once its account holds nothing (flat, capital and PnL paid out) or is gone.
+    let done = |w: &P3, p: Pubkey| w.env.svm.get_account(&p).and_then(|a| state::read_portfolio(&a.data).ok())
+        .map_or(true, |x| x.legs.iter().all(|l| !l.active) && x.capital == 0 && x.pnl <= 0);
+    let close30 = |w: &mut P3, k: &Keypair, p: Pubkey| -> (Result<u64, String>, u128) {
+        let dest = w.token(k.pubkey(), 0);
+        // Owner-signed (the seeded markets set force_close_delay_slots, so a non-owner close of
+        // an open position waits for the delay; the owner can always close).
+        let r = w.send(ProgInstruction::CloseResolved { fee_rate_per_slot: 0 }, vec![
+            AccountMeta::new_readonly(k.pubkey(), true), AccountMeta::new(m, false), AccountMeta::new(p, false),
+            AccountMeta::new(dest, false), AccountMeta::new(w.env.vault, false), AccountMeta::new_readonly(w.env.vault_authority, false),
+            AccountMeta::new_readonly(spl_token::ID, false), AccountMeta::new_readonly(nft, false)], &[k]);
+        let got = w.tok(&dest) as u128;
+        (r, got)
     };
-    let (winner_paid, n30w) = paid(&mut w, &t, tp);
+    // Resolved closes ROUND-ROBIN (bounded): one 101 on the vault LP, one CloseResolved on the
+    // winner, one on the seed trader, repeated until every account is done. Since engine add1d027
+    // ("a resolved position keeps its loss weight until losses opposite are booked") a settled leg
+    // stays attached while a stored leg on the OTHER side of its asset has not settled its final
+    // K/F, so no account can be closed to completion before the accounts opposite it have been
+    // touched: the vault LP's short leg waits for the winner's first close, and the winner's
+    // payout waits for the vault LP (payout blocker). Closing one account to completion before
+    // the next (the pre-add1d027 driver) stalls; the engine re-staged 22 of its own tests the same way.
+    let (mut n101, mut n30w, mut n30s, mut winner_paid, mut seed_paid) = (0u32, 0u32, 0u32, 0u128, 0u128);
+    let (mut r101_first, mut r30w_last, mut r30s_last) = (None, None, None);
+    for _ in 0..64 {
+        let (lpd, wd, sd) = (lp_flat(&w), done(&w, tp), done(&w, seedp));
+        if lpd && wd && sd { break; }
+        if !lpd {
+            let (_, r101) = w.settle_resolved(jo, 0);
+            if n101 == 0 { r101_first = Some(r101.as_ref().map(|_| ()).map_err(|e| code(e))); }
+            n101 += 1;
+        }
+        if !wd { let (r, g) = close30(&mut w, t, tp); winner_paid += g; n30w += 1; r30w_last = Some(r.map(|_| ()).map_err(|e| code(&e))); }
+        if !sd { let (r, g) = close30(&mut w, seed, seedp); seed_paid += g; n30s += 1; r30s_last = Some(r.map(|_| ()).map_err(|e| code(&e))); }
+    }
+    eprintln!("C7 round-robin: 101 x{n101} (first {:?}; vault LP flat {}), winner 30 x{n30w} (last {:?}), seed 30 x{n30s} (last {:?})", r101_first, lp_flat(&w), r30w_last, r30s_last);
+    let r8lp = w.close_portfolio_permissionless(lp, w.registry);
+    eprintln!("C7 tag 8 vault LP -> {:?}", r8lp.as_ref().map_err(|e| code(e)));
     let r8t = w.close_portfolio_permissionless(tp, t.pubkey());
-    let (seed_paid, n30s) = paid(&mut w, &seed, seedp);
     let r8s = w.close_portfolio_permissionless(seedp, seed.pubkey());
     eprintln!("C7 winner paid {winner_paid} (CloseResolved x{n30w}), tag 8 winner -> {:?}; seed paid {seed_paid} (x{n30s}), tag 8 seed -> {:?}", r8t.as_ref().map_err(|e| code(e)), r8s.as_ref().map_err(|e| code(e)));
     let g = w.env.market_state().1;
@@ -1815,7 +1831,7 @@ fn c7_winddown(senior_per_domain: u64) {
     assert!(winner_paid + 2_000 >= owed, "RULE: winner paid in full while senior backing remains: {winner_paid} < owed {owed}");
     assert!(senior_paid + 2_000 >= exp && senior_paid <= exp + 2_000, "RULE: seniors absorb exactly the shortfall: {senior_paid} vs {exp}");
     if exp > 2_000 { assert!(r77s.iter().all(|r| r.is_ok()), "C-7: a senior's full-share 77 refused in Resolved: {:?}", r77s); }
-    assert!(o.closed, "C-7: the chunked wind-down did not close every portfolio");
+    assert!(o.closed, "C-7: the wind-down did not close every portfolio");
     c7_assert_conservation(&o);
 }
 
@@ -1892,8 +1908,8 @@ fn c7_permissionless_exit_sweep() {
         let s = w.slot() + [1u64, 600, 200_000][round];
         w.env.svm.warp_to_slot(s);
     }
-    // Phase L: 101 advances the vault LP's bankrupt close by one public B chunk per call
-    // (public_b_chunk_atoms). Repeat it (permissionless) until the close finishes.
+    // Phase L: 101 advances the vault LP's bankrupt close one booking step per call (a single call
+    // at the engine-constant public B chunk). Repeat it (permissionless) until the close finishes.
     let mut n101 = 0u32;
     let mut last_err = None;
     for i in 0..2_000u32 {
