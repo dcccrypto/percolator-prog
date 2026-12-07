@@ -110,5 +110,35 @@ mutate N3_escape_any_caller kani_iaf_no_pool_escape_exact \
 mutate N4_escape_unbound kani_iaf_no_pool_escape_exact \
   '        Some(m) => m != [0u8; 32] && asset0_insurance_authority == m,' \
   '        Some(m) => m != [0u8; 32],' || rc=1
+# afr4 (council round 3, finding 9): the Prover's byte-7 mutants, which survived bytes {0,15,31}.
+# P1: the escape opens for a non-marketauth caller whose key has byte 7 == 7.
+mutate P1_byte7_escape_any_caller kani_iaf_no_pool_escape_exact \
+  '    caller_signed && pool_provably_absent && caller != [0u8; 32] && caller == marketauth && bound' \
+  '    caller_signed && pool_provably_absent && caller != [0u8; 32] && (caller == marketauth || caller[7] == 7) && bound' || rc=1
+# P2: kind 0 also overwrites the insurance key when byte 7 of the new key is 7.
+mutate P2_byte7_kind0_moves_insurance kani_iaf_asset0_insurance_pair_never_moves \
+  '        KIND_ADMIN => next.admin = new_pubkey,' \
+  '        KIND_ADMIN => {
+            next.admin = new_pubkey;
+            if new_pubkey[7] == 7 {
+                next.insurance = new_pubkey;
+            }
+        }' || rc=1
+# afr4 module-key payout rule. M1: the signature is ignored (would also refuse stake 29's signed CPI).
+mutate M1_module_refused_even_signed kani_iaf_module_payout_needs_signature_exact \
+  '    is_module && !payee_signed' \
+  '    is_module' || rc=1
+# M2: the refusal is bypassable by a payee whose byte 7 is 0 (the veto reopened for most keys).
+mutate M2_byte7_bypass kani_iaf_module_payout_needs_signature_exact \
+  '    is_module && !payee_signed' \
+  '    is_module && !payee_signed && payee[7] != 0' || rc=1
+# M3: wallets refused too (W4-PAYOUT permissionless settle removed).
+mutate M3_wallets_refused kani_iaf_module_payout_needs_signature_exact \
+  '    is_module && !payee_signed' \
+  '    !payee_signed' || rc=1
+# M4: the zero module counts as a module (no pinned stake program would refuse every unsigned zero-key payee).
+mutate M4_zero_module kani_iaf_module_payout_needs_signature_exact \
+  '        Some(m) => m != [0u8; 32] && payee == m,' \
+  '        Some(m) => payee == m,' || rc=1
 rm -f "$OUT"
 exit $rc
