@@ -54,6 +54,19 @@ const E_RETIRED_ADMIN_ONLY: &str = "Custom(146)";
 const E_LAUNCH_RULE: &str = "Custom(147)";
 const E_MARKET_LIMIT: &str = "Custom(148)";
 const E_OI_CAP: &str = "Custom(149)";
+const E_FEE_RAISE: &str = "Custom(150)";
+const E_NOT_TERMINAL: &str = "Custom(151)";
+/// Round 3 default creation bond (1 SOL).
+const BOND: u64 = bg::BUILD_DEFAULT_CREATION_BOND_LAMPORTS;
+/// Placeholder in a custom InitMarket suffix: replaced by the market's `["beta_market", market]`
+/// record once the market key exists.
+const MARKET_REC_PLACEHOLDER: Pubkey = Pubkey::new_from_array([0xEE; 32]);
+
+/// Fail-first runs load the PRE-round-3 gated image (`BETA_GATE_SO` = 5bec5c89): its InitMarket
+/// suffix has no market record and its op-4 wire has no bond fields.
+fn old_image() -> bool {
+    std::env::var_os("BETA_FAIL_FIRST_OLD_SO").is_some()
+}
 
 fn gated_so() -> PathBuf {
     if let Some(p) = std::env::var_os("BETA_GATE_SO") {
@@ -166,6 +179,10 @@ fn creator_pda(creator: &Pubkey) -> Pubkey {
     Pubkey::find_program_address(&[bg::CREATOR_SEED, creator.as_ref()], &percolator_prog::id()).0
 }
 
+fn market_pda(market: &Pubkey) -> Pubkey {
+    Pubkey::find_program_address(&[bg::MARKET_SEED, market.as_ref()], &percolator_prog::id()).0
+}
+
 /// The four InitMarket wire forms (tag 0 with no trailer, the 4-byte growth trailer, the 5-byte
 /// growth + lot trailer, the combined growth + rent trailer).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,6 +220,7 @@ struct Lp {
     account: Pubkey,
     ctx: Pubkey,
     delegate: Pubkey,
+    owner: Keypair,
 }
 
 struct Trader {
@@ -553,14 +571,25 @@ impl Env {
     }
 
     fn set_launch_as(&mut self, signer: &Keypair, rules: bg::LaunchRules) -> Result<u64, String> {
+        let accounts = vec![
+            AccountMeta::new_readonly(signer.pubkey(), true),
+            AccountMeta::new(gate_pda(), false),
+        ];
+        if old_image() {
+            // The pre-round-3 op-4 wire: no bond fields (75 + 32 x mints).
+            let mut wire = Vec::new();
+            rules.encode(&mut wire);
+            let mut data = vec![127u8, bg::OP_SET_LAUNCH];
+            data.extend_from_slice(&wire[..74]);
+            data.extend_from_slice(&wire[bg::LAUNCH_FIXED_LEN - 1..]);
+            let program_id = self.program_id;
+            return self.send_raw(Instruction { program_id, accounts, data }, &[signer]);
+        }
         self.send(
             ProgInstruction::BetaGateSetLaunch {
                 rules: Box::new(rules),
             },
-            vec![
-                AccountMeta::new_readonly(signer.pubkey(), true),
-                AccountMeta::new(gate_pda(), false),
-            ],
+            accounts,
             &[signer],
         )
     }
@@ -607,13 +636,18 @@ impl Env {
     // ── market ──────────────────────────────────────────────────────────────────────────
 
     /// The InitMarket suffix: the gate (w), the creator's `["beta_creator", creator]` record (w),
-    /// the system program. Public, derivable accounts; nobody but the creator signs.
-    fn launch_suffix(creator: &Pubkey) -> Vec<AccountMeta> {
-        vec![
+    /// (round 3) the market's `["beta_market", market]` record (w, receives the bond), the system
+    /// program. Public, derivable accounts; nobody but the creator signs.
+    fn launch_suffix(creator: &Pubkey, market: &Pubkey) -> Vec<AccountMeta> {
+        let mut v = vec![
             AccountMeta::new(gate_pda(), false),
             AccountMeta::new(creator_pda(creator), false),
-            AccountMeta::new_readonly(solana_sdk::system_program::id(), false),
-        ]
+        ];
+        if !old_image() {
+            v.push(AccountMeta::new(market_pda(market), false));
+        }
+        v.push(AccountMeta::new_readonly(solana_sdk::system_program::id(), false));
+        v
     }
 
     /// The InitMarket instruction of `spec` (its wire form), for `creator`.
@@ -721,7 +755,20 @@ impl Env {
             AccountMeta::new(market, true),
             AccountMeta::new_readonly(mint, false),
         ];
-        accounts.extend(suffix.unwrap_or_else(|| Self::launch_suffix(&creator.pubkey())));
+        let suffix = match suffix {
+            None => Self::launch_suffix(&creator.pubkey(), &market),
+            Some(v) => v
+                .into_iter()
+                .map(|m| {
+                    if m.pubkey == MARKET_REC_PLACEHOLDER {
+                        AccountMeta::new(market_pda(&market), false)
+                    } else {
+                        m
+                    }
+                })
+                .collect(),
+        };
+        accounts.extend(suffix);
         let mut data = Self::init_market_ix(&spec).encode();
         data.extend_from_slice(extra);
         let r = self.send_raw(
@@ -1193,6 +1240,7 @@ impl Env {
             account,
             ctx,
             delegate,
+            owner,
         }
     }
 
@@ -1201,6 +1249,18 @@ impl Env {
         t: &Trader,
         lp: &Lp,
         size_q: i128,
+        suffix: Vec<AccountMeta>,
+    ) -> Result<u64, String> {
+        self.trade_cpi_fee(t, lp, size_q, 0, suffix)
+    }
+
+    /// TradeCpi with the taker's SIGNED fee rate `fee_bps` (must cover the market base fee).
+    fn trade_cpi_fee(
+        &mut self,
+        t: &Trader,
+        lp: &Lp,
+        size_q: i128,
+        fee_bps: u64,
         suffix: Vec<AccountMeta>,
     ) -> Result<u64, String> {
         let (a_id, _, a_epoch) = self.identity(t.portfolio);
@@ -1228,7 +1288,7 @@ impl Env {
                 account_b_matcher_sequence: b_seq,
                 asset_index: 0,
                 size_q,
-                fee_bps: 0,
+                fee_bps,
                 limit_price: 0,
                 backing_fee_cap_bps: 10_000,
             },
@@ -1246,6 +1306,83 @@ impl Env {
     /// No gate accounts at all.
     fn trade_bare(&mut self, t: &Trader, lp: &Lp, size_q: i128) -> Result<u64, String> {
         self.trade_cpi_with(t, lp, size_q, vec![])
+    }
+
+    // ── round 3: release + fee setters ──────────────────────────────────────────────────
+
+    fn market_record(&self, market: &Pubkey) -> Option<bg::MarketRecord> {
+        let a = self.svm.get_account(&market_pda(market))?;
+        if a.lamports == 0 || a.data.len() < bg::MARKET_ACCOUNT_LEN {
+            return None;
+        }
+        bg::MarketRecord::decode_body(&a.data[bg::HEADER_LEN..])
+    }
+
+    fn lamports(&self, k: &Pubkey) -> u64 {
+        self.svm.get_balance(k).unwrap_or(0)
+    }
+
+    /// Tag 127 op 6 RELEASE, PERMISSIONLESS: sent by `payer` alone (no other signer).
+    fn release_to(
+        &mut self,
+        market: Pubkey,
+        creator: Pubkey,
+        treasury: Pubkey,
+    ) -> Result<u64, String> {
+        let program_id = self.program_id;
+        self.send_raw(
+            Instruction {
+                program_id,
+                accounts: vec![
+                    AccountMeta::new(gate_pda(), false),
+                    AccountMeta::new_readonly(market, false),
+                    AccountMeta::new(market_pda(&market), false),
+                    AccountMeta::new(creator_pda(&creator), false),
+                    AccountMeta::new(creator, false),
+                    AccountMeta::new(treasury, false),
+                ],
+                data: vec![127, bg::OP_RELEASE],
+            },
+            &[],
+        )
+    }
+
+    fn release(&mut self, market: Pubkey, creator: Pubkey) -> Result<u64, String> {
+        let treasury = self.admin.pubkey();
+        self.release_to(market, creator, treasury)
+    }
+
+    /// Tag 55 by the current market's creator (marketauth).
+    fn set_trade_fee(&mut self, bps: u64) -> Result<u64, String> {
+        let (c, m) = (self.creator.insecure_clone(), self.market);
+        let seq = self.seqs().trade_fee + 1;
+        self.send(
+            ProgInstruction::UpdateTradeFeePolicy {
+                trade_fee_base_bps: bps,
+                policy_sequence: seq,
+            },
+            vec![AccountMeta::new(c.pubkey(), true), AccountMeta::new(m, false)],
+            &[&c],
+        )
+    }
+
+    /// Tag 88 by the current market's creator (marketauth).
+    fn set_maintenance_fee(&mut self, per_slot: u128) -> Result<u64, String> {
+        let (c, m) = (self.creator.insecure_clone(), self.market);
+        self.send(
+            ProgInstruction::UpdateMaintenanceFeePerSlot {
+                maintenance_fee_per_slot: per_slot,
+            },
+            vec![AccountMeta::new(c.pubkey(), true), AccountMeta::new(m, false)],
+            &[&c],
+        )
+    }
+
+    fn trade_fee_base(&self) -> u64 {
+        state::read_market_trade_preflight(&self.svm.get_account(&self.market).unwrap().data, 0)
+            .unwrap()
+            .0
+            .trade_fee_base_bps
     }
 
     fn trade_nocpi(
@@ -1305,7 +1442,7 @@ fn beta_gate_init_is_upgrade_authority_only_and_once() {
     assert_eq!(g.guardian, env.guardian.pubkey().to_bytes());
     assert_eq!(g.market_tvl_cap_atoms, DEFAULT_LIMITS.market_cap);
     assert_eq!(g.default_wallet_cap_atoms, DEFAULT_LIMITS.wallet_cap);
-    assert_eq!(g.markets_created, 0);
+    assert_eq!(g.markets_live, 0);
     assert_eq!(g.launch, bg::LaunchRules::default(), "launch rules start empty");
     assert_eq!(
         env.svm.get_account(&gate_pda()).unwrap().data.len(),
@@ -1440,7 +1577,7 @@ fn beta_init_market_is_permissionless_on_every_form() {
         );
         r.unwrap_or_else(|e| panic!("{form:?}: a non-admin creates a market: {e}"));
         assert_eq!(env.creator_markets(&alice.pubkey()), Some(n as u32 + 1), "{form:?}");
-        assert_eq!(env.gate().markets_created, n as u32 + 1, "{form:?}");
+        assert_eq!(env.gate().markets_live, n as u32 + 1, "{form:?}");
     }
     // The fourth form by a second random wallet.
     let bob = stranger(&mut env);
@@ -1452,7 +1589,7 @@ fn beta_init_market_is_permissionless_on_every_form() {
         env.init_market_spec(&bob, MarketSpec { form, ..SPEC })
             .unwrap_or_else(|e| panic!("{form:?} by bob: {e}"));
     }
-    assert_eq!(env.gate().markets_created, 6);
+    assert_eq!(env.gate().markets_live, 6);
     // The gate admin is just another creator: no special path.
     let admin = env.admin.insecure_clone();
     env.init_market_spec(&admin, SPEC).expect("admin creates like anyone");
@@ -1484,6 +1621,7 @@ fn beta_init_market_needs_the_public_suffix_not_an_admin() {
     let wrong_record = vec![
         AccountMeta::new(gate_pda(), false),
         AccountMeta::new(creator_pda(&Pubkey::new_unique()), false),
+        AccountMeta::new(MARKET_REC_PLACEHOLDER, false),
         AccountMeta::new_readonly(solana_sdk::system_program::id(), false),
     ];
     assert_err(
@@ -1514,7 +1652,7 @@ fn beta_launch_rules_refuse_out_of_bound_parameters_on_every_form() {
         }
         // Insurance fronting can never be switched on by a creator: a `max_front_bps` trailer
         // (prog#820's u16, here 50 bps) is refused on every form and no market is created.
-        let before = env.gate().markets_created;
+        let before = env.gate().markets_live;
         let r = env.init_market_raw(&dave, base, &50u16.to_le_bytes(), None);
         match &r {
             Err(e) => assert!(
@@ -1523,7 +1661,7 @@ fn beta_launch_rules_refuse_out_of_bound_parameters_on_every_form() {
             ),
             Ok(_) => panic!("{form:?}: a market was created with max_front_bps = 50"),
         }
-        assert_eq!(env.gate().markets_created, before, "{form:?}: nothing created");
+        assert_eq!(env.gate().markets_live, before, "{form:?}: nothing created");
     }
     assert_eq!(env.creator_markets(&dave.pubkey()), None, "no refused launch counted");
     // The admin can TIGHTEN a bound...
@@ -1572,11 +1710,11 @@ fn beta_creator_and_deployment_market_limits_hold() {
     env.set_launch(r);
     env.init_market_as(&frank, true).expect("frank's first");
     assert_err(&env.init_market_as(&frank, true), E_MARKET_LIMIT, "tightened to 1 per creator");
-    r.max_markets_total = env.gate().markets_created; // = 4: full
+    r.max_markets_total = env.gate().markets_live; // = 4: full
     env.set_launch(r);
     let gina = stranger(&mut env);
     assert_err(&env.init_market_as(&gina, true), E_MARKET_LIMIT, "deployment total reached");
-    r.max_markets_total = env.gate().markets_created + 1;
+    r.max_markets_total = env.gate().markets_live + 1;
     env.set_launch(r);
     env.init_market_as(&gina, true).expect("room for one more");
 }
@@ -2064,7 +2202,8 @@ fn beta_codec_roundtrip_and_strictness() {
         assert_eq!(b.len(), 2 + len, "op {op}");
         assert_eq!(ProgInstruction::decode(&b).unwrap().encode(), b, "op {op}");
     }
-    // op 4 SET_LAUNCH: 75 + 32 x mints; op 5 SYNC: no payload.
+    // op 4 SET_LAUNCH: 115 (round 3: + bond u64 + bond treasury [32]) + 32 x mints; op 5 SYNC
+    // and op 6 RELEASE: no payload.
     let mut rules = bg::LaunchRules {
         min_initial_margin_bps: 1_500,
         side_oi_cap_q: 77,
@@ -2075,7 +2214,7 @@ fn beta_codec_roundtrip_and_strictness() {
     rules.collateral_mints[0] = [1; 32];
     rules.collateral_mints[1] = [2; 32];
     let b = ProgInstruction::BetaGateSetLaunch { rules: Box::new(rules) }.encode();
-    assert_eq!(b.len(), 2 + 75 + 64);
+    assert_eq!(b.len(), 2 + 115 + 64);
     assert_eq!(ProgInstruction::decode(&b).unwrap().encode(), b);
     let mut long = b.clone();
     long.push(0);
@@ -2084,7 +2223,10 @@ fn beta_codec_roundtrip_and_strictness() {
     assert_eq!(ProgInstruction::BetaGateSync.encode(), vec![127, 5]);
     assert_eq!(ProgInstruction::decode(&[127, 5]).unwrap(), ProgInstruction::BetaGateSync);
     assert!(ProgInstruction::decode(&[127, 5, 0]).is_err(), "op 5 takes no payload");
-    assert!(ProgInstruction::decode(&[127, 6]).is_err(), "unknown op");
+    assert_eq!(ProgInstruction::BetaGateRelease.encode(), vec![127, 6]);
+    assert_eq!(ProgInstruction::decode(&[127, 6]).unwrap(), ProgInstruction::BetaGateRelease);
+    assert!(ProgInstruction::decode(&[127, 6, 0]).is_err(), "op 6 takes no payload");
+    assert!(ProgInstruction::decode(&[127, 7]).is_err(), "unknown op");
     let a = ProgInstruction::BetaAllowlist {
         wallet: [9; 32],
         allowed: 1,
@@ -2116,6 +2258,8 @@ fn beta_tags_are_refused_on_the_plain_devnet_build() {
     let rules = env.default_launch();
     assert_err(&env.set_launch_as(&admin, rules), E_GATE_INVALID, "tag 127 op 4 on a plain build");
     assert_err(&env.sync(&w, &[]), E_GATE_INVALID, "tag 127 op 5 on a plain build");
+    let (m, c) = (Pubkey::new_unique(), Pubkey::new_unique());
+    assert_err(&env.release(m, c), E_GATE_INVALID, "tag 127 op 6 on a plain build");
     let somebody = stranger(&mut env);
     env.init_market_as(&somebody, false).expect("plain build: InitMarket needs no gate");
 }
@@ -2256,4 +2400,274 @@ fn beta_gate_bounds_hybrid_opens_by_default_which_the_build_leaves_to_after_hour
     l.max_age = 10_000;
     env.set_limits(l);
     assert_err(&env.open(&a, &lp, Q), E_STALE_OPEN, "cannot be loosened");
+}
+
+// ─────────────────────────────────────────────────────────────────────────────────────────
+// Round 3 (council prog832r2 findings 1, 2, 4; orchestrator product calls 2026-12-08 ~12:09):
+// live-market counting + refundable creation bond + per-creator live limit; fees only go down
+// once a market has traded; the backing top-up (tag 24) is allowlisted and market-capped.
+// Fail-first: RED on the 5bec5c89 gated image (`BETA_GATE_SO` + `BETA_FAIL_FIRST_OLD_SO`).
+// ─────────────────────────────────────────────────────────────────────────────────────────
+
+/// Mint `n` throwaway wallets with `sol` SOL each.
+fn wallets(env: &mut Env, n: usize, sol: u64) -> Vec<Keypair> {
+    (0..n)
+        .map(|_| {
+            let k = Keypair::new();
+            env.svm.airdrop(&k.pubkey(), sol * 1_000_000_000).unwrap();
+            k
+        })
+        .collect()
+}
+
+fn gated_bare() -> Env {
+    let mut env = Env::bare();
+    env.init_gate(DEFAULT_LIMITS).unwrap();
+    env.set_launch(env.default_launch());
+    env
+}
+
+#[test]
+fn beta_r3_creation_carries_a_bond_and_50_markets_cost_50_bonds() {
+    let mut env = gated_bare();
+    // A wallet that cannot pay the bond cannot create a market.
+    let poor = Keypair::new();
+    env.svm.airdrop(&poor.pubkey(), BOND / 2).unwrap();
+    assert!(
+        env.init_market_as(&poor, true).is_err(),
+        "a wallet holding half a bond (0.5 SOL) created a market"
+    );
+    assert_eq!(env.gate().markets_live, 0);
+    // 17 throwaway wallets (council attacker PoC) try to fill the 50-market deployment cap.
+    let ws = wallets(&mut env, 17, 10);
+    let mut created = 0u32;
+    let mut paid_total = 0u64;
+    let mut locked_total = 0u64;
+    'fill: for w in &ws {
+        for _ in 0..bg::BUILD_MAX_MARKETS_PER_CREATOR {
+            if created == bg::BUILD_MAX_MARKETS_TOTAL {
+                break 'fill;
+            }
+            let before = env.lamports(&w.pubkey());
+            env.init_market_as(w, true)
+                .unwrap_or_else(|e| panic!("market {created}: {e}"));
+            let spent = before - env.lamports(&w.pubkey());
+            assert!(
+                spent >= BOND,
+                "market {created}: the creator spent {spent} lamports, less than the {BOND} bond"
+            );
+            let m = env.market;
+            let rec = env.market_record(&m).expect("a bonded market record");
+            assert_eq!((rec.bond_lamports, rec.creator, rec.released), (BOND, w.pubkey().to_bytes(), false));
+            assert_eq!(rec.market, m.to_bytes());
+            paid_total += spent;
+            locked_total += env.lamports(&market_pda(&m));
+            created += 1;
+        }
+    }
+    assert_eq!(created, bg::BUILD_MAX_MARKETS_TOTAL);
+    assert_eq!(env.gate().markets_live, bg::BUILD_MAX_MARKETS_TOTAL);
+    // 50 markets locked 50 bonds (plus each record's rent), all paid by their creators.
+    assert!(locked_total >= 50 * BOND, "locked {locked_total} < 50 bonds");
+    assert!(paid_total >= 50 * BOND, "paid {paid_total} < 50 bonds");
+    println!("R3 50 markets: creators paid {paid_total} lamports, records hold {locked_total} (bond {BOND})");
+    // The 51st is refused (148) until a market is released.
+    let last = ws.last().unwrap().insecure_clone();
+    assert_err(&env.init_market_as(&last, true), E_MARKET_LIMIT, "51st market");
+}
+
+#[test]
+fn beta_r3_cap_frees_when_a_market_is_released() {
+    let mut env = gated_bare();
+    let erin = stranger(&mut env);
+    let mut mine = Vec::new();
+    for i in 0..bg::BUILD_MAX_MARKETS_PER_CREATOR {
+        env.init_market_as(&erin, true)
+            .unwrap_or_else(|e| panic!("market {i}: {e}"));
+        mine.push(env.market);
+    }
+    assert_err(&env.init_market_as(&erin, true), E_MARKET_LIMIT, "4th LIVE market by one creator");
+    // A LIVE market cannot be released (no slot is given back for a tradable market).
+    assert_err(&env.release(mine[1], erin.pubkey()), E_NOT_TERMINAL, "live market");
+    // The creator resolves market 0; then ANYONE releases it (sent by the fee payer alone).
+    env.market = mine[0];
+    env.resolve_market().expect("creator resolves");
+    env.release(mine[0], erin.pubkey()).expect("permissionless release");
+    assert_eq!(env.creator_markets(&erin.pubkey()), Some(2), "per-creator slot freed");
+    assert_eq!(env.gate().markets_live, 2, "deployment slot freed");
+    env.init_market_as(&erin, true).expect("erin may launch again");
+    assert_eq!(env.creator_markets(&erin.pubkey()), Some(3));
+    // Deployment cap: full at the live count, freed by a release.
+    let mut r = env.default_launch();
+    r.max_markets_total = env.gate().markets_live; // 3: full
+    env.set_launch(r);
+    let gina = stranger(&mut env);
+    assert_err(&env.init_market_as(&gina, true), E_MARKET_LIMIT, "deployment full");
+    env.market = mine[1];
+    env.resolve_market().expect("resolve market 1");
+    env.release(mine[1], erin.pubkey()).expect("release market 1");
+    env.init_market_as(&gina, true).expect("a released slot is reusable by anyone");
+    assert_eq!(env.gate().markets_live, 3);
+}
+
+#[test]
+fn beta_r3_bond_refunded_on_clean_close_only_and_never_twice() {
+    let mut env = gated_bare();
+    let ivy = stranger(&mut env);
+    let treasury = env.admin.pubkey();
+    // CLEAN: resolved by its creator, nothing traded, no shortfall -> bond + rent to the creator.
+    env.init_market_as(&ivy, true).unwrap();
+    let m1 = env.market;
+    let held = env.lamports(&market_pda(&m1));
+    assert!(held >= BOND, "record holds the bond");
+    env.resolve_market().unwrap();
+    let (ivy0, t0) = (env.lamports(&ivy.pubkey()), env.lamports(&treasury));
+    env.release(m1, ivy.pubkey()).expect("clean release");
+    assert_eq!(env.lamports(&ivy.pubkey()) - ivy0, held, "clean: bond + rent refunded exactly");
+    assert_eq!(env.lamports(&treasury), t0, "clean: nothing forfeited");
+    assert!(env.market_record(&m1).is_none(), "record emptied");
+    // No double refund: the record is gone.
+    let ivy1 = env.lamports(&ivy.pubkey());
+    assert_err(&env.release(m1, ivy.pubkey()), E_GATE_INVALID, "second release");
+    assert_eq!(env.lamports(&ivy.pubkey()), ivy1, "no second refund");
+
+    // UNCLEAN (abandoned): the oracle died past the permissionless-resolve horizon and anyone
+    // resolved it -> the bond goes to the treasury, only the record's rent back to the creator.
+    env.init_market_as(&ivy, true).unwrap();
+    let m2 = env.market;
+    env.configure_stale_resolve(100, 5);
+    let held2 = env.lamports(&market_pda(&m2));
+    let s = env.slot() + 1_000;
+    env.warp(s);
+    env.resolve_stale().expect("permissionless stale resolve");
+    // A stranger cannot redirect the refund or the forfeit.
+    let thief = Keypair::new().pubkey();
+    assert_err(&env.release(m2, thief), E_GATE_INVALID, "refund to a non-creator");
+    assert_err(&env.release_to(m2, ivy.pubkey(), thief), E_GATE_INVALID, "forfeit to a non-treasury");
+    let (ivy2, t2) = (env.lamports(&ivy.pubkey()), env.lamports(&treasury));
+    env.release(m2, ivy.pubkey()).expect("unclean release");
+    assert_eq!(env.lamports(&treasury) - t2, BOND, "unclean: bond forfeited to the treasury");
+    assert_eq!(env.lamports(&ivy.pubkey()) - ivy2, held2 - BOND, "unclean: rent only");
+    assert_err(&env.release(m2, ivy.pubkey()), E_GATE_INVALID, "no second settlement");
+    assert_eq!(env.creator_markets(&ivy.pubkey()), Some(0));
+}
+
+#[test]
+fn beta_r3_resolved_market_frees_its_slot_at_once_and_settles_the_bond_after_the_claims() {
+    // Positions at resolution: phase A (slot) now, phase B (bond) once every position settled.
+    let (mut env, lp, a, b) = world(GateState::Normal);
+    let (m, c) = (env.market, env.creator.pubkey());
+    assert_eq!(env.creator_markets(&c), Some(1));
+    assert_err(&env.release(m, c), E_NOT_TERMINAL, "live market with positions");
+    env.resolve_market().unwrap();
+    let held = env.lamports(&market_pda(&m));
+    env.release(m, c).expect("slot released at resolution");
+    assert_eq!(env.creator_markets(&c), Some(0), "slot freed while claims are pending");
+    let rec = env.market_record(&m).expect("bond still held");
+    assert!(rec.released);
+    assert_eq!(env.lamports(&market_pda(&m)), held, "bond untouched");
+    assert_err(&env.release(m, c), E_NOT_TERMINAL, "nothing to do until the positions settle");
+    env.close_resolved(&a, true).expect("A claims");
+    env.close_resolved(&b, true).expect("B claims");
+    let s = env.slot() + 10;
+    env.warp(s);
+    let lp_as_trader = Trader { kp: lp.owner.insecure_clone(), portfolio: lp.account };
+    env.close_resolved(&lp_as_trader, false).expect("LP force-closed by a stranger");
+    let c0 = env.lamports(&c);
+    env.release(m, c).expect("bond settles once every position is closed");
+    assert_eq!(env.lamports(&c) - c0, held, "clean close at par: full refund");
+    assert!(env.market_record(&m).is_none());
+    assert_eq!(env.gate().markets_live, 0, "counted once");
+}
+
+#[test]
+fn beta_r3_fees_only_go_down_once_a_market_has_traded() {
+    let mut env = Env::gated();
+    // Before the first trade any value within the cap is allowed, up or down.
+    env.set_trade_fee(10).expect("raise before the first trade");
+    env.set_trade_fee(5).expect("lower before the first trade");
+    env.set_maintenance_fee(1).expect("maintenance raise before the first trade");
+    env.set_maintenance_fee(0).expect("and back");
+    let lp = env.lp();
+    let a = env.trader();
+    env.push_auth_mark();
+    let s = env.suffix(&[a.kp.pubkey()], false);
+    env.trade_cpi_fee(&a, &lp, 100 * Q, 5, s).expect("open signed at 5 bps");
+    // With open interest: every raise refused (150), by the creator / marketauth.
+    assert_err(&env.set_trade_fee(6), E_FEE_RAISE, "trade fee raise with OI");
+    assert_err(&env.set_maintenance_fee(1), E_FEE_RAISE, "maintenance fee raise with OI");
+    assert_eq!(env.trade_fee_base(), 5);
+    // Lowering is allowed with OI.
+    env.set_trade_fee(2).expect("lower with OI");
+    // An exit signed at the OLD rate (5) still clears after the lowering, and one at the new.
+    env.trade_cpi_fee(&a, &lp, -50 * Q, 5, vec![]).expect("reduce signed at the old 5 bps");
+    env.trade_cpi_fee(&a, &lp, -50 * Q, 2, vec![]).expect("close signed at the new 2 bps");
+    assert_eq!(env.pos(a.portfolio), 0, "flat");
+    assert_err(&env.set_trade_fee(3), E_FEE_RAISE, "still refused: the LP holds the other side");
+    env.set_trade_fee(0).expect("lower to zero");
+}
+
+#[test]
+fn beta_r3_backing_top_up_is_allowlisted_and_market_capped() {
+    // Council prog832r2 finding 4 (LP PoC): tag 24 bought a withdrawable claim with no
+    // allowlist and no market cap.
+    let mut env = Env::gated();
+    let (admin, m) = (env.creator.insecure_clone(), env.market);
+    let bkp = Keypair::new();
+    env.svm.airdrop(&bkp.pubkey(), 10_000_000_000).unwrap();
+    let b = bkp.pubkey();
+    let (market_id, epoch) = (env.market_id(), env.seqs().authority_epoch);
+    env.send(
+        ProgInstruction::UpdateAssetAuthority {
+            asset_index: 0,
+            market_id,
+            kind: 3,
+            new_pubkey: b.to_bytes(),
+            authority_epoch: epoch,
+        },
+        vec![
+            AccountMeta::new(admin.pubkey(), true),
+            AccountMeta::new_readonly(b, true),
+            AccountMeta::new(m, false),
+        ],
+        &[&admin, &bkp],
+    )
+    .expect("creator names b the backing authority");
+    let cap = DEFAULT_LIMITS.market_cap;
+    let mut top_up = |env: &mut Env, amount: u128, intent: u64, suffix: Vec<AccountMeta>| {
+        let src = env.new_token(&b, amount as u64);
+        let (market_id, epoch) = (env.market_id(), env.seqs().authority_epoch);
+        let ledger = state::derive_lp_backing_ledger(&env.program_id, &m, 1).0;
+        let (vault, slot) = (env.vault, env.slot());
+        let mut accounts = vec![
+            AccountMeta::new(b, true),
+            AccountMeta::new(m, false),
+            AccountMeta::new(src, false),
+            AccountMeta::new(vault, false),
+            AccountMeta::new_readonly(spl_token::ID, false),
+            AccountMeta::new(ledger, false),
+            AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
+        ];
+        accounts.extend(suffix);
+        env.send(
+            ProgInstruction::TopUpBackingBucket {
+                domain: 1,
+                market_id,
+                intent_id: intent,
+                authority_epoch: epoch,
+                amount,
+                expiry_slot: slot + 20,
+            },
+            accounts,
+            &[&bkp],
+        )
+    };
+    let s = env.suffix(&[b], false);
+    assert_err(&top_up(&mut env, 50 * DEPOSIT, 1, s), E_NOT_ALLOWLISTED, "non-allowlisted backer");
+    assert_err(&top_up(&mut env, DEPOSIT, 2, vec![]), E_GATE_INVALID, "no gate suffix");
+    env.allow(&b, 1, 0);
+    let s = env.suffix(&[b], false);
+    assert_err(&top_up(&mut env, cap + 1, 3, s), E_MARKET_CAP, "over the market TVL cap");
+    let s = env.suffix(&[b], false);
+    top_up(&mut env, DEPOSIT, 4, s).expect("allowlisted, within the cap");
 }

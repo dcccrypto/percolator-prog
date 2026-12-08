@@ -67,12 +67,16 @@
 pub const GATE_SEED: &[u8] = b"beta_gate";
 /// Allowlist entry PDA seed: `["beta_allow", wallet]`.
 pub const ENTRY_SEED: &[u8] = b"beta_allow";
-/// Creator record PDA seed: `["beta_creator", creator]` (markets launched by that wallet).
+/// Creator record PDA seed: `["beta_creator", creator]` (LIVE markets launched by that wallet).
 pub const CREATOR_SEED: &[u8] = b"beta_creator";
+/// Market record PDA seed: `["beta_market", market]` (round 3): the market's LIVE slot and its
+/// refundable creation bond (the PDA's lamports above rent).
+pub const MARKET_SEED: &[u8] = b"beta_market";
 
-pub const GATE_VERSION: u8 = 2;
+pub const GATE_VERSION: u8 = 3;
 pub const ENTRY_VERSION: u8 = 2;
-pub const CREATOR_VERSION: u8 = 1;
+pub const CREATOR_VERSION: u8 = 2;
+pub const MARKET_VERSION: u8 = 1;
 
 /// Gate flag bit 0: the protocol reduce-only switch.
 pub const FLAG_REDUCE_ONLY: u8 = 1 << 0;
@@ -92,6 +96,10 @@ pub const OP_SET_LAUNCH: u8 = 4;
 /// Op 5 (PERMISSIONLESS): sync an allowlist entry's counted slots down to the named
 /// portfolios' current capital.
 pub const OP_SYNC: u8 = 5;
+/// Op 6 (PERMISSIONLESS, round 3): RELEASE a terminal market's live slot (gate + creator counts)
+/// and settle its creation bond (refund on a clean close, forfeit to the bond treasury
+/// otherwise). See `release_decision`.
+pub const OP_RELEASE: u8 = 6;
 
 // ── compile-time beta bounds (the gate can only tighten them) ───────────────────────────────
 /// Max leverage 10x: `initial_margin_bps >= 1_000`.
@@ -101,10 +109,18 @@ pub const BUILD_MIN_MAINTENANCE_MARGIN_BPS: u64 = 500;
 /// Per-side open-interest ceiling, in position units q (`POS_SCALE` = 1e6 per base unit, the
 /// tag-93 unit): 10,000 base units per side.
 pub const BUILD_MAX_SIDE_OI_CAP_Q: u128 = 10_000 * 1_000_000;
-/// Markets one wallet may launch on the gated deployment.
+/// LIVE markets one wallet may hold on the gated deployment (round 3: a released market gives
+/// its slot back).
 pub const BUILD_MAX_MARKETS_PER_CREATOR: u32 = 3;
-/// Markets the gated deployment may hold (bounds total TVL with `market_tvl_cap_atoms`).
+/// LIVE markets the gated deployment may hold (bounds total TVL with `market_tvl_cap_atoms`).
 pub const BUILD_MAX_MARKETS_TOTAL: u32 = 50;
+/// Round 3: the refundable creation bond every InitMarket pays (native SOL lamports, held in
+/// the market's `["beta_market", market]` PDA). Stored 0 = this default (1 SOL).
+pub const BUILD_DEFAULT_CREATION_BOND_LAMPORTS: u64 = 1_000_000_000;
+/// The admin may set the bond within `[MIN, MAX]` (never off: a free creation reopens the
+/// cap-griefing finding).
+pub const BUILD_MIN_CREATION_BOND_LAMPORTS: u64 = 100_000_000;
+pub const BUILD_MAX_CREATION_BOND_LAMPORTS: u64 = 100_000_000_000;
 /// Oracle modes (`constants::ORACLE_MODE_*` as bits) an asset may be OPENED on: Hybrid (1),
 /// EWMA_MARK (2), AUTH_MARK (3). Manual (0) never.
 pub const ORACLE_MODE_MANUAL: u8 = 0;
@@ -121,22 +137,25 @@ pub const ENTRY_SLOTS: usize = 8;
 /// The 16-byte wrapper account header (`state::HEADER_LEN`) precedes every body.
 pub const HEADER_LEN: usize = 16;
 
-// ── gate body (after the header), version 2 ─────────────────────────────────────────────────
+// ── gate body (after the header), version 3 ─────────────────────────────────────────────────
 //   0 version u8   1 flags u8   2 bump u8   3 allowed_oracle_modes u8 (0 = build)
 //   4 collateral_mint_count u8   5 collateral_decimals u8   6..8 reserved (0)
 //   8..40  admin                40..72  allowlist_authority   72..104 guardian
 //   104..120 market_tvl_cap_atoms u128 (per market vault; 0 = no money-in that buys a claim)
-//   120..136 reserved (0)
+//   120..128 creation_bond_lamports u64 (0 = BUILD_DEFAULT_CREATION_BOND_LAMPORTS)
+//   128..136 reserved (0)
 //   136..152 default_wallet_cap_atoms u128
 //   152..160 max_open_oracle_age_slots u64 (0 = protocol default)
 //   160..176 side_oi_cap_q u128 (0 = BUILD_MAX_SIDE_OI_CAP_Q)
 //   176..184 min_initial_margin_bps u64 (0 = build)   184..192 min_maintenance_margin_bps u64
 //   192..196 max_markets_per_creator u32 (0 = build)  196..200 max_markets_total u32 (0 = build)
-//   200..204 markets_created u32   204..208 reserved (0)
+//   200..204 markets_live u32 (LIVE markets: +1 at InitMarket, -1 at op 6 RELEASE)
+//   204..208 reserved (0)
 //   208..240 mark_pusher (zero = no pushed-mark asset may be opened)
 //   240..368 collateral_mints [4][32] (first `collateral_mint_count` set, the rest zero)
-//   368..384 reserved (0)
-pub const GATE_BODY_LEN: usize = 384;
+//   368..400 bond_treasury (forfeited bonds; zero = the gate admin)
+//   400..416 reserved (0)
+pub const GATE_BODY_LEN: usize = 416;
 pub const GATE_ACCOUNT_LEN: usize = HEADER_LEN + GATE_BODY_LEN;
 
 // ── allowlist entry body, version 2 ─────────────────────────────────────────────────────────
@@ -151,11 +170,18 @@ pub const ENTRY_ACCOUNT_LEN: usize = HEADER_LEN + ENTRY_BODY_LEN;
 const ENTRY_SLOTS_OFF: usize = 72;
 const ENTRY_SLOT_LEN: usize = 48;
 
-// ── creator record body ─────────────────────────────────────────────────────────────────────
-//   0 version u8   1 bump u8   2..8 reserved (0)   8..40 creator   40..44 markets u32
+// ── creator record body, version 2 ──────────────────────────────────────────────────────────
+//   0 version u8   1 bump u8   2..8 reserved (0)   8..40 creator   40..44 LIVE markets u32
 //   44..48 reserved (0)
 pub const CREATOR_BODY_LEN: usize = 48;
 pub const CREATOR_ACCOUNT_LEN: usize = HEADER_LEN + CREATOR_BODY_LEN;
+
+// ── market record body (round 3) ────────────────────────────────────────────────────────────
+//   0 version u8   1 bump u8   2 released u8 (0/1: the live slot was given back)
+//   3..8 reserved (0)   8..40 creator   40..72 market   72..80 bond_lamports u64 (what was
+//   paid; the PDA holds rent + this)   80..96 reserved (0)
+pub const MARKET_BODY_LEN: usize = 96;
+pub const MARKET_ACCOUNT_LEN: usize = HEADER_LEN + MARKET_BODY_LEN;
 
 /// The launch rules the gate admin sets (tag 127 op 4). Zero numeric fields mean the build
 /// bound; nonzero ones can only tighten it.
@@ -171,13 +197,25 @@ pub struct LaunchRules {
     pub mark_pusher: [u8; 32],
     pub collateral_mint_count: u8,
     pub collateral_mints: [[u8; 32]; MAX_COLLATERAL_MINTS],
+    /// Round 3: the creation bond (0 = `BUILD_DEFAULT_CREATION_BOND_LAMPORTS`; else within the
+    /// build `[MIN, MAX]`).
+    pub creation_bond_lamports: u64,
+    /// Round 3: where a forfeited bond goes (zero = the gate admin).
+    pub bond_treasury: [u8; 32],
 }
 
 impl LaunchRules {
     /// Field rules: known oracle-mode bits only (never Manual), at most `MAX_COLLATERAL_MINTS`
-    /// distinct non-zero mints, the unused mint slots zero.
+    /// distinct non-zero mints, the unused mint slots zero, a bond of 0 (default) or within the
+    /// build range.
     pub fn valid(&self) -> bool {
         if self.allowed_oracle_modes & !BUILD_ALLOWED_ORACLE_MODES != 0 {
+            return false;
+        }
+        if self.creation_bond_lamports != 0
+            && (self.creation_bond_lamports < BUILD_MIN_CREATION_BOND_LAMPORTS
+                || self.creation_bond_lamports > BUILD_MAX_CREATION_BOND_LAMPORTS)
+        {
             return false;
         }
         let n = self.collateral_mint_count as usize;
@@ -204,7 +242,9 @@ impl LaunchRules {
 
     /// Wire payload of tag 127 op 4: `min_im u64 | min_mm u64 | side_oi_cap_q u128 |
     /// max_per_creator u32 | max_total u32 | oracle_modes u8 | collateral_decimals u8 |
-    /// mark_pusher [32] | count u8 | count x mint [32]` (75 + 32 x count bytes).
+    /// mark_pusher [32] | creation_bond_lamports u64 | bond_treasury [32] | count u8 |
+    /// count x mint [32]` (`LAUNCH_FIXED_LEN` 115 + 32 x count bytes; round 3 inserted the two
+    /// bond fields before `count`).
     pub fn encode(&self, out: &mut alloc::vec::Vec<u8>) {
         out.extend_from_slice(&self.min_initial_margin_bps.to_le_bytes());
         out.extend_from_slice(&self.min_maintenance_margin_bps.to_le_bytes());
@@ -214,6 +254,8 @@ impl LaunchRules {
         out.push(self.allowed_oracle_modes);
         out.push(self.collateral_decimals);
         out.extend_from_slice(&self.mark_pusher);
+        out.extend_from_slice(&self.creation_bond_lamports.to_le_bytes());
+        out.extend_from_slice(&self.bond_treasury);
         out.push(self.collateral_mint_count);
         let n = core::cmp::min(self.collateral_mint_count as usize, MAX_COLLATERAL_MINTS);
         for m in self.collateral_mints.iter().take(n) {
@@ -224,7 +266,8 @@ impl LaunchRules {
     /// Decode the op-4 payload; returns the rules and the bytes consumed. `None` on a short or
     /// malformed payload (count above `MAX_COLLATERAL_MINTS`).
     pub fn decode(b: &[u8]) -> Option<(Self, usize)> {
-        if b.len() < 75 {
+        const F: usize = LAUNCH_FIXED_LEN;
+        if b.len() < F {
             return None;
         }
         let mut r = Self {
@@ -236,19 +279,30 @@ impl LaunchRules {
             allowed_oracle_modes: b[40],
             collateral_decimals: b[41],
             mark_pusher: rd_key(b, 42),
-            collateral_mint_count: b[74],
+            creation_bond_lamports: rd_u64(b, 74),
+            bond_treasury: rd_key(b, 82),
+            collateral_mint_count: b[114],
             collateral_mints: [[0u8; 32]; MAX_COLLATERAL_MINTS],
         };
         let n = r.collateral_mint_count as usize;
-        if n > MAX_COLLATERAL_MINTS || b.len() < 75 + 32 * n {
+        if n > MAX_COLLATERAL_MINTS || b.len() < F + 32 * n {
             return None;
         }
         let mut i = 0;
         while i < n {
-            r.collateral_mints[i] = rd_key(b, 75 + 32 * i);
+            r.collateral_mints[i] = rd_key(b, F + 32 * i);
             i += 1;
         }
-        Some((r, 75 + 32 * n))
+        Some((r, F + 32 * n))
+    }
+
+    /// The bond every InitMarket pays now.
+    pub fn eff_creation_bond_lamports(&self) -> u64 {
+        if self.creation_bond_lamports == 0 {
+            BUILD_DEFAULT_CREATION_BOND_LAMPORTS
+        } else {
+            self.creation_bond_lamports
+        }
     }
 
     pub fn eff_min_initial_margin_bps(&self) -> u64 {
@@ -285,6 +339,9 @@ impl LaunchRules {
     }
 }
 
+/// Fixed part of the op-4 payload (before the mint list).
+pub const LAUNCH_FIXED_LEN: usize = 115;
+
 /// `stored` 0 = `build`; otherwise `min(stored, build)` (tighten-only).
 pub fn tighten_u128(stored: u128, build: u128) -> u128 {
     if stored == 0 || stored > build {
@@ -315,8 +372,9 @@ pub struct BetaGate {
     pub default_wallet_cap_atoms: u128,
     pub max_open_oracle_age_slots: u64,
     pub launch: LaunchRules,
-    /// Markets launched through the gate (InitMarket on this deployment).
-    pub markets_created: u32,
+    /// LIVE markets on this deployment: +1 at every gated InitMarket, -1 when op 6 RELEASE
+    /// gives a terminal market's slot back (round 3; was the all-time `markets_created`).
+    pub markets_live: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -341,7 +399,20 @@ pub struct AllowEntry {
 pub struct CreatorRecord {
     pub bump: u8,
     pub creator: [u8; 32],
+    /// LIVE markets of this creator (round 3: a released market gives its slot back).
     pub markets: u32,
+}
+
+/// Round 3: one per gated market, created (and bonded) by its InitMarket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct MarketRecord {
+    pub bump: u8,
+    /// The live slot was given back (op 6 phase A); the bond may still be held.
+    pub released: bool,
+    pub creator: [u8; 32],
+    pub market: [u8; 32],
+    /// The bond paid at InitMarket (the PDA holds rent + this many lamports).
+    pub bond_lamports: u64,
 }
 
 /// Why the gate refused (mapped to `PercolatorError` 141..=149 by the processor; 146 is
@@ -365,6 +436,10 @@ pub enum Refusal {
     MarketLimit,
     /// 149: an opening fill would grow an asset side's open interest above the gate's cap.
     OiCap,
+    /// 150 (round 3): a fee change would RAISE a trade-path fee on a market that has traded.
+    FeeRaise,
+    /// 151 (round 3): op 6 RELEASE on a market that is still live (or nothing left to do).
+    MarketNotTerminal,
 }
 
 fn rd_u32(b: &[u8], o: usize) -> u32 {
@@ -417,9 +492,9 @@ impl BetaGate {
             return None;
         }
         if !all_zero(&b[6..8])
-            || !all_zero(&b[120..136])
+            || !all_zero(&b[128..136])
             || !all_zero(&b[204..208])
-            || !all_zero(&b[368..GATE_BODY_LEN])
+            || !all_zero(&b[400..GATE_BODY_LEN])
         {
             return None;
         }
@@ -449,8 +524,10 @@ impl BetaGate {
                 mark_pusher: rd_key(b, 208),
                 collateral_mint_count: b[4],
                 collateral_mints: mints,
+                creation_bond_lamports: rd_u64(b, 120),
+                bond_treasury: rd_key(b, 368),
             },
-            markets_created: rd_u32(b, 200),
+            markets_live: rd_u32(b, 200),
         };
         if g.valid() {
             Some(g)
@@ -471,6 +548,7 @@ impl BetaGate {
         b[40..72].copy_from_slice(&self.allowlist_authority);
         b[72..104].copy_from_slice(&self.guardian);
         b[104..120].copy_from_slice(&self.market_tvl_cap_atoms.to_le_bytes());
+        b[120..128].copy_from_slice(&self.launch.creation_bond_lamports.to_le_bytes());
         b[136..152].copy_from_slice(&self.default_wallet_cap_atoms.to_le_bytes());
         b[152..160].copy_from_slice(&self.max_open_oracle_age_slots.to_le_bytes());
         b[160..176].copy_from_slice(&self.launch.side_oi_cap_q.to_le_bytes());
@@ -478,12 +556,22 @@ impl BetaGate {
         b[184..192].copy_from_slice(&self.launch.min_maintenance_margin_bps.to_le_bytes());
         b[192..196].copy_from_slice(&self.launch.max_markets_per_creator.to_le_bytes());
         b[196..200].copy_from_slice(&self.launch.max_markets_total.to_le_bytes());
-        b[200..204].copy_from_slice(&self.markets_created.to_le_bytes());
+        b[200..204].copy_from_slice(&self.markets_live.to_le_bytes());
         b[208..240].copy_from_slice(&self.launch.mark_pusher);
         let mut i = 0;
         while i < MAX_COLLATERAL_MINTS {
             b[240 + 32 * i..272 + 32 * i].copy_from_slice(&self.launch.collateral_mints[i]);
             i += 1;
+        }
+        b[368..400].copy_from_slice(&self.launch.bond_treasury);
+    }
+
+    /// Where a forfeited bond goes: the configured treasury, else the gate admin.
+    pub fn bond_treasury(&self) -> [u8; 32] {
+        if self.launch.bond_treasury == [0u8; 32] {
+            self.admin
+        } else {
+            self.launch.bond_treasury
         }
     }
 
@@ -623,6 +711,138 @@ impl CreatorRecord {
     }
 }
 
+impl MarketRecord {
+    pub fn decode_body(b: &[u8]) -> Option<Self> {
+        if b.len() < MARKET_BODY_LEN || b[0] != MARKET_VERSION || b[2] > 1 {
+            return None;
+        }
+        if !all_zero(&b[3..8]) || !all_zero(&b[80..MARKET_BODY_LEN]) {
+            return None;
+        }
+        Some(Self {
+            bump: b[1],
+            released: b[2] == 1,
+            creator: rd_key(b, 8),
+            market: rd_key(b, 40),
+            bond_lamports: rd_u64(b, 72),
+        })
+    }
+
+    pub fn encode_body(&self, b: &mut [u8]) {
+        b[..MARKET_BODY_LEN].fill(0);
+        b[0] = MARKET_VERSION;
+        b[1] = self.bump;
+        b[2] = self.released as u8;
+        b[8..40].copy_from_slice(&self.creator);
+        b[40..72].copy_from_slice(&self.market);
+        b[72..80].copy_from_slice(&self.bond_lamports.to_le_bytes());
+    }
+}
+
+/// Round 3: what op 6 RELEASE sees of a market (read by the processor; pure here).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct ReleaseEvidence {
+    /// The market account is a CloseSlab tombstone (or gone): it can never trade again.
+    pub closed: bool,
+    /// The market is Resolved (header mode != Live): no open, no deposit, exits only.
+    pub resolved: bool,
+    /// Some asset side still holds a position / OI / a pending or stale leg.
+    pub positions_left: bool,
+    /// ABANDONED: at resolution the market's oracle had been dead for at least its
+    /// permissionless-resolve horizon (`resolved_slot - last_good_oracle_slot >=
+    /// permissionless_resolve_stale_slots != 0`) — what `ResolveStalePermissionless` needs.
+    pub abandoned: bool,
+    /// SHORTFALL: the resolved payout is not at par (the payout ledger is halted, or its rate
+    /// is below 1, or — before any claim captured the snapshot — the junior pool (the vault less
+    /// every senior claim) is below the winners' positive-PnL bound).
+    pub shortfall: bool,
+}
+
+/// What op 6 does with a bond.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BondTo {
+    /// CLEAN close: everything the record holds (bond + rent) goes back to the creator.
+    Creator,
+    /// UNCLEAN close: the bond goes to the bond treasury; the record's rent to the creator.
+    Treasury,
+}
+
+/// Op 6 RELEASE. `already_released` = phase A ran before.
+///
+/// * Phase A (free the live slot): the market is Resolved or closed — it can no longer be
+///   traded or deposited into. Runs at most once per market (the record's `released` flag).
+/// * Phase B (settle the bond, close the record): the market is closed, or Resolved with no
+///   position left on any side (every claim settled, so the evidence is final). CLEAN =
+///   Resolved, not abandoned, no shortfall, and the market account still readable (a market
+///   closed before its bond was settled forfeits: the evidence is gone — release BEFORE
+///   CloseSlab, which anyone can do right after resolution).
+///
+/// Returns `(free_slot_now, bond)`; `Err(MarketNotTerminal)` when nothing can happen yet.
+pub fn release_decision(
+    e: &ReleaseEvidence,
+    already_released: bool,
+) -> Result<(bool, Option<BondTo>), Refusal> {
+    let terminal = e.closed || e.resolved;
+    if !terminal {
+        return Err(Refusal::MarketNotTerminal);
+    }
+    let free_slot = !already_released;
+    let bond = if e.closed {
+        Some(BondTo::Treasury)
+    } else if e.positions_left {
+        None
+    } else if e.abandoned || e.shortfall {
+        Some(BondTo::Treasury)
+    } else {
+        Some(BondTo::Creator)
+    };
+    if !free_slot && bond.is_none() {
+        return Err(Refusal::MarketNotTerminal);
+    }
+    Ok((free_slot, bond))
+}
+
+/// The gate / creator LIVE counts after a release (saturating: a count never underflows).
+pub fn release_counts(gate_live: u32, creator_live: u32) -> (u32, u32) {
+    (gate_live.saturating_sub(1), creator_live.saturating_sub(1))
+}
+
+/// Lamport split of a settled record holding `total` lamports for a bond of `bond`:
+/// `(to_creator, to_treasury)`, always summing to `total` (nothing is created or burned).
+pub fn bond_split(total: u64, bond: u64, to: BondTo) -> (u64, u64) {
+    match to {
+        BondTo::Creator => (total, 0),
+        BondTo::Treasury => {
+            let b = core::cmp::min(bond, total);
+            (total - b, b)
+        }
+    }
+}
+
+/// The junior pool of a resolved market, as the engine's `kernel_residual` computes it: the
+/// vault less every senior claim (capital, insurance, backing-provider earnings, fresh
+/// backing principal), saturating.
+pub fn junior_pool(
+    vault: u128,
+    c_tot: u128,
+    insurance: u128,
+    provider_earnings: u128,
+    fresh_backing_atoms: u128,
+) -> u128 {
+    vault.saturating_sub(
+        c_tot
+            .saturating_add(insurance)
+            .saturating_add(provider_earnings)
+            .saturating_add(fresh_backing_atoms),
+    )
+}
+
+/// Round 3 fee rule (150): once a market has TRADED, a trade-path fee may only be lowered (or
+/// kept); before the first trade any value the handler itself accepts is allowed.
+pub fn fee_change_ok(current: u128, new: u128, traded: bool) -> bool {
+    new <= current || !traded
+}
+
 /// Sync slot `i` DOWN to `capital` (the portfolio's current on-chain capital; 0 for a closed or
 /// unreadable portfolio): `counted = min(counted, capital)`; a slot that reaches 0 is freed.
 /// Never raises a counter. Returns what was released.
@@ -724,11 +944,11 @@ pub fn check_launch(gate: &BetaGate, p: &LaunchParams) -> Result<(), Refusal> {
 pub fn admit_creation(gate: &BetaGate, creator_markets: u32) -> Result<(u32, u32), Refusal> {
     let r = &gate.launch;
     if creator_markets >= r.eff_max_markets_per_creator()
-        || gate.markets_created >= r.eff_max_markets_total()
+        || gate.markets_live >= r.eff_max_markets_total()
     {
         return Err(Refusal::MarketLimit);
     }
-    Ok((gate.markets_created + 1, creator_markets + 1))
+    Ok((gate.markets_live + 1, creator_markets + 1))
 }
 
 /// Admission of an OPENING fill for one side (before the oracle / OI / staleness checks).
@@ -790,7 +1010,7 @@ mod tests {
             default_wallet_cap_atoms: 100,
             max_open_oracle_age_slots: 0,
             launch: rules(),
-            markets_created: 0,
+            markets_live: 0,
         }
     }
 
@@ -806,22 +1026,24 @@ mod tests {
         let mut g = gate();
         g.flags = FLAG_REDUCE_ONLY;
         g.max_open_oracle_age_slots = 75;
-        g.markets_created = 4;
+        g.markets_live = 4;
         g.launch.side_oi_cap_q = 77;
         g.launch.min_initial_margin_bps = 2_000;
         g.launch.min_maintenance_margin_bps = 900;
         g.launch.max_markets_per_creator = 2;
         g.launch.max_markets_total = 9;
         g.launch.allowed_oracle_modes = 1 << ORACLE_MODE_HYBRID;
+        g.launch.creation_bond_lamports = 2 * BUILD_MIN_CREATION_BOND_LAMPORTS;
+        g.launch.bond_treasury = [4; 32];
         let mut b = [0u8; GATE_BODY_LEN];
         g.encode_body(&mut b);
         assert_eq!(BetaGate::decode_body(&b), Some(g));
         for (idx, what) in [
             (6usize, "reserved 6"),
             (7, "reserved 7"),
-            (121, "old counter bytes"),
+            (130, "reserved 128..136"),
             (205, "reserved 205"),
-            (370, "tail reserved"),
+            (405, "tail reserved"),
             (300, "unused mint slot"),
         ] {
             let mut bad = b;
@@ -829,8 +1051,11 @@ mod tests {
             assert_eq!(BetaGate::decode_body(&bad), None, "{what}");
         }
         let mut bad = b;
-        bad[0] = 1;
-        assert_eq!(BetaGate::decode_body(&bad), None, "version 1 layout");
+        bad[120..128].copy_from_slice(&1u64.to_le_bytes());
+        assert_eq!(BetaGate::decode_body(&bad), None, "a bond below the build minimum");
+        let mut bad = b;
+        bad[0] = 2;
+        assert_eq!(BetaGate::decode_body(&bad), None, "version 2 layout");
         let mut bad = b;
         bad[1] = 0x80;
         assert_eq!(BetaGate::decode_body(&bad), None, "unknown flag");
@@ -857,14 +1082,29 @@ mod tests {
         r.collateral_mints[1] = [8; 32];
         let mut out = alloc::vec::Vec::new();
         r.encode(&mut out);
-        assert_eq!(out.len(), 75 + 64);
+        r.creation_bond_lamports = BUILD_MAX_CREATION_BOND_LAMPORTS;
+        r.bond_treasury = [3; 32];
+        let mut out = alloc::vec::Vec::new();
+        r.encode(&mut out);
+        assert_eq!(out.len(), LAUNCH_FIXED_LEN + 64);
         assert_eq!(LaunchRules::decode(&out), Some((r, out.len())));
         assert_eq!(LaunchRules::decode(&out[..out.len() - 1]), None, "short");
         let mut dup = r;
         dup.collateral_mints[1] = [7; 32];
         assert!(!dup.valid(), "duplicate mint");
+        // Round 3: the bond is 0 (default 1 SOL) or within the build range; never off.
+        let mut b = rules();
+        assert_eq!(b.eff_creation_bond_lamports(), BUILD_DEFAULT_CREATION_BOND_LAMPORTS);
+        assert_eq!(BUILD_DEFAULT_CREATION_BOND_LAMPORTS, 1_000_000_000, "devnet default 1 SOL");
+        b.creation_bond_lamports = BUILD_MIN_CREATION_BOND_LAMPORTS - 1;
+        assert!(!b.valid(), "below the minimum");
+        b.creation_bond_lamports = BUILD_MAX_CREATION_BOND_LAMPORTS + 1;
+        assert!(!b.valid(), "above the ceiling");
+        b.creation_bond_lamports = BUILD_MIN_CREATION_BOND_LAMPORTS;
+        assert!(b.valid());
+        assert_eq!(b.eff_creation_bond_lamports(), BUILD_MIN_CREATION_BOND_LAMPORTS);
         let mut five = out.clone();
-        five[74] = 5;
+        five[LAUNCH_FIXED_LEN - 1] = 5;
         assert_eq!(LaunchRules::decode(&five), None, "count above 4");
     }
 
@@ -913,8 +1153,8 @@ mod tests {
             assert_eq!(CreatorRecord::decode_body(&bad), None, "reserved {idx}");
         }
         let mut bad = b;
-        bad[0] = 2;
-        assert_eq!(CreatorRecord::decode_body(&bad), None, "version");
+        bad[0] = 1;
+        assert_eq!(CreatorRecord::decode_body(&bad), None, "version 1 (all-time count)");
     }
 
     #[test]
@@ -1037,7 +1277,7 @@ mod tests {
         assert_eq!(admit_creation(&g, 1), Err(Refusal::MarketLimit), "tightened");
         g.launch.max_markets_per_creator = 99;
         assert_eq!(admit_creation(&g, 3), Err(Refusal::MarketLimit), "cannot loosen");
-        g.markets_created = BUILD_MAX_MARKETS_TOTAL;
+        g.markets_live = BUILD_MAX_MARKETS_TOTAL;
         assert_eq!(admit_creation(&g, 0), Err(Refusal::MarketLimit), "deployment total");
     }
 
@@ -1069,6 +1309,10 @@ mod tests {
         assert!(oi_growth_ok(10, 7, 5), "shrinks above the cap");
         assert!(oi_growth_ok(0, 5, 5), "cap exactly");
         assert!(!oi_growth_ok(0, 6, 5), "one over");
+        // Council prog832r2 mutant MP1 (`|| before > cap`): a side ALREADY above the cap may
+        // not grow further.
+        assert!(!oi_growth_ok(10, 11, 5), "above the cap and growing");
+        assert!(!oi_growth_ok(6, 7, 5), "just above the cap, one more");
     }
 
     #[test]
@@ -1088,6 +1332,86 @@ mod tests {
         assert_eq!(g.wallet_cap(&e), 100);
         e.cap_atoms = 7;
         assert_eq!(g.wallet_cap(&e), 7);
+    }
+
+    #[test]
+    fn market_record_roundtrip_and_strict_decode() {
+        let m = MarketRecord {
+            bump: 7,
+            released: true,
+            creator: [1; 32],
+            market: [2; 32],
+            bond_lamports: BUILD_DEFAULT_CREATION_BOND_LAMPORTS,
+        };
+        let mut b = [0u8; MARKET_BODY_LEN];
+        m.encode_body(&mut b);
+        assert_eq!(MarketRecord::decode_body(&b), Some(m));
+        for idx in [3usize, 7, 80, 95] {
+            let mut bad = b;
+            bad[idx] = 1;
+            assert_eq!(MarketRecord::decode_body(&bad), None, "reserved {idx}");
+        }
+        let mut bad = b;
+        bad[2] = 2;
+        assert_eq!(MarketRecord::decode_body(&bad), None, "released > 1");
+        assert_eq!(MarketRecord::decode_body(&[0u8; MARKET_BODY_LEN]), None, "zeroed (settled)");
+    }
+
+    #[test]
+    fn release_frees_the_slot_once_and_settles_the_bond_once() {
+        let live = ReleaseEvidence::default();
+        assert_eq!(release_decision(&live, false), Err(Refusal::MarketNotTerminal), "live market");
+        let resolved_busy = ReleaseEvidence { resolved: true, positions_left: true, ..live };
+        assert_eq!(release_decision(&resolved_busy, false), Ok((true, None)), "slot now, bond later");
+        assert_eq!(
+            release_decision(&resolved_busy, true),
+            Err(Refusal::MarketNotTerminal),
+            "nothing left to do until the positions are settled"
+        );
+        let clean = ReleaseEvidence { resolved: true, ..live };
+        assert_eq!(release_decision(&clean, false), Ok((true, Some(BondTo::Creator))));
+        assert_eq!(release_decision(&clean, true), Ok((false, Some(BondTo::Creator))), "phase B only");
+        for (e, what) in [
+            (ReleaseEvidence { abandoned: true, ..clean }, "abandoned"),
+            (ReleaseEvidence { shortfall: true, ..clean }, "shortfall"),
+            (ReleaseEvidence { closed: true, ..live }, "closed before settling"),
+            (ReleaseEvidence { closed: true, positions_left: true, ..live }, "closed (evidence gone)"),
+        ] {
+            assert_eq!(release_decision(&e, false), Ok((true, Some(BondTo::Treasury))), "{what}");
+        }
+        assert_eq!(release_counts(5, 2), (4, 1));
+        assert_eq!(release_counts(0, 0), (0, 0), "never underflows");
+        assert_eq!(bond_split(1_002_000, 1_000_000, BondTo::Creator), (1_002_000, 0));
+        assert_eq!(bond_split(1_002_000, 1_000_000, BondTo::Treasury), (2_000, 1_000_000));
+        assert_eq!(bond_split(500, 1_000_000, BondTo::Treasury), (0, 500), "never more than held");
+    }
+
+    #[test]
+    fn junior_pool_matches_the_engine_kernel_shape() {
+        assert_eq!(junior_pool(100, 30, 20, 5, 5), 40);
+        assert_eq!(junior_pool(100, 90, 20, 0, 0), 0, "saturates");
+        assert_eq!(junior_pool(100, u128::MAX, 1, 0, 0), 0, "overflowing seniors cover the vault");
+    }
+
+    #[test]
+    fn fees_only_go_down_once_traded() {
+        assert!(fee_change_ok(10, 20, false), "raise before the first trade");
+        assert!(fee_change_ok(10, 5, true), "lower after trading");
+        assert!(fee_change_ok(10, 10, true), "unchanged");
+        assert!(!fee_change_ok(10, 11, true), "raise after trading");
+    }
+
+    #[test]
+    fn creation_counts_are_live_counts() {
+        let mut g = gate();
+        g.markets_live = BUILD_MAX_MARKETS_TOTAL;
+        assert_eq!(admit_creation(&g, 0), Err(Refusal::MarketLimit), "full");
+        let (live, _) = release_counts(g.markets_live, 1);
+        g.markets_live = live;
+        assert_eq!(admit_creation(&g, 0), Ok((BUILD_MAX_MARKETS_TOTAL, 1)), "a release frees a slot");
+        assert_eq!(admit_creation(&g, BUILD_MAX_MARKETS_PER_CREATOR), Err(Refusal::MarketLimit));
+        let (_, mine) = release_counts(0, BUILD_MAX_MARKETS_PER_CREATOR);
+        assert_eq!(admit_creation(&g, mine).map(|r| r.1), Ok(BUILD_MAX_MARKETS_PER_CREATOR));
     }
 
     /// Council prog832 attacker PoC, as pure arithmetic: Deposit / Withdraw-without-the-suffix
@@ -1218,11 +1542,55 @@ mod kani_proofs {
         }
     }
 
+    /// Council prog832r2 MP1: a side never grows past the cap (whatever it held before).
+    #[kani::proof]
+    fn kani_oi_growth_never_grows_past_the_cap() {
+        let (b, a, cap): (u128, u128, u128) = (kani::any(), kani::any(), kani::any());
+        if oi_growth_ok(b, a, cap) {
+            assert!(a <= b || a <= cap);
+            assert!(!(a > b && a > cap));
+        }
+        kani::cover!(b > cap && a < b && oi_growth_ok(b, a, cap));
+    }
+
+    /// Round 3: the fee rule never lets a traded market's fee rise.
+    #[kani::proof]
+    fn kani_fee_never_rises_once_traded() {
+        let (c, n): (u128, u128) = (kani::any(), kani::any());
+        if fee_change_ok(c, n, true) {
+            assert!(n <= c);
+        }
+        kani::cover!(fee_change_ok(c, n, false) && n > c);
+    }
+
+    /// Round 3: a release never moves more lamports than the record holds, and the bond goes
+    /// to the creator only on a clean close (resolved, nothing left, not abandoned, no
+    /// shortfall, not closed before settlement).
+    #[kani::proof]
+    fn kani_release_refunds_only_clean_and_conserves() {
+        let e = ReleaseEvidence {
+            closed: kani::any(),
+            resolved: kani::any(),
+            positions_left: kani::any(),
+            abandoned: kani::any(),
+            shortfall: kani::any(),
+        };
+        let (total, bond): (u64, u64) = (kani::any(), kani::any());
+        if let Ok((_, Some(to))) = release_decision(&e, kani::any()) {
+            let (c, t) = bond_split(total, bond, to);
+            assert!(c as u128 + t as u128 == total as u128);
+            if to == BondTo::Creator {
+                assert!(e.resolved && !e.closed && !e.positions_left && !e.abandoned && !e.shortfall);
+            }
+            kani::cover!(to == BondTo::Creator);
+        }
+    }
+
     /// The creator / deployment counts stay within their effective limits.
     #[kani::proof]
     fn kani_creation_counts_bounded() {
         let g = BetaGate {
-            markets_created: kani::any(),
+            markets_live: kani::any(),
             launch: LaunchRules {
                 max_markets_per_creator: kani::any(),
                 max_markets_total: kani::any(),

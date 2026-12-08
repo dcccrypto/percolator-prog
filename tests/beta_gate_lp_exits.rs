@@ -364,6 +364,15 @@ impl Env {
                 AccountMeta::new_readonly(mint, false),
                 AccountMeta::new(gate_pda(), false),
                 AccountMeta::new(creator_pda(&a), false),
+                // Round 3: the market's `["beta_market", market]` record (receives the bond).
+                AccountMeta::new(
+                    Pubkey::find_program_address(
+                        &[bg::MARKET_SEED, market.as_ref()],
+                        &percolator_prog::id(),
+                    )
+                    .0,
+                    false,
+                ),
                 AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
             ],
             &[&admin, &market_kp],
