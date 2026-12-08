@@ -871,14 +871,15 @@ pub mod constants {
     pub const ORACLE_MODE_EWMA_MARK: u8 = 2;
     pub const ORACLE_MODE_AUTH_MARK: u8 = 3;
     /// v22dev item 3 (dev-gate): the oldest `last_good_oracle_slot` (in slots behind the
-    /// authenticated clock) at which a fill may still OPEN or GROW a position on an AUTH_MARK /
-    /// EWMA_MARK asset (`PercolatorError::OracleStaleOpen`). An age of exactly 150 still opens;
-    /// 151 is refused. 150 slots ~= 60 s at 400 ms, the v2.2 matcher's own
-    /// `DEFAULT_MAX_MARK_AGE_SLOTS`. Hard-coded (not per market) by owner decision
-    /// (dev-gate-decisions.md #831). Hybrid assets are NOT bound by the plain build (see
-    /// `open_oracle_age_bound`); the `beta-gate` image bounds them too (#832 E11). Manual assets
-    /// have no external price. Reductions, closes,
-    /// withdrawals and forced closes are never refused for staleness.
+    /// authenticated clock) at which a fill may still OPEN or GROW a position on an AUTH_MARK,
+    /// EWMA_MARK or Hybrid asset (`PercolatorError::OracleStaleOpen`). An age of exactly 150
+    /// still opens; 151 is refused. 150 slots ~= 60 s at 400 ms, the v2.2 matcher's own
+    /// `DEFAULT_MAX_MARK_AGE_SLOTS`. Hard-coded, not per market: a fix-seat decision
+    /// (dev-gate-decisions.md #831 D2), and Hybrid is bound by the orchestrator product call of
+    /// 8 Dec 2026 made under Khubair's 7 Dec 21:30 delegation (#831 D1 superseded; see
+    /// `open_oracle_age_bound`). Manual assets have no external price and are not bound.
+    /// Reductions, closes, withdrawals, margin and forced closes are never refused for
+    /// staleness.
     pub const OPEN_MAX_ORACLE_AGE_SLOTS: u64 = 150;
     // FIX (ADOPT upstream 01ec6161, "preserve Hybrid liquidation reward
     // provenance", adapted): `AssetOracleProfileV16::effective_price_provenance`
@@ -2123,10 +2124,10 @@ VaultLpMultiAssetMarket,
         InsuranceAuthorityFrozen = 138,
         /// v22dev item 3 (dev-gate): a fill that OPENS or GROWS a signing side's position on an
         /// asset whose last good oracle / mark observation (`last_good_oracle_slot`) is older than
-        /// `constants::OPEN_MAX_ORACLE_AGE_SLOTS` on an AUTH_MARK / EWMA_MARK asset (Hybrid and
-        /// Manual assets are not bound on the plain build; the `beta-gate` image also bounds
-        /// Hybrid, #832 E11). Never returned for a fill that only
-        /// reduces or closes, nor for the passive matcher LP of a CPI fill, nor for a forced close. Custom(140); 139 is #820's
+        /// `constants::OPEN_MAX_ORACLE_AGE_SLOTS` on an AUTH_MARK / EWMA_MARK / Hybrid asset
+        /// (Hybrid: the last ADVANCED external-oracle read; Manual assets are not bound). Never
+        /// returned for a fill that only reduces or closes, nor for the passive matcher LP of a
+        /// CPI fill, nor for a forced close. Custom(140); 139 is #820's
         /// `MaxFrontBpsInvalid`. SDK agent: `OracleStaleOpen = 140`.
         OracleStaleOpen = 140,
         // ── v22dev item 5 (dev-gate) beta gate, 141..=149 (ledger v22-allocations.md) ──
@@ -51132,31 +51133,42 @@ pub mod processor {
     }
 
     /// v22dev item 3: the open-staleness bound of an asset (slots its `last_good_oracle_slot`
-    /// may lag the clock before an open is refused), or `None` = not gated by this build.
-    /// The bound is measured against `last_good_oracle_slot`, which on these two modes only an
-    /// authority-signed instruction writes: ConfigureAuthMark / PushAuthMark /
-    /// PushAuthMarkDepth (AUTH_MARK) and ConfigureEwmaMark / PushEwmaMark (EWMA_MARK). No fill
-    /// or crank advances it on these modes (the one other write is the move to Recovery, after
-    /// which nothing opens).
+    /// may lag the clock before an open is refused), or `None` = not gated (Manual only).
+    /// AUTH_MARK and EWMA_MARK: `last_good_oracle_slot` is written only by an authority-signed
+    /// instruction: ConfigureAuthMark / PushAuthMark / PushAuthMarkDepth (AUTH_MARK) and
+    /// ConfigureEwmaMark / PushEwmaMark (EWMA_MARK). No fill or crank advances it on these modes
+    /// (the one other write is the move to Recovery, after which nothing opens).
     /// AUTH_MARK: the push IS the price, so a stalled pusher freezes a tradeable price: bound
     /// `OPEN_MAX_ORACLE_AGE_SLOTS`.
     /// EWMA_MARK: same bound. A trade print DOES move `mark_ewma_e6` / `mark_ewma_last_slot`
     /// (`update_hybrid_mark_after_trade_view`), but it does not refresh this bound: an
     /// EWMA_MARK market that is trading but receives no PushEwmaMark refuses OPENS 150 slots
-    /// after the last push (exits keep working). Deliberate (dev-gate-decisions.md #831):
+    /// after the last push (exits keep working). Deliberate (dev-gate-decisions.md #831 D3):
     /// keying on the trade-moved slot would let traders keep opens alive by printing to each
     /// other with no authority input. Pinned by
     /// `item3_ewma_mark_trade_prints_do_not_refresh_the_open_bound`.
-    /// Hybrid: NOT gated here (owner decision, dev-gate-decisions.md #831). Its after-hours
-    /// mode is a designed, tested feature (past `hybrid_soft_stale_slots` the target follows
-    /// the trade EWMA, under the after-hours fee floor) and a build-wide bound would remove it.
-    /// There is NO other stale-open stop for Hybrid in this build: the hard-stale stop
-    /// (`hard_stale_matured`) never fires while `permissionless_resolve_stale_slots` is 0,
-    /// the InitMarket default. A Hybrid market must therefore not launch on a PLAIN build; the
-    /// `beta-gate` (devnet beta) image bounds Hybrid opens by default with the same 150 slots,
-    /// tighten-only (`beta_gate_post`, fix832 decision E11). Manual: no external price, not gated.
+    /// Hybrid: same bound, on the age of the last good EXTERNAL oracle observation. For Hybrid,
+    /// `last_good_oracle_slot` is written only by ConfigureHybridOracle and by a crank whose
+    /// external read ADVANCED (a newer publish time; `hybrid_target_for_crank_view`), plus the
+    /// move to Recovery. After-hours trade prints move only the fallback EWMA
+    /// (`mark_ewma_e6`), so they never count as a fresh oracle observation for an open; nor does
+    /// a crank that re-reads an unchanged or rejected feed. Opens therefore stop 150 slots after
+    /// the last advanced external read: after-hours (soft-stale) trading keeps working for
+    /// reductions and closes, and for opens only within those 150 slots. The bound is the build
+    /// constant, not `hybrid_soft_stale_slots`: that per-asset value is the after-hours switch
+    /// (validated only != 0, typically a few slots), not an open bound, and a creator-set value
+    /// must not loosen it. Decided by the orchestrator under Khubair's 7 Dec 21:30 delegation (8
+    /// Dec 2026; dev-gate-decisions.md #831 D1 superseded). The all-trade stop for a long-dead
+    /// Hybrid feed stays `reject_trade_resolve_matured_live_view`
+    /// (`permissionless_resolve_stale_slots`, 0 = off at InitMarket).
+    /// Manual: no external price and no observation to age; not gated.
+    /// The `beta-gate` image applies this same bound (a gate value can only tighten it; fix832
+    /// E11 / round-3 R6) and, like this build, only to opens — exits are never refused.
     pub(crate) fn open_oracle_age_bound(profile: &state::AssetOracleProfileV16) -> Option<u64> {
-        if oracle_v16::profile_is_auth_mark(profile) || oracle_v16::profile_is_ewma_mark(profile) {
+        if oracle_v16::profile_is_auth_mark(profile)
+            || oracle_v16::profile_is_ewma_mark(profile)
+            || oracle_v16::profile_is_hybrid(profile)
+        {
             Some(constants::OPEN_MAX_ORACLE_AGE_SLOTS)
         } else {
             None
@@ -54005,10 +54017,10 @@ pub mod processor {
                     if !bg::oi_growth_ok(b.0, a.0, oi_cap) || !bg::oi_growth_ok(b.1, a.1, oi_cap) {
                         return Err(beta_err(bg::Refusal::OiCap));
                     }
-                    // AUTH_MARK / EWMA_MARK: the build bound, tightened by the gate. Hybrid (left
-                    // unbound by the plain build to keep after-hours trading): on the BETA it is
-                    // bounded the same way by default (fix832 decision E11: the beta trades 24/7
-                    // feeds; after-hours opens are off), tighten-only.
+                    // AUTH_MARK / EWMA_MARK / Hybrid: the build bound (#831 round 3 bounds Hybrid
+                    // on every build), tightened by the gate. The Hybrid fallback arm below dates
+                    // from fix832 E11, when the plain build left Hybrid unbound; it is now
+                    // unreachable for Hybrid and kept as a belt-and-braces default (round-3 R6).
                     let bound = match open_oracle_age_bound(&profile) {
                         Some(b) => Some(g.open_age_bound(b)),
                         None if oracle_v16::profile_is_hybrid(&profile) => {

@@ -53,9 +53,32 @@
 //!     M2 TradeNoCpi B-side guard deleted: `item3_trade_nocpi_b_side_only_open_refused`;
 //!     M3 BatchTradeNoCpi B-side guard deleted: `item3_batch_nocpi_stale_open_refused_on_either_side`;
 //!     M4 EWMA_MARK dropped from the bound: both `item3_ewma_mark_*` tests.
+//!
+//! Round 3 (fix seat fix831, after council prog831r2; orchestrator product call of 8 Dec 2026
+//! under Khubair's 7 Dec 21:30 delegation: Hybrid opens are bounded too, exits never refused).
+//! 23 tests (6 new: 4 Hybrid, the Hybrid boundary, Manual), matcher 2b08537, test binary from
+//! this file (logs: devnet/out/fix831-logs/r3/):
+//!   * round-2 head b6555b7a (`.so` 39b76b56..., Hybrid exempt): **3 RED / 20 GREEN**.
+//!     `item3_hybrid_stale_external_oracle_open_refused` (TradeCpi +2 FILLED at oracle age
+//!     1,000) and `item3_hybrid_bound_is_exactly_150_slots` (+1 FILLED at age 151) are stale
+//!     opens that went through; `item3_hybrid_after_hours_prints_and_a_frozen_feed_...` is RED
+//!     because the open at age 151 is answered by the engine's EngineLossStale (121), not by
+//!     the open guard (140).
+//!   * round-3 head (`.so` 2fb91e15...): **23 / 23 GREEN**.
+//!   * mutants of the round-3 source, one build each, every one RED:
+//!     M1 `>=`: both `*_bound_is_exactly_150_slots`; M2: `item3_trade_nocpi_b_side_only_open_refused`
+//!     + the Hybrid stale-open test; M3: `item3_batch_nocpi_stale_open_refused_on_either_side`;
+//!     M4: both `item3_ewma_mark_*`; H1 (Hybrid dropped = round 2): the 3 Hybrid tests above;
+//!     M6 (bound every mode, council prover's surviving mutant): `item3_manual_is_not_bound`;
+//!     M7 (Hybrid keyed on max(last_good_oracle_slot, mark_ewma_last_slot), i.e. a trade print
+//!     refreshes it): `item3_hybrid_bound_is_exactly_150_slots` (+1 FILLED at 151) and the
+//!     after-hours test.
 use litesvm::LiteSVM;
 use percolator::{SideV16, POS_SCALE};
-use percolator_prog::{ix::Instruction as ProgInstruction, state};
+use percolator_prog::{
+    ix::{CrankObservationHint, Instruction as ProgInstruction},
+    oracle_v16, state,
+};
 use solana_sdk::{
     account::Account,
     clock::Clock,
@@ -233,19 +256,55 @@ struct Env {
     upgrade_authority: Keypair,
     program_data: Pubkey,
     portfolio_account_len: usize,
-    /// Oracle mode EWMA_MARK (keeper = PushEwmaMark) instead of AUTH_MARK (PushAuthMark).
-    ewma: bool,
+    /// The asset's oracle mode (AUTH_MARK, EWMA_MARK, Hybrid or Manual) and how the keeper
+    /// refreshes it.
+    mode: Mode,
+    /// Hybrid only: the crank's portfolio (PermissionlessCrank needs one).
+    keeper_portfolio: Option<Pubkey>,
 }
+
+/// Oracle mode of the test asset.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Mode {
+    /// AUTH_MARK: the keeper pushes PushAuthMark (the devnet shape).
+    AuthMark,
+    /// EWMA_MARK: the keeper pushes PushEwmaMark.
+    EwmaMark,
+    /// ORACLE_MODE_HYBRID_AFTER_HOURS: one Pyth leg; the keeper cranks a NEWER Pyth publish
+    /// (an ADVANCED external read is the only thing that refreshes `last_good_oracle_slot`).
+    Hybrid,
+    /// Manual (the InitMarket default): no external price, no keeper.
+    Manual,
+}
+
+/// Hybrid: the Pyth feed id of the single leg.
+const HYBRID_FEED: [u8; 32] = [0x83; 32];
+/// Hybrid: the after-hours switch (past it the target follows the trade EWMA). Small, like the
+/// existing hybrid suites, so every "stale" case below is also after-hours.
+const HYBRID_SOFT_STALE_SLOTS: u64 = 10;
+/// Hybrid: Pyth publish-age limit of the read (`max_staleness_secs`).
+const HYBRID_MAX_STALENESS_SECS: u64 = 60;
+/// Hybrid: the test clock's unix time is `HYBRID_TS0 + slot` (1 s per slot, so consecutive
+/// slots have distinct publish times).
+const HYBRID_TS0: i64 = 1_700_000_000;
 
 impl Env {
     fn new() -> Self {
-        Self::new_mode(false)
+        Self::new_kind(Mode::AuthMark)
+    }
+
+    fn new_mode(ewma: bool) -> Self {
+        Self::new_kind(if ewma { Mode::EwmaMark } else { Mode::AuthMark })
     }
 
     /// `ewma = true`: the asset is configured EWMA_MARK (ConfigureEwmaMark, halflife 10 slots,
     /// `mark_min_fee` 0 so every priced trade print moves the mark, price-move cap 1 bps/slot)
     /// and the keeper pushes PushEwmaMark; otherwise AUTH_MARK / PushAuthMark (the devnet shape).
-    fn new_mode(ewma: bool) -> Self {
+    /// `Mode::Hybrid`: ConfigureHybridOracle with one Pyth leg (soft-stale 10 slots, same
+    /// 1 bps/slot price-move cap as EWMA so after-hours exits stay under the fee cap), and the
+    /// keeper cranks a newer Pyth publish. `Mode::Manual`: no oracle configured.
+    fn new_kind(mode: Mode) -> Self {
+        let ewma = mode == Mode::EwmaMark;
         let mut svm = LiteSVM::new();
         let program_id = percolator_prog::id();
         svm.add_program(
@@ -306,7 +365,8 @@ impl Env {
             upgrade_authority: Keypair::new(),
             program_data: Pubkey::default(),
             portfolio_account_len: state::portfolio_account_len_for_market_slots(1).unwrap(),
-            ewma,
+            mode,
+            keeper_portfolio: None,
         };
         let admin = env.admin.insecure_clone();
         env.send(
@@ -329,7 +389,7 @@ impl Env {
                 // at 10_000 any EWMA trade after >= 2 idle slots exceeds `max_trading_fee_bps`
                 // (EngineInvalidConfig, 14) -- exits included. 1 bps/slot keeps a 1,000-slot-stale
                 // EWMA exit tradeable (floor 1,000 bps), so only the item-3 guard decides.
-                max_price_move_bps_per_slot: if ewma { 1 } else { 10_000 },
+                max_price_move_bps_per_slot: if ewma || mode == Mode::Hybrid { 1 } else { 10_000 },
                 max_accrual_dt_slots: 1,
                 max_abs_funding_e9_per_slot: 0,
                 min_funding_lifetime_slots: 1,
@@ -367,14 +427,161 @@ impl Env {
             .unwrap();
         env.program_data = program_data;
         // Devnet oracle shape: AUTH_MARK, the keeper (here: admin = oracle authority) pushes.
-        if ewma {
-            env.configure_ewma_mark(PRICE).expect("configure ewma mark");
-            assert_eq!(env.oracle_mode(), 2, "EWMA_MARK");
-        } else {
-            env.configure_auth_mark(PRICE).expect("configure auth mark");
-            assert_eq!(env.oracle_mode(), 3, "AUTH_MARK");
+        match mode {
+            Mode::EwmaMark => {
+                env.configure_ewma_mark(PRICE).expect("configure ewma mark");
+                assert_eq!(env.oracle_mode(), 2, "EWMA_MARK");
+            }
+            Mode::AuthMark => {
+                env.configure_auth_mark(PRICE).expect("configure auth mark");
+                assert_eq!(env.oracle_mode(), 3, "AUTH_MARK");
+            }
+            Mode::Hybrid => {
+                env.configure_hybrid(PRICE).expect("configure hybrid oracle");
+                assert_eq!(env.oracle_mode(), 1, "HYBRID_AFTER_HOURS");
+                assert_eq!(env.last_good_oracle_slot(), env.slot());
+                let owner = Keypair::new();
+                let kp = env.portfolio(&owner, 0);
+                env.keeper_portfolio = Some(kp);
+            }
+            Mode::Manual => {
+                assert_eq!(env.oracle_mode(), 0, "MANUAL (InitMarket default)");
+            }
         }
         env
+    }
+
+    /// A Pyth price-update account (receiver-owned) for `HYBRID_FEED` at `publish_time`.
+    fn set_pyth(&mut self, price_e6: u64, publish_time: i64) -> Pubkey {
+        let mut data = vec![0u8; 134];
+        data[0..8].copy_from_slice(&[0x22, 0xf1, 0x23, 0x63, 0x9d, 0x7e, 0xf4, 0xcd]);
+        data[40] = 1;
+        data[41..73].copy_from_slice(&HYBRID_FEED);
+        data[73..81].copy_from_slice(&(price_e6 as i64).to_le_bytes());
+        data[81..89].copy_from_slice(&1u64.to_le_bytes());
+        data[89..93].copy_from_slice(&(-6i32).to_le_bytes());
+        data[93..101].copy_from_slice(&publish_time.to_le_bytes());
+        let key = Pubkey::new_unique();
+        self.svm
+            .set_account(
+                key,
+                Account {
+                    lamports: 1_000_000_000,
+                    data,
+                    owner: oracle_v16::PYTH_RECEIVER_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                },
+            )
+            .unwrap();
+        key
+    }
+
+    fn unix_ts(&self) -> i64 {
+        self.svm.get_sysvar::<Clock>().unix_timestamp
+    }
+
+    fn configure_hybrid(&mut self, price: u64) -> Result<u64, String> {
+        let (now_slot, now_unix_ts) = (self.slot(), self.unix_ts());
+        let leg = self.set_pyth(price, now_unix_ts);
+        let (observation_sequence, market_id) = (self.oracle_seq() + 1, self.market_id());
+        let (admin, m) = (self.admin.insecure_clone(), self.market);
+        self.send(
+            ProgInstruction::ConfigureHybridOracle {
+                market_id,
+                asset_index: 0,
+                now_slot,
+                now_unix_ts,
+                oracle_leg_count: 1,
+                oracle_leg_flags: 0,
+                max_staleness_secs: HYBRID_MAX_STALENESS_SECS,
+                hybrid_soft_stale_slots: HYBRID_SOFT_STALE_SLOTS,
+                mark_ewma_halflife_slots: 10,
+                mark_min_fee: 0,
+                invert: 0,
+                unit_scale: 0,
+                conf_filter_bps: 500,
+                oracle_leg_feeds: [HYBRID_FEED, [0u8; 32], [0u8; 32]],
+                observation_sequence,
+            },
+            vec![
+                AccountMeta::new(admin.pubkey(), true),
+                AccountMeta::new(m, false),
+                AccountMeta::new_readonly(leg, false),
+            ],
+            &[&admin],
+        )
+    }
+
+    /// Hybrid: a PermissionlessCrank of asset 0 at the current slot, with `leg` as its oracle
+    /// tail (or no tail: the after-hours fallback).
+    fn crank_hybrid(&mut self, leg: Option<Pubkey>) -> Result<u64, String> {
+        let kp = self.keeper_portfolio.expect("hybrid keeper portfolio");
+        self.crank_hybrid_portfolio(kp, leg)
+    }
+
+    /// Hybrid: a PermissionlessCrank of asset 0 naming `kp` as its portfolio (refreshes it).
+    fn crank_hybrid_portfolio(&mut self, kp: Pubkey, leg: Option<Pubkey>) -> Result<u64, String> {
+        let now_slot = self.slot();
+        let (payer, m) = (self.payer.pubkey(), self.market);
+        let mut accounts = vec![
+            AccountMeta::new(payer, true),
+            AccountMeta::new(m, false),
+            AccountMeta::new(kp, false),
+        ];
+        if let Some(leg) = leg {
+            accounts.push(AccountMeta::new_readonly(leg, false));
+        }
+        self.send(
+            ProgInstruction::PermissionlessCrank {
+                now_slot,
+                observations: vec![CrankObservationHint {
+                    asset_index: 0,
+                    oracle_accounts: leg.is_some() as u8,
+                }],
+            },
+            accounts,
+            &[],
+        )
+    }
+
+    /// Hybrid keeper: the feed publishes a NEW price at the current unix time and the crank
+    /// reads it (an advanced external read). Returns the Pyth account.
+    fn publish_and_crank(&mut self, price: u64) -> Pubkey {
+        let ts = self.unix_ts();
+        let leg = self.set_pyth(price, ts);
+        self.crank_hybrid(Some(leg)).expect("hybrid crank of a fresh Pyth publish");
+        leg
+    }
+
+    /// Hybrid keeper after a long gap: crank a newer publish, then keep cranking (the same
+    /// fresh read; it does not advance again) until the engine has caught the asset up to the
+    /// clock, then refresh every positioned portfolio (a crank that finds nothing to do for
+    /// one answers EngineNonProgress, 22, which is fine). Taking in a price after a gap leaves the
+    /// asset loss-stale (`slot_last < now`: a risk-increasing trade gets EngineLossStale, 121)
+    /// until the bounded catch-up (`max_accrual_dt_slots` = 1 here) completes. That is engine
+    /// behaviour, independent of the open-staleness guard (which answers 140).
+    fn publish_and_catch_up(&mut self, price: u64, positioned: &[Pubkey]) {
+        let leg = self.publish_and_crank(price);
+        let now = self.slot();
+        let mut cranks = 1;
+        while self.asset_slot_last() < now {
+            assert!(cranks < 2_000, "hybrid catch-up did not finish");
+            self.crank_hybrid(Some(leg)).expect("hybrid catch-up crank");
+            cranks += 1;
+        }
+        for p in positioned {
+            if let Err(e) = self.crank_hybrid_portfolio(*p, Some(leg)) {
+                assert!(e.contains("Custom(22)"), "refresh crank of a positioned portfolio: {e}");
+            }
+        }
+        println!("hybrid catch-up: {cranks} cranks to reach slot {now}");
+    }
+
+    fn asset_slot_last(&self) -> u64 {
+        let data = self.svm.get_account(&self.market).unwrap().data;
+        let (_, group) = state::read_market(&data).unwrap();
+        group.assets[0].slot_last
     }
 
     fn send(
@@ -418,6 +625,9 @@ impl Env {
     fn warp(&mut self, slot: u64) {
         let mut clock = self.svm.get_sysvar::<Clock>();
         clock.slot = slot;
+        if self.mode == Mode::Hybrid {
+            clock.unix_timestamp = HYBRID_TS0 + slot as i64;
+        }
         self.svm.set_sysvar::<Clock>(&clock);
     }
 
@@ -517,10 +727,14 @@ impl Env {
 
     /// The keeper's push at the current slot (PushAuthMark, or PushEwmaMark on EWMA_MARK).
     fn push_mark(&mut self, mark: u64) -> Result<u64, String> {
-        if self.ewma {
-            self.push_ewma_mark(mark)
-        } else {
-            self.push_auth_mark(mark)
+        match self.mode {
+            Mode::EwmaMark => self.push_ewma_mark(mark),
+            Mode::AuthMark => self.push_auth_mark(mark),
+            Mode::Hybrid => {
+                self.publish_and_crank(mark);
+                Ok(0)
+            }
+            Mode::Manual => panic!("Manual has no keeper push"),
         }
     }
 
@@ -1033,7 +1247,12 @@ fn shaped() -> (Env, Keypair, Pubkey, Keypair, Pubkey, Lp) {
 
 /// `shaped()` on an AUTH_MARK (`ewma = false`) or EWMA_MARK (`ewma = true`) asset.
 fn shaped_mode(ewma: bool) -> (Env, Keypair, Pubkey, Keypair, Pubkey, Lp) {
-    let mut env = Env::new_mode(ewma);
+    shaped_kind(if ewma { Mode::EwmaMark } else { Mode::AuthMark })
+}
+
+/// `shaped()` on an asset of oracle mode `mode` (not Manual: it needs a keeper).
+fn shaped_kind(mode: Mode) -> (Env, Keypair, Pubkey, Keypair, Pubkey, Lp) {
+    let mut env = Env::new_kind(mode);
     assert_eq!(
         env.permissionless_resolve_stale_slots(),
         0,
@@ -1347,4 +1566,200 @@ fn item3_ewma_mark_trade_prints_do_not_refresh_the_open_bound() {
     env.trade_nocpi(&ta, a, &tb, b, -Q)
         .expect("EWMA_MARK, 151 after push: both reduce, fills");
     assert_eq!((env.pos(a), env.pos(b)), (3 * Q, -8 * Q));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────────────────
+// Round 3 (council prog831r2, Clerk: goal part 1 "stale oracle or mark"). Orchestrator product
+// call, 8 Dec 2026, under Khubair's 7 Dec 21:30 delegation (dev-gate-decisions.md #831 D1
+// superseded): Hybrid opens are bounded too. A Hybrid open is refused (140) when the last
+// ADVANCED external oracle read is more than 150 slots old; reductions, closes, withdrawals,
+// margin and forced closes are never refused. After-hours trade prints and a crank that re-reads
+// an unchanged / rejected feed are NOT fresh observations. Manual (no external price) is not
+// bound.
+//   H1   Hybrid dropped from `open_oracle_age_bound` (= the round-2 tree)
+//        -> every `item3_hybrid_*_refused` test and `item3_hybrid_bound_is_exactly_150_slots`
+//   M6   bound EVERY mode (Manual too)             -> item3_manual_is_not_bound
+//   M7   Hybrid keyed on max(last_good_oracle_slot, mark_ewma_last_slot) (trade prints refresh)
+//        -> item3_hybrid_after_hours_prints_and_a_frozen_feed_do_not_refresh_the_open_bound
+// ─────────────────────────────────────────────────────────────────────────────────────────
+
+/// (b) Hybrid with a FRESH external oracle: opens fill on every route (the guard must not
+/// over-refuse Hybrid).
+#[test]
+fn item3_hybrid_fresh_oracle_open_fills() {
+    // shaped_kind already opened A long 5 and B short 10 via TradeCpi on a fresh read.
+    let (mut env, ta, a, tb, b, lp) = shaped_kind(Mode::Hybrid);
+    env.set_matcher_mark_age(&lp, 0);
+    let last = env.last_good_oracle_slot();
+    env.warp(last + 1);
+    env.trade_cpi(&ta, a, &lp, Q).expect("fresh Hybrid: TradeCpi open fills");
+    env.batch_cpi(&ta, a, &lp, Q).expect("fresh Hybrid: BatchTradeCpi open fills");
+    assert_eq!(env.pos(a), 7 * Q);
+    let tc = Keypair::new();
+    let c = env.portfolio(&tc, DEPOSIT);
+    env.trade_nocpi(&tc, c, &tb, b, -Q)
+        .expect("fresh Hybrid: TradeNoCpi where C opens short (B reduces) fills");
+    env.batch_nocpi(&tc, c, &ta, a, -Q)
+        .expect("fresh Hybrid: BatchTradeNoCpi where C grows short fills");
+    assert_eq!((env.pos(c), env.pos(b)), (-2 * Q, -9 * Q));
+}
+
+/// (a) Hybrid with a STALE external oracle (no advanced read for 1,000 slots: far past the
+/// soft-stale switch, i.e. after-hours): every OPEN route answers OracleStaleOpen (140).
+/// RED on the round-2 tree (Hybrid exempt: every one of these opens FILLED).
+#[test]
+fn item3_hybrid_stale_external_oracle_open_refused() {
+    let (mut env, ta, a, tb, b, lp) = shaped_kind(Mode::Hybrid);
+    env.set_matcher_mark_age(&lp, 0);
+    env.keeper_stalls();
+    assert!(env.slot() - env.last_good_oracle_slot() > HYBRID_SOFT_STALE_SLOTS);
+    let r = env.trade_cpi(&ta, a, &lp, 2 * Q);
+    assert_stale_open_refused(&r, "Hybrid stale 1000: TradeCpi taker open +2");
+    let r = env.batch_cpi(&ta, a, &lp, 2 * Q);
+    assert_stale_open_refused(&r, "Hybrid stale 1000: BatchTradeCpi taker open +2");
+    let r = env.trade_cpi(&tb, b, &lp, -2 * Q);
+    assert_stale_open_refused(&r, "Hybrid stale 1000: TradeCpi short grows -2");
+    let tc = Keypair::new();
+    let c = env.portfolio(&tc, DEPOSIT);
+    let td = Keypair::new();
+    let d = env.portfolio(&td, DEPOSIT);
+    let r = env.trade_nocpi(&tc, c, &td, d, Q);
+    assert_stale_open_refused(&r, "Hybrid stale 1000: TradeNoCpi both open");
+    let r = env.trade_nocpi(&ta, a, &tc, c, -Q);
+    assert_stale_open_refused(&r, "Hybrid stale 1000: TradeNoCpi B-only open");
+    let r = env.batch_nocpi(&tc, c, &ta, a, Q);
+    assert_stale_open_refused(&r, "Hybrid stale 1000: BatchTradeNoCpi A-only open");
+    assert_eq!(
+        (env.pos(a), env.pos(b), env.pos(c), env.pos(d)),
+        (5 * Q, -10 * Q, 0, 0),
+        "refused opens leave every position"
+    );
+}
+
+/// (c) Hybrid with a STALE external oracle: reductions, the exact close, batch reduces / closes,
+/// a TradeNoCpi where both sides reduce, and withdrawals all still go through (after-hours
+/// exits keep working).
+#[test]
+fn item3_hybrid_stale_reduce_close_and_withdraw_never_refused() {
+    let (mut env, ta, a, tb, b, lp) = shaped_kind(Mode::Hybrid);
+    env.set_matcher_mark_age(&lp, 0);
+    env.keeper_stalls();
+    env.trade_cpi(&ta, a, &lp, -3 * Q)
+        .expect("Hybrid stale: TradeCpi reduce 5 -> 2 fills");
+    assert_eq!(env.pos(a), 2 * Q);
+    env.trade_nocpi(&ta, a, &tb, b, -Q)
+        .expect("Hybrid stale: TradeNoCpi where both sides reduce fills");
+    assert_eq!((env.pos(a), env.pos(b)), (Q, -9 * Q));
+    env.trade_cpi(&ta, a, &lp, -Q)
+        .expect("Hybrid stale: TradeCpi exact close fills");
+    assert_eq!(env.pos(a), 0);
+    env.withdraw(&ta, a, 1_000)
+        .expect("Hybrid stale: a flat account withdraws");
+    env.batch_cpi(&tb, b, &lp, 4 * Q)
+        .expect("Hybrid stale: BatchTradeCpi reduce fills");
+    env.batch_cpi(&tb, b, &lp, 5 * Q)
+        .expect("Hybrid stale: BatchTradeCpi close fills");
+    assert_eq!(env.pos(b), 0);
+    env.withdraw(&tb, b, 1_000)
+        .expect("Hybrid stale: withdraw after closing");
+}
+
+/// The Hybrid bound is EXACTLY 150 slots after the last advanced external read: an open at age
+/// 150 fills (in after-hours: 150 > soft-stale 10), 151 is refused, a reduce at 151 fills, and
+/// a fresh Pyth publish cranked in re-opens.
+#[test]
+fn item3_hybrid_bound_is_exactly_150_slots() {
+    let (mut env, ta, a, _tb, b, lp) = shaped_kind(Mode::Hybrid);
+    env.set_matcher_mark_age(&lp, 0);
+    env.keeper_resumes();
+    let last = env.last_good_oracle_slot();
+    env.warp(last + 150);
+    env.trade_cpi(&ta, a, &lp, Q)
+        .expect("Hybrid oracle age exactly 150: the open fills");
+    assert_eq!(env.pos(a), 6 * Q);
+    assert_eq!(env.last_good_oracle_slot(), last, "a fill does not refresh the open bound");
+    env.warp(last + 151);
+    let r = env.trade_cpi(&ta, a, &lp, Q);
+    assert_stale_open_refused(&r, "Hybrid oracle age 151: taker open +1");
+    assert_eq!(env.pos(a), 6 * Q, "refused open leaves the position");
+    env.trade_cpi(&ta, a, &lp, -Q).expect("Hybrid oracle age 151: a reduce fills");
+    assert_eq!(env.pos(a), 5 * Q);
+    let s = env.slot() + 1;
+    env.warp(s);
+    env.publish_and_catch_up(PRICE, &[a, b, lp.account]);
+    assert_eq!(env.last_good_oracle_slot(), s, "a newer publish IS a fresh read");
+    env.trade_cpi(&ta, a, &lp, Q)
+        .expect("after a fresh Pyth publish is cranked in, the same open fills");
+    assert_eq!(env.pos(a), 6 * Q);
+}
+
+/// Hybrid after-hours: neither a trade print (it moves the fallback EWMA mark and its slot)
+/// nor a crank that re-reads an UNCHANGED feed (inside the publish-age limit: read OK but not
+/// advanced; past it: rejected, after-hours fallback) refreshes the open bound. Only a NEWER
+/// publish does.
+#[test]
+fn item3_hybrid_after_hours_prints_and_a_frozen_feed_do_not_refresh_the_open_bound() {
+    let (mut env, ta, a, tb, b, lp) = shaped_kind(Mode::Hybrid);
+    env.set_matcher_mark_age(&lp, 0);
+    // A fresh publish one slot later is the last ADVANCED read; `frozen` keeps its account.
+    let s0 = env.slot() + 1;
+    env.warp(s0);
+    let frozen = env.publish_and_crank(PRICE);
+    let last = env.last_good_oracle_slot();
+    assert_eq!(last, s0, "the newer publish advanced the read");
+    // Crank the SAME (unchanged) publish 20 slots later: inside the 60 s publish-age limit,
+    // the read succeeds but has not advanced.
+    env.warp(last + 20);
+    env.crank_hybrid(Some(frozen)).expect("crank of an unchanged feed");
+    assert_eq!(env.last_good_oracle_slot(), last, "an unchanged feed is not a fresh read");
+    // After-hours (past soft-stale 10): a priced print 1% above the mark (both sides reduce)
+    // moves the fallback EWMA mark and its slot.
+    env.warp(last + 100);
+    let (m0, _) = env.mark_ewma();
+    env.trade_nocpi_at(&ta, a, &tb, b, -Q, PRICE + PRICE / 100)
+        .expect("after-hours: a reduce at a new print fills");
+    let (m1, s1) = env.mark_ewma();
+    assert_ne!(m1, m0, "the after-hours print moved the EWMA mark");
+    assert_eq!(s1, last + 100, "mark_ewma_last_slot follows the print");
+    assert_eq!(env.last_good_oracle_slot(), last, "a trade print is not a fresh oracle read");
+    // Past the publish-age limit the same frozen feed is rejected; the crank falls back to the
+    // EWMA (after-hours) and still does not refresh the bound.
+    env.warp(last + 140);
+    env.crank_hybrid(Some(frozen)).expect("after-hours crank of a too-old feed falls back");
+    env.crank_hybrid(None).expect("after-hours crank without an oracle tail");
+    assert_eq!(env.last_good_oracle_slot(), last, "a rejected / absent read is not fresh");
+    // 151 slots after the last ADVANCED read (51 after the print, 11 after the cranks).
+    env.warp(last + 151);
+    let r = env.trade_cpi(&ta, a, &lp, Q);
+    assert_stale_open_refused(&r, "Hybrid 151 after the last advanced read: taker open");
+    let r = env.trade_nocpi(&ta, a, &tb, b, Q);
+    assert_stale_open_refused(&r, "Hybrid 151 after the last advanced read: both open");
+    assert_eq!((env.pos(a), env.pos(b)), (4 * Q, -9 * Q));
+    // Exits still fill; a NEWER publish re-opens.
+    env.trade_nocpi(&ta, a, &tb, b, -Q)
+        .expect("Hybrid 151: both reduce, fills");
+    env.publish_and_catch_up(PRICE, &[a, b, lp.account]);
+    assert_eq!(env.last_good_oracle_slot(), last + 151, "a newer publish IS a fresh read");
+    env.trade_cpi(&ta, a, &lp, Q).expect("after a newer publish the open fills");
+}
+
+/// Manual (the InitMarket default) has no external price and no observation to age: it is not
+/// bound. Its `last_good_oracle_slot` is 10,000 slots old here and opens still fill. Kills
+/// prover mutant M6 ("bound every mode").
+#[test]
+fn item3_manual_is_not_bound() {
+    let mut env = Env::new_kind(Mode::Manual);
+    assert!(
+        env.slot() - env.last_good_oracle_slot() > 150,
+        "Manual: the stored observation slot is far older than the bound"
+    );
+    let ta = Keypair::new();
+    let a = env.portfolio(&ta, DEPOSIT);
+    let tb = Keypair::new();
+    let b = env.portfolio(&tb, DEPOSIT);
+    env.trade_nocpi(&ta, a, &tb, b, 2 * Q)
+        .expect("Manual: TradeNoCpi open fills (not bound)");
+    env.batch_nocpi(&ta, a, &tb, b, Q)
+        .expect("Manual: BatchTradeNoCpi open fills (not bound)");
+    assert_eq!((env.pos(a), env.pos(b)), (3 * Q, -3 * Q));
 }
