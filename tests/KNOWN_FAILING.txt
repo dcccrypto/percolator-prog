@@ -57,7 +57,7 @@
 #    2  v16_nft_e2e                                  [UNDIAGNOSED - tracked]
 #
 # Reducing this list is tracked work, not a licence to ignore failures.
-# 2026-12-08 (v22dev/dev-prog, KNOWN_FAILING triage, readiness item 6): 24 entries REMOVED, they pass (every exit-path entry).
+# 2026-12-08 (v22dev/dev-prog, KNOWN_FAILING triage, readiness item 6): 25 entries REMOVED, they pass (every exit-path entry).
 # The "19 x sol_invoke_signed not available" cause above was wrong (the default host stub returns Ok).
 # Measured causes, fixed in tests/v16_wrapper.rs WITHOUT touching src/ or weakening a check:
 #   - the harness served no Clock; WithdrawInsurance / WithdrawInsuranceAsset read Clock::get()? and
@@ -81,8 +81,12 @@
 #   - the 5 f05_* (C-W-04 Recovery -> Resolved liveness): the fixture hand-zeroed a side's OI/counts but
 #     not its #386 raw_basis_sum_*_q, so the engine's audit scan refused the state (InvalidConfig, Custom 14)
 #     before the behaviour under test ran. No assertion changed.
-# Remaining entries (p2_fee_channel x2, f2_regression) have measured verdicts in
-# ~/v22launch-1208/devnet/out/dev-prog.md.
+#   - f2_regression_tag5_matched_close_*: since #386 A is re-derived floor(ADL_ONE*oi_eff/raw_basis_sum); the
+#     test now asserts A == that derivation, A < ADL_ONE and |dA| <= one rounding step (it asserted A exact).
+# The 2 entries left (p2_fee_channel_*) are NOT an exit path (the fee channel is off on devnet:
+# max_requested_fee_bps = 0). CI runs them against the DEPLOYED matcher line (P2_MATCHER_SO = MATCHER_DEPLOYED
+# 2b08537), which predates the GH#36 requested-fee floor fix; they assert the floor. Measured locally: both
+# pass against release/v22-matcher 4bf14108. Remove them when MATCHER_DEPLOYED moves to the RC matcher.
 
 #    1  BatchTradeCpi 14-leg x 4-tail exceeds the CU ceiling  [REAL FINDING - tracked]
 #       v16_cu is now 98 passed / 1 failed. The other ten former entries here are FIXED:
@@ -183,4 +187,3 @@ p2_fee_channel_refuses_without_taker_consent_or_above_protocol_max
 #  - 2026-12-04 (rc23 28470922 + engine e474de3d): q8_engine_liquidation_refusal_surface_is_pinned,
 #    v16_w2_autocrank_d63c4dc9_* and v16_wrapper_configuring_empty_asset_* now PASS and are removed
 #    (measured locally with scripts/local-test-env.sh: 2313 passed / 90 failed, failing set = this list).
-f2_regression_tag5_matched_close_on_a_latched_market_neither_deepens_nor_lifts
