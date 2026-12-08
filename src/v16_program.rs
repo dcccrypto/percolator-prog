@@ -50613,19 +50613,25 @@ pub mod processor {
         // payer authorized: the signed `fee_bps` on the no-CPI routes, the smaller of the taker's
         // signed rate and the LP's configured cap on the CPI routes. The fee is valued at the
         // engine's effective price (every caller passes it as `exec_price`, F-TRADENOCPI-FEE).
-        // Departure from upstream: a mark fee above the ceiling refuses the fill (below), as a
-        // fee above the market maximum always did here; upstream instead charges the ceiling and
-        // moves the average only as far as the collected fee pays for
-        // (`collected_fee_supported_mark`, upstream da010842 + c8cf4de8 #198, not in this tree).
-        // Second, related departure: this quote still carries the per-slot externality floor
-        // (`min_externality_bps` below), which upstream removed in 9aa74ea0 ("Quote no-CPI EWMA
-        // fees from mark move", also not in this tree; it prices only the mark move the fill
-        // actually causes). With the floor and refuse-not-clamp together, EVERY fill on an asset
-        // whose print can move the mark (EWMA, matured Hybrid) owes at least
-        // base + floor x max(side OI notional, trade notional) / trade notional, so a payer whose
-        // ceiling is the base (or an LP cap near it) is refused on every such fill, not only on
-        // mark-moving prints. Porting 9aa74ea0 changes the mark update on both trade routes and
-        // depends on the #198 quote shape, so it belongs with a #198 port in its own PR + council.
+        // Departures from upstream 5e286a61 inside this quote (all pre-existing in this tree; none
+        // of these upstream commits is here; full list with effects in
+        // docs/v22-inv046-fee-ceiling.md):
+        //  - refuse, not clamp: a quote above the ceiling refuses the fill (below). Upstream caps
+        //    the fee (248931b0) and moves the average only as far as the fee pays for (da010842,
+        //    then c8cf4de8 #198 `collected_fee_supported_mark`);
+        //  - the per-slot externality floor (`min_externality_bps`) is kept; upstream 9aa74ea0
+        //    removed it and quotes the post-trade mark move. With the floor and refuse-not-clamp,
+        //    every fill on an asset whose print can move the mark (EWMA, matured Hybrid) owes
+        //    about base + floor x max(side OI notional, trade notional) / trade notional, and is
+        //    refused at ANY signature once that exceeds the market maximum (a small close on a
+        //    busy market can be unexitable until OI shrinks);
+        //  - the move is priced toward the effective price (every caller passes it as
+        //    `exec_price`); upstream prices the move toward the accepted print (097bb451) and
+        //    values only the notional at the effective price;
+        //  - the fee notional rounds down (`trade_notional_floor`); upstream rounds up
+        //    (ff709511, `trade_fee_notional_ceil`);
+        //  - existing OI is valued at the effective price; upstream at
+        //    max(effective price, EWMA) (d3e7ae1f).
         // See docs/v22-inv046-fee-ceiling.md.
         let base = cfg.trade_fee_base_bps;
         let market_max_fee_bps = group.header.config.max_trading_fee_bps.get();
@@ -50657,6 +50663,7 @@ pub mod processor {
         }
         let asset = group.markets[asset_index].engine.asset;
         let effective_price = asset.effective_price.get();
+        // Upstream ff709511 rounds this up (trade_fee_notional_ceil); kept as floor (departure).
         let trade_notional = trade_notional_floor(size_q_abs, exec_price)?;
         let clamped_exec = oracle_v16::clamp_toward_engine_dt(
             effective_price,
@@ -50665,6 +50672,7 @@ pub mod processor {
             1,
         );
         let max_side_oi_q = core::cmp::max(asset.oi_eff_long_q.get(), asset.oi_eff_short_q.get());
+        // Upstream d3e7ae1f values OI at max(effective_price, mark_ewma_e6); kept (departure).
         let max_side_notional = risk_notional_ceil(max_side_oi_q, effective_price)?;
         let mark_externality_notional = core::cmp::max(max_side_notional, trade_notional)
             .checked_mul(2)
