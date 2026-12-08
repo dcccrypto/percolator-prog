@@ -25620,6 +25620,8 @@ fn cw04_fixture_with(absorbing_side_empty: bool, principal: u128, debt_b: u128) 
             group.assets[0].oi_eff_short_q = 0;
             group.assets[0].loss_weight_sum_short = 0;
             group.assets[0].stored_pos_count_short = 0;
+            // #386 (raw-basis A index): the side's raw basis sum must follow its legs too.
+            group.assets[0].raw_basis_sum_short_q = 0;
         }
         state::write_market(&mut market.data, &cfg, &group).unwrap();
     }
@@ -25953,6 +25955,8 @@ fn f05_f02_route3_open_ledger_still_hits_lock_active_through_the_wired_crank() {
     {
         let (cfg, mut group) = state::read_market(&f.market.data).unwrap();
         group.assets[0].oi_eff_long_q = 0;
+        // #386: the long side's raw basis sum follows its (now zero-basis) legs.
+        group.assets[0].raw_basis_sum_long_q = 0;
         state::write_market(&mut f.market.data, &cfg, &group).unwrap();
 
         let mut account = state::read_portfolio(&f.victim.data).unwrap();
@@ -26091,6 +26095,8 @@ fn f05_f02_lock_is_the_close_slot_available_gate_16955() {
         group.recovery_reason =
             Some(PermissionlessRecoveryReasonV16::ActiveBankruptCloseCannotProgress);
         group.assets[0].oi_eff_long_q = 0;
+        // #386: the long side's raw basis sum follows its (now zero-basis) legs.
+        group.assets[0].raw_basis_sum_long_q = 0;
         state::write_market(&mut f.market.data, &cfg, &group).unwrap();
 
         let mut account = state::read_portfolio(&f.victim.data).unwrap();

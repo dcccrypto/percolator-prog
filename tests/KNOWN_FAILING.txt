@@ -57,7 +57,7 @@
 #    2  v16_nft_e2e                                  [UNDIAGNOSED - tracked]
 #
 # Reducing this list is tracked work, not a licence to ignore failures.
-# 2026-12-08 (v22dev/dev-prog, KNOWN_FAILING triage, readiness item 6): 19 entries REMOVED, they pass.
+# 2026-12-08 (v22dev/dev-prog, KNOWN_FAILING triage, readiness item 6): 24 entries REMOVED, they pass (every exit-path entry).
 # The "19 x sol_invoke_signed not available" cause above was wrong (the default host stub returns Ok).
 # Measured causes, fixed in tests/v16_wrapper.rs WITHOUT touching src/ or weakening a check:
 #   - the harness served no Clock; WithdrawInsurance / WithdrawInsuranceAsset read Clock::get()? and
@@ -78,7 +78,11 @@
 #   - W4-PAYOUT + F-3/D-STAKE-1: a bound backing reserve pays its recorded owner and the admin drain is
 #     refused; the shutdown tests now pin the refusal and the owner's own withdrawal; the admin-drain
 #     "too early" probe no longer leans on the market-wide loss_stale_active byte E-LSA stopped reading; CloseSlab leaves a 16-byte tombstone, not zeroes.
-# The remaining v16_wrapper entries have measured causes in ~/v22launch-1208/devnet/out/dev-prog.md.
+#   - the 5 f05_* (C-W-04 Recovery -> Resolved liveness): the fixture hand-zeroed a side's OI/counts but
+#     not its #386 raw_basis_sum_*_q, so the engine's audit scan refused the state (InvalidConfig, Custom 14)
+#     before the behaviour under test ran. No assertion changed.
+# Remaining entries (p2_fee_channel x2, f2_regression) have measured verdicts in
+# ~/v22launch-1208/devnet/out/dev-prog.md.
 
 #    1  BatchTradeCpi 14-leg x 4-tail exceeds the CU ceiling  [REAL FINDING - tracked]
 #       v16_cu is now 98 passed / 1 failed. The other ten former entries here are FIXED:
@@ -171,11 +175,6 @@ p2_fee_channel_refuses_without_taker_consent_or_above_protocol_max
 # that flipped the market to Recovery, is now refused EngineInvalidConfig (Custom 14) by the engine, so
 # the Recovery -> Resolved route these tests walk is never entered. Engine behaviour on the new pin; the
 # fixture needs rebuilding against it.
-f05_f02_lock_is_the_close_slot_available_gate_16955
-f05_f02_pending_residual_ledger_is_never_booked_through_the_wired_crank
-f05_f02_route3_open_ledger_still_hits_lock_active_through_the_wired_crank
-f05_old_c_w_04_lock_assertions_must_now_fail - should panic
-f05_permissionless_crank_advances_recovery_to_resolved_and_unlocks_bystanders
 #
 # (4) 1 test (was 4), other engine behaviour changes on the new pin:
 #  - f2_regression_tag5_*: #386 re-derives each side's A index from its raw-basis sum after every change
