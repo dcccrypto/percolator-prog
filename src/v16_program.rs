@@ -53378,6 +53378,7 @@ pub mod processor {
             &portfolio_ai.key.to_bytes(),
             capital,
             amount,
+            positioned,
         )
         .map_err(beta_err)?;
         let entry_ai = entry_ai.ok_or_else(|| beta_err(bg::Refusal::NotAllowlisted))?;

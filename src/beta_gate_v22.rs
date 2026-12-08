@@ -641,16 +641,19 @@ pub fn sync_slot(entry: &mut AllowEntry, i: usize, capital: u128) -> u128 {
 /// Admission of a trader Deposit of `amount` into `portfolio`, whose capital BEFORE the deposit
 /// is `capital_before`. Syncs that portfolio's slot first (so money that already left cannot
 /// hold the cap), then counts the deposit. Order: allowlist (141), wallet cap / free slot (142).
-/// Returns the updated entry.
+/// `positioned` = the portfolio holds a position: a MARGIN TOP-UP, admitted for a wallet that
+/// has an entry even when it was delisted (`allowed = 0`) after opening, so margin defence never
+/// depends on the allowlister; it still counts against the wallet cap. Returns the entry.
 pub fn admit_deposit(
     gate: &BetaGate,
     entry: Option<&AllowEntry>,
     portfolio: &[u8; 32],
     capital_before: u128,
     amount: u128,
+    positioned: bool,
 ) -> Result<AllowEntry, Refusal> {
     let mut e = match entry {
-        Some(e) if e.allowed => *e,
+        Some(e) if e.allowed || positioned => *e,
         _ => return Err(Refusal::NotAllowlisted),
     };
     if *portfolio == [0u8; 32] {
@@ -916,26 +919,26 @@ mod tests {
     #[test]
     fn deposit_admission_order_slots_and_exact_boundaries() {
         let g = gate();
-        assert_eq!(admit_deposit(&g, None, &P1, 0, 1), Err(Refusal::NotAllowlisted));
+        assert_eq!(admit_deposit(&g, None, &P1, 0, 1, false), Err(Refusal::NotAllowlisted));
         assert_eq!(
-            admit_deposit(&g, Some(&entry(false)), &P1, 0, 1),
+            admit_deposit(&g, Some(&entry(false)), &P1, 0, 1, false),
             Err(Refusal::NotAllowlisted)
         );
-        let e = admit_deposit(&g, Some(&entry(true)), &P1, 0, 100).expect("cap exactly");
+        let e = admit_deposit(&g, Some(&entry(true)), &P1, 0, 100, false).expect("cap exactly");
         assert_eq!((e.deposited_atoms, e.slots[0]), (100, EntrySlot { portfolio: P1, counted: 100 }));
         assert_eq!(
-            admit_deposit(&g, Some(&entry(true)), &P1, 0, 101),
+            admit_deposit(&g, Some(&entry(true)), &P1, 0, 101, false),
             Err(Refusal::WalletDepositCap),
             "one atom over the wallet cap"
         );
         // The same portfolio, still holding its 100: a further atom is over the cap.
-        assert_eq!(admit_deposit(&g, Some(&e), &P1, 100, 1), Err(Refusal::WalletDepositCap));
+        assert_eq!(admit_deposit(&g, Some(&e), &P1, 100, 1, false), Err(Refusal::WalletDepositCap));
         // The money LEFT the portfolio (withdrawn without the gate suffix, or lost): the deposit
         // syncs the slot down to the capital first, so the cap is free again.
-        let e2 = admit_deposit(&g, Some(&e), &P1, 0, 100).expect("synced, then counted");
+        let e2 = admit_deposit(&g, Some(&e), &P1, 0, 100, false).expect("synced, then counted");
         assert_eq!(e2.deposited_atoms, 100);
         // A second portfolio takes a second slot.
-        let e3 = admit_deposit(&g, Some(&admit_deposit(&g, Some(&entry(true)), &P1, 0, 60).unwrap()), &P2, 0, 40)
+        let e3 = admit_deposit(&g, Some(&admit_deposit(&g, Some(&entry(true)), &P1, 0, 60, false).unwrap()), &P2, 0, 40, false)
             .expect("second slot");
         assert_eq!((e3.deposited_atoms, e3.slots[1].portfolio), (100, P2));
         // All slots busy: a new portfolio is refused (142).
@@ -945,12 +948,21 @@ mod tests {
             full.slots[i] = EntrySlot { portfolio: [100 + i as u8; 32], counted: 1 };
         }
         full.deposited_atoms = ENTRY_SLOTS as u128;
-        assert_eq!(admit_deposit(&g, Some(&full), &P1, 0, 1), Err(Refusal::WalletDepositCap));
+        assert_eq!(admit_deposit(&g, Some(&full), &P1, 0, 1, false), Err(Refusal::WalletDepositCap));
         let mut huge = entry(true);
         huge.cap_atoms = u128::MAX;
         huge.slots[0] = EntrySlot { portfolio: P2, counted: u128::MAX };
         huge.deposited_atoms = u128::MAX;
-        assert_eq!(admit_deposit(&g, Some(&huge), &P1, 0, 1), Err(Refusal::WalletDepositCap));
+        assert_eq!(admit_deposit(&g, Some(&huge), &P1, 0, 1, false), Err(Refusal::WalletDepositCap));
+        // A delisted wallet (allowed = 0) may still top up a POSITIONED portfolio (margin
+        // defence), counted against its cap; a flat one is refused; no entry at all is refused.
+        let delisted = entry(false);
+        assert_eq!(
+            admit_deposit(&g, Some(&delisted), &P1, 0, 10, true).map(|e| e.deposited_atoms),
+            Ok(10)
+        );
+        assert_eq!(admit_deposit(&g, Some(&delisted), &P1, 0, 101, true), Err(Refusal::WalletDepositCap));
+        assert_eq!(admit_deposit(&g, None, &P1, 0, 1, true), Err(Refusal::NotAllowlisted));
     }
 
     #[test]
@@ -1086,7 +1098,7 @@ mod tests {
         let mut e = entry(true);
         for _ in 0..10 {
             // deposit 100 into P1 (capital before = 0: the previous 100 was withdrawn)
-            e = admit_deposit(&g, Some(&e), &P1, 0, 100).expect("never stuck");
+            e = admit_deposit(&g, Some(&e), &P1, 0, 100, false).expect("never stuck");
             assert_eq!(e.deposited_atoms, 100);
         }
         let i = e.slot_of(&P1).unwrap();
@@ -1143,8 +1155,7 @@ mod kani_proofs {
         let portfolio = [which + 1; 32];
         let capital: u128 = kani::any();
         let amount: u128 = kani::any();
-        if let Ok(after) = admit_deposit(&g, Some(&e), &portfolio, capital, amount) {
-            assert!(e.allowed);
+        if let Ok(after) = admit_deposit(&g, Some(&e), &portfolio, capital, amount, kani::any()) {
             assert!(after.deposited_atoms <= g.wallet_cap(&after));
             assert!(after.slot_sum() == Some(after.deposited_atoms));
             assert!(e
