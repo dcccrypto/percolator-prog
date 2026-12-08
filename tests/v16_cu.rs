@@ -31371,6 +31371,8 @@ struct Inv046BatchCpiFill {
     market_after: Account,
     effective: u64,
     notional: u128,
+    /// The transaction's logs show the matcher program being invoked (the CPI was reached).
+    matcher_invoked: bool,
 }
 
 fn inv046_batchtradecpi_send_one_leg(
@@ -31378,6 +31380,27 @@ fn inv046_batchtradecpi_send_one_leg(
     max_fee_bps: u64,
     leg_fee_bps: u64,
     lp_cap_bps: u16,
+) -> Inv046BatchCpiFill {
+    inv046_cpi_send_one(kind, max_fee_bps, leg_fee_bps, lp_cap_bps, true)
+}
+
+/// The same fixture through the single-fill TradeCpi route (council progInv046r2 note 5: the
+/// TradeCpi ceiling on the deployed bytecode).
+fn inv046_tradecpi_send_one(
+    kind: Inv046MarkKind,
+    max_fee_bps: u64,
+    fee_bps: u64,
+    lp_cap_bps: u16,
+) -> Inv046BatchCpiFill {
+    inv046_cpi_send_one(kind, max_fee_bps, fee_bps, lp_cap_bps, false)
+}
+
+fn inv046_cpi_send_one(
+    kind: Inv046MarkKind,
+    max_fee_bps: u64,
+    leg_fee_bps: u64,
+    lp_cap_bps: u16,
+    batch: bool,
 ) -> Inv046BatchCpiFill {
     const PRICE: u64 = 1_000_000;
     const BASE_BPS: u64 = 10;
@@ -31444,7 +31467,7 @@ fn inv046_batchtradecpi_send_one_leg(
     let (taker_portfolio_id, _, taker_position_epoch) = env.portfolio_identity(taker_account);
     let (lp_portfolio_id, lp_matcher_sequence, lp_position_epoch) =
         env.portfolio_identity(lp_account);
-    let result = env.send(
+    let ix = if batch {
         ProgInstruction::BatchTradeCpi {
             account_a_portfolio_id: taker_portfolio_id,
             account_a_position_epoch: taker_position_epoch,
@@ -31460,7 +31483,24 @@ fn inv046_batchtradecpi_send_one_leg(
                 fee_bps: leg_fee_bps,
                 limit_price: 0,
             }],
-        },
+        }
+    } else {
+        ProgInstruction::TradeCpi {
+            account_a_portfolio_id: taker_portfolio_id,
+            account_a_position_epoch: taker_position_epoch,
+            account_b_portfolio_id: lp_portfolio_id,
+            account_b_position_epoch: lp_position_epoch,
+            market_id: 1,
+            account_b_matcher_sequence: lp_matcher_sequence,
+            asset_index: 0,
+            size_q: size_q as i128,
+            fee_bps: leg_fee_bps,
+            limit_price: 0,
+            backing_fee_cap_bps: 10_000,
+        }
+    };
+    let result = env.send(
+        ix,
         vec![
             AccountMeta::new(taker.pubkey(), true),
             AccountMeta::new(env.market, false),
@@ -31472,6 +31512,10 @@ fn inv046_batchtradecpi_send_one_leg(
         ],
         &[&taker],
     );
+    let matcher_invoke_log = format!("Program {matcher_program} invoke");
+    let matcher_invoked = last_logs()
+        .iter()
+        .any(|l| l.starts_with(&matcher_invoke_log));
     Inv046BatchCpiFill {
         result,
         capital_before,
@@ -31480,6 +31524,7 @@ fn inv046_batchtradecpi_send_one_leg(
         market_after: env.svm.get_account(&env.market).unwrap(),
         effective,
         notional: size_q * effective as u128 / POS_SCALE,
+        matcher_invoked,
     }
 }
 
@@ -31495,6 +31540,7 @@ fn inv046_batchtradecpi_one_leg(leg_fee_bps: u64, lp_cap_bps: u16) {
             market_after,
             effective: _,
             notional,
+            matcher_invoked: _,
         } = inv046_batchtradecpi_send_one_leg(
             Inv046MarkKind::Ewma,
             10_000,
@@ -31605,14 +31651,19 @@ fn v16_bpf_inv046_batchtradecpi_fills_exactly_at_the_quoted_ceiling() {
     }
 }
 
-/// Council progInv046 note 5: since the port, a BatchTradeCpi leg whose ceiling
-/// min(signed leg rate, LP matcher cap) is above the market's maximum trading fee is refused
-/// (InvalidInstruction, Custom(9)), on every oracle kind: the check in the fee quote runs before the
-/// kind dispatch. Same as upstream 5e286a61 (and as TradeCpi / the no-CPI routes). On the base the
-/// leg was pinned to the base fee, so the signed leg rate was never compared with the maximum.
-/// Here the market maximum is 1000 bps and the LP cap is 10_000. Proof of life on each kind: the
-/// same leg signed at exactly the maximum fills. A leg signed above the maximum whose LP caps the
-/// ceiling at or below the maximum is not refused (its ceiling is the LP cap), as upstream.
+/// Council progInv046 note 5 + progInv046r2 note 1: a BatchTradeCpi leg signed above the market's
+/// maximum trading fee is refused (InvalidInstruction, Custom(9)) BEFORE the matcher CPI, on every
+/// oracle kind and whatever the LP's matcher cap: upstream d7e131c0's `fee_bounds_ok`, as at
+/// upstream 5e286a61 src/v16_program.rs:10409-10434, and as our TradeCpi's up-front
+/// `fee_floor_pre > max_trading_fee_bps` check. On the base the leg was pinned to the base fee,
+/// so the signed leg rate was never compared with the maximum; at cf9745c4 (round 2) only the
+/// quote compared min(leg, LP cap) with the maximum, after the matcher CPI, so a leg above the
+/// maximum with an LP cap at or below it filled at the cap (the third case, which this test
+/// asserted as a fill in round 2 and now asserts refused, as upstream does).
+/// Here the market maximum is 1000 bps. Proof of life on each kind: the same leg signed at
+/// exactly the maximum fills, through the matcher. Hybrid is not in the kinds loop (the fixture
+/// has no Hybrid setup); the check reads only the signed rate, the base and the maximum, before
+/// any per-kind code, so it cannot differ by kind.
 #[test]
 fn v16_bpf_inv046_batchtradecpi_refuses_a_leg_signed_above_the_market_max_on_every_kind() {
     const MAX_BPS: u64 = 1_000;
@@ -31642,6 +31693,10 @@ fn v16_bpf_inv046_batchtradecpi_refuses_a_leg_signed_above_the_market_max_on_eve
             fill.capital_before, fill.capital_after,
             "{kind:?}: nothing charged"
         );
+        assert!(
+            !fill.matcher_invoked,
+            "{kind:?}: an above-max leg is refused before the matcher CPI"
+        );
 
         let fill = inv046_batchtradecpi_send_one_leg(kind, MAX_BPS, MAX_BPS, 10_000);
         fill.result.unwrap_or_else(|e| {
@@ -31652,16 +31707,140 @@ fn v16_bpf_inv046_batchtradecpi_refuses_a_leg_signed_above_the_market_max_on_eve
             fee <= (fill.notional * MAX_BPS as u128).div_ceil(10_000),
             "{kind:?}: charged {fee} atoms, above the {MAX_BPS} bps signed"
         );
-
-        let fill = inv046_batchtradecpi_send_one_leg(kind, MAX_BPS, MAX_BPS + 1, MAX_BPS as u16);
-        fill.result.unwrap_or_else(|e| {
-            panic!("{kind:?}: leg signed above the max but LP cap == max: ceiling is the cap: {e}")
-        });
-        let fee = fill.capital_before - fill.capital_after;
         assert!(
-            fee <= (fill.notional * MAX_BPS as u128).div_ceil(10_000),
-            "{kind:?}: charged {fee} atoms, above the LP cap of {MAX_BPS} bps"
+            fill.matcher_invoked,
+            "{kind:?}: positive control: the fill at the max went through the matcher"
         );
+
+        // Leg above the max, LP cap == max: refused before the matcher (upstream d7e131c0). In
+        // round 2 (no pre-matcher bound) this filled at the LP cap.
+        let fill = inv046_batchtradecpi_send_one_leg(kind, MAX_BPS, MAX_BPS + 1, MAX_BPS as u16);
+        let e = fill.result.expect_err(&format!(
+            "{kind:?}: leg signed above the max with LP cap == max must be refused, as upstream"
+        ));
+        assert!(
+            e.contains("Custom(9)"),
+            "{kind:?}: above-max refusal (LP cap == max) is InvalidInstruction: {e}"
+        );
+        assert_eq!(
+            fill.market_after, fill.market_before,
+            "{kind:?}: nothing persisted (LP cap == max)"
+        );
+        assert_eq!(
+            fill.capital_before, fill.capital_after,
+            "{kind:?}: nothing charged (LP cap == max)"
+        );
+        assert!(
+            !fill.matcher_invoked,
+            "{kind:?}: refused before the matcher CPI (LP cap == max)"
+        );
+    }
+}
+
+/// Adapted port of upstream's d7e131c0 regression
+/// `v16_attack_batch_tradecpi_fee_bps_rejects_before_hostile_matcher_cpi` (still at upstream
+/// 5e286a61 tests/invariants/cu/inv_036_fee_destination_and_policy_version_integrity.rs:1342).
+/// Upstream uses a hostile matcher whose invocation fails a distinct way; this tree has no hostile
+/// matcher artifact, so the sentinel here is the transaction log: a refusal must come before
+/// "Program <matcher> invoke" is logged. Over-fee legs (max + 1, 10_001 and u64::MAX on a market
+/// whose maximum is 10_000, against LP caps 10_000 and 100) are refused with InvalidInstruction
+/// (Custom 9) without invoking the matcher and without persisting anything. Control: a valid
+/// leg (100 bps) reaches the matcher. Without the pre-matcher bound (round-2 head cf9745c4) every
+/// over-fee case here reaches the matcher and fills at min(leg, LP cap) <= max.
+#[test]
+fn v16_bpf_inv046_batchtradecpi_fee_bps_rejects_before_matcher_cpi() {
+    const MAX_BPS: u64 = 10_000;
+    let control = inv046_batchtradecpi_send_one_leg(Inv046MarkKind::Plain, MAX_BPS, 100, 10_000);
+    control
+        .result
+        .unwrap_or_else(|e| panic!("control: a 100 bps leg fills through the matcher: {e}"));
+    assert!(
+        control.matcher_invoked,
+        "control: the sentinel sees the matcher CPI on a valid leg"
+    );
+    for lp_cap_bps in [10_000u16, 100] {
+        for bad_fee in [MAX_BPS + 1, u64::MAX] {
+            let label = format!("leg signed {bad_fee} bps, max {MAX_BPS}, LP cap {lp_cap_bps}");
+            let fill = inv046_batchtradecpi_send_one_leg(
+                Inv046MarkKind::Plain,
+                MAX_BPS,
+                bad_fee,
+                lp_cap_bps,
+            );
+            let e = fill
+                .result
+                .expect_err(&format!("{label}: over-fee BatchTradeCpi must be refused"));
+            eprintln!("INV046 {label}: refused: {e}");
+            assert!(
+                e.contains("Custom(9)"),
+                "{label}: refused as InvalidInstruction: {e}"
+            );
+            assert!(
+                !fill.matcher_invoked,
+                "{label}: refused BEFORE the matcher CPI (no matcher invoke in the logs)"
+            );
+            assert_eq!(fill.market_after, fill.market_before, "{label}: nothing persisted");
+            assert_eq!(fill.capital_before, fill.capital_after, "{label}: nothing charged");
+        }
+    }
+}
+
+/// Council progInv046r2 note 5 (prover mutant M2 on the .so): the TradeCpi ceiling
+/// min(fee_bps - requested - util, LP cap) on the deployed bytecode. On the EWMA fixture a 10-unit
+/// TradeCpi quotes base 10 + mark fee = 91 bps (the deployed matcher requests no P2 fee and the
+/// asset has no growth record, so requested = util = 0). A ceiling of exactly 91 bps, from the
+/// taker's signed rate or from the LP's matcher cap, fills and pays exactly 91 bps of the notional
+/// at the effective price; 90 bps is refused with Custom(14) and nothing persisted. Reverting the
+/// TradeCpi ceiling to the old base pin (`cfg_pre.trade_fee_base_bps`) refuses the 91 bps fills.
+#[test]
+fn v16_bpf_inv046_tradecpi_fills_exactly_at_the_quoted_ceiling() {
+    const QUOTED_BPS: u64 = 91;
+    for (fee_bps, lp_cap_bps) in [
+        (QUOTED_BPS, 10_000u16),
+        (10_000, QUOTED_BPS as u16),
+        (QUOTED_BPS - 1, 10_000),
+        (10_000, (QUOTED_BPS - 1) as u16),
+    ] {
+        let ceiling = core::cmp::min(fee_bps, u64::from(lp_cap_bps));
+        let label = format!("TradeCpi signed {fee_bps} bps, LP cap {lp_cap_bps} bps");
+        let fill = inv046_tradecpi_send_one(Inv046MarkKind::Ewma, 10_000, fee_bps, lp_cap_bps);
+        if ceiling >= QUOTED_BPS {
+            fill.result.unwrap_or_else(|e| {
+                panic!("{label}: must fill at the quoted {QUOTED_BPS} bps: {e}")
+            });
+            let fee = fill.capital_before - fill.capital_after;
+            eprintln!(
+                "INV046 {label}: ok, taker charged {fee} atoms = {} bps of notional {}",
+                (fee * 10_000).div_ceil(fill.notional),
+                fill.notional
+            );
+            assert_eq!(
+                fee,
+                (fill.notional * QUOTED_BPS as u128).div_ceil(10_000),
+                "{label}: pays exactly the quoted base + mark fee ({QUOTED_BPS} bps)"
+            );
+            assert_ne!(
+                fill.market_after, fill.market_before,
+                "{label}: the fill persisted"
+            );
+        } else {
+            let e = fill.result.expect_err(&format!(
+                "{label}: one bps under the quoted {QUOTED_BPS} bps must be refused"
+            ));
+            eprintln!("INV046 {label}: refused: {e}");
+            assert!(
+                e.contains("Custom(14)"),
+                "{label}: fee-above-ceiling refusal: {e}"
+            );
+            assert_eq!(
+                fill.market_after, fill.market_before,
+                "{label}: nothing persisted"
+            );
+            assert_eq!(
+                fill.capital_before, fill.capital_after,
+                "{label}: nothing charged"
+            );
+        }
     }
 }
 
