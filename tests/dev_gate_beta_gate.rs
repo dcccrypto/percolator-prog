@@ -898,24 +898,6 @@ impl Env {
         .expect("push auth mark");
     }
 
-    /// The keeper pushes the auth mark at `mark_e6`.
-    fn push_mark_at(&mut self, mark_e6: u64) -> Result<u64, String> {
-        let (now_slot, observation_sequence, market_id) =
-            (self.slot(), self.seqs().oracle_observation + 1, self.market_id());
-        let (k, m) = (self.keeper.insecure_clone(), self.market);
-        self.send(
-            ProgInstruction::PushAuthMark {
-                asset_index: 0,
-                market_id,
-                now_slot,
-                mark_e6,
-                observation_sequence,
-            },
-            vec![AccountMeta::new(k.pubkey(), true), AccountMeta::new(m, false)],
-            &[&k],
-        )
-    }
-
     fn last_good_oracle_slot(&self) -> u64 {
         state::read_asset_oracle_profile(&self.svm.get_account(&self.market).unwrap().data, 0)
             .unwrap()
@@ -1426,9 +1408,9 @@ impl Env {
     }
 
     /// Round 4: tag 51 UpdateBackingFeePolicy on asset 0's `domain` (0 long, 1 short) by the
-    /// market's insurance authority (its creator).
-    fn set_backing_fee(&mut self, domain: u16, fee_bps: u16) -> Result<u64, String> {
-        let (c, m, market_id) = (self.creator.insecure_clone(), self.market, self.market_id());
+    /// asset's insurance authority `ins` (see `place_insurance_authority`).
+    fn set_backing_fee(&mut self, ins: &Keypair, domain: u16, fee_bps: u16) -> Result<u64, String> {
+        let (c, m, market_id) = (ins.insecure_clone(), self.market, self.market_id());
         let seqs = self.seqs();
         let policy_sequence = if domain % 2 == 0 { seqs.backing_fee_long } else { seqs.backing_fee_short } + 1;
         self.send(
@@ -1441,6 +1423,45 @@ impl Env {
             },
             vec![AccountMeta::new(c.pubkey(), true), AccountMeta::new(m, false)],
             &[&c],
+        )
+    }
+
+    /// Make `m` (a market of this env's mint) the CURRENT market (its vault and authority).
+    fn select_market(&mut self, m: Pubkey) {
+        let va = Pubkey::find_program_address(&[b"vault", m.as_ref()], &self.program_id).0;
+        self.market = m;
+        self.vault_authority = va;
+        self.vault = canonical_vault_ata(&va, &self.mint);
+    }
+
+    /// Test-only: place a signable key as asset 0's insurance authority. In production it is the
+    /// market's stake `vault_auth` (FROZEN at InitMarket, authfreeze-d5d3ee7), which signs
+    /// `UpdateBackingFeePolicy` by CPI; the beta fee rule judges the change, not the signer.
+    fn place_insurance_authority(&mut self, k: &Pubkey) {
+        let m = self.market;
+        let mut acct = self.svm.get_account(&m).unwrap();
+        let mut profile = state::read_asset_oracle_profile(&acct.data, 0).unwrap();
+        profile.insurance_authority = k.to_bytes();
+        state::write_asset_oracle_profile(&mut acct.data, 0, &profile).unwrap();
+        self.svm.set_account(m, acct).unwrap();
+    }
+
+    /// ClosePortfolio by its owner (after its claims are settled).
+    fn close_portfolio(&mut self, owner: &Keypair, portfolio: Pubkey) -> Result<u64, String> {
+        let (portfolio_id, expected_sequence, position_epoch) = self.identity(portfolio);
+        let m = self.market;
+        self.send(
+            ProgInstruction::ClosePortfolio {
+                portfolio_id,
+                expected_sequence,
+                position_epoch,
+            },
+            vec![
+                AccountMeta::new(owner.pubkey(), true),
+                AccountMeta::new(m, false),
+                AccountMeta::new(portfolio, false),
+            ],
+            &[owner],
         )
     }
 
@@ -2320,7 +2341,7 @@ fn beta_codec_roundtrip_and_strictness() {
     rules.collateral_mints[0] = [1; 32];
     rules.collateral_mints[1] = [2; 32];
     let b = ProgInstruction::BetaGateSetLaunch { rules: Box::new(rules) }.encode();
-    assert_eq!(b.len(), 2 + 115 + 64);
+    assert_eq!(b.len(), 2 + bg::LAUNCH_FIXED_LEN + 64); // round 4: 123 + 32 x mints
     assert_eq!(ProgInstruction::decode(&b).unwrap().encode(), b);
     let mut long = b.clone();
     long.push(0);
@@ -2332,7 +2353,10 @@ fn beta_codec_roundtrip_and_strictness() {
     assert_eq!(ProgInstruction::BetaGateRelease.encode(), vec![127, 6]);
     assert_eq!(ProgInstruction::decode(&[127, 6]).unwrap(), ProgInstruction::BetaGateRelease);
     assert!(ProgInstruction::decode(&[127, 6, 0]).is_err(), "op 6 takes no payload");
-    assert!(ProgInstruction::decode(&[127, 7]).is_err(), "unknown op");
+    assert_eq!(ProgInstruction::BetaGateEvict.encode(), vec![127, 7]);
+    assert_eq!(ProgInstruction::decode(&[127, 7]).unwrap(), ProgInstruction::BetaGateEvict);
+    assert!(ProgInstruction::decode(&[127, 7, 0]).is_err(), "op 7 takes no payload");
+    assert!(ProgInstruction::decode(&[127, 8]).is_err(), "unknown op");
     let a = ProgInstruction::BetaAllowlist {
         wallet: [9; 32],
         allowed: 1,
@@ -2918,14 +2942,15 @@ fn beta_r4_idle_empty_market_is_evicted_by_a_stranger_after_its_horizon_and_forf
     env.init_market_as(&sam, true).expect("the freed slot is reusable");
 
     // A market with USER MONEY is never evictable: an allowlisted trader deposits into ms[1].
-    env.market = ms[1];
+    env.select_market(ms[1]);
+    env.configure_auth_mark().expect("sam configures ms[1]'s oracle");
     let t = env.trader();
     assert_err(&env.evict(ms[1], sam.pubkey()), E_NOT_EVICTABLE, "a funded market");
     // ...and once the money left (a flat withdraw) it is idle and empty again.
     env.withdraw(&t, DEPOSIT, false).expect("the trader withdraws everything");
     env.evict(ms[1], sam.pubkey()).expect("empty again: evictable");
     // A resolved market is not evictable (op 6 RELEASE is its path).
-    env.market = ms[2];
+    env.select_market(ms[2]);
     env.resolve_market().expect("sam resolves ms[2]");
     assert_err(&env.evict(ms[2], sam.pubkey()), E_NOT_EVICTABLE, "resolved: RELEASE instead");
     env.release(ms[2], sam.pubkey()).expect("clean release");
@@ -2977,9 +3002,19 @@ fn resolved_and_claimed() -> (Env, Lp, Trader, Trader) {
     (env, lp, a, b)
 }
 
+/// ...and every portfolio closed (the terminal-empty state CloseSlab needs).
+fn resolved_and_torn_down() -> Env {
+    let (mut env, lp, a, b) = resolved_and_claimed();
+    for (k, p) in [(&a.kp, a.portfolio), (&b.kp, b.portfolio), (&lp.owner, lp.account)] {
+        let k = k.insecure_clone();
+        env.close_portfolio(&k, p).expect("ClosePortfolio after the claim");
+    }
+    env
+}
+
 #[test]
 fn beta_r4_clean_close_via_closeslab_refunds_the_creator_on_a_traded_market() {
-    let (mut env, _lp, _a, _b) = resolved_and_claimed();
+    let mut env = resolved_and_torn_down();
     let (m, c, t, admin) = (env.market, env.creator.pubkey(), env.treasury, env.admin.pubkey());
     assert!(c != admin && c != t && t != admin, "three different wallets");
     let held = env.lamports(&market_pda(&m));
@@ -3053,57 +3088,89 @@ fn beta_r4_release_then_closeslab_in_one_transaction_refunds_the_creator() {
 
 #[test]
 fn beta_r4_shortfall_market_forfeits_its_bond_to_the_treasury() {
-    // Council prog832r3 finding 3 / mutant MX1: a resolved market whose winner is NOT paid at
-    // par (a bankrupt loser, no insurance) is an UNCLEAN close: the bond goes to the treasury.
-    let mut env = Env::gated();
-    let lp = env.lp();
-    let kp = Keypair::new();
-    env.svm.airdrop(&kp.pubkey(), 1_000_000_000).unwrap();
-    env.allow(&kp.pubkey(), 1, 0);
-    let portfolio = env.new_portfolio(&kp);
-    env.deposit(&kp, portfolio, DEPOSIT / 10).expect("thin margin");
-    let a = Trader { kp, portfolio };
-    env.push_auth_mark();
-    env.open(&a, &lp, 900 * Q).expect("9x long");
-    // The mark falls 20% (in steps the per-slot move bound allows): A is bankrupt.
-    for i in 1..=20u64 {
-        let s = env.slot() + 200;
-        env.warp(s);
-        env.push_mark_at(PRICE - PRICE * i / 100).expect("mark step");
+    // Council prog832r3 finding 3 / mutant MX1: RELEASE reads the SHORTFALL leg of "clean" from
+    // the resolved payout ledger (halted, or a rate below 1, once a claim captured the snapshot)
+    // or, before that, from the junior pool against the winners' positive-PnL bound. A real
+    // haircut needs a long engine history (tests/p3_resolved_lock.rs); like its
+    // `vpg_p2_1_halted_payout_ledger_fails_the_exits_closed`, this test sets the ledger by STATE
+    // SURGERY on a resolved, terminal-empty user market, so it pins exactly the wiring MX1 cut.
+    // Creator, gate admin and treasury are three different wallets; a control case (rate 1,
+    // not halted) refunds the creator in full.
+    type Surgery = fn(&mut percolator::MarketGroupV16HeaderAccount);
+    let cases: [(&str, Surgery, bool); 4] = [
+        ("snapshot captured, ledger halted", |h| {
+            h.payout_snapshot_captured = 1;
+            let mut l = h.resolved_payout_ledger.try_to_runtime().unwrap();
+            l.payout_halted = true;
+            l.current_payout_rate_num = 1;
+            l.current_payout_rate_den = 1;
+            h.resolved_payout_ledger = percolator::ResolvedPayoutLedgerV16Account::from_runtime(&l);
+        }, true),
+        ("snapshot captured, payout rate 9/10", |h| {
+            h.payout_snapshot_captured = 1;
+            let mut l = h.resolved_payout_ledger.try_to_runtime().unwrap();
+            l.current_payout_rate_num = 9;
+            l.current_payout_rate_den = 10;
+            h.resolved_payout_ledger = percolator::ResolvedPayoutLedgerV16Account::from_runtime(&l);
+        }, true),
+        ("no snapshot, junior pool below the winners' bound", |h| {
+            h.pnl_pos_bound_tot = percolator::V16PodU128::new(1);
+        }, true),
+        ("control: snapshot captured, rate 1, not halted", |h| {
+            h.payout_snapshot_captured = 1;
+            let mut l = h.resolved_payout_ledger.try_to_runtime().unwrap();
+            l.current_payout_rate_num = 1;
+            l.current_payout_rate_den = 1;
+            h.resolved_payout_ledger = percolator::ResolvedPayoutLedgerV16Account::from_runtime(&l);
+        }, false),
+    ];
+    for (what, surgery, unclean) in cases {
+        let mut env = gated_bare();
+        let ivy = stranger(&mut env);
+        env.init_market_as(&ivy, true).unwrap();
+        let (m, c, t, admin) = (env.market, ivy.pubkey(), env.treasury, env.admin.pubkey());
+        assert!(c != admin && c != t && t != admin, "three different wallets");
+        env.resolve_market().unwrap();
+        let mut acct = env.svm.get_account(&m).unwrap();
+        {
+            let (_, g) = state::market_view_mut(&mut acct.data).unwrap();
+            surgery(g.header);
+        }
+        env.svm.set_account(m, acct).unwrap();
+        let held = env.lamports(&market_pda(&m));
+        let (c0, t0, a0) = (env.lamports(&c), env.lamports(&t), env.lamports(&admin));
+        env.release(m, c).unwrap_or_else(|e| panic!("{what}: release: {e}"));
+        if unclean {
+            assert_eq!(env.lamports(&t) - t0, BOND, "{what}: bond forfeited to the treasury");
+            assert_eq!(env.lamports(&c) - c0, held - BOND, "{what}: the creator gets the rent only");
+        } else {
+            assert_eq!(env.lamports(&t), t0, "{what}: nothing forfeited");
+            assert_eq!(env.lamports(&c) - c0, held, "{what}: full refund");
+        }
+        assert_eq!(env.lamports(&admin), a0, "{what}: the gate admin gets nothing");
     }
-    env.resolve_market().expect("creator resolves");
-    let (m, c, t) = (env.market, env.creator.pubkey(), env.treasury);
-    let held = env.lamports(&market_pda(&m));
-    env.release(m, c).expect("phase A");
-    env.close_resolved(&a, true).ok();
-    let s = env.slot() + 10;
-    env.warp(s);
-    let lp_as_trader = Trader { kp: lp.owner.insecure_clone(), portfolio: lp.account };
-    env.close_resolved(&lp_as_trader, false).expect("LP (the winner) force-closed");
-    let (c0, t0) = (env.lamports(&c), env.lamports(&t));
-    env.release(m, c).expect("phase B");
-    assert_eq!(env.lamports(&t) - t0, BOND, "shortfall: bond forfeited to the treasury");
-    assert_eq!(env.lamports(&c) - c0, held - BOND, "shortfall: the creator gets the rent only");
 }
 
 #[test]
 fn beta_r4_backing_fee_rises_are_refused_per_side_once_traded() {
     // Council prog832r3 mutant MX2: the backing-fee rule must read the SAME side's current fee.
     let mut env = Env::gated();
-    env.set_backing_fee(0, 10).expect("long 10 bps before the first trade");
-    env.set_backing_fee(1, 50).expect("short 50 bps before the first trade");
+    let ins = stranger(&mut env);
+    env.place_insurance_authority(&ins.pubkey());
+    env.set_backing_fee(&ins, 0, 10).expect("long 10 bps before the first trade");
+    env.set_backing_fee(&ins, 1, 50).expect("short 50 bps before the first trade");
     let lp = env.lp();
     let a = env.trader();
     env.push_auth_mark();
     let s = env.suffix(&[a.kp.pubkey()], false);
     env.trade_cpi_fee(&a, &lp, 10 * Q, 0, s).expect("open");
     // Long: 10 -> 30 is a RAISE (below the short side's 50: a wrong-side read would pass it).
-    assert_err(&env.set_backing_fee(0, 30), E_FEE_RAISE, "long backing fee raise");
-    assert_err(&env.set_backing_fee(1, 51), E_FEE_RAISE, "short backing fee raise");
-    env.set_backing_fee(1, 20).expect("short lowered with OI");
+    assert_err(&env.set_backing_fee(&ins, 0, 30), E_FEE_RAISE, "long backing fee raise");
+    assert_err(&env.set_backing_fee(&ins, 1, 51), E_FEE_RAISE, "short backing fee raise");
+    env.set_backing_fee(&ins, 1, 20).expect("short lowered with OI");
     // Short: 20 -> 40 is a raise (below nothing on the long side's 10: still refused).
-    assert_err(&env.set_backing_fee(1, 40), E_FEE_RAISE, "short raise after lowering");
-    env.set_backing_fee(0, 5).expect("long lowered with OI");
+    assert_err(&env.set_backing_fee(&ins, 1, 40), E_FEE_RAISE, "short raise after lowering");
+    env.set_backing_fee(&ins, 0, 5).expect("long lowered with OI");
     env.trade_bare(&a, &lp, -10 * Q).expect("close never refused");
 }
 
