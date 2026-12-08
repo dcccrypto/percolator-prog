@@ -2903,14 +2903,18 @@ fn beta_r4_idle_empty_market_is_evicted_by_a_stranger_after_its_horizon_and_forf
     assert_ne!(sam.pubkey(), env.admin.pubkey());
     assert_ne!(env.treasury, env.admin.pubkey());
     let mut ms = Vec::new();
+    let born = env.slot();
     for _ in 0..bg::BUILD_MAX_MARKETS_PER_CREATOR {
         env.init_market_as(&sam, true).expect("sam launches");
         ms.push(env.market);
     }
     assert_err(&env.init_market_as(&sam, true), E_MARKET_LIMIT, "sam is at his live limit");
-    let rec = env.market_record(&ms[0]).expect("record");
-    assert_eq!(rec.idle_evict_slots, bg::BUILD_IDLE_EVICT_SLOTS, "born with the build horizon");
-    let born = rec.created_slot;
+    if !old_image() {
+        // (The bc8d363a fail-first image has a version-1 record without these fields.)
+        let rec = env.market_record(&ms[0]).expect("record");
+        assert_eq!(rec.idle_evict_slots, bg::BUILD_IDLE_EVICT_SLOTS, "born with the build horizon");
+        assert_eq!(rec.created_slot, born, "birth slot recorded");
+    }
     // Before the horizon: refused (153), by anyone.
     env.warp(born + bg::BUILD_IDLE_EVICT_SLOTS - 1);
     assert_err(&env.evict(ms[0], sam.pubkey()), E_NOT_EVICTABLE, "one slot before the horizon");
@@ -2980,7 +2984,7 @@ fn beta_r4_market_with_positions_is_never_evictable() {
     env.push_auth_mark();
     env.open(&a, &lp, 2 * Q).expect("open");
     let (m, c) = (env.market, env.creator.pubkey());
-    let born = env.market_record(&m).unwrap().created_slot;
+    let born = env.market_record(&m).map_or(10_000, |r| r.created_slot);
     env.warp(born + 10 * bg::BUILD_IDLE_EVICT_SLOTS);
     assert_err(&env.evict(m, c), E_NOT_EVICTABLE, "positions + money");
     // The exits still work, and once everyone left the market is idle and empty.
