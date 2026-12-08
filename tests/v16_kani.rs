@@ -3458,3 +3458,92 @@ fn kani_v16_position_epoch_sync_policy_is_total_and_exact() {
         }
     }
 }
+
+// ─────────────────────────────────────────────────────────────────────────────────────────
+// #831 round 4: port of upstream 8cc7741e's INV-020 Kani harnesses (exact upstream bodies) and
+// the Hybrid open-bound guard proof (council prog831r3 P4b / P4c).
+// ─────────────────────────────────────────────────────────────────────────────────────────
+
+/// Port of upstream 8cc7741e `kani_v16_composite_oracle_epochs_are_exactly_coherent`: every
+/// selected leg in one composite price shares one publish time; one leg is always coherent and
+/// every two- or three-leg disagreement is rejected (all full-width i64 triples).
+#[kani::proof]
+fn kani_v16_composite_oracle_epochs_are_exactly_coherent() {
+    use percolator_prog::oracle_v16::oracle_publish_times_are_coherent;
+    let publish_times: [i64; 3] = kani::any();
+
+    assert!(oracle_publish_times_are_coherent(&publish_times[..1]));
+    assert_eq!(
+        oracle_publish_times_are_coherent(&publish_times[..2]),
+        publish_times[0] == publish_times[1]
+    );
+    assert_eq!(
+        oracle_publish_times_are_coherent(&publish_times),
+        publish_times[0] == publish_times[1] && publish_times[0] == publish_times[2]
+    );
+}
+
+/// Port of upstream 8cc7741e `kani_v16_empty_composite_epoch_is_invalid`.
+#[kani::proof]
+fn kani_v16_empty_composite_epoch_is_invalid() {
+    use percolator_prog::oracle_v16::oracle_publish_times_are_coherent;
+    assert!(!oracle_publish_times_are_coherent(&[]));
+}
+
+/// #831 round 4 (P4b): the Hybrid open guard predicate is EXACTLY "some leg was never observed
+/// (<= 0) or some leg's own age exceeds min(max_staleness_secs, 60)": the stalest leg decides.
+/// Full-width i64 leg times and clock, every u64 `max_staleness_secs`, 3 legs (1- and 2-leg sets
+/// are prefixes: covered by `_one_leg_never_loosened` / `_other_leg_never_refreshes`).
+#[kani::proof]
+#[kani::unwind(4)]
+#[kani::solver(cadical)]
+fn kani_v22_831_hybrid_open_bound_stalest_leg_decides() {
+    use percolator_prog::oracle_v16::oracle_legs_stale_for_open;
+    let t: [i64; 3] = kani::any();
+    let now: i64 = kani::any();
+    let mss: u64 = kani::any();
+    let bound: i128 = if mss < 60 { mss as i128 } else { 60 };
+    let s0 = t[0] <= 0 || (now as i128) - (t[0] as i128) > bound;
+    let s1 = t[1] <= 0 || (now as i128) - (t[1] as i128) > bound;
+    let s2 = t[2] <= 0 || (now as i128) - (t[2] as i128) > bound;
+    assert_eq!(oracle_legs_stale_for_open(&t, now, mss), s0 || s1 || s2);
+}
+
+/// #831 round 4: a creator `max_staleness_secs` never loosens the 60 s bound (council prover
+/// P-MB): a leg whose own publish age exceeds 60 s refuses an open for EVERY u64 value.
+#[kani::proof]
+#[kani::unwind(3)]
+#[kani::solver(cadical)]
+fn kani_v22_831_hybrid_open_bound_one_leg_never_loosened() {
+    use percolator_prog::oracle_v16::oracle_legs_stale_for_open;
+    let t: i64 = kani::any();
+    let now: i64 = kani::any();
+    let mss: u64 = kani::any();
+    kani::assume(t > 0 && (now as i128) - (t as i128) > 60);
+    assert!(oracle_legs_stale_for_open(&[t], now, mss));
+}
+
+/// #831 round 4: a leg advancing never refreshes another leg (council prog831r3 finding 1a): if
+/// leg 0 alone is stale, leg 1 holding ANY publish time keeps the open refused.
+#[kani::proof]
+#[kani::unwind(3)]
+#[kani::solver(cadical)]
+fn kani_v22_831_hybrid_open_bound_other_leg_never_refreshes() {
+    use percolator_prog::oracle_v16::oracle_legs_stale_for_open;
+    let stale_leg: i64 = kani::any();
+    let other_leg: i64 = kani::any();
+    let now: i64 = kani::any();
+    let mss: u64 = kani::any();
+    kani::assume(oracle_legs_stale_for_open(&[stale_leg], now, mss));
+    assert!(oracle_legs_stale_for_open(&[stale_leg, other_leg], now, mss));
+    assert!(oracle_legs_stale_for_open(&[other_leg, stale_leg], now, mss));
+}
+
+/// #831 round 4: an empty leg set is never fresh.
+#[kani::proof]
+fn kani_v22_831_hybrid_open_bound_empty_is_stale() {
+    use percolator_prog::oracle_v16::oracle_legs_stale_for_open;
+    let now: i64 = kani::any();
+    let mss: u64 = kani::any();
+    assert!(oracle_legs_stale_for_open(&[], now, mss));
+}

@@ -875,16 +875,28 @@ pub mod constants {
     pub const ORACLE_MODE_EWMA_MARK: u8 = 2;
     pub const ORACLE_MODE_AUTH_MARK: u8 = 3;
     /// v22dev item 3 (dev-gate): the oldest `last_good_oracle_slot` (in slots behind the
-    /// authenticated clock) at which a fill may still OPEN or GROW a position on an AUTH_MARK,
-    /// EWMA_MARK or Hybrid asset (`PercolatorError::OracleStaleOpen`). An age of exactly 150
-    /// still opens; 151 is refused. 150 slots ~= 60 s at 400 ms, the v2.2 matcher's own
-    /// `DEFAULT_MAX_MARK_AGE_SLOTS`. Hard-coded, not per market: a fix-seat decision
-    /// (dev-gate-decisions.md #831 D2), and Hybrid is bound by the orchestrator product call of
-    /// 8 Dec 2026 made under Khubair's 7 Dec 21:30 delegation (#831 D1 superseded; see
-    /// `open_oracle_age_bound`). Manual assets have no external price and are not bound.
-    /// Reductions, closes, withdrawals, margin and forced closes are never refused for
-    /// staleness.
+    /// authenticated clock) at which a fill may still OPEN or GROW a position on an AUTH_MARK or
+    /// EWMA_MARK asset (`PercolatorError::OracleStaleOpen`). An age of exactly 150 still opens;
+    /// 151 is refused. 150 slots is the v2.2 matcher's own `DEFAULT_MAX_MARK_AGE_SLOTS`; in wall
+    /// time it is ~60 s only at 400 ms slots: ~36 s on devnet (~240 ms) and ~32 s on mainnet
+    /// (~212 ms). Hard-coded, not per market: a fix-seat decision (dev-gate-decisions.md #831
+    /// D2). Hybrid is NOT bound by this constant since #831 round 4: its bound is the publish age
+    /// of its own price (`OPEN_MAX_ORACLE_PUBLISH_AGE_SECS`, see `open_oracle_age_bound`).
+    /// Manual assets have no external price and are not bound. Reductions, closes, withdrawals,
+    /// margin and forced closes are never refused for staleness.
     pub const OPEN_MAX_ORACLE_AGE_SLOTS: u64 = 150;
+    /// v22dev #831 round 4 (orchestrator engineering/product call of 8 Dec 2026 under Khubair's
+    /// 7 Dec 21:30 delegation; dev-gate-decisions.md #831 R4-D1): the Hybrid open bound, in
+    /// SECONDS of the price's own publish age. An OPEN on a Hybrid asset is refused
+    /// (`OracleStaleOpen`) when the STALEST leg's stored publish time is more than
+    /// `min(max_staleness_secs, 60)` seconds behind the authenticated clock (`Clock::unix_timestamp`):
+    /// 60 s opens, 61 s is refused. Seconds, not slots, because the thing being bounded is a Pyth
+    /// publish time (unix seconds, compared against the same clock the reader's own
+    /// `max_staleness_secs` check uses), and a slot count would mean ~36 s on devnet but ~60 s at
+    /// 400 ms: the unit would drift with the cluster's slot time. 60 s is the conservative build
+    /// default: it equals the reader limit the devnet Hybrid markets are created with, and a creator
+    /// value can only tighten it.
+    pub const OPEN_MAX_ORACLE_PUBLISH_AGE_SECS: u64 = 60;
     // FIX (ADOPT upstream 01ec6161, "preserve Hybrid liquidation reward
     // provenance", adapted): `AssetOracleProfileV16::effective_price_provenance`
     // states.
@@ -2127,9 +2139,11 @@ VaultLpMultiAssetMarket,
         /// agent: `InsuranceAuthorityFrozen = 138`.
         InsuranceAuthorityFrozen = 138,
         /// v22dev item 3 (dev-gate): a fill that OPENS or GROWS a signing side's position on an
-        /// asset whose last good oracle / mark observation (`last_good_oracle_slot`) is older than
-        /// `constants::OPEN_MAX_ORACLE_AGE_SLOTS` on an AUTH_MARK / EWMA_MARK / Hybrid asset
-        /// (Hybrid: the last ADVANCED external-oracle read; Manual assets are not bound). Never
+        /// asset whose price is stale: AUTH_MARK / EWMA_MARK when the last authority mark
+        /// (`last_good_oracle_slot`) is older than `constants::OPEN_MAX_ORACLE_AGE_SLOTS` slots;
+        /// Hybrid when the stalest leg's own Pyth publish time is more than
+        /// `min(max_staleness_secs, constants::OPEN_MAX_ORACLE_PUBLISH_AGE_SECS)` seconds behind
+        /// the clock (#831 round 4). Manual assets are not bound. Never
         /// returned for a fill that only reduces or closes, nor for the passive matcher LP of a
         /// CPI fill, nor for a forced close. Custom(140); 139 is #820's
         /// `MaxFrontBpsInvalid`. SDK agent: `OracleStaleOpen = 140`.
@@ -13510,6 +13524,131 @@ pub mod oracle_v16 {
         }
     }
 
+    /// Port of upstream 8cc7741e ("Reject cross-epoch composite oracle prices"), INV-020: every
+    /// leg of one composite price must share ONE publish time. A one-leg price is always
+    /// coherent; an empty leg set is not. Exact upstream predicate (Kani:
+    /// `kani_v16_composite_oracle_epochs_are_exactly_coherent`).
+    pub fn oracle_publish_times_are_coherent(publish_times: &[i64]) -> bool {
+        let Some((first, rest)) = publish_times.split_first() else {
+            return false;
+        };
+        rest.iter().all(|publish_time| publish_time == first)
+    }
+
+    /// Port of upstream 8cc7741e `read_coherent_oracle_legs`. Fork adaptation (#831 round 4,
+    /// dev-gate-decisions.md #831 R4-A1): the legs are read at E12 (`read_oracle_price_e12`,
+    /// tiny-price format) instead of upstream's E6; returned unchanged so the composite is still
+    /// rounded once (b97a36f8). An incoherent set (two legs with different publish times) is
+    /// `OracleStale`, before anything is stored, exactly as upstream.
+    fn read_coherent_oracle_legs(
+        oracle_accounts: &[AccountInfo],
+        expected_feeds: &[[u8; 32]; ORACLE_LEG_CAP],
+        count: usize,
+        now_unix_ts: i64,
+        max_staleness_secs: u64,
+        conf_filter_bps: u16,
+    ) -> Result<([u128; ORACLE_LEG_CAP], [i64; ORACLE_LEG_CAP], i64), ProgramError> {
+        let mut prices_e12 = [0u128; ORACLE_LEG_CAP];
+        let mut publish_times = [0i64; ORACLE_LEG_CAP];
+        let mut i = 0usize;
+        while i < count {
+            let (price_e12, publish_time) = read_oracle_price_e12(
+                &oracle_accounts[i],
+                &expected_feeds[i],
+                now_unix_ts,
+                max_staleness_secs,
+                conf_filter_bps,
+            )?;
+            prices_e12[i] = price_e12;
+            publish_times[i] = publish_time;
+            i += 1;
+        }
+
+        if !oracle_publish_times_are_coherent(&publish_times[..count]) {
+            return Err(PercolatorError::OracleStale.into());
+        }
+        let common_publish_time = publish_times[0];
+        Ok((prices_e12, publish_times, common_publish_time))
+    }
+
+    /// Port of upstream 8cc7741e `commit_observed_oracle_legs`: first validate every leg against
+    /// its stored record (no rewind; no price change under an unchanged publish time), then store
+    /// the legs that advanced. Fork adaptation (R4-A1): the stored per-leg record stays E6 (the
+    /// floor of the E12 leg; at least 1, a sub-tick leg was refused by the reader, INV-038), so
+    /// the observed E12 legs are floored here, exactly as the pre-port loop did.
+    fn commit_observed_oracle_legs(
+        stored_prices: &mut [u64; ORACLE_LEG_CAP],
+        stored_publish_times: &mut [i64; ORACLE_LEG_CAP],
+        observed_prices_e12: &[u128; ORACLE_LEG_CAP],
+        observed_publish_times: &[i64; ORACLE_LEG_CAP],
+        count: usize,
+    ) -> Result<bool, ProgramError> {
+        let mut observed_prices = [0u64; ORACLE_LEG_CAP];
+        let mut i = 0usize;
+        while i < count {
+            observed_prices[i] = (observed_prices_e12[i] / LEG_E12_PER_E6) as u64;
+            i += 1;
+        }
+        i = 0;
+        while i < count {
+            let previous_time = stored_publish_times[i];
+            let previous_price = stored_prices[i];
+            let publish_time = observed_publish_times[i];
+            let price = observed_prices[i];
+            if previous_time != 0 {
+                if publish_time < previous_time {
+                    return Err(PercolatorError::OracleStale.into());
+                }
+                if publish_time == previous_time && previous_price != 0 && price != previous_price {
+                    return Err(PercolatorError::OracleInvalid.into());
+                }
+            }
+            i += 1;
+        }
+
+        let mut advanced = false;
+        i = 0;
+        while i < count {
+            if observed_publish_times[i] > stored_publish_times[i] {
+                stored_publish_times[i] = observed_publish_times[i];
+                stored_prices[i] = observed_prices[i];
+                advanced = true;
+            }
+            i += 1;
+        }
+        Ok(advanced)
+    }
+
+    /// v22dev #831 round 4: the Hybrid open bound in seconds of publish age:
+    /// `min(max_staleness_secs, constants::OPEN_MAX_ORACLE_PUBLISH_AGE_SECS)`. A creator's
+    /// `max_staleness_secs` (up to 86,400) can only TIGHTEN it, never loosen it.
+    pub fn open_publish_age_bound_secs(max_staleness_secs: u64) -> u64 {
+        core::cmp::min(max_staleness_secs, crate::constants::OPEN_MAX_ORACLE_PUBLISH_AGE_SECS)
+    }
+
+    /// v22dev #831 round 4 (orchestrator call under Khubair's 7 Dec 21:30 delegation): `true` =
+    /// an OPEN must be refused because the price is stale by its OWN age. The STALEST leg decides:
+    /// refused when ANY leg was never observed (stored publish time <= 0) or ANY leg's stored
+    /// publish time is more than `open_publish_age_bound_secs(max_staleness_secs)` seconds behind
+    /// the authenticated clock `now_unix_ts`. A leg advancing therefore never refreshes another
+    /// leg, and cranking an old-but-newer publish stores that publish's own (old) time, so it
+    /// cannot re-arm opens. A publish time AHEAD of the clock counts as age 0 (the reader refuses
+    /// a future publish against the same clock, so this only occurs on a host harness clock). An
+    /// empty leg set is stale. Exact 60 s opens, 61 s is refused (with max_staleness_secs >= 60).
+    pub fn oracle_legs_stale_for_open(
+        leg_publish_times: &[i64],
+        now_unix_ts: i64,
+        max_staleness_secs: u64,
+    ) -> bool {
+        if leg_publish_times.is_empty() {
+            return true;
+        }
+        let bound = open_publish_age_bound_secs(max_staleness_secs) as i128;
+        leg_publish_times
+            .iter()
+            .any(|&t| t <= 0 || (now_unix_ts as i128) - (t as i128) > bound)
+    }
+
     pub fn read_external_price_e6(
         config: &mut WrapperConfigV16,
         oracle_accounts: &[AccountInfo],
@@ -13529,51 +13668,31 @@ pub mod oracle_v16 {
         ) {
             return Err(PercolatorError::EngineInvalidConfig.into());
         }
-        let mut prices = [0u128; ORACLE_LEG_CAP];
-        let mut advanced = false;
-        let mut max_publish_time = i64::MIN;
-        let mut i = 0usize;
-        while i < count {
-            let (price_e12, publish_time) = read_oracle_price_e12(
-                &oracle_accounts[i],
-                &config.oracle_leg_feeds[i],
-                now_unix_ts,
-                config.max_staleness_secs,
-                config.conf_filter_bps,
-            )?;
-            // the stored per-leg record stays e6 (its floor; at least 1: a sub-tick leg was
-            // refused by the reader, INV-038)
-            let price = (price_e12 / LEG_E12_PER_E6) as u64;
-            let prev_time = config.oracle_leg_publish_times[i];
-            let prev_price = config.oracle_leg_prices_e6[i];
-            if prev_time != 0 {
-                if publish_time < prev_time {
-                    return Err(PercolatorError::OracleStale.into());
-                }
-                if publish_time == prev_time && prev_price != 0 && price != prev_price {
-                    return Err(PercolatorError::OracleInvalid.into());
-                }
-            }
-            if publish_time > prev_time {
-                config.oracle_leg_publish_times[i] = publish_time;
-                config.oracle_leg_prices_e6[i] = price;
-                advanced = true;
-            }
-            max_publish_time = core::cmp::max(max_publish_time, publish_time);
-            prices[i] = price_e12;
-            i += 1;
-        }
-        Ok((
-            compose_price_e12_to_e6(
-                &prices[..count],
-                config.oracle_leg_flags,
-                config.invert,
-                config.unit_scale,
-                0,
-            )?,
-            max_publish_time,
-            advanced,
-        ))
+        // Port of upstream 8cc7741e: read every leg, require ONE common publish time, compose,
+        // then validate + commit the legs (the composite's publish time is the common one).
+        let (prices_e12, publish_times, common_publish_time) = read_coherent_oracle_legs(
+            oracle_accounts,
+            &config.oracle_leg_feeds,
+            count,
+            now_unix_ts,
+            config.max_staleness_secs,
+            config.conf_filter_bps,
+        )?;
+        let composed_price = compose_price_e12_to_e6(
+            &prices_e12[..count],
+            config.oracle_leg_flags,
+            config.invert,
+            config.unit_scale,
+            0,
+        )?;
+        let advanced = commit_observed_oracle_legs(
+            &mut config.oracle_leg_prices_e6,
+            &mut config.oracle_leg_publish_times,
+            &prices_e12,
+            &publish_times,
+            count,
+        )?;
+        Ok((composed_price, common_publish_time, advanced))
     }
 
     pub fn read_external_price_e6_profile(
@@ -13595,51 +13714,30 @@ pub mod oracle_v16 {
         ) {
             return Err(PercolatorError::EngineInvalidConfig.into());
         }
-        let mut prices = [0u128; ORACLE_LEG_CAP];
-        let mut advanced = false;
-        let mut max_publish_time = i64::MIN;
-        let mut i = 0usize;
-        while i < count {
-            let (price_e12, publish_time) = read_oracle_price_e12(
-                &oracle_accounts[i],
-                &profile.oracle_leg_feeds[i],
-                now_unix_ts,
-                profile.max_staleness_secs,
-                profile.conf_filter_bps,
-            )?;
-            // the stored per-leg record stays e6 (its floor; at least 1: a sub-tick leg was
-            // refused by the reader, INV-038)
-            let price = (price_e12 / LEG_E12_PER_E6) as u64;
-            let prev_time = profile.oracle_leg_publish_times[i];
-            let prev_price = profile.oracle_leg_prices_e6[i];
-            if prev_time != 0 {
-                if publish_time < prev_time {
-                    return Err(PercolatorError::OracleStale.into());
-                }
-                if publish_time == prev_time && prev_price != 0 && price != prev_price {
-                    return Err(PercolatorError::OracleInvalid.into());
-                }
-            }
-            if publish_time > prev_time {
-                profile.oracle_leg_publish_times[i] = publish_time;
-                profile.oracle_leg_prices_e6[i] = price;
-                advanced = true;
-            }
-            max_publish_time = core::cmp::max(max_publish_time, publish_time);
-            prices[i] = price_e12;
-            i += 1;
-        }
-        Ok((
-            compose_price_e12_to_e6(
-                &prices[..count],
-                profile.oracle_leg_flags,
-                profile.invert,
-                profile.unit_scale,
-                crate::state::profile_lot_exp(profile),
-            )?,
-            max_publish_time,
-            advanced,
-        ))
+        // Port of upstream 8cc7741e (see `read_external_price_e6`).
+        let (prices_e12, publish_times, common_publish_time) = read_coherent_oracle_legs(
+            oracle_accounts,
+            &profile.oracle_leg_feeds,
+            count,
+            now_unix_ts,
+            profile.max_staleness_secs,
+            profile.conf_filter_bps,
+        )?;
+        let composed_price = compose_price_e12_to_e6(
+            &prices_e12[..count],
+            profile.oracle_leg_flags,
+            profile.invert,
+            profile.unit_scale,
+            crate::state::profile_lot_exp(profile),
+        )?;
+        let advanced = commit_observed_oracle_legs(
+            &mut profile.oracle_leg_prices_e6,
+            &mut profile.oracle_leg_publish_times,
+            &prices_e12,
+            &publish_times,
+            count,
+        )?;
+        Ok((composed_price, common_publish_time, advanced))
     }
 
     pub fn clamp_toward_engine_dt(p_last: u64, target: u64, cap_bps: u64, dt_slots: u64) -> u64 {
@@ -51170,55 +51268,99 @@ pub mod processor {
         after.unsigned_abs() > position_before.unsigned_abs()
     }
 
-    /// v22dev item 3: the open-staleness bound of an asset (slots its `last_good_oracle_slot`
-    /// may lag the clock before an open is refused), or `None` = not gated (Manual only).
-    /// AUTH_MARK and EWMA_MARK: `last_good_oracle_slot` is written only by an authority-signed
-    /// instruction: ConfigureAuthMark / PushAuthMark / PushAuthMarkDepth (AUTH_MARK) and
-    /// ConfigureEwmaMark / PushEwmaMark (EWMA_MARK). No fill or crank advances it on these modes
-    /// (the one other write is the move to Recovery, after which nothing opens).
-    /// AUTH_MARK: the push IS the price, so a stalled pusher freezes a tradeable price: bound
-    /// `OPEN_MAX_ORACLE_AGE_SLOTS`.
-    /// EWMA_MARK: same bound. A trade print DOES move `mark_ewma_e6` / `mark_ewma_last_slot`
-    /// (`update_hybrid_mark_after_trade_view`), but it does not refresh this bound: an
-    /// EWMA_MARK market that is trading but receives no PushEwmaMark refuses OPENS 150 slots
-    /// after the last push (exits keep working). Deliberate (dev-gate-decisions.md #831 D3):
-    /// keying on the trade-moved slot would let traders keep opens alive by printing to each
-    /// other with no authority input. Pinned by
+    /// v22dev item 3: how an asset's price is aged for an OPEN.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(crate) enum OpenOracleAgeBound {
+        /// `last_good_oracle_slot` may lag the authenticated slot by at most this many slots.
+        Slots(u64),
+        /// Every configured leg's own stored publish time may lag the authenticated unix clock
+        /// by at most this many seconds (the stalest leg decides).
+        LegPublishAgeSecs(u64),
+    }
+
+    /// v22dev item 3: the open-staleness bound of an asset, or `None` = not gated (Manual only).
+    /// AUTH_MARK and EWMA_MARK: `Slots(OPEN_MAX_ORACLE_AGE_SLOTS)` on `last_good_oracle_slot`,
+    /// which is written only by an authority-signed instruction: ConfigureAuthMark /
+    /// PushAuthMark / PushAuthMarkDepth (AUTH_MARK) and ConfigureEwmaMark / PushEwmaMark
+    /// (EWMA_MARK). No fill or crank advances it on these modes (the one other write is the move
+    /// to Recovery, after which nothing opens). AUTH_MARK: the push IS the price, so a stalled
+    /// pusher freezes a tradeable price. EWMA_MARK: a trade print DOES move `mark_ewma_e6` /
+    /// `mark_ewma_last_slot` (`update_hybrid_mark_after_trade_view`), but it does not refresh this
+    /// bound: an EWMA_MARK market that is trading but receives no PushEwmaMark refuses OPENS 150
+    /// slots after the last push (exits keep working). Fix-seat decision (dev-gate-decisions.md
+    /// #831 D3): keying on the trade-moved slot would let traders keep opens alive by printing to
+    /// each other with no authority input. Pinned by
     /// `item3_ewma_mark_trade_prints_do_not_refresh_the_open_bound`.
-    /// Hybrid: same bound, on the age of the last good EXTERNAL oracle observation. For Hybrid,
-    /// `last_good_oracle_slot` is written only by ConfigureHybridOracle and by a crank whose
-    /// external read ADVANCED (a newer publish time; `hybrid_target_for_crank_view`), plus the
-    /// move to Recovery. After-hours trade prints move only the fallback EWMA
-    /// (`mark_ewma_e6`), so they never count as a fresh oracle observation for an open; nor does
-    /// a crank that re-reads an unchanged or rejected feed. Opens therefore stop 150 slots after
-    /// the last advanced external read: after-hours (soft-stale) trading keeps working for
-    /// reductions and closes, and for opens only within those 150 slots. The bound is the build
-    /// constant, not `hybrid_soft_stale_slots`: that per-asset value is the after-hours switch
-    /// (validated only != 0, typically a few slots), not an open bound, and a creator-set value
-    /// must not loosen it. Decided by the orchestrator under Khubair's 7 Dec 21:30 delegation (8
-    /// Dec 2026; dev-gate-decisions.md #831 D1 superseded). The all-trade stop for a long-dead
-    /// Hybrid feed stays `reject_trade_resolve_matured_live_view`
-    /// (`permissionless_resolve_stale_slots`, 0 = off at InitMarket).
+    /// Hybrid (#831 round 4; orchestrator call under Khubair's 7 Dec 21:30 delegation, R4-D1,
+    /// superseding the round-3 slot bound): `LegPublishAgeSecs(min(max_staleness_secs, 60))` on
+    /// each configured leg's OWN stored publish time (`oracle_leg_publish_times`, written only by
+    /// a successful coherent external read: ConfigureHybridOracle or a crank, ported upstream
+    /// 8cc7741e). The stalest leg decides, so a leg that advances never refreshes another leg,
+    /// and cranking an old-but-newer publish stores that publish's own old time, so it cannot
+    /// re-arm opens (council prog831r3 finding 1 a/b). After-hours trade prints move only the
+    /// fallback EWMA and never a leg time. `hybrid_soft_stale_slots` is the after-hours switch,
+    /// not an open bound; a creator's `max_staleness_secs` (<= 86,400) can only tighten the 60 s.
+    /// The all-trade stop for a long-dead Hybrid feed stays
+    /// `reject_trade_resolve_matured_live_view` (`permissionless_resolve_stale_slots`, 0 = off at
+    /// InitMarket).
     /// Manual: no external price and no observation to age; not gated.
-    /// The `beta-gate` image applies this same bound (a gate value can only tighten it; fix832
-    /// E11 / round-3 R6) and, like this build, only to opens — exits are never refused.
-    pub(crate) fn open_oracle_age_bound(profile: &state::AssetOracleProfileV16) -> Option<u64> {
-        if oracle_v16::profile_is_auth_mark(profile)
-            || oracle_v16::profile_is_ewma_mark(profile)
-            || oracle_v16::profile_is_hybrid(profile)
-        {
-            Some(constants::OPEN_MAX_ORACLE_AGE_SLOTS)
+    /// The `beta-gate` image applies this same bound (a gate `max_open_oracle_age_slots` can only
+    /// tighten the AUTH / EWMA slot bound; fix832 E11 / R6) and, like this build, only to opens —
+    /// exits are never refused.
+    pub(crate) fn open_oracle_age_bound(
+        profile: &state::AssetOracleProfileV16,
+    ) -> Option<OpenOracleAgeBound> {
+        if oracle_v16::profile_is_auth_mark(profile) || oracle_v16::profile_is_ewma_mark(profile) {
+            Some(OpenOracleAgeBound::Slots(constants::OPEN_MAX_ORACLE_AGE_SLOTS))
+        } else if oracle_v16::profile_is_hybrid(profile) {
+            Some(OpenOracleAgeBound::LegPublishAgeSecs(
+                oracle_v16::open_publish_age_bound_secs(profile.max_staleness_secs),
+            ))
         } else {
             None
         }
     }
 
-    /// v22dev item 3: the asset's oracle / mark is too old for an OPEN at `now_slot`.
-    pub(crate) fn oracle_stale_for_open(profile: &state::AssetOracleProfileV16, now_slot: u64) -> bool {
+    /// v22dev item 3: the asset's oracle / mark is too old for an OPEN at the authenticated
+    /// `now_slot` / `now_unix_ts`. Hybrid: a leg count outside 1..=ORACLE_LEG_CAP is stale.
+    pub(crate) fn oracle_stale_for_open(
+        profile: &state::AssetOracleProfileV16,
+        now_slot: u64,
+        now_unix_ts: i64,
+    ) -> bool {
         match open_oracle_age_bound(profile) {
-            Some(bound) => now_slot.saturating_sub(profile.last_good_oracle_slot) > bound,
+            Some(OpenOracleAgeBound::Slots(bound)) => {
+                now_slot.saturating_sub(profile.last_good_oracle_slot) > bound
+            }
+            Some(OpenOracleAgeBound::LegPublishAgeSecs(_)) => {
+                let count = profile.oracle_leg_count as usize;
+                if count == 0 || count > constants::ORACLE_LEG_CAP {
+                    return true;
+                }
+                oracle_v16::oracle_legs_stale_for_open(
+                    &profile.oracle_leg_publish_times[..count],
+                    now_unix_ts,
+                    profile.max_staleness_secs,
+                )
+            }
             None => false,
         }
+    }
+
+    /// v22dev #831 round 4: the authenticated unix clock for the open guard. On-chain this is
+    /// always `Clock::unix_timestamp`. Host harnesses without a Clock sysvar fall back to the same
+    /// conservative estimate the crank uses (the last target publish time plus one second per
+    /// slot since the last advanced read; slots are shorter than a second, so it over-ages).
+    fn authenticated_unix_ts_for_open_view(
+        profile: &state::AssetOracleProfileV16,
+        now_slot: u64,
+    ) -> i64 {
+        Clock::get().map(|c| c.unix_timestamp).unwrap_or_else(|_| {
+            let elapsed_slots = now_slot.saturating_sub(profile.last_good_oracle_slot);
+            profile
+                .oracle_target_publish_time
+                .saturating_add(i64::try_from(elapsed_slots).unwrap_or(i64::MAX))
+        })
     }
 
     /// v22dev item 3 (A1-03 follow-up / R2-B,C P0 candidate): refuse a fill that OPENS or GROWS
@@ -51237,10 +51379,12 @@ pub mod processor {
         position_before: i128,
         delta: i128,
     ) -> ProgramResult {
-        if fill_opens_position(position_before, delta)
-            && oracle_stale_for_open(profile, authenticated_market_slot_or_fallback_view(group))
-        {
-            return Err(PercolatorError::OracleStaleOpen.into());
+        if fill_opens_position(position_before, delta) {
+            let now_slot = authenticated_market_slot_or_fallback_view(group);
+            let now_unix_ts = authenticated_unix_ts_for_open_view(profile, now_slot);
+            if oracle_stale_for_open(profile, now_slot, now_unix_ts) {
+                return Err(PercolatorError::OracleStaleOpen.into());
+            }
         }
         Ok(())
     }
@@ -54199,16 +54343,14 @@ pub mod processor {
                     if !bg::oi_growth_ok(b.0, a.0, oi_cap) || !bg::oi_growth_ok(b.1, a.1, oi_cap) {
                         return Err(beta_err(bg::Refusal::OiCap));
                     }
-                    // AUTH_MARK / EWMA_MARK / Hybrid: the build bound (#831 round 3 bounds Hybrid
-                    // on every build), tightened by the gate. The Hybrid fallback arm below dates
-                    // from fix832 E11, when the plain build left Hybrid unbound; it is now
-                    // unreachable for Hybrid and kept as a belt-and-braces default (round-3 R6).
+                    // AUTH_MARK / EWMA_MARK: the build's slot bound, tightened by the gate's
+                    // `max_open_oracle_age_slots`. Hybrid (#831 round 4): the build bounds every
+                    // open by each leg's own publish age (min(max_staleness_secs, 60 s)) in the
+                    // body, on every image; the gate adds nothing for Hybrid (a slot bound would
+                    // make the 60 s rule false). Manual: never openable on the beta (147 above).
                     let bound = match open_oracle_age_bound(&profile) {
-                        Some(b) => Some(g.open_age_bound(b)),
-                        None if oracle_v16::profile_is_hybrid(&profile) => {
-                            Some(g.open_age_bound(constants::OPEN_MAX_ORACLE_AGE_SLOTS))
-                        }
-                        None => None,
+                        Some(OpenOracleAgeBound::Slots(b)) => Some(g.open_age_bound(b)),
+                        Some(OpenOracleAgeBound::LegPublishAgeSecs(_)) | None => None,
                     };
                     if let Some(bound) = bound {
                         if now.saturating_sub(profile.last_good_oracle_slot) > bound {
