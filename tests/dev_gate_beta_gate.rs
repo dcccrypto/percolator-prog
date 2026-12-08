@@ -2168,7 +2168,8 @@ fn beta_cu_report() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────
-// Hybrid (Pyth) asset: the build leaves it unbound (after-hours trading); the gate bounds it.
+// Hybrid (Pyth) asset: the plain build leaves it unbound (after-hours trading); the beta
+// bounds it by default (fix832 decision E11), tighten-only.
 // ─────────────────────────────────────────────────────────────────────────────────────────
 fn pyth_account(env: &mut Env, feed: &[u8; 32], price: i64, publish_time: i64) -> Pubkey {
     let mut data = vec![0u8; 134];
@@ -2196,7 +2197,7 @@ fn pyth_account(env: &mut Env, feed: &[u8; 32], price: i64, publish_time: i64) -
 }
 
 #[test]
-fn beta_gate_bounds_hybrid_opens_which_the_build_leaves_to_after_hours() {
+fn beta_gate_bounds_hybrid_opens_by_default_which_the_build_leaves_to_after_hours() {
     let mut env = Env::bare();
     env.init_gate(DEFAULT_LIMITS).unwrap();
     env.set_launch(env.default_launch());
@@ -2239,16 +2240,20 @@ fn beta_gate_bounds_hybrid_opens_which_the_build_leaves_to_after_hours() {
     let lp = env.lp();
     let a = env.trader();
     env.open(&a, &lp, 2 * Q).expect("fresh Hybrid open");
-    // 1,000 slots with no newer publish read: inside the 100,000-slot soft-stale window.
+    // 100 slots with no newer publish read: inside the beta's default bound (150).
+    let s = env.last_good_oracle_slot() + 100;
+    env.warp(s);
+    env.open(&a, &lp, Q).expect("Hybrid open inside the default bound");
+    // 1,000 slots: inside the 100,000-slot soft-stale window, so the PLAIN build would fill it
+    // (after-hours); the BETA bounds Hybrid by default (decision E11) -> refused; reduce fine.
     let s = env.last_good_oracle_slot() + 1_000;
     env.warp(s);
-    // Gate bound unset: the build leaves Hybrid to its own after-hours rules -> fills.
-    env.open(&a, &lp, Q).expect("Hybrid open, gate bound unset");
-    // Gate bound 500: the same open is refused; a reduce is not.
-    let mut l = env.current_limits();
-    l.max_age = 500;
-    env.set_limits(l);
-    assert_err(&env.open(&a, &lp, Q), E_STALE_OPEN, "Hybrid open past the gate bound");
-    env.trade_bare(&a, &lp, -Q).expect("Hybrid reduce past the gate bound");
+    assert_err(&env.open(&a, &lp, Q), E_STALE_OPEN, "Hybrid open past the beta default bound");
+    env.trade_bare(&a, &lp, -Q).expect("Hybrid reduce past the bound");
     assert_eq!(env.pos(a.portfolio), 2 * Q);
+    // A gate value can only TIGHTEN it: 10,000 still reads as 150; 50 refuses at 100 slots.
+    let mut l = env.current_limits();
+    l.max_age = 10_000;
+    env.set_limits(l);
+    assert_err(&env.open(&a, &lp, Q), E_STALE_OPEN, "cannot be loosened");
 }

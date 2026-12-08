@@ -30,7 +30,7 @@
 //!   counter can therefore never be held up by money that has left (withdrawn, lost, liquidated,
 //!   closed): nobody can fill it for free (142).
 //! * **Per-market TVL cap (every money-in path that buys a claim).** After a trader Deposit, an
-//!   Earn / LP deposit (75), junior (95) or bond (108) deposit, the market's vault token balance
+//!   Earn / LP deposit (75), junior (96) or bond (108) deposit, the market's vault token balance
 //!   must be at most `market_tvl_cap_atoms` (143). It is measured on the REAL vault balance, so it
 //!   cannot be filled without parking real money. A margin top-up into a portfolio that holds a
 //!   position is exempt (margin defence is never refused by a cap); RescueDeposit (112),
@@ -43,9 +43,10 @@
 //!   tighten-only) (149). The per-asset tag-93 cap still applies on top (the engine's own check),
 //!   but an UNSET tag-93 cap no longer blocks anything: a fresh user market trades with no admin
 //!   transaction.
-//! * **Open staleness.** `max_open_oracle_age_slots` (0 = `OPEN_MAX_ORACLE_AGE_SLOTS`) can only
-//!   TIGHTEN the item-3 bound every build enforces on AUTH_MARK / EWMA_MARK assets; when nonzero
-//!   it ALSO bounds Hybrid assets (140).
+//! * **Open staleness.** `max_open_oracle_age_slots` (0 = `OPEN_MAX_ORACLE_AGE_SLOTS`, 150) can
+//!   only TIGHTEN the item-3 bound every build enforces on AUTH_MARK / EWMA_MARK assets. On the
+//!   beta the same bound also applies to Hybrid assets, which the plain build leaves unbound for
+//!   after-hours trading (decision E11: after-hours opens are off on the beta) (140).
 //!
 //! Every limit the admin sets can only TIGHTEN the compile-time beta bounds below (`BUILD_*`).
 //!

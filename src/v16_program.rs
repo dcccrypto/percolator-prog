@@ -53491,7 +53491,7 @@ pub mod processor {
                     Some(Ok(e)) if e.allowed => {}
                     _ => return Err(beta_err(bg::Refusal::NotAllowlisted)),
                 }
-                // Vault index per handler: tag 75 [6], tag 95 [5], tag 108 [10]. RescueDeposit
+                // Vault index per handler: tag 75 [6], tag 96 [5], tag 108 [10]. RescueDeposit
                 // (tag 112, only while the vault is impaired) is cap-exempt: it recapitalises.
                 let vault_idx = match ix {
                     Instruction::DepositToLpVault { .. } => Some(6),
@@ -53637,15 +53637,14 @@ pub mod processor {
                     if !bg::oi_growth_ok(b.0, a.0, oi_cap) || !bg::oi_growth_ok(b.1, a.1, oi_cap) {
                         return Err(beta_err(bg::Refusal::OiCap));
                     }
-                    // AUTH_MARK / EWMA_MARK: the build bound, tightened by the gate. Hybrid (not
-                    // bound by the build, to keep after-hours trading): bound only when the gate
-                    // sets `max_open_oracle_age_slots`, which a 24/7-feed beta market should.
+                    // AUTH_MARK / EWMA_MARK: the build bound, tightened by the gate. Hybrid (left
+                    // unbound by the plain build to keep after-hours trading): on the BETA it is
+                    // bounded the same way by default (fix832 decision E11: the beta trades 24/7
+                    // feeds; after-hours opens are off), tighten-only.
                     let bound = match open_oracle_age_bound(&profile) {
                         Some(b) => Some(g.open_age_bound(b)),
-                        None if oracle_v16::profile_is_hybrid(&profile)
-                            && g.max_open_oracle_age_slots != 0 =>
-                        {
-                            Some(g.max_open_oracle_age_slots)
+                        None if oracle_v16::profile_is_hybrid(&profile) => {
+                            Some(g.open_age_bound(constants::OPEN_MAX_ORACLE_AGE_SLOTS))
                         }
                         None => None,
                     };
