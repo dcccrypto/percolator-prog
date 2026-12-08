@@ -11,6 +11,7 @@ The wrapper builds only with the engine checked out as the sibling `../percolato
 | Target | Where | Command |
 |---|---|---|
 | lib harnesses (`src/`: p1/g8/r2/r3/sync, depth_src_v22, f1_refresh_liq_v22, lev_guard_v22, lev_profile_v22) | repo root | `cargo kani --lib --features devnet -Z stubbing` |
+| beta gate (`src/beta_gate_v22.rs` `kani_proofs`: sync only lowers + keeps the sum, admitted deposit bounded and exact, every launch / staleness bound only tightens, no launch with fronting / leverage over the bound / a foreign mint, market counts bounded; each with a `kani::cover!`) — fix832, 5/5 SUCCESSFUL locally on kani 0.67.0, seconds each | repo root | `cargo kani --lib --features devnet,beta-gate -Z stubbing --harness beta_gate_v22::kani_proofs::<name>` |
 | integration-test harnesses (`tests/v16_kani.rs`, `growth_kani.rs`, `kani_design_p1.rs`, `v16_fee_split.rs`) | repo root | `cargo kani --tests --features devnet -Z stubbing -Z function-contracts` |
 | continuous leverage | `kani/contlev` | `cargo kani -Z stubbing -Z function-contracts` |
 | P3 vault LP | `kani/p3` | `cargo kani -Z stubbing -Z function-contracts` |
