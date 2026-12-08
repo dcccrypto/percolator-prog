@@ -3708,8 +3708,18 @@ fn v16_wrapper_shutdown_asset_force_closes_drains_retires_and_reuses_slot() {
         ],
     )
     .unwrap();
-    let mut admin_backing_dest = user_token_account(admin.key, mint, 0);
-    run_ix(
+    // W4-PAYOUT (upstream c162d7c7) + F-3 / D-STAKE-1: a backing withdrawal pays the RECORDED
+    // backing_bucket_authority, and once that authority is bound the admin shutdown-drain path is
+    // disabled -- marketauth can no longer drain (or redirect) a provider's reserve. This test predates
+    // both and had the ADMIN withdraw domain 3 to the admin's own account. Pinned now: the admin is
+    // refused with the market unchanged, and the reserve OWNER takes its principal out.
+    let domain3_backing_owner = Pubkey::new_from_array(
+        state::read_asset_oracle_profile(&market.data, 1).unwrap().backing_bucket_authority,
+    );
+    assert_eq!(domain3_backing_owner, backing_authority.key, "fixture: domain 3 reserve owner");
+    let mut owner_backing_dest = user_token_account(domain3_backing_owner, mint, 0);
+    let before_admin_drain = market.data.clone();
+    let admin_drain = run_ix(
         Instruction::WithdrawBackingBucket {
             market_id: state::read_market_trade_preflight(&market.data, ((3) as usize) / 2).unwrap().3,
             domain: 3,
@@ -3719,7 +3729,26 @@ fn v16_wrapper_shutdown_asset_force_closes_drains_retires_and_reuses_slot() {
         &mut [
             &mut admin,
             &mut market,
-            &mut admin_backing_dest,
+            &mut owner_backing_dest,
+            &mut vault,
+            &mut vault_auth,
+            &mut token_program,
+            &mut ledger3,
+        ],
+    );
+    assert_eq!(admin_drain, Err(ProgramError::Custom(8)), "F-3: admin cannot drain a bound reserve");
+    assert_eq!(market.data, before_admin_drain);
+    run_ix(
+        Instruction::WithdrawBackingBucket {
+            market_id: state::read_market_trade_preflight(&market.data, ((3) as usize) / 2).unwrap().3,
+            domain: 3,
+            amount: 25,
+            authority_epoch: backing_withdraw_authority_epoch(&market, 3, &backing_authority.key),
+        },
+        &mut [
+            &mut backing_authority,
+            &mut market,
+            &mut owner_backing_dest,
             &mut vault,
             &mut vault_auth,
             &mut token_program,
