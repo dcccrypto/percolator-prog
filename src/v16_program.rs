@@ -6814,6 +6814,7 @@ pub mod state {
             WrapperConfigV16,
             MarketModeV16,
             u64,
+            u64,
             alloc::vec::Vec<u64>,
             alloc::vec::Vec<u64>,
         ),
@@ -6843,6 +6844,9 @@ pub mod state {
             config,
             decode_market_mode(wire.mode)?,
             wire.current_slot.get(),
+            // INV-046 (ADOPT upstream d7e131c0): the market maximum, for BatchTradeCpi's
+            // pre-matcher fee bound.
+            engine_config.max_trading_fee_bps,
             prices,
             market_ids,
         ))
@@ -21885,10 +21889,23 @@ pub mod processor {
         // freezes non-base legs too and a hostile matcher is never invoked once the market has
         // matured stale (previously this preflight had NO staleness gate at all; staleness was
         // only caught after the CPI returned, inside handle_batch_execute_zero_copy).
-        let (mode_pre, oracle_prices, stale_matured, trade_fee_base_bps_pre, leg_mark_slots) = {
+        let (
+            mode_pre,
+            oracle_prices,
+            stale_matured,
+            trade_fee_base_bps_pre,
+            leg_mark_slots,
+            fee_bounds_ok,
+        ) = {
             let market_data = market_ai.try_borrow_data()?;
-            let (cfg_pre, mode_pre, current_slot_pre, oracle_prices, market_ids) =
-                state::read_asset_effective_prices(&market_data, &asset_indices)?;
+            let (
+                cfg_pre,
+                mode_pre,
+                current_slot_pre,
+                max_trading_fee_bps,
+                oracle_prices,
+                market_ids,
+            ) = state::read_asset_effective_prices(&market_data, &asset_indices)?;
             if legs
                 .iter()
                 .zip(market_ids.iter())
@@ -21919,12 +21936,21 @@ pub mod processor {
                         .last_good_oracle_slot,
                 );
             }
+            // INV-046 (ADOPT upstream d7e131c0 "Reject overfee batch CPI before matcher", as at
+            // upstream 5e286a61): a leg whose signed rate (or the base) is above the market's
+            // maximum is refused BEFORE the matcher CPI, whatever the LP's cap, as TradeCpi
+            // refuses fee_bps > max up front. Without it such a leg reached the untrusted matcher
+            // and, with an LP cap <= max, filled at the cap.
+            let fee_bounds_ok = legs.iter().all(|leg| {
+                core::cmp::max(leg.fee_bps, cfg_pre.trade_fee_base_bps) <= max_trading_fee_bps
+            });
             (
                 mode_pre,
                 oracle_prices,
                 stale_matured,
                 cfg_pre.trade_fee_base_bps,
                 leg_mark_slots,
+                fee_bounds_ok,
             )
         };
         if mode_pre != MarketModeV16::Live {
@@ -21932,6 +21958,9 @@ pub mod processor {
         }
         if stale_matured {
             return Err(PercolatorError::OracleStale.into());
+        }
+        if !fee_bounds_ok {
+            return Err(PercolatorError::InvalidInstruction.into());
         }
         // The taker signs each leg's fee_bps independently of the LP's matcher capability cap
         // (mirrors handle_batch_trade_nocpi's and handle_trade_cpi's guards — adopts
