@@ -2560,11 +2560,18 @@ fn beta_r3_resolved_market_frees_its_slot_at_once_and_settles_the_bond_after_the
     let (mut env, lp, a, b) = world(GateState::Normal);
     let (m, c) = (env.market, env.creator.pubkey());
     assert_err(&env.release(m, c), E_NOT_TERMINAL, "live market with positions");
-    assert_eq!(env.creator_markets(&c), Some(1));
+    // A second live market of the same creator, so a double decrement cannot hide behind the
+    // saturating counts.
+    let creator = env.creator.insecure_clone();
+    env.init_market_as(&creator, true).expect("second market");
+    env.market = m;
+    assert_eq!(env.creator_markets(&c), Some(2));
+    assert_eq!(env.gate().markets_live, 2);
     env.resolve_market().unwrap();
     let held = env.lamports(&market_pda(&m));
     env.release(m, c).expect("slot released at resolution");
-    assert_eq!(env.creator_markets(&c), Some(0), "slot freed while claims are pending");
+    assert_eq!(env.creator_markets(&c), Some(1), "slot freed while claims are pending");
+    assert_eq!(env.gate().markets_live, 1);
     let rec = env.market_record(&m).expect("bond still held");
     assert!(rec.released);
     assert_eq!(env.lamports(&market_pda(&m)), held, "bond untouched");
@@ -2579,7 +2586,8 @@ fn beta_r3_resolved_market_frees_its_slot_at_once_and_settles_the_bond_after_the
     env.release(m, c).expect("bond settles once every position is closed");
     assert_eq!(env.lamports(&c) - c0, held, "clean close at par: full refund");
     assert!(env.market_record(&m).is_none());
-    assert_eq!(env.gate().markets_live, 0, "counted once");
+    assert_eq!(env.gate().markets_live, 1, "counted once");
+    assert_eq!(env.creator_markets(&c), Some(1), "counted once");
 }
 
 #[test]
@@ -2672,4 +2680,75 @@ fn beta_r3_backing_top_up_is_allowlisted_and_market_capped() {
     assert_err(&top_up(&mut env, cap + 1, 3, s), E_MARKET_CAP, "over the market TVL cap");
     let s = env.suffix(&[b], false);
     top_up(&mut env, DEPOSIT, 4, s).expect("allowlisted, within the cap");
+}
+
+/// A single-leg Hybrid (Pyth) market on the gated build with an open 2-unit long for A.
+fn hybrid_world() -> (Env, Lp, Trader) {
+    let mut env = gated_bare();
+    env.init_market(true).unwrap();
+    let feed = [7u8; 32];
+    let mut clock = env.svm.get_sysvar::<Clock>();
+    clock.unix_timestamp = 1_000;
+    env.svm.set_sysvar::<Clock>(&clock);
+    let leg = pyth_account(&mut env, &feed, 1_000_000, 1_000);
+    let (now_slot, seq, market_id) = (env.slot(), env.seqs().oracle_observation + 1, env.market_id());
+    let (admin, m) = (env.admin.insecure_clone(), env.market);
+    env.send(
+        ProgInstruction::ConfigureHybridOracle {
+            market_id,
+            asset_index: 0,
+            now_slot,
+            now_unix_ts: 1_000,
+            oracle_leg_count: 1,
+            oracle_leg_flags: 0,
+            max_staleness_secs: 60,
+            hybrid_soft_stale_slots: 100_000,
+            mark_ewma_halflife_slots: 1,
+            mark_min_fee: 0,
+            invert: 0,
+            unit_scale: 0,
+            conf_filter_bps: 500,
+            oracle_leg_feeds: [feed, [0; 32], [0; 32]],
+            observation_sequence: seq,
+        },
+        vec![
+            AccountMeta::new(admin.pubkey(), true),
+            AccountMeta::new(m, false),
+            AccountMeta::new_readonly(leg, false),
+        ],
+        &[&admin],
+    )
+    .expect("configure single-leg Hybrid (Pyth)");
+    env.set_risk_limits(1_000 * POS_SCALE, 0);
+    let lp = env.lp();
+    let a = env.trader();
+    env.open(&a, &lp, 2 * Q).expect("fresh Hybrid open");
+    (env, lp, a)
+}
+
+#[test]
+fn beta_r3_hybrid_stale_exits_are_never_double_refused_on_the_gated_build() {
+    // Round 3 stacking check: #831 round 3 bounds Hybrid opens on a stale external oracle on
+    // EVERY build; the beta gate (E11) bounds them too. Neither may refuse an exit: with the
+    // oracle 1,000 slots stale, a reduce, a close and a withdraw all clear, with and without
+    // the gate suffix.
+    let (mut env, lp, a) = hybrid_world();
+    let s = env.last_good_oracle_slot() + 1_000;
+    env.warp(s);
+    assert_err(&env.open(&a, &lp, Q), E_STALE_OPEN, "stale Hybrid open refused");
+    let with_gate = env.suffix(&[a.kp.pubkey()], false);
+    env.trade_cpi_with(&a, &lp, -Q, with_gate).expect("stale reduce WITH the gate suffix");
+    env.trade_bare(&a, &lp, -Q).expect("stale close with no gate account");
+    assert_eq!(env.pos(a.portfolio), 0, "flat");
+    env.withdraw(&a, DEPOSIT / 4, true).expect("stale withdraw with the gate suffix");
+    env.withdraw(&a, DEPOSIT / 4, false).expect("stale withdraw with no gate account");
+    // ...and in reduce-only with the trader delisted (every gate state at once).
+    let (mut env, lp, a) = hybrid_world();
+    let g = env.guardian.insecure_clone();
+    env.reduce_only_on_as(&g).unwrap();
+    env.allow(&a.kp.pubkey(), 0, 0);
+    let s = env.last_good_oracle_slot() + 1_000;
+    env.warp(s);
+    env.trade_bare(&a, &lp, -2 * Q).expect("stale close, reduce-only, delisted");
+    env.withdraw(&a, DEPOSIT / 2, false).expect("stale withdraw, reduce-only, delisted");
 }
