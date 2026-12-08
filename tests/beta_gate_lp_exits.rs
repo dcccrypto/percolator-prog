@@ -342,7 +342,7 @@ impl Env {
             min_nonzero_im_req: 2,
             maintenance_margin_bps: 1_000,
             initial_margin_bps: 1_000,
-            max_trading_fee_bps: 10_000,
+            max_trading_fee_bps: bg::BUILD_MAX_TRADING_FEE_BPS, // round 4: the gate fee ceiling
             trade_fee_base_bps: 0,
             liquidation_fee_bps: 0,
             liquidation_fee_cap: 0,
