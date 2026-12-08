@@ -31357,6 +31357,54 @@ fn inv046_assert_at_most_ceiling(
     }
 }
 
+/// INV-046 r3 clamp (ADAPT upstream 248931b0 + da010842 + c8cf4de8 #198). A fill whose base + mark
+/// quote is above the payer's ceiling is no longer refused. Upstream's own rewrite rule when it
+/// replaced the refusal with the clamp (248931b0/da010842 tests/v16_cu.rs): the fill succeeds, the
+/// charge is bounded, and the EWMA move is at most what the paid fee supports. Here, stricter:
+/// the fill succeeds; the taker pays EXACTLY the ceiling plus `extra_bps` (a P2 request on top),
+/// never more than it signed; the mark moves at most the bps the fee above the base pays for, over
+/// the one-side externality notional max(side OI notional before the fill, trade notional).
+#[allow(clippy::too_many_arguments)]
+fn inv046_assert_clamped_fill(
+    label: &str,
+    result: Result<(), ProgramError>,
+    capital_before: u128,
+    capital_after: u128,
+    mark_before: u64,
+    mark_after: u64,
+    size_q: u128,
+    effective: u64,
+    side_oi_q_before: u128,
+    ceiling_bps: u64,
+    extra_bps: u64,
+) -> u64 {
+    result.unwrap_or_else(|e| panic!("{label}: the clamp fills at the ceiling, got {e:?}"));
+    let (fee, bps) = inv046_charged(capital_before, capital_after, size_q, effective);
+    assert_eq!(
+        fee,
+        taker_only_fee(size_q, effective, ceiling_bps + extra_bps),
+        "{label}: pays exactly the ceiling {ceiling_bps} bps (+ {extra_bps} bps requested)"
+    );
+    let paid_above_base = taker_only_fee(size_q, effective, ceiling_bps)
+        - taker_only_fee(size_q, effective, INV046_BASE_BPS);
+    let trade_notional = (size_q * effective as u128).div_ceil(POS_SCALE);
+    let side_notional = (side_oi_q_before * effective as u128).div_ceil(POS_SCALE);
+    let support_notional = core::cmp::max(trade_notional, side_notional);
+    let paid_move_bps = (paid_above_base * 10_000 / support_notional) as u64;
+    let mark_move_bps =
+        percolator_prog::policy_v16::price_move_bps_ceil(mark_before, mark_after).unwrap();
+    eprintln!(
+        "INV046 {label}: clamped fill ok, taker charged {fee} atoms = {bps} bps; mark \
+         {mark_before} -> {mark_after} = {mark_move_bps} bps, paid for {paid_move_bps} bps"
+    );
+    assert!(
+        mark_move_bps <= paid_move_bps,
+        "{label}: EWMA move ({mark_move_bps} bps) must be covered by the paid fee \
+         ({paid_move_bps} bps)"
+    );
+    mark_move_bps
+}
+
 /// TradeNoCpi: both owners sign 10 bps (= the base). The print is 1.5x the effective price, so the
 /// trade moves the EWMA mark and owes a mark fee. The taker must not pay more than 10 bps.
 #[test]
@@ -31638,9 +31686,10 @@ fn inv046_tradenocpi_full_signed_rate_pays_base_plus_mark_fee_only() {
 }
 
 /// The ceiling binds exactly. On the EWMA fixture the fill quotes base 10 + mark fee = 91 bps: a
-/// ceiling of 91 trades and pays exactly 91 bps, a ceiling of 90 is refused with nothing charged.
-/// No-CPI: the ceiling is the signed rate. CPI: the taker signs the market maximum and the LP's
-/// matcher cap is the ceiling.
+/// ceiling of 91 trades and pays exactly 91 bps. A ceiling of 90 (r3 clamp; it was refused before)
+/// trades, pays exactly 90 bps, and moves the mark at most what the 80 bps above the base pay for
+/// (`inv046_assert_clamped_fill`). No-CPI: the ceiling is the signed rate. CPI: the taker signs
+/// the market maximum and the LP's matcher cap is the ceiling.
 #[test]
 fn inv046_ceiling_binds_exactly_at_the_quoted_fee_on_nocpi_and_cpi() {
     const QUOTED_BPS: u64 = 91;
@@ -31653,6 +31702,7 @@ fn inv046_ceiling_binds_exactly_at_the_quoted_fee_on_nocpi_and_cpi() {
     ] {
         let mut env = inv046_env(true);
         let effective = state::read_market(&env.market.data).unwrap().1.assets[0].effective_price;
+        let mark_before = state::read_market(&env.market.data).unwrap().0.mark_ewma_e6;
         let capital_before = inv046_capital(&env.taker);
         let result = if route == "nocpi" {
             run_ix(
@@ -31703,14 +31753,22 @@ fn inv046_ceiling_binds_exactly_at_the_quoted_fee_on_nocpi_and_cpi() {
                 "{route} ceiling {ceiling}: pays the quoted base + mark fee exactly"
             );
         } else {
-            assert_eq!(
+            // r3 clamp (was: refused with Custom 14 and nothing charged; rewritten under
+            // upstream 248931b0/da010842's rule, see `inv046_assert_clamped_fill`).
+            let mark_after = state::read_market(&env.market.data).unwrap().0.mark_ewma_e6;
+            inv046_assert_clamped_fill(
+                &format!("{route} ceiling {ceiling} (one bps under the quote)"),
                 result,
-                Err(ProgramError::from(
-                    percolator_prog::error::PercolatorError::EngineInvalidConfig
-                )),
-                "{route} ceiling {ceiling}: one bps under the quote is refused"
+                capital_before,
+                capital_after,
+                mark_before,
+                mark_after,
+                size_q,
+                effective,
+                0,
+                ceiling,
+                0,
             );
-            assert_eq!(capital_before, capital_after);
         }
         let _ = &env.admin;
     }
@@ -31725,11 +31783,14 @@ fn inv046_ceiling_binds_exactly_at_the_quoted_fee_on_nocpi_and_cpi() {
 /// R = 30, and R = 0 for the plain taker-side boundary (council note: the CPI taker-signed
 /// boundary was only tested at 10 bps).
 ///   * taker signs 91 + R, LP cap 10_000: fills, pays exactly 91 + R bps (= what it signed);
-///   * taker signs 90 + R: refused (Custom 14), nothing charged. With R = 30 and no subtraction
-///     the ceiling would be 120 >= 91 and the taker would pay 121 bps, more than it signed;
+///   * taker signs 90 + R: (r3 clamp) fills, base + mark is charged at the ceiling 90, so the
+///     taker pays exactly 90 + R bps (what it signed), and the mark moves at most what 80 bps above
+///     the base pay for. With R = 30 and no subtraction the ceiling would be 120 >= 91 and the
+///     taker would pay 121 bps, more than it signed;
 ///   * taker signs the market max, LP cap 91: fills, pays 91 + R bps (the LP's cap bounds
 ///     base + mark; its own request is on top, which the LP consents to by making it);
-///   * taker signs the market max, LP cap 90: refused, nothing charged.
+///   * taker signs the market max, LP cap 90: (r3 clamp) fills, pays exactly 90 + R bps.
+/// (Before the r3 clamp the two "90" rows were refused with Custom 14 and nothing charged.)
 /// The growth utilisation fee (N-2) is subtracted the same way (`requested + util`); that path needs
 /// a growth asset bound to a vault LP and is not exercised here.
 #[test]
@@ -31759,6 +31820,7 @@ fn inv046_tradecpi_p2_requested_fee_case(requested_fee_bps: u16) {
         limits.max_requested_fee_bps = 100;
         state::write_asset_risk_limits(&mut env.market.data, 0, &limits).unwrap();
         let capital_before = inv046_capital(&env.taker);
+        let mark_before = state::read_market(&env.market.data).unwrap().0.mark_ewma_e6;
         let result = run_trade_cpi_with_matcher_lp_cap_and_requested_fee(
             &mut env.taker_owner,
             &mut env.maker_owner,
@@ -31791,16 +31853,176 @@ fn inv046_tradecpi_p2_requested_fee_case(requested_fee_bps: u16) {
                 "{label}: charged {fee} atoms, more than the {fee_bps} bps the taker signed"
             );
         } else {
-            eprintln!("INV046 {label}: {result:?}");
-            assert_eq!(
+            // r3 clamp (was: refused with Custom 14 and nothing charged; rewritten under
+            // upstream 248931b0/da010842's rule, see `inv046_assert_clamped_fill`). Base + mark
+            // is charged at the ceiling, the request on top, so the taker pays exactly what it
+            // signed (or, under the LP cap, the cap + the request) and never more.
+            let mark_after = state::read_market(&env.market.data).unwrap().0.mark_ewma_e6;
+            inv046_assert_clamped_fill(
+                &label,
                 result,
-                Err(ProgramError::from(
-                    percolator_prog::error::PercolatorError::EngineInvalidConfig
-                )),
-                "{label}: base + mark ({QUOTED_BPS}) above the ceiling {ceiling} is refused"
+                capital_before,
+                capital_after,
+                mark_before,
+                mark_after,
+                size_q,
+                effective,
+                0,
+                ceiling,
+                requested,
             );
-            assert_eq!(capital_before, capital_after, "{label}: nothing charged");
+            assert!(
+                capital_before - capital_after <= taker_only_fee(size_q, effective, fee_bps),
+                "{label}: charged more than the {fee_bps} bps the taker signed"
+            );
         }
+        let _ = &env.admin;
+    }
+}
+
+/// TradeNoCpi on the INV-046 EWMA fixture between two signers (account_a = `a`, account_b = `b`).
+fn inv046_nocpi(
+    market: &mut TestAccount,
+    a_owner: &mut TestAccount,
+    b_owner: &mut TestAccount,
+    a: &mut TestAccount,
+    b: &mut TestAccount,
+    size_q: i128,
+    fee_bps: u64,
+    print_bps_of_effective: u64,
+) -> Result<(), ProgramError> {
+    let effective = state::read_market(&market.data).unwrap().1.assets[0].effective_price;
+    run_ix(
+        Instruction::TradeNoCpi {
+            account_a_portfolio_id: portfolio_identity(a).0,
+            account_a_position_epoch: portfolio_identity(a).2,
+            account_b_portfolio_id: portfolio_identity(b).0,
+            account_b_position_epoch: portfolio_identity(b).2,
+            market_id: 1,
+            asset_index: 0,
+            size_q,
+            exec_price: effective * print_bps_of_effective / 10_000,
+            fee_bps,
+            backing_fee_cap_bps: 10_000,
+        },
+        &mut [a_owner, b_owner, market, a, b],
+    )
+}
+
+/// Council progInv046r2 trader + risk PoCs, made a regression (r3 STEER, orchestrator call under
+/// Khubair's 7 Dec 21:30 delegation: port Toly's clamp so signing the market max always exits).
+/// A small trader opens 1 unit on a busy EWMA market; a whale then opens `whale` units against the
+/// same maker, growing side OI; the small trader closes its 1 unit signing the MARKET MAX. Before
+/// the clamp the kept per-slot floor priced the close at about base + 81 x (side OI / 1 unit) bps
+/// and refused it (Custom 14) at any signature once that passed the max (the PoC: ~8191 bps at
+/// 100x, refused at 200x). With the clamp (upstream 248931b0 + da010842 + c8cf4de8 #198, adapted
+/// to taker-only fees) the close fills at every OI: the taker pays at most the max it signed, the
+/// close reduces both sides' OI by 1 unit, and the mark moves at most what the fee above the base
+/// pays for over max(side OI notional, trade notional). Upstream's tiny-exit regression
+/// (248931b0 `assert_no_cpi_tiny_exit_accepts_extreme_reported_price`) checks the same three
+/// things. Each OI level runs twice: the close printed at the effective price (the PoCs), and at
+/// 1.5x it, so the print would move the mark ~74 bps; at 200x/400x the max pays for less than
+/// that, and the collected-fee clamp is what keeps the move within it.
+#[test]
+fn inv046_small_close_on_a_busy_ewma_market_exits_at_the_market_max() {
+    for (whale_units, close_print_bps) in [0u128, 50, 100, 200, 400]
+        .into_iter()
+        .flat_map(|w| [(w, 10_000u64), (w, 15_000)])
+    {
+        let mut env = inv046_env(true);
+        let mut whale_owner = signer();
+        let mut whale = portfolio_account();
+        init_portfolio(&mut whale_owner, &mut env.market, &mut whale);
+        deposit(&mut whale_owner, &mut env.market, &mut whale, 1_000_000_000);
+        inv046_nocpi(
+            &mut env.market,
+            &mut env.taker_owner,
+            &mut env.maker_owner,
+            &mut env.taker,
+            &mut env.maker,
+            POS_SCALE as i128,
+            INV046_MAX_BPS,
+            10_000,
+        )
+        .unwrap_or_else(|e| panic!("whale {whale_units}: small open: {e:?}"));
+        if whale_units > 0 {
+            inv046_nocpi(
+                &mut env.market,
+                &mut whale_owner,
+                &mut env.maker_owner,
+                &mut whale,
+                &mut env.maker,
+                (whale_units * POS_SCALE) as i128,
+                INV046_MAX_BPS,
+                10_000,
+            )
+            .unwrap_or_else(|e| panic!("whale {whale_units}: whale open: {e:?}"));
+        }
+        let (cfg_before, group_before) = state::read_market(&env.market.data).unwrap();
+        let effective = group_before.assets[0].effective_price;
+        let long_before = group_before.assets[0].oi_eff_long_q;
+        let short_before = group_before.assets[0].oi_eff_short_q;
+        assert_eq!(long_before, (whale_units + 1) * POS_SCALE);
+        let capital_before = inv046_capital(&env.taker);
+        let close = inv046_nocpi(
+            &mut env.market,
+            &mut env.taker_owner,
+            &mut env.maker_owner,
+            &mut env.taker,
+            &mut env.maker,
+            -(POS_SCALE as i128),
+            INV046_MAX_BPS,
+            close_print_bps,
+        );
+        let label = format!(
+            "whale {whale_units}u: 1u close signing the market max, print {close_print_bps} bps \
+             of effective"
+        );
+        close.unwrap_or_else(|e| {
+            panic!("{label}: signing the market max must always exit, got {e:?}")
+        });
+        let (cfg_after, group_after) = state::read_market(&env.market.data).unwrap();
+        assert_eq!(
+            group_after.assets[0].oi_eff_long_q,
+            long_before - POS_SCALE,
+            "{label}: long OI reduced by the close"
+        );
+        assert_eq!(
+            group_after.assets[0].oi_eff_short_q,
+            short_before - POS_SCALE,
+            "{label}: short OI reduced by the close"
+        );
+        let capital_after = inv046_capital(&env.taker);
+        let (fee, bps) = inv046_charged(capital_before, capital_after, POS_SCALE, effective);
+        assert!(
+            fee <= taker_only_fee(POS_SCALE, effective, INV046_MAX_BPS),
+            "{label}: charged {fee} atoms = {bps} bps, above the market max it signed"
+        );
+        assert!(
+            fee >= taker_only_fee(POS_SCALE, effective, INV046_BASE_BPS),
+            "{label}: the close still pays at least the base"
+        );
+        let paid_above_base = fee - taker_only_fee(POS_SCALE, effective, INV046_BASE_BPS);
+        let side_notional =
+            (core::cmp::max(long_before, short_before) * effective as u128).div_ceil(POS_SCALE);
+        let trade_notional = (POS_SCALE * effective as u128).div_ceil(POS_SCALE);
+        let paid_move_bps =
+            (paid_above_base * 10_000 / core::cmp::max(side_notional, trade_notional)) as u64;
+        let mark_move_bps = percolator_prog::policy_v16::price_move_bps_ceil(
+            cfg_before.mark_ewma_e6,
+            cfg_after.mark_ewma_e6,
+        )
+        .unwrap();
+        eprintln!(
+            "INV046 {label}: ok, charged {fee} atoms = {bps} bps; mark {} -> {} = \
+             {mark_move_bps} bps, paid for {paid_move_bps} bps",
+            cfg_before.mark_ewma_e6, cfg_after.mark_ewma_e6
+        );
+        assert!(
+            mark_move_bps <= paid_move_bps,
+            "{label}: EWMA move ({mark_move_bps} bps) must be covered by the paid fee \
+             ({paid_move_bps} bps)"
+        );
         let _ = &env.admin;
     }
 }
