@@ -31844,6 +31844,111 @@ fn v16_bpf_inv046_tradecpi_fills_exactly_at_the_quoted_ceiling() {
     }
 }
 
+/// Council progInv046 note 1 / progInv046r2 note 7: adapted port of upstream 5e286a61's
+/// `v16_attack_authority_average_push_does_not_set_the_trade_fee_notional`
+/// (tests/invariants/cu/inv_046_trade_availability_without_unsafe_mark_admission.rs:1399). The
+/// oracle authority pushes the EWMA average to 10x, 100x and MAX_ORACLE_PRICE, then the taker
+/// closes one unit through TradeCpi in the same slot, signing the market maximum. Upstream fills
+/// and charges the base on the effective-price notional. Here the kept externality floor
+/// (departure: upstream 9aa74ea0 not ported) and refuse-not-clamp mean the close may be quoted
+/// above the ceiling, so the adapted assertion is the property the regression guards: the fee is
+/// never valued at the pushed average. On this fixture the close fills at exactly
+/// base + floor x side OI / trade = 820 bps of the unit's notional at the effective price (which
+/// stays within 2x of the old mark), the same for every push. (It also shows the floor's cost: a
+/// 1-unit close next to 10 units of side OI pays 820 bps; see docs/v22-inv046-fee-ceiling.md.)
+#[test]
+fn v16_bpf_inv046_authority_average_push_does_not_set_the_trade_fee_notional() {
+    const MARK: u64 = 1_000_000;
+    const MAX_BPS: u64 = 10_000;
+    for push in [10 * MARK, 100 * MARK, percolator::MAX_ORACLE_PRICE] {
+        let mut env = V16CuEnv::new_with_init_params(V16CuMarketParams {
+            initial_price: MARK,
+            max_trading_fee_bps: MAX_BPS,
+            trade_fee_base_bps: 10,
+            max_price_move_bps_per_slot: 81,
+            max_accrual_dt_slots: 1,
+            ..V16CuMarketParams::default()
+        });
+        env.svm.warp_to_slot(0);
+        env.configure_ewma_mark_with_cu(0, MARK, 1, 0);
+        let matcher_program = Pubkey::new_unique();
+        let matcher_bytes = std::fs::read(matcher_program_path()).expect("read matcher BPF");
+        env.svm.add_program(matcher_program, &matcher_bytes);
+        let taker = Keypair::new();
+        let lp = Keypair::new();
+        let taker_account = env.create_portfolio(&taker);
+        let lp_account = env.create_portfolio(&lp);
+        env.deposit(&taker, taker_account, 1_000_000_000);
+        env.deposit(&lp, lp_account, 1_000_000_000);
+        let (ctx, delegate, _) = env.init_matcher_context(&lp, matcher_program, lp_account);
+        env.svm.expire_blockhash();
+        env.try_trade_cpi_with_cu_on_asset(
+            &taker,
+            taker_account,
+            &lp,
+            lp_account,
+            matcher_program,
+            ctx,
+            delegate,
+            0,
+            (10 * POS_SCALE) as i128,
+            MAX_BPS,
+        )
+        .expect("open 10 units signing the market max");
+        // One slot later (an EWMA push at dt = 0 does not move the average); halflife 1, so the
+        // average moves halfway to the push: 5.5x, 50.5x, ~MAX/2.
+        env.svm.warp_to_slot(1);
+        env.push_ewma_mark_with_cu(1, push);
+        assert!(
+            env.market_state().0.mark_ewma_e6 > 5 * MARK,
+            "push {push}: the authority push moved the average"
+        );
+        let effective = env.market_state().1.assets[0].effective_price;
+        assert!(
+            effective < 2 * MARK,
+            "push {push}: the effective price stays near the old mark ({effective})"
+        );
+        let unit_notional_at_effective = (POS_SCALE * effective as u128) / POS_SCALE;
+        let capital_before = env.portfolio_state(taker_account).capital;
+        env.svm.expire_blockhash();
+        let result = env.try_trade_cpi_with_cu_on_asset(
+            &taker,
+            taker_account,
+            &lp,
+            lp_account,
+            matcher_program,
+            ctx,
+            delegate,
+            0,
+            -(POS_SCALE as i128),
+            MAX_BPS,
+        );
+        let capital_after = env.portfolio_state(taker_account).capital;
+        result.unwrap_or_else(|e| {
+            panic!("push {push}: the one-unit close signed at the market max fills: {e}")
+        });
+        let charged = capital_before - capital_after;
+        eprintln!(
+            "INV046 push {push}: close filled, charged {charged} atoms on a unit notional of \
+             {unit_notional_at_effective} at the effective price {effective}"
+        );
+        // Our quote (floor kept): base 10 + floor 81 bps x max(side OI 10 units, trade 1 unit) /
+        // trade 1 unit = 820 bps, valued on the EFFECTIVE-price notional. Valued at the pushed
+        // average (>= 5.5x) the same rate would charge >= 5.5x this.
+        const QUOTED_BPS: u128 = 10 + 81 * 10;
+        assert_eq!(
+            charged,
+            (unit_notional_at_effective * QUOTED_BPS).div_ceil(10_000),
+            "push {push}: the fee is {QUOTED_BPS} bps of the effective-price notional, not of \
+             the pushed average"
+        );
+        assert!(
+            charged <= (unit_notional_at_effective * MAX_BPS as u128).div_ceil(10_000),
+            "push {push}: charged {charged}, above the signed rate"
+        );
+    }
+}
+
 // ════════════════════════ audit2/money F2 (ours) ════════════════════════
 fn f2_set_deposits_only(env: &mut V16CuEnv) {
     let admin = env.admin.insecure_clone();
