@@ -782,8 +782,10 @@ fn tg_c01_release_spans_two_pots_and_stops_at_need() {
     assert_eq!(o.payout_snapshot, 500_000);
     assert_eq!(o.rate, (500_000 * BOUND_SCALE, 500_000 * BOUND_SCALE));
     assert_eq!(o.pot1, (1_300_000, 1_000_000, 1_000_000), "pot 1 gave only need - pot 0's 300_000");
-    // Pot 0: its 300_000 stray released, then the exit paid from owned principal only.
-    assert!(o.withdrawn > 0 && o.withdrawn <= 1_000);
+    // Pot 0: its 300_000 stray released, then the exit paid from owned principal only. With
+    // both pots' principal backed (1_000_000 + 1_000_000 for 2_000_000 shares) 1_000 shares pay
+    // exactly 1_000.
+    assert_eq!(o.withdrawn, 1_000, "1_000 shares at NAV 1.0");
     let w = o.withdrawn;
     assert_eq!(o.pot0, (1_000_000 - w, 1_000_000 - w, 1_000_000 - w), "release took only pot 0's stray");
     assert_eq!(o.ledger_p, (1_000_000 - w, 1_000_000), "LP ledger principal moved only by the exit");
@@ -799,7 +801,14 @@ fn tg_c01_release_noop_when_need_already_met() {
     o.r77.as_ref().expect("the exit still pays");
     assert_eq!(o.snapshot_residual, 500_000);
     assert_eq!(o.payout_snapshot, 500_000, "payout snapshot not double-credited");
+    assert_eq!(o.rate, (500_000 * BOUND_SCALE, 500_000 * BOUND_SCALE), "rate unchanged");
+    assert_eq!(o.residual, 500_000, "residual unchanged");
     assert_eq!(o.pot1, (1_400_000, 1_000_000, 1_000_000), "stray stays in pot 1");
+    // Per-pot E3 (receipts open): min(P, phys) = 600_000 + 1_000_000 over 2_000_000 shares, so
+    // 1_000 shares pay 800, all from pot 0's owned principal; pot 1's ledger is untouched.
+    assert_eq!(o.withdrawn, 800);
+    assert_eq!(o.pot0, (600_000 - 800, 1_000_000 - 800, 1_000_000 - 800));
+    assert_eq!(o.ledger_p, (1_000_000 - 800, 1_000_000));
 }
 
 /// P2-1 boundary: a halted payout ledger fails the exit closed ONLY when there is stray to
@@ -810,18 +819,37 @@ fn tg_c01_halted_ledger_without_stray_does_not_block_the_exit() {
     let o = tg_release_run(TgCfg { pot1: (1_000_000, 1_000_000), halted: true, ..TgCfg::default() });
     eprintln!("tg halted, no stray: {:?}", o);
     o.r77.as_ref().expect("no stray: the halted ledger does not fail the exit");
-    assert_eq!(o.snapshot_residual, 100_000);
-    assert!(o.withdrawn > 0);
+    assert_eq!(o.snapshot_residual, 100_000, "nothing released");
+    assert_eq!(o.payout_snapshot, 100_000);
+    assert_eq!(o.rate, (100_000 * BOUND_SCALE, 500_000 * BOUND_SCALE), "halted rate untouched");
+    assert_eq!(o.residual, 100_000);
+    // Same per-pot E3 price as the need-met case: 800 for 1_000 shares, from pot 0 only.
+    assert_eq!(o.withdrawn, 800);
+    assert_eq!(o.pot0, (600_000 - 800, 1_000_000 - 800, 1_000_000 - 800));
+    assert_eq!(o.pot1, (1_000_000, 1_000_000, 1_000_000));
+    assert_eq!(o.ledger_p, (1_000_000 - 800, 1_000_000));
 }
 
 /// No open receipt (no materialized portfolio: terminal-flat WITHOUT receipts): nothing is owed to
-/// a receipt, so nothing is released from the pots.
+/// a receipt, so nothing is released into the payout snapshot. Instead the terminal absorb
+/// (`nonbound_terminal_absorb`, tag 77's "absorbs both pots first") gives the LP what no account
+/// owns: the 100_000 claim-free residual becomes sentinel fresh backing of the target pot 0, and
+/// claim-free pot 1's whole physical backing (1_400_000) becomes its ledger's principal. The exit
+/// then prices 2_100_000 over 2_000_000 shares: 1_050 for 1_000.
 #[test]
 fn tg_c01_release_noop_without_open_receipts() {
     let o = tg_release_run(TgCfg { receipt_open: false, ..TgCfg::default() });
     eprintln!("tg no receipts: {:?}", o);
-    assert_eq!(o.snapshot_residual, 100_000);
-    assert_eq!(o.pot1.0, 1_400_000, "stray not released without a receipt to pay");
+    o.r77.as_ref().expect("the exit pays");
+    assert_eq!(o.snapshot_residual, 100_000, "no release into the snapshot");
+    assert_eq!(o.payout_snapshot, 100_000);
+    assert_eq!(o.pot1, (1_400_000, 1_000_000, 1_000_000), "stray stays physically in pot 1");
+    assert_eq!(o.residual, 0, "claim-free residual absorbed into pot 0");
+    // Pot 0's ledger is not raised (its physical 700_000 is below its 1_000_000 principal; the
+    // absorb never lowers or over-raises) and pays the exit; pot 1's is raised to 1_400_000.
+    assert_eq!(o.ledger_p, (1_000_000 - 1_050, 1_400_000), "pot 1 ledger raised to its physical backing");
+    assert_eq!(o.withdrawn, 1_050);
+    assert_eq!(o.pot0, (700_000 - 1_050, 1_100_000 - 1_050, 1_100_000 - 1_050));
 }
 
 /// The pot-1 ledger PDA is passed but was never created (empty): its principal reads as 0, so the
@@ -834,4 +862,9 @@ fn tg_c01_release_with_never_created_sibling_ledger() {
     assert_eq!(o.snapshot_residual, 500_000);
     assert_eq!(o.pot1, (1_000_000, 1_000_000, 1_000_000));
     assert_eq!(o.ledger_p.1, 0, "the never-created ledger stays empty");
+    assert_eq!(o.residual, 500_000);
+    // With pot 1's principal read as 0, per-pot E3 prices only pot 0's 600_000: 300 for 1_000.
+    assert_eq!(o.withdrawn, 300);
+    assert_eq!(o.pot0, (600_000 - 300, 1_000_000 - 300, 1_000_000 - 300));
+    assert_eq!(o.ledger_p.0, 1_000_000 - 300);
 }

@@ -1784,7 +1784,8 @@ fn tg_afr3_escape_partial_then_repeat_sums_exactly_to_the_budget() {
     assert_eq!(env.header_insurance_vault(), (ins0 + 4_000, vault0 + 4_000));
 
     let (res, _) = env.terminal_withdraw_insurance(&admin, true, 4_001, true);
-    assert!(res.is_err(), "the remaining budget is 4_000");
+    // Over the remaining budget: tag 41's `amount > available_insurance` gate (EngineLockActive).
+    assert_custom(res, 21, "the remaining budget is 4_000");
     assert_eq!(env.header_insurance_vault(), (ins0 + 4_000, vault0 + 4_000));
 
     let (res, d2) = env.terminal_withdraw_insurance(&admin, true, 4_000, true);
@@ -1793,7 +1794,7 @@ fn tg_afr3_escape_partial_then_repeat_sums_exactly_to_the_budget() {
     assert_eq!(env.header_insurance_vault(), (ins0, vault0), "exactly the seed left, no more");
 
     let (res, _) = env.terminal_withdraw_insurance(&admin, true, 1, true);
-    assert!(res.is_err(), "a repeat after the budget is spent is refused");
+    assert_custom(res, 21, "a repeat after the budget is spent is refused");
     assert_eq!(env.header_insurance_vault(), (ins0, vault0));
     env.afr4_close_until_closed();
 }

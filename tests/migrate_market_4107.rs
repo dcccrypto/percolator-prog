@@ -272,9 +272,10 @@ fn tg_empty_haircut_side_migrates_raw_zero_a_preserved() {
     }
 }
 
-/// The four counters the guard reads are the right fields: with A = ADL_ONE (guard passes), write
-/// distinct values at old 321/329/353/361 and read them back from the migrated account through
-/// the 514e416d view as stored_pos_count_{long,short} / pending_obligation_count_{long,short}.
+/// The copy layout of the four leg counters: with A = ADL_ONE (guard passes), write distinct values
+/// at old 321/329/353/361 and read them back from the migrated account through the 514e416d view
+/// as stored_pos_count_{long,short} / pending_obligation_count_{long,short}. This pins where the
+/// rewrite PUTS them; `tg_guard_reads_exactly_the_leg_counters` below pins what the guard READS.
 #[test]
 fn tg_guard_counter_offsets_match_the_engine_fields() {
     let mut d = load("sol");
@@ -344,5 +345,38 @@ fn tg_guard_applies_to_every_slot_not_just_slot0() {
         // slot 0 is untouched, so the slot-0-only helper still reads it as fine: the refusal
         // comes from the per-slot loop.
         assert!(expected_raw_and_floors(&bad).is_ok());
+    }
+}
+
+/// What the guard READS: on a zero-OI haircut side (A = ADL_ONE / 2) each of that side's two leg
+/// counters, set ALONE to 1, must refuse; and with both of them 0, non-zero values in the
+/// neighbouring old fields (stale_account_count_{long,short} at 337/345, the other side's
+/// counters) must NOT refuse. A guard reading a wrong offset fails one half or the other.
+#[test]
+fn tg_guard_reads_exactly_the_leg_counters() {
+    const STALE_LONG: usize = 337;
+    const STALE_SHORT: usize = 345;
+    for long in [true, false] {
+        let (_, _, own_stored, own_pending) = tg_side(long);
+        let (_, _, other_stored, other_pending) = tg_side(!long);
+        for (off, label) in [(own_stored, "stored"), (own_pending, "pending")] {
+            let mut d = load("sol");
+            tg_haircut_side(&mut d, OLD_ENG, long, ADL_ONE / 2, 0, 0);
+            tg_put64(&mut d, OLD_ENG + off, 1);
+            assert_eq!(
+                migrate_market_account_bytes(&d),
+                Err(MigrateError::CannotPreserveAdlIndex),
+                "long={long}: {label} counter alone must trip the guard"
+            );
+        }
+        let mut d = load("sol");
+        tg_haircut_side(&mut d, OLD_ENG, long, ADL_ONE / 2, 0, 0);
+        for decoy in [STALE_LONG, STALE_SHORT, other_stored, other_pending] {
+            tg_put64(&mut d, OLD_ENG + decoy, 7);
+        }
+        assert!(
+            migrate_market_account_bytes(&d).is_ok(),
+            "long={long}: neighbouring / other-side counters must not trip this side's guard"
+        );
     }
 }

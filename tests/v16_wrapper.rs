@@ -30898,7 +30898,8 @@ fn tg_tag130_account_gates_refuse_and_write_nothing() {
     );
 }
 
-/// Market / asset gates, all `EngineLockActive` (21) with nothing written: an Active asset (asset 0),
+/// Market / asset gates, all `EngineLockActive` (21) with nothing written: an Active asset (asset 0,
+/// isolated so only the lifecycle gate refuses it),
 /// an out-of-range asset index (2 on a 2-slot market, u16::MAX), `force_close_delay_slots == 0`,
 /// a slot BEFORE the shutdown slot (incl. now_slot 0), and a Resolved market.
 #[test]
@@ -30908,7 +30909,6 @@ fn tg_tag130_market_and_asset_gates_refuse_lock_active() {
     let shutdown = ok_slot - 10;
     let (m0, p0) = (market.data.clone(), long_account.data.clone());
     for (asset, slot, label) in [
-        (0u16, ok_slot, "Active asset 0"),
         (2u16, ok_slot, "asset index == max_market_slots"),
         (u16::MAX, ok_slot, "asset index u16::MAX"),
         (1u16, shutdown - 1, "slot before the shutdown slot"),
@@ -30918,6 +30918,30 @@ fn tg_tag130_market_and_asset_gates_refuse_lock_active() {
         tg_assert_refused_untouched(r, tg_err(E::EngineLockActive), &market, &m0, &long_account, &p0, label);
     }
 
+    // An ACTIVE asset (asset 0), isolated so the wrapper's lifecycle != RECOVERY gate is the only
+    // wrapper check that stands in the way: asset 0 gets the same real shutdown slot as asset 1
+    // (so `shutdown_slot == 0` cannot refuse it first) and the market a maintenance fee (so if the
+    // wrapper let it through, the fee crystallization would write the market / portfolio before
+    // the engine's own lifecycle re-check refused). Refused Custom(21) with nothing written.
+    {
+        let mut m_act = TestAccount::new_with_data(market.key, market.owner, market.data.clone()).writable();
+        let mut pf = TestAccount::new_with_data(long_account.key, long_account.owner, long_account.data.clone()).writable();
+        let p1 = state::read_asset_oracle_profile(&m_act.data, 1).unwrap();
+        let mut p0_prof = state::read_asset_oracle_profile(&m_act.data, 0).unwrap();
+        p0_prof.last_good_oracle_slot = p1.last_good_oracle_slot;
+        state::write_asset_oracle_profile(&mut m_act.data, 0, &p0_prof).unwrap();
+        let (mut cfg, mut group) = state::read_market(&m_act.data).unwrap();
+        assert_eq!(group.mode, MarketModeV16::Live, "vacuity: Live market");
+        assert_ne!(group.assets[0].effective_price, 0, "vacuity: asset 0 has a valid mark");
+        cfg.maintenance_fee_per_slot = 1_000;
+        // Move the market clock on, so a fee is actually due at the moment of the call.
+        group.current_slot = group.current_slot.max(ok_slot) + 100;
+        state::write_market(&mut m_act.data, &cfg, &group).unwrap();
+        let (ma0, pa0) = (m_act.data.clone(), pf.data.clone());
+        let r = tg_tag130_raw(&mut cranker, &mut m_act, &mut pf, 0, ok_slot);
+        tg_assert_refused_untouched(r, tg_err(E::EngineLockActive), &m_act, &ma0, &pf, &pa0, "Active asset 0 (isolated)");
+    }
+
     // force_close_delay_slots == 0 disables tag 130 outright (even far past the window).
     let mut m_zero = TestAccount::new_with_data(market.key, market.owner, market.data.clone()).writable();
     k3_set_delay_and_shutdown_slot(&mut m_zero, 1, 0);
@@ -30925,7 +30949,9 @@ fn tg_tag130_market_and_asset_gates_refuse_lock_active() {
     let r = tg_tag130_raw(&mut cranker, &mut m_zero, &mut long_account, 1, ok_slot + 1_000);
     tg_assert_refused_untouched(r, tg_err(E::EngineLockActive), &m_zero, &mz0, &long_account, &p0, "force_close_delay_slots 0");
 
-    // A Resolved market: tag 130 is Live-only.
+    // A Resolved market: tag 130 is Live-only. (The engine re-checks Live before any write, so
+    // removing BOTH wrapper mode gates is behaviour-equivalent; this pins the refusal, whichever
+    // layer gives it. Council mutant T7 is therefore an equivalent mutant.)
     let mut m_res = TestAccount::new_with_data(market.key, market.owner, market.data.clone()).writable();
     {
         let (cfg, mut group) = state::read_market(&m_res.data).unwrap();
@@ -30986,7 +31012,11 @@ fn tg_tag130_repeat_and_no_leg_are_refused_without_writes() {
     let (m1, p1) = (market.data.clone(), long_account.data.clone());
     let again = tg_tag130_raw(&mut cranker, &mut market, &mut long_account, 1, ok_slot + 1);
     println!("(tg) tag 130 repeat -> {again:?}");
-    assert!(again.is_err(), "a second tag 130 on a closed leg is refused");
+    assert_eq!(
+        again,
+        Err(tg_err(percolator_prog::error::PercolatorError::EngineInvalidLeg)),
+        "a second tag 130 on a closed leg is refused InvalidLeg (Custom 18)"
+    );
     assert!(market.data == m1, "repeat: market not written");
     assert!(long_account.data == p1, "repeat: portfolio not written");
 
@@ -30998,7 +31028,11 @@ fn tg_tag130_repeat_and_no_leg_are_refused_without_writes() {
     let (m2, e2) = (market.data.clone(), empty.data.clone());
     let r = tg_tag130_raw(&mut cranker, &mut market, &mut empty, 1, ok_slot + 1);
     println!("(tg) tag 130 on a portfolio with no asset-1 leg -> {r:?}");
-    assert!(r.is_err(), "no leg to close");
+    assert_eq!(
+        r,
+        Err(tg_err(percolator_prog::error::PercolatorError::EngineInvalidLeg)),
+        "no leg to close: InvalidLeg (Custom 18)"
+    );
     assert!(market.data == m2 && empty.data == e2, "no-leg: nothing written");
 }
 
@@ -31014,7 +31048,8 @@ fn tg_tag130_short_leg_close_touches_only_short_side_oi() {
     tg_tag130_raw(&mut cranker, &mut market, &mut short_account, 1, ok_slot).expect("tag 130 on the short leg");
     let (_, g1) = state::read_market(&market.data).unwrap();
     assert_eq!(g1.assets[1].oi_eff_long_q, long0, "long-side OI untouched by a short-leg close");
-    assert!(g1.assets[1].oi_eff_short_q < short0, "short-side OI dropped");
+    // The fixture's only short leg holds all of the short OI, so closing it zeroes that side.
+    assert_eq!(g1.assets[1].oi_eff_short_q, 0, "short-side OI dropped to zero");
     let p = state::read_portfolio(&short_account.data).unwrap();
     assert!(
         !has_active_leg_for_asset(&p, 1) || active_leg_for_asset(&p, 1).basis_pos_q == 0,
@@ -31024,5 +31059,5 @@ fn tg_tag130_short_leg_close_touches_only_short_side_oi() {
     tg_tag130_raw(&mut cranker, &mut market, &mut long_account, 1, ok_slot).expect("tag 130 on the long leg");
     let (_, g2) = state::read_market(&market.data).unwrap();
     assert_eq!(g2.assets[1].oi_eff_short_q, g1.assets[1].oi_eff_short_q, "short-side OI untouched by the long close");
-    assert!(g2.assets[1].oi_eff_long_q < long0, "long-side OI dropped");
+    assert_eq!(g2.assets[1].oi_eff_long_q, 0, "long-side OI dropped to zero");
 }
