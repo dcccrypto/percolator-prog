@@ -1,9 +1,11 @@
 //! v22dev item 5 (dev-gate, 2026-12-08; reworked by seat fix832 after council prog832): the
 //! BETA GATE.
 //!
-//! The beta runs PERMISSIONLESS, user-launched markets under TIGHT CAPS (owner call, Khubair
-//! 2026-12-08 04:00 / 04:14 / 04:51 and the fix832 brief). The gate limits what a creator or a
-//! depositor can SET, never WHO may create a market. A deployment built with the `beta-gate`
+//! The beta runs PERMISSIONLESS, user-launched markets under TIGHT CAPS (owner call: Khubair
+//! 2026-12-08 04:00 / 04:14; the bond, live counting, fee rule, eviction and the rest are the
+//! orchestrator's product calls of 8 Dec under Khubair's 7 Dec 21:30 delegation, recorded in
+//! `dev-gate-decisions.md`). The gate limits what a creator or a depositor can SET, never WHO
+//! may create a market. A deployment built with the `beta-gate`
 //! cargo feature (which requires `devnet`) enforces:
 //!
 //! * **Launch rules (every InitMarket form).** Any wallet may create a market. The instruction
@@ -24,7 +26,15 @@
 //!   closed) and settles the bond once every position is settled: refunded to the creator on a
 //!   CLEAN close (resolved, not abandoned, winners paid at par), forfeited to the gate's bond
 //!   treasury otherwise (`release_decision`). The record is emptied when the bond settles, so it
-//!   can never pay twice.
+//!   can never pay twice. Round 4: CloseSlab carries the record and is refused (152) while it
+//!   holds the bond, so closing can never forfeit a clean bond (`[RELEASE, CloseSlab]`).
+//! * **Idle eviction (round 4, council prog832r3 finding 1; orchestrator call).** Tag 127 op 7
+//!   EVICT (permissionless): a LIVE market with no position and no user money that is at least
+//!   its birth idle horizon old (`idle_evict_slots`, devnet default ~7 days, admin may only
+//!   shorten) is resolved, its slot freed and its bond FORFEITED (`evict_decision`). A slot can
+//!   no longer be held for free, and no one's funds are ever touched.
+//! * **Fee ceiling (round 4).** A gated InitMarket's `max_trading_fee_bps` is at most
+//!   `BUILD_MAX_TRADING_FEE_BPS` (10%) (147).
 //! * **Fees only go down once traded (round 3, finding 2).** `UpdateTradeFeePolicy`,
 //!   `UpdateBackingFeePolicy` and `UpdateMaintenanceFeePerSlot` may not RAISE their fee on a
 //!   market that has traded (open interest, a position, a pending leg, or any accrued trade fee)
@@ -49,8 +59,9 @@
 //!   must be at most `market_tvl_cap_atoms` (143). It is measured on the REAL vault balance, so it
 //!   cannot be filled without parking real money. Round 3: a backing top-up (tag 24) buys a
 //!   withdrawable claim too, so it is allowlisted and market-capped the same way. A margin top-up
-//!   into a portfolio that holds a position is exempt (margin defence is never refused by a
-//!   cap); RescueDeposit (112), insurance top-ups and CureAndCancelClose are exempt by decision
+//!   into a portfolio that holds a position is exempt (margin defence is never refused: round 4,
+//!   not by the wallet cap, full slots, a delisting, a missing entry or a missing suffix either);
+//!   RescueDeposit (112), insurance top-ups and CureAndCancelClose are exempt by decision
 //!   (they add safety). Round 3 (finding 3, claim corrected): because positioned top-ups are
 //!   exempt, a market vault CAN exceed its cap — by positioned top-ups only, each still counted
 //!   against its wallet's cap — so the deployment-wide bound on new-claim money is
@@ -985,13 +996,13 @@ pub fn evict_decision(
     idle_evict_slots: u64,
     now_slot: u64,
 ) -> Result<(), Refusal> {
-    if !e.live
-        || released
-        || e.positions_left
-        || e.user_money
-        || idle_evict_slots == 0
-        || now_slot < created_slot.saturating_add(idle_evict_slots)
-    {
+    // `checked_add`: a horizon that would end past the last slot never elapses (Kani found that a
+    // saturating add let `now = u64::MAX` evict a market born at `u64::MAX - 1`).
+    let due = match created_slot.checked_add(idle_evict_slots) {
+        Some(due) => due,
+        None => return Err(Refusal::NotEvictable),
+    };
+    if !e.live || released || e.positions_left || e.user_money || idle_evict_slots == 0 || now_slot < due {
         return Err(Refusal::NotEvictable);
     }
     Ok(())
@@ -1684,7 +1695,9 @@ mod tests {
             assert_eq!(evict_decision(&e, rel, 0, h, u64::MAX), Err(Refusal::NotEvictable), "{what}");
         }
         assert_eq!(evict_decision(&idle, false, 0, 0, u64::MAX), Err(Refusal::NotEvictable), "no horizon");
-        assert_eq!(evict_decision(&idle, false, u64::MAX - 1, h, u64::MAX - 1), Err(Refusal::NotEvictable), "saturates");
+        assert_eq!(evict_decision(&idle, false, u64::MAX - 1, h, u64::MAX - 1), Err(Refusal::NotEvictable), "overflow");
+        // Kani counterexample (round 4): born at MAX - 1, horizon h, now = MAX — never due.
+        assert_eq!(evict_decision(&idle, false, u64::MAX - 1, h, u64::MAX), Err(Refusal::NotEvictable), "no saturation");
     }
 
     #[test]
