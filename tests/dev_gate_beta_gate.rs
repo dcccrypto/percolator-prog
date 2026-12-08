@@ -3204,3 +3204,52 @@ fn beta_r4_margin_top_up_is_never_refused_at_a_full_wallet_cap() {
     assert_err(&env.deposit_with(&a.kp, flat, 1, vec![]), E_GATE_INVALID, "flat, no suffix");
     env.deposit_with(&a.kp, a.portfolio, 7, vec![]).expect("positioned top-up without the suffix");
 }
+
+#[test]
+fn beta_r4_stale_or_pending_leg_counts_as_a_position() {
+    // Council prog832r3 mutant MX3: the "holds a position" predicate (fee rule, RELEASE phase B,
+    // EVICT) must count a STALE account or a PENDING obligation on either side even with zero
+    // OI and zero stored positions. Such legs only arise deep in ADL / reset histories, so each
+    // counter is set by STATE SURGERY on asset 0 (like tests/p3_resolved_lock.rs does for the
+    // payout ledger); everything else about the market is empty.
+    type Leg = fn(&mut percolator::AssetStateV16Account, u64);
+    let legs: [(&str, Leg); 4] = [
+        ("stale long", |a, v| a.stale_account_count_long = percolator::V16PodU64::new(v)),
+        ("stale short", |a, v| a.stale_account_count_short = percolator::V16PodU64::new(v)),
+        ("pending long", |a, v| a.pending_obligation_count_long = percolator::V16PodU64::new(v)),
+        ("pending short", |a, v| a.pending_obligation_count_short = percolator::V16PodU64::new(v)),
+    ];
+    for (what, set) in legs {
+        let mut env = gated_bare();
+        let ivy = stranger(&mut env);
+        env.init_market_as(&ivy, true).unwrap();
+        let (m, c) = (env.market, ivy.pubkey());
+        let surgery = |env: &mut Env, v: u64| {
+            let mut acct = env.svm.get_account(&m).unwrap();
+            {
+                let (_, g) = state::market_view_mut(&mut acct.data).unwrap();
+                set(&mut g.markets[0].engine.asset, v);
+            }
+            env.svm.set_account(m, acct).unwrap();
+        };
+        surgery(&mut env, 1);
+        // Fee rule: a raise is refused (150) on a market "with a position".
+        assert_err(&env.set_trade_fee(10), E_FEE_RAISE, &format!("{what}: trade fee raise"));
+        // EVICT: never, whatever its age.
+        let s = env.slot() + 2 * bg::BUILD_IDLE_EVICT_SLOTS;
+        env.warp(s);
+        assert_err(&env.evict(m, c), E_NOT_EVICTABLE, &format!("{what}: evict"));
+        // RELEASE after resolution: the slot frees, the bond waits for the leg to settle.
+        surgery(&mut env, 0);
+        env.resolve_market().unwrap_or_else(|e| panic!("{what}: resolve: {e}"));
+        surgery(&mut env, 1);
+        env.release(m, c).unwrap_or_else(|e| panic!("{what}: phase A: {e}"));
+        let rec = env.market_record(&m).unwrap_or_else(|| panic!("{what}: bond held"));
+        assert!(rec.released, "{what}: slot freed");
+        assert_err(&env.release(m, c), E_NOT_TERMINAL, &format!("{what}: bond waits for the leg"));
+        surgery(&mut env, 0);
+        let c0 = env.lamports(&c);
+        env.release(m, c).unwrap_or_else(|e| panic!("{what}: phase B: {e}"));
+        assert!(env.lamports(&c) - c0 >= BOND, "{what}: clean refund once settled");
+    }
+}
