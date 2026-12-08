@@ -37,6 +37,22 @@
 //!
 //! The `*_open_refused` tests are therefore RED on the pre-fix wrapper and GREEN with the fix.
 //! The exit / control tests are GREEN on both.
+//!
+//! (The builder's original fail-first log ran 11 of these tests, 6 RED / 5 GREEN, before the
+//! flip test was added; the council skeptic reproduced 7 RED / 5 GREEN on base c7442467.)
+//!
+//! Re-recorded 2026-12-08 (fix seat fix831, after council prog831 finding 3), 17 tests, matcher
+//! 2b08537 (`MATCHER_DEPLOYED`, `.so` sha256 97d167eb...):
+//!   * base feat/v22-rc23-2026-10-22 @ c7442467 (`.so` 9255003d...): **13 RED / 4 GREEN**. Every
+//!     RED is an open that FILLED on a stale mark (now incl. the 151-slot boundary, the
+//!     TradeNoCpi / BatchTradeNoCpi B-only opens, EWMA_MARK, and the keeper-resume test, which
+//!     now asserts the stale attempt is refused).
+//!   * this branch (base merged + fix): **17 / 17 GREEN**.
+//!   * mutants of the fix, one per build, each RED on exactly its pinning test:
+//!     M1 `> bound` -> `>= bound`: `item3_bound_is_exactly_150_slots`;
+//!     M2 TradeNoCpi B-side guard deleted: `item3_trade_nocpi_b_side_only_open_refused`;
+//!     M3 BatchTradeNoCpi B-side guard deleted: `item3_batch_nocpi_stale_open_refused_on_either_side`;
+//!     M4 EWMA_MARK dropped from the bound: both `item3_ewma_mark_*` tests.
 use litesvm::LiteSVM;
 use percolator::{SideV16, POS_SCALE};
 use percolator_prog::{ix::Instruction as ProgInstruction, state};
@@ -227,8 +243,8 @@ impl Env {
     }
 
     /// `ewma = true`: the asset is configured EWMA_MARK (ConfigureEwmaMark, halflife 10 slots,
-    /// `mark_min_fee` 0 so every priced trade print moves the mark) and the keeper pushes
-    /// PushEwmaMark; otherwise AUTH_MARK / PushAuthMark (the devnet shape).
+    /// `mark_min_fee` 0 so every priced trade print moves the mark, price-move cap 1 bps/slot)
+    /// and the keeper pushes PushEwmaMark; otherwise AUTH_MARK / PushAuthMark (the devnet shape).
     fn new_mode(ewma: bool) -> Self {
         let mut svm = LiteSVM::new();
         let program_id = percolator_prog::id();
@@ -308,7 +324,12 @@ impl Env {
                 liquidation_fee_bps: 0,
                 liquidation_fee_cap: 0,
                 min_liquidation_abs: 0,
-                max_price_move_bps_per_slot: 10_000,
+                // EWMA_MARK charges a mark-externality fee floor of
+                // `max_price_move_bps_per_slot * asset dt` (`dynamic_fee_bps_with_externality_floor`);
+                // at 10_000 any EWMA trade after >= 2 idle slots exceeds `max_trading_fee_bps`
+                // (EngineInvalidConfig, 14) -- exits included. 1 bps/slot keeps a 1,000-slot-stale
+                // EWMA exit tradeable (floor 1,000 bps), so only the item-3 guard decides.
+                max_price_move_bps_per_slot: if ewma { 1 } else { 10_000 },
                 max_accrual_dt_slots: 1,
                 max_abs_funding_e9_per_slot: 0,
                 min_funding_lifetime_slots: 1,
