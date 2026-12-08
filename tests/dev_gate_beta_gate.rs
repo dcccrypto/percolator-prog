@@ -2558,8 +2558,8 @@ fn beta_r3_resolved_market_frees_its_slot_at_once_and_settles_the_bond_after_the
     // Positions at resolution: phase A (slot) now, phase B (bond) once every position settled.
     let (mut env, lp, a, b) = world(GateState::Normal);
     let (m, c) = (env.market, env.creator.pubkey());
-    assert_eq!(env.creator_markets(&c), Some(1));
     assert_err(&env.release(m, c), E_NOT_TERMINAL, "live market with positions");
+    assert_eq!(env.creator_markets(&c), Some(1));
     env.resolve_market().unwrap();
     let held = env.lamports(&market_pda(&m));
     env.release(m, c).expect("slot released at resolution");
