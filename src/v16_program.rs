@@ -26320,7 +26320,7 @@ pub mod processor {
             // W5: this payout is permissionless, so `require_unencumbered_dest=true`
             // additionally rejects a poisoned destination (delegate / close_authority)
             // that could be used as a sweep hook.
-            let vault_balance = verify_withdrawable_token_accounts(
+            let (vault_balance, paid_mint) = verify_withdrawable_token_accounts_with_mint(
                 stake_vault_ai,
                 &stake_vault_authority,
                 vault_token,
@@ -26328,6 +26328,13 @@ pub mod processor {
                 &cfg,
                 true,
             )?;
+            // #749 follow-up (council prog824 finding 1): this payout is permissionless and its
+            // beneficiary (the stake pool) signs nothing, so it is made in the PRIMARY mint.
+            // Neither the wrapper nor percolator-stake's InitPool pins the pool vault's mint, so
+            // a pool vault held in the secondary mint would otherwise clear the staker leg in a
+            // token of marketauth's making while the real collateral stayed in the primary
+            // vault for CloseSlab.
+            require_primary_mint_unless_payee_signed(&cfg, &paid_mint, false)?;
 
             // Claim capacity. Monotonic invariant
             // `insurance_reserve_withdrawn_atoms <= insurance_reserve_accrued_atoms`
