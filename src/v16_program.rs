@@ -41153,17 +41153,33 @@ pub mod processor {
     }
 
     /// Item 6 readings of the asset-0 fund: `(mint, free)`.
-    /// * `mint` (ENTRY, higher): asset-0 budgets remaining + the G9 backstop receivable;
+    /// * `mint` (ENTRY, higher): asset-0 budgets remaining + the G9 backstop receivable + the
+    ///   outstanding insurance FRONT of asset 0 (v22 fronting, A1-05). Both receivables are owed
+    ///   back to the fund senior (G9 by the LP vault, the front by the asset's losers), so a
+    ///   top-up of `x` while they are outstanding mints `x·U / (gross + G9 + F)`: the entrant
+    ///   pays for its share of the coming repayment instead of capturing part of it (Toly
+    ///   InsuranceModule `Deposit`: shares at combined NAV `I + F`);
     /// * `free` (EXIT, lower): asset-0 withdraw capacity (net of source / domain reservations,
     ///   capped by the unreserved insurance and the vault), never above the budgets remaining.
+    ///   Cash only, so a receivable is never paid out early: an exit while G9 or F is
+    ///   outstanding forfeits its share of the receivable to the holders who stay (Toly
+    ///   InsuranceModule `Withdraw`: `payout = shares·I / total`, "staying LPs retain 100% claim
+    ///   on senior repayments of F"). Mint and free therefore differ while F > 0, and the stake
+    ///   program's readings-diverged guard (W-5) holds stake deposits and syncs until F is 0.
     fn ins_units_readings_view(
         group: &state::MarketViewMutV16<'_>,
         backstop_receivable: u128,
     ) -> Result<(u128, u128), ProgramError> {
         let gross = market_insurance_remaining_view(group, 0)?;
         let free = market_insurance_withdraw_capacity_view(group, 0)?.min(gross);
+        // The front of asset 0 is drawn from asset 0's own insurance domains (W = D ^ 1 inside
+        // the asset) and repaid into them, exactly the domains `gross` reads.
+        let fronted = group
+            .asset_fronted_insurance_atoms(0)
+            .map_err(map_v16_error)?;
         let mint = gross
             .checked_add(backstop_receivable)
+            .and_then(|m| m.checked_add(fronted))
             .ok_or(PercolatorError::EngineArithmeticOverflow)?;
         Ok((mint, free))
     }
