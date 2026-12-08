@@ -871,8 +871,9 @@ pub mod constants {
     /// EWMA_MARK asset (`PercolatorError::OracleStaleOpen`). An age of exactly 150 still opens;
     /// 151 is refused. 150 slots ~= 60 s at 400 ms, the v2.2 matcher's own
     /// `DEFAULT_MAX_MARK_AGE_SLOTS`. Hard-coded (not per market) by owner decision
-    /// (dev-gate-decisions.md #831). Hybrid assets are NOT bound by this build (see
-    /// `open_oracle_age_bound`); Manual assets have no external price. Reductions, closes,
+    /// (dev-gate-decisions.md #831). Hybrid assets are NOT bound by the plain build (see
+    /// `open_oracle_age_bound`); the `beta-gate` image bounds them too (#832 E11). Manual assets
+    /// have no external price. Reductions, closes,
     /// withdrawals and forced closes are never refused for staleness.
     pub const OPEN_MAX_ORACLE_AGE_SLOTS: u64 = 150;
     // FIX (ADOPT upstream 01ec6161, "preserve Hybrid liquidation reward
@@ -2119,7 +2120,8 @@ VaultLpMultiAssetMarket,
         /// v22dev item 3 (dev-gate): a fill that OPENS or GROWS a signing side's position on an
         /// asset whose last good oracle / mark observation (`last_good_oracle_slot`) is older than
         /// `constants::OPEN_MAX_ORACLE_AGE_SLOTS` on an AUTH_MARK / EWMA_MARK asset (Hybrid and
-        /// Manual assets are not bound in this build). Never returned for a fill that only
+        /// Manual assets are not bound on the plain build; the `beta-gate` image also bounds
+        /// Hybrid, #832 E11). Never returned for a fill that only
         /// reduces or closes, nor for the passive matcher LP of a CPI fill, nor for a forced close. Custom(140); 139 is #820's
         /// `MaxFrontBpsInvalid`. SDK agent: `OracleStaleOpen = 140`.
         OracleStaleOpen = 140,
@@ -51112,8 +51114,9 @@ pub mod processor {
     /// the trade EWMA, under the after-hours fee floor) and a build-wide bound would remove it.
     /// There is NO other stale-open stop for Hybrid in this build: the hard-stale stop
     /// (`hard_stale_matured`) never fires while `permissionless_resolve_stale_slots` is 0,
-    /// the InitMarket default. A Hybrid market must therefore not launch until a Hybrid open
-    /// bound exists (proposed in #832; not in this tree). Manual: no external price, not gated.
+    /// the InitMarket default. A Hybrid market must therefore not launch on a PLAIN build; the
+    /// `beta-gate` (devnet beta) image bounds Hybrid opens by default with the same 150 slots,
+    /// tighten-only (`beta_gate_post`, fix832 decision E11). Manual: no external price, not gated.
     pub(crate) fn open_oracle_age_bound(profile: &state::AssetOracleProfileV16) -> Option<u64> {
         if oracle_v16::profile_is_auth_mark(profile) || oracle_v16::profile_is_ewma_mark(profile) {
             Some(constants::OPEN_MAX_ORACLE_AGE_SLOTS)
