@@ -7523,7 +7523,33 @@ fn f2_regression_tag5_matched_close_on_a_latched_market_neither_deepens_nor_lift
     let a0 = env.a_factors();
     assert!(a0.1 < percolator::ADL_ONE);
     f2_liquidate(&mut env, &ts[1], Some(lp.portfolio));
-    assert_eq!(env.a_factors(), a0, "matched close: A unchanged on a latched asset");
+    // 2026-12-08 (v22dev/dev-prog): since engine #386 (upstream 3a690205) each side's A index is
+    // RE-DERIVED from its totals after every change, A = max(1, floor(ADL_ONE * oi_eff / raw_basis_sum))
+    // (`kernel_side_adl_index`), so a matched close moves A by rounding (measured 924845230769230 ->
+    // 924845235027245, 4.6e-9 relative) and "A exactly unchanged" no longer holds. What "neither
+    // deepens nor lifts" means on the new rule: A is the engine's own derivation of the post-close
+    // totals, stays below ADL_ONE (the latch is not lifted), and moves by at most one rounding step of
+    // that derivation (it is not deepened). The latch MODE is pinned below (new opens still refused).
+    let a1 = env.a_factors();
+    let (_, g) = env.market_state();
+    let asset = &g.assets[0];
+    assert!(a1.1 < percolator::ADL_ONE, "matched close: the latch is not lifted");
+    for (name, a_before, a_after, oi, raw) in [
+        ("long", a0.0, a1.0, asset.oi_eff_long_q, asset.raw_basis_sum_long_q),
+        ("short", a0.1, a1.1, asset.oi_eff_short_q, asset.raw_basis_sum_short_q),
+    ] {
+        if raw == 0 || oi == raw {
+            continue; // side flat or un-haircut: A is ADL_ONE / carried, nothing to re-derive
+        }
+        let derived = (percolator::ADL_ONE * oi / raw).max(1);
+        assert_eq!(a_after, derived, "{name}: A is the engine's derivation of the post-close totals");
+        let step = percolator::ADL_ONE / raw + 1;
+        assert!(
+            a_after.abs_diff(a_before) <= step,
+            "{name}: matched close moved A by {} > one rounding step {step} ({a_before} -> {a_after})",
+            a_after.abs_diff(a_before)
+        );
+    }
     for p in ts.iter().map(|t| t.portfolio).chain([h.portfolio]) {
         env.svm.expire_blockhash();
         let _ = env.crank(p);
