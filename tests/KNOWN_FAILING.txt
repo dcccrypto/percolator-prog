@@ -57,7 +57,7 @@
 #    2  v16_nft_e2e                                  [UNDIAGNOSED - tracked]
 #
 # Reducing this list is tracked work, not a licence to ignore failures.
-# 2026-12-08 (v22dev/dev-prog, KNOWN_FAILING triage, readiness item 6): 7 entries REMOVED, they pass.
+# 2026-12-08 (v22dev/dev-prog, KNOWN_FAILING triage, readiness item 6): 9 entries REMOVED, they pass.
 # The "19 x sol_invoke_signed not available" cause above was wrong (the default host stub returns Ok).
 # Measured causes, fixed in tests/v16_wrapper.rs WITHOUT touching src/ or weakening a check:
 #   - the harness served no Clock; WithdrawInsurance / WithdrawInsuranceAsset read Clock::get()? and
@@ -65,15 +65,15 @@
 #   - ClosePortfolio rent goes to the writable CLOSER since #398 (tests asserted the market slab);
 #   - SyncMaintenanceFee no longer auto-closes / takes rent (VULN-03, #393; tests pinned the old
 #     behaviour), and a cranker reward needs the cranker owner's signature at [3];
-#   - a fresh zeroed canonical backing ledger per call lost the top-up's state (one PDA = one account).
+#   - a fresh zeroed canonical backing ledger per call lost the top-up's state (one PDA = one account);
+#     one test derived the DOMAIN-0 ledger PDA for domain-2/3 withdrawals; earnings withdrawals pin the
+#     canonical ledger PDA (AUD-S1-14), so self-made ledgers were refused InvalidArgument.
 # The remaining v16_wrapper entries have measured causes in ~/v22launch-1208/devnet/out/dev-prog.md.
 v16_wrapper_close_slab_requires_admin_resolved_empty_market
-v16_wrapper_domain_withdrawals_reject_admin_before_shutdown_and_accept_secondary_mint
 v16_wrapper_fee_redirect_policy_is_admin_gated_and_trade_fees_bypass_domain_budgets
 v16_wrapper_insurance_ledger_tracks_topup_profit_loss_and_withdrawal
 v16_wrapper_insurance_policy_deposit_only_leaves_fee_growth_behind
 v16_wrapper_insurance_policy_enforces_bps_cap_and_cooldown
-v16_wrapper_permissionless_market_shutdown_force_closes_recovers_and_reuses_slot
 v16_wrapper_resolved_insurance_authority_can_withdraw_all_remaining_insurance
 v16_wrapper_shutdown_admin_drain_timeout_ledgers_and_backing_earnings
 v16_wrapper_shutdown_asset_force_closes_drains_retires_and_reuses_slot

@@ -3882,8 +3882,11 @@ fn v16_wrapper_permissionless_market_shutdown_force_closes_recovers_and_reuses_s
         )
         .unwrap();
     }
-    top_up_backing_bucket(&mut backing_authority, &mut market, 2, 20, 20);
-    top_up_backing_bucket(&mut backing_authority, &mut market, 3, 25, 20);
+    // One PDA = one account: the same canonical ledgers go through top-up and withdrawal.
+    let mut ledger2 = canonical_backing_ledger_account(&market, 2);
+    let mut ledger3 = canonical_backing_ledger_account(&market, 3);
+    top_up_backing_bucket_with_ledger(&mut backing_authority, &mut market, 2, 20, 20, &mut ledger2);
+    top_up_backing_bucket_with_ledger(&mut backing_authority, &mut market, 3, 25, 20, &mut ledger3);
 
     init_portfolio(&mut long_owner, &mut market, &mut long_account);
     init_portfolio(&mut short_owner, &mut market, &mut short_account);
@@ -4051,7 +4054,9 @@ fn v16_wrapper_permissionless_market_shutdown_force_closes_recovers_and_reuses_s
     // not by admin. v17 verify_withdrawable_token_accounts checks dest.owner == signer.key.
     let mut backing_dest = user_token_account(backing_authority.key, mint, 0);
     for (domain, amount) in [(2u16, 20u128), (3u16, 25u128)] {
-        let mut __lg4 = canonical_backing_ledger_account(&market, 0);
+        // was `canonical_backing_ledger_account(&market, 0)`: the DOMAIN-0 PDA for a domain-2/3
+        // withdrawal (InvalidArgument), and a fresh zeroed account besides.
+        let ledger = if domain == 2 { &mut ledger2 } else { &mut ledger3 };
         let authority_epoch = backing_withdraw_authority_epoch(&market, domain, &backing_authority.key);
         run_ix(
             Instruction::WithdrawBackingBucket { market_id: state::read_market_trade_preflight(&market.data, (domain as usize) / 2).unwrap().3,
@@ -4066,7 +4071,7 @@ fn v16_wrapper_permissionless_market_shutdown_force_closes_recovers_and_reuses_s
                 &mut vault,
                 &mut vault_auth,
                 &mut token_program,
-                &mut __lg4,
+                ledger,
             ],
         )
         .unwrap();
@@ -8367,6 +8372,9 @@ fn v16_wrapper_domain_withdrawals_reject_admin_before_shutdown_and_accept_second
     )
     .unwrap();
     let mut backing_source = user_token_account(backing_authority.key, primary_key, 30);
+    // ONE canonical domain-2 ledger for every call below (one PDA = one account). The earnings
+    // withdrawal pins this PDA (AUD-S1-14); the self-made `backing_domain_ledger_account()`s this
+    // test used were refused InvalidArgument -- which also made the admin-refusal probe vacuous.
     let mut __lg5 = canonical_backing_ledger_account(&market, 2);
     let mut __sp5 = system_program_account();
     run_ix(
@@ -8419,7 +8427,6 @@ fn v16_wrapper_domain_withdrawals_reject_admin_before_shutdown_and_accept_second
     assert_err_and_market_unchanged(admin_insurance, &market, &before_admin_insurance);
 
     let before_admin_backing = market.data.clone();
-    let mut __lg6 = canonical_backing_ledger_account(&market, 2);
     let admin_backing = run_ix(
         Instruction::WithdrawBackingBucket {
             market_id: state::read_market_trade_preflight(&market.data, ((2) as usize) / 2).unwrap().3,
@@ -8434,12 +8441,11 @@ fn v16_wrapper_domain_withdrawals_reject_admin_before_shutdown_and_accept_second
             &mut secondary_vault,
             &mut vault_auth,
             &mut token_program,
-            &mut __lg6,
+            &mut __lg5,
         ],
     );
     assert_err_and_market_unchanged(admin_backing, &market, &before_admin_backing);
 
-    let mut admin_backing_ledger = backing_domain_ledger_account();
     let before_admin_earnings = market.data.clone();
     let admin_earnings = run_ix(
         Instruction::WithdrawBackingBucketEarnings {
@@ -8451,7 +8457,7 @@ fn v16_wrapper_domain_withdrawals_reject_admin_before_shutdown_and_accept_second
         &mut [
             &mut admin,
             &mut market,
-            &mut admin_backing_ledger,
+            &mut __lg5,
             &mut admin_dest,
             &mut secondary_vault,
             &mut vault_auth,
@@ -8501,7 +8507,6 @@ fn v16_wrapper_domain_withdrawals_reject_admin_before_shutdown_and_accept_second
     )
     .unwrap();
 
-    let mut backing_ledger = backing_domain_ledger_account();
     let mut backing_dest = user_token_account(backing_authority.key, secondary_key, 0);
     run_ix(
         Instruction::WithdrawBackingBucketEarnings {
@@ -8513,7 +8518,7 @@ fn v16_wrapper_domain_withdrawals_reject_admin_before_shutdown_and_accept_second
         &mut [
             &mut backing_authority,
             &mut market,
-            &mut backing_ledger,
+            &mut __lg5,
             &mut backing_dest,
             &mut secondary_vault,
             &mut vault_auth,
@@ -8522,7 +8527,6 @@ fn v16_wrapper_domain_withdrawals_reject_admin_before_shutdown_and_accept_second
     )
     .unwrap();
 
-    let mut __lg7 = canonical_backing_ledger_account(&market, 2);
     run_ix(
         Instruction::WithdrawBackingBucket {
             market_id: state::read_market_trade_preflight(&market.data, ((2) as usize) / 2).unwrap().3,
@@ -8537,7 +8541,7 @@ fn v16_wrapper_domain_withdrawals_reject_admin_before_shutdown_and_accept_second
             &mut secondary_vault,
             &mut vault_auth,
             &mut token_program,
-            &mut __lg7,
+            &mut __lg5,
         ],
     )
     .unwrap();
