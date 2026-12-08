@@ -8,6 +8,14 @@
 //! (d24), so the market is ADL reduce-only indefinitely. Claim: a WINNER can still fully close,
 //! and withdraw capital + backed realised profit, with no admin signature and only permissionless
 //! cranks.
+//!
+//! A1-04 (engine percolator#431, port of percolator-lean 74d0e1b "S1(a) bankruptcy-only ADL"):
+//! the shallow state was reached by a SOLVENT tag-44 reduce at unit A. That close is now refused
+//! (EngineNonProgress, Custom 22): A stays at ADL_ONE and opens stay open, which is the point of
+//! the fix. The assertions that pinned the reduce-only state are changed accordingly (marked
+//! `A1-04:`); the winner-exit and withdrawal claims run unchanged, now at unit A. A shallow episode
+//! can only start from a bankruptcy now; its in-episode exits are pinned in the engine
+//! (`a104_bankrupt_liquidation_still_adls_and_tag44_exits_inside_the_episode`).
 use litesvm::LiteSVM;
 use percolator::{SideV16, POS_SCALE};
 use percolator_prog::{ix::Instruction as ProgInstruction, state};
@@ -947,15 +955,20 @@ fn adl_shallow_a_live_oracle_winner_can_close_and_withdraw() {
     assert_eq!(env.eff(lp_b.account), 5 * Q);
 
     // shallow ADL: L exits 0.1Q of 15Q OI via tag 44 -> A_short ~ 0.9933
-    env.rebalance_reduce(&long.0, long.1, (Q / 10) as u128)
-        .expect("tag 44 shallow exit");
+    // A1-04: before the S1(a) port this reached the shallow state; now the solvent unilateral
+    // reduce at unit A is refused and nothing moves.
+    let r = env.rebalance_reduce(&long.0, long.1, (Q / 10) as u128);
+    eprintln!("tag 44 at unit A -> {:?}", r.as_ref().map_err(|e| code(e)));
+    let e = r.expect_err("A1-04: a solvent tag-44 reduce at unit A is refused");
+    assert!(e.contains("Custom(22)"), "EngineNonProgress (Custom 22): {e}");
     let (a_long, a_short) = env.a_sides();
     eprintln!("A before/after: long {a_long} short {a_short} (ADL_ONE {})", percolator::ADL_ONE);
-    assert!(!env.adl_one(), "ADL reduce-only state reached");
-    assert!(
-        !percolator_prog::state::adl_wind_down_a_below_threshold(a_long, a_short),
-        "A is SHALLOW (above the 99% wind-down threshold)"
-    );
+    assert!(env.adl_one(), "A1-04: no ADL reduce-only state from a solvent reduce");
+    assert_eq!(env.eff(long.1), 10 * Q, "L's leg did not move");
+    // A1-04: opens are not frozen (before the port: refused, ADL reduce-only)
+    let fresh = env.trader();
+    env.trade_cpi(&fresh.0, fresh.1, &lp_a, Q).expect("A1-04: a fresh open fills at unit A");
+    env.trade_cpi(&fresh.0, fresh.1, &lp_a, -Q).expect("and closes again");
 
     // live oracle: price halves -> W (short) wins, L loses.
     let low = PRICE / 2;
@@ -978,7 +991,7 @@ fn adl_shallow_a_live_oracle_winner_can_close_and_withdraw() {
     }
     assert_eq!(env.episode_since(), 0, "shallow A never arms the episode");
     assert_eq!(env.eff(w.1), w_eff_before, "tag 104 did not wind W down");
-    assert!(!env.adl_one(), "still ADL reduce-only (indefinitely)");
+    assert!(env.adl_one(), "A1-04: unit A (no reduce-only state to wind down)");
     let (a_long2, a_short2) = env.a_sides();
     assert_eq!((a_long, a_short), (a_long2, a_short2), "A unchanged by tag 104");
 
@@ -996,7 +1009,7 @@ fn adl_shallow_a_live_oracle_winner_can_close_and_withdraw() {
     }
     let ls = env.portfolio_state(long.1);
     eprintln!("L after price rise: capital {} pnl {} eff {}", ls.capital, ls.pnl, env.eff(long.1));
-    assert!(!env.adl_one(), "still ADL reduce-only");
+    assert!(env.adl_one(), "A1-04: still unit A");
     let o2 = close_and_withdraw(&mut env, &long, &lp_a, &all, 2 * PRICE, "L long/non-ADL'd side");
     assert_eq!(env.eff(long.1), 0);
     assert_eq!(o2.pnl_after, 0, "L profit fully paid out");
