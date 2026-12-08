@@ -37,6 +37,22 @@
 //!
 //! The `*_open_refused` tests are therefore RED on the pre-fix wrapper and GREEN with the fix.
 //! The exit / control tests are GREEN on both.
+//!
+//! (The builder's original fail-first log ran 11 of these tests, 6 RED / 5 GREEN, before the
+//! flip test was added; the council skeptic reproduced 7 RED / 5 GREEN on base c7442467.)
+//!
+//! Re-recorded 2026-12-08 (fix seat fix831, after council prog831 finding 3), 17 tests, matcher
+//! 2b08537 (`MATCHER_DEPLOYED`, `.so` sha256 97d167eb...):
+//!   * base feat/v22-rc23-2026-10-22 @ c7442467 (`.so` 9255003d...): **13 RED / 4 GREEN**. Every
+//!     RED is an open that FILLED on a stale mark (now incl. the 151-slot boundary, the
+//!     TradeNoCpi / BatchTradeNoCpi B-only opens, EWMA_MARK, and the keeper-resume test, which
+//!     now asserts the stale attempt is refused).
+//!   * this branch (base merged + fix): **17 / 17 GREEN**.
+//!   * mutants of the fix, one per build, each RED on exactly its pinning test:
+//!     M1 `> bound` -> `>= bound`: `item3_bound_is_exactly_150_slots`;
+//!     M2 TradeNoCpi B-side guard deleted: `item3_trade_nocpi_b_side_only_open_refused`;
+//!     M3 BatchTradeNoCpi B-side guard deleted: `item3_batch_nocpi_stale_open_refused_on_either_side`;
+//!     M4 EWMA_MARK dropped from the bound: both `item3_ewma_mark_*` tests.
 use litesvm::LiteSVM;
 use percolator::{SideV16, POS_SCALE};
 use percolator_prog::{ix::Instruction as ProgInstruction, state};
@@ -192,7 +208,7 @@ fn assert_stale_open_refused(r: &Result<u64, String>, what: &str) {
             e.contains(&format!("InstructionError(2, {code})")),
             "{what}: expected the wrapper's stale-open refusal {code}, got {e}"
         ),
-        Ok(_) => panic!("{what}: a taker OPEN on a {STALE_AGE}-slot stale mark FILLED"),
+        Ok(_) => panic!("{what}: an OPEN on a stale mark FILLED"),
     }
 }
 
@@ -217,10 +233,19 @@ struct Env {
     upgrade_authority: Keypair,
     program_data: Pubkey,
     portfolio_account_len: usize,
+    /// Oracle mode EWMA_MARK (keeper = PushEwmaMark) instead of AUTH_MARK (PushAuthMark).
+    ewma: bool,
 }
 
 impl Env {
     fn new() -> Self {
+        Self::new_mode(false)
+    }
+
+    /// `ewma = true`: the asset is configured EWMA_MARK (ConfigureEwmaMark, halflife 10 slots,
+    /// `mark_min_fee` 0 so every priced trade print moves the mark, price-move cap 1 bps/slot)
+    /// and the keeper pushes PushEwmaMark; otherwise AUTH_MARK / PushAuthMark (the devnet shape).
+    fn new_mode(ewma: bool) -> Self {
         let mut svm = LiteSVM::new();
         let program_id = percolator_prog::id();
         svm.add_program(
@@ -281,6 +306,7 @@ impl Env {
             upgrade_authority: Keypair::new(),
             program_data: Pubkey::default(),
             portfolio_account_len: state::portfolio_account_len_for_market_slots(1).unwrap(),
+            ewma,
         };
         let admin = env.admin.insecure_clone();
         env.send(
@@ -298,7 +324,12 @@ impl Env {
                 liquidation_fee_bps: 0,
                 liquidation_fee_cap: 0,
                 min_liquidation_abs: 0,
-                max_price_move_bps_per_slot: 10_000,
+                // EWMA_MARK charges a mark-externality fee floor of
+                // `max_price_move_bps_per_slot * asset dt` (`dynamic_fee_bps_with_externality_floor`);
+                // at 10_000 any EWMA trade after >= 2 idle slots exceeds `max_trading_fee_bps`
+                // (EngineInvalidConfig, 14) -- exits included. 1 bps/slot keeps a 1,000-slot-stale
+                // EWMA exit tradeable (floor 1,000 bps), so only the item-3 guard decides.
+                max_price_move_bps_per_slot: if ewma { 1 } else { 10_000 },
                 max_accrual_dt_slots: 1,
                 max_abs_funding_e9_per_slot: 0,
                 min_funding_lifetime_slots: 1,
@@ -336,7 +367,13 @@ impl Env {
             .unwrap();
         env.program_data = program_data;
         // Devnet oracle shape: AUTH_MARK, the keeper (here: admin = oracle authority) pushes.
-        env.configure_auth_mark(PRICE).expect("configure auth mark");
+        if ewma {
+            env.configure_ewma_mark(PRICE).expect("configure ewma mark");
+            assert_eq!(env.oracle_mode(), 2, "EWMA_MARK");
+        } else {
+            env.configure_auth_mark(PRICE).expect("configure auth mark");
+            assert_eq!(env.oracle_mode(), 3, "AUTH_MARK");
+        }
         env
     }
 
@@ -402,6 +439,19 @@ impl Env {
             .last_good_oracle_slot
     }
 
+    fn oracle_mode(&self) -> u8 {
+        state::read_asset_oracle_profile(&self.svm.get_account(&self.market).unwrap().data, 0)
+            .unwrap()
+            .oracle_mode
+    }
+
+    fn mark_ewma(&self) -> (u64, u64) {
+        let p =
+            state::read_asset_oracle_profile(&self.svm.get_account(&self.market).unwrap().data, 0)
+                .unwrap();
+        (p.mark_ewma_e6, p.mark_ewma_last_slot)
+    }
+
     fn permissionless_resolve_stale_slots(&self) -> u64 {
         state::read_market_config_mode_and_capacity(
             &self.svm.get_account(&self.market).unwrap().data,
@@ -426,6 +476,52 @@ impl Env {
             vec![AccountMeta::new(admin.pubkey(), true), AccountMeta::new(m, false)],
             &[&admin],
         )
+    }
+
+    fn configure_ewma_mark(&mut self, mark: u64) -> Result<u64, String> {
+        let (now_slot, observation_sequence, market_id) =
+            (self.slot(), self.oracle_seq() + 1, self.market_id());
+        let (admin, m) = (self.admin.insecure_clone(), self.market);
+        self.send(
+            ProgInstruction::ConfigureEwmaMark {
+                asset_index: 0,
+                market_id,
+                now_slot,
+                initial_mark_e6: mark,
+                mark_ewma_halflife_slots: 10,
+                mark_min_fee: 0,
+                observation_sequence,
+            },
+            vec![AccountMeta::new(admin.pubkey(), true), AccountMeta::new(m, false)],
+            &[&admin],
+        )
+    }
+
+    /// The keeper's PushEwmaMark at the current slot (EWMA_MARK assets).
+    fn push_ewma_mark(&mut self, mark: u64) -> Result<u64, String> {
+        let (now_slot, observation_sequence, market_id) =
+            (self.slot(), self.oracle_seq() + 1, self.market_id());
+        let (admin, m) = (self.admin.insecure_clone(), self.market);
+        self.send(
+            ProgInstruction::PushEwmaMark {
+                asset_index: 0,
+                market_id,
+                now_slot,
+                mark_e6: mark,
+                observation_sequence,
+            },
+            vec![AccountMeta::new(admin.pubkey(), true), AccountMeta::new(m, false)],
+            &[&admin],
+        )
+    }
+
+    /// The keeper's push at the current slot (PushAuthMark, or PushEwmaMark on EWMA_MARK).
+    fn push_mark(&mut self, mark: u64) -> Result<u64, String> {
+        if self.ewma {
+            self.push_ewma_mark(mark)
+        } else {
+            self.push_auth_mark(mark)
+        }
     }
 
     /// The keeper's push at the current slot.
@@ -457,7 +553,7 @@ impl Env {
     fn keeper_resumes(&mut self) {
         let s = self.slot() + 1;
         self.warp(s);
-        self.push_auth_mark(PRICE).expect("fresh push");
+        self.push_mark(PRICE).expect("fresh push");
         assert_eq!(self.last_good_oracle_slot(), self.slot());
     }
 
@@ -842,6 +938,18 @@ impl Env {
         b: Pubkey,
         size_q: i128,
     ) -> Result<u64, String> {
+        self.trade_nocpi_at(a_owner, a, b_owner, b, size_q, PRICE)
+    }
+
+    fn trade_nocpi_at(
+        &mut self,
+        a_owner: &Keypair,
+        a: Pubkey,
+        b_owner: &Keypair,
+        b: Pubkey,
+        size_q: i128,
+        exec_price: u64,
+    ) -> Result<u64, String> {
         let (a_id, _, a_epoch) = self.identity(a);
         let (b_id, _, b_epoch) = self.identity(b);
         let market_id = self.market_id();
@@ -855,9 +963,47 @@ impl Env {
                 asset_index: 0,
                 market_id,
                 size_q,
-                exec_price: PRICE,
+                exec_price,
                 fee_bps: 0,
                 backing_fee_cap_bps: 10_000,
+            },
+            vec![
+                AccountMeta::new(a_owner.pubkey(), true),
+                AccountMeta::new(b_owner.pubkey(), true),
+                AccountMeta::new(market, false),
+                AccountMeta::new(a, false),
+                AccountMeta::new(b, false),
+            ],
+            &[a_owner, b_owner],
+        )
+    }
+
+    /// BatchTradeNoCpi with one leg (both owners sign; no matcher).
+    fn batch_nocpi(
+        &mut self,
+        a_owner: &Keypair,
+        a: Pubkey,
+        b_owner: &Keypair,
+        b: Pubkey,
+        size_q: i128,
+    ) -> Result<u64, String> {
+        let (a_id, _, a_epoch) = self.identity(a);
+        let (b_id, _, b_epoch) = self.identity(b);
+        let market_id = self.market_id();
+        let market = self.market;
+        self.send(
+            ProgInstruction::BatchTradeNoCpi {
+                account_a_portfolio_id: a_id,
+                account_a_position_epoch: a_epoch,
+                account_b_portfolio_id: b_id,
+                account_b_position_epoch: b_epoch,
+                legs: vec![percolator_prog::ix::BatchTradeLeg {
+                    asset_index: 0,
+                    market_id,
+                    size_q,
+                    exec_price: PRICE,
+                    fee_bps: 0,
+                }],
             },
             vec![
                 AccountMeta::new(a_owner.pubkey(), true),
@@ -882,7 +1028,12 @@ const DEPOSIT: u128 = 1_000_000_000;
 /// Fresh market + kind-2 LP + two takers. With a FRESH mark: A long 5, B short 10, so the LP
 /// (and its matcher inventory) is LONG 5. `matcher_ext_mode = 1`.
 fn shaped() -> (Env, Keypair, Pubkey, Keypair, Pubkey, Lp) {
-    let mut env = Env::new();
+    shaped_mode(false)
+}
+
+/// `shaped()` on an AUTH_MARK (`ewma = false`) or EWMA_MARK (`ewma = true`) asset.
+fn shaped_mode(ewma: bool) -> (Env, Keypair, Pubkey, Keypair, Pubkey, Lp) {
+    let mut env = Env::new_mode(ewma);
     assert_eq!(
         env.permissionless_resolve_stale_slots(),
         0,
@@ -1056,7 +1207,9 @@ fn item3_keeper_resume_reopens() {
     let (mut env, ta, a, _tb, _b, lp) = shaped();
     env.set_matcher_mark_age(&lp, 0);
     env.keeper_stalls();
-    let _ = env.trade_cpi(&ta, a, &lp, Q);
+    let r = env.trade_cpi(&ta, a, &lp, Q);
+    assert_stale_open_refused(&r, "stale 1000: the open before the keeper resumes");
+    assert_eq!(env.pos(a), 5 * Q, "refused open leaves the position");
     env.keeper_resumes();
     env.trade_cpi(&ta, a, &lp, Q)
         .expect("after a fresh push the same open fills");
@@ -1075,4 +1228,123 @@ fn item3_stale_flip_is_an_open_and_refused_but_the_exact_close_fills() {
     env.trade_cpi(&ta, a, &lp, -5 * Q)
         .expect("stale exact close must fill");
     assert_eq!(env.pos(a), 0);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────────────────
+// Council 2026-12-08-prog831 finding 3: tests that PIN the guard. Each one is RED against a
+// mutant that survived the original suite (prover seat, mutant-run.log):
+//   M1 `> bound` -> `>= bound`                     -> item3_bound_is_exactly_150_slots
+//   M2 TradeNoCpi B-side guard deleted            -> item3_trade_nocpi_b_side_only_open_refused
+//   M3 BatchTradeNoCpi B-side guard deleted       -> item3_batch_nocpi_stale_open_refused_on_either_side
+//   M4 EWMA_MARK dropped from open_oracle_age_bound -> item3_ewma_mark_* (both)
+// ─────────────────────────────────────────────────────────────────────────────────────────
+
+/// The bound is EXACTLY `OPEN_MAX_ORACLE_AGE_SLOTS` = 150: an open whose mark is 150 slots old
+/// fills, 151 is refused. Matcher mark age 0, so only the wrapper decides. A fill never refreshes
+/// `last_good_oracle_slot` (only the authority's push does).
+#[test]
+fn item3_bound_is_exactly_150_slots() {
+    let (mut env, ta, a, _tb, _b, lp) = shaped();
+    env.set_matcher_mark_age(&lp, 0);
+    env.keeper_resumes();
+    let last = env.last_good_oracle_slot();
+    env.warp(last + 150);
+    env.trade_cpi(&ta, a, &lp, Q)
+        .expect("mark age exactly 150: still inside the bound, the open fills");
+    assert_eq!(env.pos(a), 6 * Q);
+    assert_eq!(env.last_good_oracle_slot(), last, "a fill does not refresh the open bound");
+    env.warp(last + 151);
+    let r = env.trade_cpi(&ta, a, &lp, Q);
+    assert_stale_open_refused(&r, "mark age 151: taker open +1");
+    assert_eq!(env.pos(a), 6 * Q, "refused open leaves the position");
+    // The same reduce at age 151 is an exit and fills.
+    env.trade_cpi(&ta, a, &lp, -Q).expect("mark age 151: a reduce fills");
+    assert_eq!(env.pos(a), 5 * Q);
+}
+
+/// TradeNoCpi where ONLY the second signer (account B) opens: A long 5 sells 2 to a flat C, so
+/// A REDUCES 5 -> 3 and C OPENS 0 -> +2. The A-side check alone lets this through; the B-side
+/// guard must refuse it. The mirror (C opens as A, A reduces as B) is refused by the A side.
+#[test]
+fn item3_trade_nocpi_b_side_only_open_refused() {
+    let (mut env, ta, a, _tb, _b, _lp) = shaped();
+    let tc = Keypair::new();
+    let c = env.portfolio(&tc, DEPOSIT);
+    env.keeper_stalls();
+    let r = env.trade_nocpi(&ta, a, &tc, c, -2 * Q);
+    assert_stale_open_refused(&r, "TradeNoCpi, stale: A reduces 5 -> 3, B opens 0 -> +2");
+    assert_eq!((env.pos(a), env.pos(c)), (5 * Q, 0), "refused fill changes nothing");
+    let r = env.trade_nocpi(&tc, c, &ta, a, 2 * Q);
+    assert_stale_open_refused(&r, "TradeNoCpi, stale: A opens 0 -> +2, B reduces 5 -> 3");
+    assert_eq!((env.pos(a), env.pos(c)), (5 * Q, 0), "refused fill changes nothing");
+}
+
+/// BatchTradeNoCpi (no test covered it before): a B-only open and an A-only open are both
+/// refused on a stale mark; a batch where both sides reduce fills on the same stale mark.
+#[test]
+fn item3_batch_nocpi_stale_open_refused_on_either_side() {
+    let (mut env, ta, a, tb, b, _lp) = shaped();
+    let tc = Keypair::new();
+    let c = env.portfolio(&tc, DEPOSIT);
+    env.keeper_stalls();
+    let r = env.batch_nocpi(&ta, a, &tc, c, -2 * Q);
+    assert_stale_open_refused(&r, "BatchTradeNoCpi, stale: A reduces 5 -> 3, B opens 0 -> +2");
+    assert_eq!((env.pos(a), env.pos(c)), (5 * Q, 0), "refused batch changes nothing");
+    let r = env.batch_nocpi(&tc, c, &ta, a, 2 * Q);
+    assert_stale_open_refused(&r, "BatchTradeNoCpi, stale: A opens 0 -> +2, B reduces 5 -> 3");
+    assert_eq!((env.pos(a), env.pos(c)), (5 * Q, 0), "refused batch changes nothing");
+    env.batch_nocpi(&ta, a, &tb, b, -2 * Q)
+        .expect("stale BatchTradeNoCpi where both sides reduce must fill");
+    assert_eq!((env.pos(a), env.pos(b)), (3 * Q, -8 * Q));
+}
+
+/// EWMA_MARK is bounded like AUTH_MARK: a stale open is refused (TradeCpi, matcher mark age 0),
+/// a reduce fills, and the keeper's PushEwmaMark re-opens.
+#[test]
+fn item3_ewma_mark_stale_open_refused_exit_fills_push_reopens() {
+    let (mut env, ta, a, _tb, _b, lp) = shaped_mode(true);
+    assert_eq!(env.oracle_mode(), 2, "EWMA_MARK");
+    env.set_matcher_mark_age(&lp, 0);
+    env.keeper_stalls();
+    let r = env.trade_cpi(&ta, a, &lp, Q);
+    assert_stale_open_refused(&r, "EWMA_MARK, stale 1000: taker open +1");
+    assert_eq!(env.pos(a), 5 * Q);
+    env.trade_cpi(&ta, a, &lp, -2 * Q)
+        .expect("EWMA_MARK, stale: a reduce fills");
+    assert_eq!(env.pos(a), 3 * Q);
+    env.keeper_resumes();
+    env.trade_cpi(&ta, a, &lp, Q)
+        .expect("EWMA_MARK: after a fresh PushEwmaMark the open fills");
+    assert_eq!(env.pos(a), 4 * Q);
+}
+
+/// Product call (council finding 5, recorded in dev-gate-decisions.md #831): on EWMA_MARK a
+/// trade print moves `mark_ewma_e6` / `mark_ewma_last_slot`, but ONLY the authority's
+/// PushEwmaMark refreshes the open bound (`last_good_oracle_slot`). Traders cannot keep opens
+/// alive by printing to each other; a trading EWMA_MARK market without pushes stops OPENS
+/// 150 slots after the last push (exits keep working).
+#[test]
+fn item3_ewma_mark_trade_prints_do_not_refresh_the_open_bound() {
+    let (mut env, ta, a, tb, b, _lp) = shaped_mode(true);
+    env.keeper_resumes();
+    let last = env.last_good_oracle_slot();
+    // 100 slots after the push, a priced print 1% above the mark (both sides reduce) moves
+    // the EWMA mark and its slot.
+    env.warp(last + 100);
+    let (m0, _) = env.mark_ewma();
+    env.trade_nocpi_at(&ta, a, &tb, b, -Q, PRICE + PRICE / 100)
+        .expect("fresh: a reduce at a new print fills");
+    let (m1, s1) = env.mark_ewma();
+    assert_ne!(m1, m0, "the trade print moved the EWMA mark");
+    assert_eq!(s1, last + 100, "mark_ewma_last_slot follows the print");
+    assert_eq!(env.last_good_oracle_slot(), last, "a print does not refresh the open bound");
+    // 151 slots after the last PUSH (only 51 after the print): opens are refused.
+    env.warp(last + 151);
+    let r = env.trade_nocpi(&ta, a, &tb, b, Q);
+    assert_stale_open_refused(&r, "EWMA_MARK, 151 after push / 51 after print: both open");
+    assert_eq!((env.pos(a), env.pos(b)), (4 * Q, -9 * Q));
+    // Exits still fill.
+    env.trade_nocpi(&ta, a, &tb, b, -Q)
+        .expect("EWMA_MARK, 151 after push: both reduce, fills");
+    assert_eq!((env.pos(a), env.pos(b)), (3 * Q, -8 * Q));
 }
