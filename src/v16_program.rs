@@ -21032,8 +21032,10 @@ pub mod processor {
         // INV-046 finding 6 (ADOPT upstream 5e286a61): min(taker's signed rate, LP's matcher cap).
         // Departure (no upstream equivalent): the taker's signed `fee_bps` also covers the P2
         // requested + utilisation fee charged on top of this ceiling (checked above), so that part
-        // comes out of the taker's rate first; with the channel off it is 0 and this is upstream's
-        // `min(fee_bps, lp_trade_fee_cap_bps)` exactly.
+        // comes out of the taker's rate first. It is 0, and this is upstream's
+        // `min(fee_bps, lp_trade_fee_cap_bps)` exactly, only when the P2 channel is off AND the
+        // N-2 growth utilisation fee is 0 (it is charged on bound-vault-LP growth opens above the
+        // kink whether or not the P2 channel is on).
         let cpi_fee_ceiling_bps = core::cmp::min(
             fee_bps
                 .checked_sub(requested_fee_bps)
@@ -50585,7 +50587,17 @@ pub mod processor {
         // Departure from upstream: a mark fee above the ceiling refuses the fill (below), as a
         // fee above the market maximum always did here; upstream instead charges the ceiling and
         // moves the average only as far as the collected fee pays for
-        // (`collected_fee_supported_mark`, upstream c8cf4de8 #198, not in this tree).
+        // (`collected_fee_supported_mark`, upstream da010842 + c8cf4de8 #198, not in this tree).
+        // Second, related departure: this quote still carries the per-slot externality floor
+        // (`min_externality_bps` below), which upstream removed in 9aa74ea0 ("Quote no-CPI EWMA
+        // fees from mark move", also not in this tree; it prices only the mark move the fill
+        // actually causes). With the floor and refuse-not-clamp together, EVERY fill on an asset
+        // whose print can move the mark (EWMA, matured Hybrid) owes at least
+        // base + floor x max(side OI notional, trade notional) / trade notional, so a payer whose
+        // ceiling is the base (or an LP cap near it) is refused on every such fill, not only on
+        // mark-moving prints. Porting 9aa74ea0 changes the mark update on both trade routes and
+        // depends on the #198 quote shape, so it belongs with a #198 port in its own PR + council.
+        // See docs/v22-inv046-fee-ceiling.md.
         let base = cfg.trade_fee_base_bps;
         let market_max_fee_bps = group.header.config.max_trading_fee_bps.get();
         // A signed rate above the market's maximum is refused, as it always was; within it, the
@@ -50632,6 +50644,8 @@ pub mod processor {
         // traded asset's own staleness, matching the engine accrual envelope and
         // the crank-price clamp. Group dt would over-charge / revert a fresh
         // asset's trade when an unrelated co-asset is stale.
+        // INV-046 departure (see the head of this fn): upstream 9aa74ea0 removed this floor; here it
+        // stays, so with the signed-rate ceiling a payer below base + this floor is refused.
         let segment_dt = core::cmp::max(1, asset_segment_dt_view(group, asset_index, now_slot)?);
         let min_externality_bps = group
             .header
