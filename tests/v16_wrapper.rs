@@ -630,6 +630,42 @@ fn run_trade_cpi_with_matcher_lp_cap(
     limit_price: u64,
     lp_trade_fee_cap_bps: u16,
 ) -> Result<(), ProgramError> {
+    run_trade_cpi_with_matcher_lp_cap_and_requested_fee(
+        owner_a,
+        owner_b,
+        market,
+        account_a,
+        account_b,
+        asset_index,
+        req_size,
+        exec_size,
+        exec_price,
+        fee_bps,
+        limit_price,
+        lp_trade_fee_cap_bps,
+        0,
+    )
+}
+
+/// `run_trade_cpi_with_matcher_lp_cap` whose matcher return also carries a P2 `requested_fee_bps`
+/// in flag bits 22..31 (the fee-request channel; the wrapper reads it only when the asset's
+/// `matcher_ext_mode` is 1 and its `max_requested_fee_bps` is non-zero, and fails closed otherwise).
+#[allow(clippy::too_many_arguments)]
+fn run_trade_cpi_with_matcher_lp_cap_and_requested_fee(
+    owner_a: &mut TestAccount,
+    owner_b: &mut TestAccount,
+    market: &mut TestAccount,
+    account_a: &mut TestAccount,
+    account_b: &mut TestAccount,
+    asset_index: u16,
+    req_size: i128,
+    exec_size: i128,
+    exec_price: u64,
+    fee_bps: u64,
+    limit_price: u64,
+    lp_trade_fee_cap_bps: u16,
+    requested_fee_bps: u16,
+) -> Result<(), ProgramError> {
     let mut matcher_program = matcher_program_account();
     let mut matcher_context = matcher_context_account(&matcher_program);
     // v17: derive_matcher_delegate includes maker_owner in the PDA seeds.
@@ -694,6 +730,12 @@ fn run_trade_cpi_with_matcher_lp_cap(
         asset_index,
         group.assets[asset_index as usize].effective_price,
     );
+    if requested_fee_bps != 0 {
+        let flags = u32::from_le_bytes(matcher_context.data[4..8].try_into().unwrap())
+            | (u32::from(requested_fee_bps)
+                << percolator_prog::risk_limits_v17::RET_REQUESTED_FEE_SHIFT);
+        matcher_context.data[4..8].copy_from_slice(&flags.to_le_bytes());
+    }
     // Account order matches handle_trade_cpi: [signer_a, market, account_a, account_b,
     // matcher_prog, matcher_ctx, matcher_delegate]. owner_b is the B-side signer but is NOT
     // passed as a separate account; account_b must already be writable.
@@ -31669,6 +31711,95 @@ fn inv046_ceiling_binds_exactly_at_the_quoted_fee_on_nocpi_and_cpi() {
                 "{route} ceiling {ceiling}: one bps under the quote is refused"
             );
             assert_eq!(capital_before, capital_after);
+        }
+        let _ = &env.admin;
+    }
+}
+
+/// Council progInv046 note 3 (departure 2, P2 fee channel ON). On TradeCpi the matcher may
+/// request a fee for the LP (flag bits 22..31), charged ON TOP of the base + mark fee. The ceiling
+/// for base + mark is therefore min(taker's signed rate - requested, LP matcher cap), so the whole
+/// charge (base + mark + requested) never exceeds what the taker signed. With the channel off the
+/// request is 0 and this is upstream 5e286a61's min(fee_bps, LP cap).
+/// Fixture as above: base + mark quotes 91 bps; the matcher requests R bps (protocol max 100),
+/// R = 30, and R = 0 for the plain taker-side boundary (council note: the CPI taker-signed
+/// boundary was only tested at 10 bps).
+///   * taker signs 91 + R, LP cap 10_000: fills, pays exactly 91 + R bps (= what it signed);
+///   * taker signs 90 + R: refused (Custom 14), nothing charged. With R = 30 and no subtraction
+///     the ceiling would be 120 >= 91 and the taker would pay 121 bps, more than it signed;
+///   * taker signs the market max, LP cap 91: fills, pays 91 + R bps (the LP's cap bounds
+///     base + mark; its own request is on top, which the LP consents to by making it);
+///   * taker signs the market max, LP cap 90: refused, nothing charged.
+/// The growth utilisation fee (N-2) is subtracted the same way (`requested + util`); that path needs
+/// a growth asset bound to a vault LP and is not exercised here.
+#[test]
+fn inv046_tradecpi_p2_requested_fee_comes_out_of_the_signed_rate() {
+    for requested_fee_bps in [30u16, 0] {
+        inv046_tradecpi_p2_requested_fee_case(requested_fee_bps);
+    }
+}
+
+fn inv046_tradecpi_p2_requested_fee_case(requested_fee_bps: u16) {
+    const QUOTED_BPS: u64 = 91;
+    let size_q = 10 * POS_SCALE;
+    let requested = u64::from(requested_fee_bps);
+    for (fee_bps, lp_cap) in [
+        (QUOTED_BPS + requested, 10_000u16),
+        (QUOTED_BPS + requested - 1, 10_000),
+        (INV046_MAX_BPS, QUOTED_BPS as u16),
+        (INV046_MAX_BPS, (QUOTED_BPS - 1) as u16),
+    ] {
+        let label = format!("TradeCpi P2 request {requested_fee_bps} bps, taker signed {fee_bps} bps, LP cap {lp_cap} bps");
+        let ceiling = core::cmp::min(fee_bps - requested, u64::from(lp_cap));
+        let mut env = inv046_env(true);
+        let effective = state::read_market(&env.market.data).unwrap().1.assets[0].effective_price;
+        p1_widen_exec_band_for_wide_price_test(&mut env.market, 0);
+        let mut limits = state::read_asset_risk_limits(&env.market.data, 0).unwrap();
+        limits.matcher_ext_mode = state::MATCHER_EXT_MODE_V1;
+        limits.max_requested_fee_bps = 100;
+        state::write_asset_risk_limits(&mut env.market.data, 0, &limits).unwrap();
+        let capital_before = inv046_capital(&env.taker);
+        let result = run_trade_cpi_with_matcher_lp_cap_and_requested_fee(
+            &mut env.taker_owner,
+            &mut env.maker_owner,
+            &mut env.market,
+            &mut env.taker,
+            &mut env.maker,
+            0,
+            size_q as i128,
+            size_q as i128,
+            effective * 3 / 2,
+            fee_bps,
+            0,
+            lp_cap,
+            requested_fee_bps,
+        );
+        let capital_after = inv046_capital(&env.taker);
+        if ceiling >= QUOTED_BPS {
+            result.unwrap_or_else(|e| panic!("{label}: must fill: {e:?}"));
+            let (fee, bps) = inv046_charged(capital_before, capital_after, size_q, effective);
+            eprintln!(
+                "INV046 {label}: ok, taker charged {fee} atoms = {bps} bps (ceiling {ceiling})"
+            );
+            assert_eq!(
+                fee,
+                taker_only_fee(size_q, effective, QUOTED_BPS + requested),
+                "{label}: pays base + mark ({QUOTED_BPS}) + the requested {requested_fee_bps} bps"
+            );
+            assert!(
+                fee <= taker_only_fee(size_q, effective, fee_bps),
+                "{label}: charged {fee} atoms, more than the {fee_bps} bps the taker signed"
+            );
+        } else {
+            eprintln!("INV046 {label}: {result:?}");
+            assert_eq!(
+                result,
+                Err(ProgramError::from(
+                    percolator_prog::error::PercolatorError::EngineInvalidConfig
+                )),
+                "{label}: base + mark ({QUOTED_BPS}) above the ceiling {ceiling} is refused"
+            );
+            assert_eq!(capital_before, capital_after, "{label}: nothing charged");
         }
         let _ = &env.admin;
     }
