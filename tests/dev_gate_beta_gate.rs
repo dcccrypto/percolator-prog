@@ -2563,8 +2563,9 @@ fn beta_r3_resolved_market_frees_its_slot_at_once_and_settles_the_bond_after_the
     // A second live market of the same creator, so a double decrement cannot hide behind the
     // saturating counts.
     let creator = env.creator.insecure_clone();
+    let (vault, va) = (env.vault, env.vault_authority);
     env.init_market_as(&creator, true).expect("second market");
-    env.market = m;
+    (env.market, env.vault, env.vault_authority) = (m, vault, va);
     assert_eq!(env.creator_markets(&c), Some(2));
     assert_eq!(env.gate().markets_live, 2);
     env.resolve_market().unwrap();
