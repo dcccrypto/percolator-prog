@@ -4352,18 +4352,26 @@ fn v16_wrapper_shutdown_admin_drain_timeout_ledgers_and_backing_earnings() {
     let mut vault_auth = vault_authority_account(&market);
     // v17: insurance_operator must sign (D-STAKE-1 blocks marketauth when insurance_authority != [0;32]).
     let mut ins_op_dest = user_token_account(insurance_operator.key, mint, 0);
+    // Pre-E-LSA this probe had the OPERATOR withdraw at slot 6 and relied on a hand-set MARKET-WIDE
+    // `loss_stale_active` to refuse it. E-LSA deliberately stopped consulting that byte (it froze
+    // unrelated assets), and the shut-down asset is empty, so it is never asset-locally stale: an
+    // operator withdrawal from a healthy domain is legitimately allowed here (and only ever "failed"
+    // before because the harness had no Clock). What "too early" must still mean is the ADMIN
+    // shutdown-drain path, which requires the shutdown to have matured (and, per F-3/D-STAKE-1, an
+    // unbound authority): pinned here as a refusal with the market unchanged.
+    let mut admin_drain_dest = user_token_account(admin.key, mint, 0);
     let before_timeout = market.data.clone();
     let too_early = run_ix(
         Instruction::WithdrawInsuranceAsset {
             market_id: state::read_market_trade_preflight(&market.data, 1).map(|t| t.3).unwrap_or(0),
             asset_index: 1,
             amount: 1,
-            authority_epoch: insurance_withdraw_authority_epoch(&market, 1, &insurance_operator.key),
+            authority_epoch: insurance_withdraw_authority_epoch(&market, 1, &admin.key),
         },
         &mut [
-            &mut insurance_operator,
+            &mut admin,
             &mut market,
-            &mut ins_op_dest,
+            &mut admin_drain_dest,
             &mut vault,
             &mut vault_auth,
             &mut token_program,
@@ -4455,19 +4463,23 @@ fn v16_wrapper_shutdown_admin_drain_timeout_ledgers_and_backing_earnings() {
     assert_err_and_market_unchanged(wrong_backing_ledger, &market, &before_wrong_backing_ledger);
     assert_eq!(local_backing_ledger.data, before_local_backing_ledger);
 
-    let mut admin_backing_ledger = backing_domain_ledger_account();
+    // W4-PAYOUT + F-3/D-STAKE-1: asset 1's backing reserve is bound to `backing_authority`, so its
+    // earnings and principal are withdrawn by that owner to its own account (the admin path is refused
+    // for a bound reserve -- pinned in shutdown_asset_force_closes_*). This block used the admin.
+    let mut owner_backing_dest = user_token_account(backing_authority.key, mint, 0);
+    // earnings withdrawals pin the canonical domain ledger (AUD-S1-14): the same `__lg3` the top-up wrote
     run_ix(
         Instruction::WithdrawBackingBucketEarnings {
             market_id: state::read_market_trade_preflight(&market.data, ((2) as usize) / 2).unwrap().3,
             domain: 2,
             amount: 5,
-            authority_epoch: backing_withdraw_authority_epoch(&market, 2, &admin.key),
+            authority_epoch: backing_withdraw_authority_epoch(&market, 2, &backing_authority.key),
         },
         &mut [
-            &mut admin,
+            &mut backing_authority,
             &mut market,
-            &mut admin_backing_ledger,
-            &mut admin_dest,
+            &mut __lg3,
+            &mut owner_backing_dest,
             &mut vault,
             &mut vault_auth,
             &mut token_program,
@@ -4475,8 +4487,8 @@ fn v16_wrapper_shutdown_admin_drain_timeout_ledgers_and_backing_earnings() {
     )
     .unwrap();
     let admin_backing_ledger_state =
-        state::read_backing_domain_ledger(&admin_backing_ledger.data).unwrap();
-    assert_eq!(admin_backing_ledger_state.authority, admin.key.to_bytes());
+        state::read_backing_domain_ledger(&__lg3.data).unwrap();
+    assert_eq!(admin_backing_ledger_state.authority, backing_authority.key.to_bytes());
     assert_eq!(admin_backing_ledger_state.total_earnings_withdrawn_atoms, 5);
 
     run_ix(
@@ -4484,12 +4496,12 @@ fn v16_wrapper_shutdown_admin_drain_timeout_ledgers_and_backing_earnings() {
             market_id: state::read_market_trade_preflight(&market.data, ((2) as usize) / 2).unwrap().3,
             domain: 2,
             amount: 20,
-            authority_epoch: backing_withdraw_authority_epoch(&market, 2, &admin.key),
+            authority_epoch: backing_withdraw_authority_epoch(&market, 2, &backing_authority.key),
         },
         &mut [
-            &mut admin,
+            &mut backing_authority,
             &mut market,
-            &mut admin_dest,
+            &mut owner_backing_dest,
             &mut vault,
             &mut vault_auth,
             &mut token_program,

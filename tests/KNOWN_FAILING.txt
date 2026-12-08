@@ -57,7 +57,7 @@
 #    2  v16_nft_e2e                                  [UNDIAGNOSED - tracked]
 #
 # Reducing this list is tracked work, not a licence to ignore failures.
-# 2026-12-08 (v22dev/dev-prog, KNOWN_FAILING triage, readiness item 6): 18 entries REMOVED, they pass.
+# 2026-12-08 (v22dev/dev-prog, KNOWN_FAILING triage, readiness item 6): 19 entries REMOVED, they pass.
 # The "19 x sol_invoke_signed not available" cause above was wrong (the default host stub returns Ok).
 # Measured causes, fixed in tests/v16_wrapper.rs WITHOUT touching src/ or weakening a check:
 #   - the harness served no Clock; WithdrawInsurance / WithdrawInsuranceAsset read Clock::get()? and
@@ -76,9 +76,9 @@
 #   - asset 0's insurance keys are the stake vault_auth PDA (authfreeze-d5d3ee7): ledger and terminal-
 #     withdrawal tests place a signable key (af_place_asset0_insurance_keys) -- else capacity 0 -> LockActive;
 #   - W4-PAYOUT + F-3/D-STAKE-1: a bound backing reserve pays its recorded owner and the admin drain is
-#     refused; the shutdown test now pins the refusal and the owner's own withdrawal; CloseSlab leaves a 16-byte tombstone, not zeroes.
+#     refused; the shutdown tests now pin the refusal and the owner's own withdrawal; the admin-drain
+#     "too early" probe no longer leans on the market-wide loss_stale_active byte E-LSA stopped reading; CloseSlab leaves a 16-byte tombstone, not zeroes.
 # The remaining v16_wrapper entries have measured causes in ~/v22launch-1208/devnet/out/dev-prog.md.
-v16_wrapper_shutdown_admin_drain_timeout_ledgers_and_backing_earnings
 
 #    1  BatchTradeCpi 14-leg x 4-tail exceeds the CU ceiling  [REAL FINDING - tracked]
 #       v16_cu is now 98 passed / 1 failed. The other ten former entries here are FIXED:
