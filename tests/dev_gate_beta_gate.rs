@@ -2535,9 +2535,10 @@ fn beta_r3_bond_refunded_on_clean_close_only_and_never_twice() {
     // resolved it -> the bond goes to the treasury, only the record's rent back to the creator.
     env.init_market_as(&ivy, true).unwrap();
     let m2 = env.market;
-    env.configure_stale_resolve(100, 5);
+    env.configure_auth_mark().expect("ivy configures her oracle");
+    env.configure_stale_resolve(9_000, 5);
     let held2 = env.lamports(&market_pda(&m2));
-    let s = env.slot() + 1_000;
+    let s = env.last_good_oracle_slot() + 10_000;
     env.warp(s);
     env.resolve_stale().expect("permissionless stale resolve");
     // A stranger cannot redirect the refund or the forfeit.
