@@ -847,6 +847,14 @@ pub mod constants {
     pub const ORACLE_MODE_HYBRID_AFTER_HOURS: u8 = 1;
     pub const ORACLE_MODE_EWMA_MARK: u8 = 2;
     pub const ORACLE_MODE_AUTH_MARK: u8 = 3;
+    /// v22dev item 3 (dev-gate): the oldest `last_good_oracle_slot` (in slots behind the
+    /// authenticated clock) at which a fill may still OPEN or GROW a position on an AUTH_MARK /
+    /// EWMA_MARK asset (`PercolatorError::OracleStaleOpen`). 150 slots ~= 60 s at 400 ms, the
+    /// v2.2 matcher's own `DEFAULT_MAX_MARK_AGE_SLOTS`. Hybrid assets keep their designed
+    /// after-hours trading and are not bound by this constant (a `beta-gate` deployment can bound
+    /// them); Manual assets have no external price. Reductions, closes, withdrawals and forced
+    /// closes are never refused for staleness.
+    pub const OPEN_MAX_ORACLE_AGE_SLOTS: u64 = 150;
     // FIX (ADOPT upstream 01ec6161, "preserve Hybrid liquidation reward
     // provenance", adapted): `AssetOracleProfileV16::effective_price_provenance`
     // states.
@@ -2088,9 +2096,17 @@ VaultLpMultiAssetMarket,
         /// Custom(138); 137 is prog#816's `CloseSlabAuxRentOpen`; 139 is reserved (front). SDK
         /// agent: `InsuranceAuthorityFrozen = 138`.
         InsuranceAuthorityFrozen = 138,
+        /// v22dev item 3 (dev-gate): a fill that OPENS or GROWS a signing side's position on an
+        /// asset whose last good oracle / mark observation (`last_good_oracle_slot`) is older than
+        /// `constants::OPEN_MAX_ORACLE_AGE_SLOTS` on an AUTH_MARK / EWMA_MARK asset (a `beta-gate`
+        /// build can also bound Hybrid assets). Never returned for a fill that only reduces or closes, nor for the passive
+        /// matcher LP of a CPI fill, nor for a forced close. Custom(140); 139 is #820's
+        /// `MaxFrontBpsInvalid`. SDK agent: `OracleStaleOpen = 140`.
+        OracleStaleOpen = 140,
     }
     const _: () = assert!(PercolatorError::CloseSlabAuxRentOpen as u32 == 137);
     const _: () = assert!(PercolatorError::InsuranceAuthorityFrozen as u32 == 138);
+    const _: () = assert!(PercolatorError::OracleStaleOpen as u32 == 140);
     const _: () = assert!(PercolatorError::CreatorFeePayeeInvalid as u32 == 136);
     const _: () = assert!(PercolatorError::DepthInputInvalid as u32 == 128);
     const _: () = assert!(PercolatorError::DepthSourceInvalid as u32 == 129);
@@ -2117,7 +2133,7 @@ VaultLpMultiAssetMarket,
     const _: () = assert!(PercolatorError::InsuranceBackstopRefused as u32 == 116);
     /// v2.2 combined release: every error code of the Phase 2b / v2.2 block, pinned DISTINCT at
     /// compile time (rustc also rejects duplicate enum discriminants; this keeps the claim visible).
-    const V22_ERROR_CODES: [u32; 32] = [
+    const V22_ERROR_CODES: [u32; 33] = [
         PercolatorError::GrowthUtilisationFeeRequiresTradeCpi as u32,
         PercolatorError::VaultLpAllocateRefused as u32,
         101, 102, 103,
@@ -2146,6 +2162,7 @@ VaultLpMultiAssetMarket,
         PercolatorError::DepthInputInvalid as u32,
         PercolatorError::DepthSourceInvalid as u32,
         PercolatorError::GrowthTierConfigInvalid as u32,
+        PercolatorError::OracleStaleOpen as u32,
     ];
     const fn all_distinct_u32(a: &[u32]) -> bool {
         let mut i = 0;
@@ -18612,6 +18629,20 @@ pub mod processor {
                 signed_position_for_asset_view(&group, &account_a, asset_index as usize)?;
             let account_b_position =
                 signed_position_for_asset_view(&group, &account_b, asset_index as usize)?;
+            // v22dev item 3: no OPEN on a stale oracle / mark. Same sides as the band rule below:
+            // the taker on the matcher route, both signers on NoCpi; never the passive CPI LP,
+            // never a forced close. Reductions and closes pass (`fill_opens_position`).
+            if !roles.forced_close {
+                reject_stale_open_view(&oracle_profile, &group, account_a_position, size_q)?;
+                if !roles.cpi {
+                    reject_stale_open_view(
+                        &oracle_profile,
+                        &group,
+                        account_b_position,
+                        size_q.checked_neg().ok_or(PercolatorError::InvalidInstruction)?,
+                    )?;
+                }
+            }
             // P1 item 5, pre-execute: a floored LP side may not grow, on EVERY route (named
             // `LpFloorHalt` before the engine's own IM gate could answer Custom(49)).
             p1_pre_execute_floor_check_view(
@@ -19248,6 +19279,21 @@ pub mod processor {
                     signed_position_for_asset_view(&group, &account_a, asset_index)?;
                 let account_b_position_for_accrual =
                     signed_position_for_asset_view(&group, &account_b, asset_index)?;
+                // v22dev item 3: no OPEN on a stale oracle / mark (sides as the single executor).
+                reject_stale_open_view(
+                    &oracle_profile,
+                    &group,
+                    account_a_position_for_accrual,
+                    leg.size_q,
+                )?;
+                if !roles.cpi {
+                    reject_stale_open_view(
+                        &oracle_profile,
+                        &group,
+                        account_b_position_for_accrual,
+                        leg.size_q.checked_neg().ok_or(PercolatorError::InvalidInstruction)?,
+                    )?;
+                }
                 let reduces_existing =
                     trade_delta_reduces_existing(account_a_position_for_accrual, leg.size_q)
                         || trade_delta_reduces_existing(
@@ -50732,6 +50778,79 @@ pub mod processor {
     ) -> ProgramResult {
         if band_favourable_close_refused_view(group, asset_index, position_before, delta)? {
             return Err(PercolatorError::PriceBandPinned.into());
+        }
+        Ok(())
+    }
+
+    /// v22dev item 3 (dev-gate): whether moving a position from `position_before` by `delta`
+    /// OPENS risk for that side, with the engine's own route classification
+    /// (`kernel_position_route_requires_unit_adl`): an attach (from flat), a flip, or a
+    /// same-side resize that grows |position|. A partial reduce and a close to exactly 0 are not
+    /// opens. An overflowing delta counts as an open (the engine refuses it anyway).
+    pub(crate) fn fill_opens_position(position_before: i128, delta: i128) -> bool {
+        if delta == 0 {
+            return false;
+        }
+        let Some(after) = position_before.checked_add(delta) else {
+            return true;
+        };
+        if position_before == 0 {
+            return true;
+        }
+        if after == 0 {
+            return false;
+        }
+        if (position_before > 0) != (after > 0) {
+            return true;
+        }
+        after.unsigned_abs() > position_before.unsigned_abs()
+    }
+
+    /// v22dev item 3: the open-staleness bound of an asset (slots its `last_good_oracle_slot`
+    /// may lag the clock before an open is refused), or `None` = not gated by this build.
+    /// AUTH_MARK / EWMA_MARK: the authority's push IS the price and nothing else refreshes it,
+    /// so a stalled pusher freezes a tradeable price: bound `OPEN_MAX_ORACLE_AGE_SLOTS`.
+    /// Hybrid: NOT gated here. Its after-hours mode is a designed, tested feature (past
+    /// `hybrid_soft_stale_slots` the target follows the trade EWMA, under the after-hours fee
+    /// floor; `hard_stale_matured` stops trading entirely), and a build-wide bound would remove
+    /// it. A `beta-gate` deployment can bound Hybrid opens through the gate's
+    /// `max_open_oracle_age_slots`. Manual: no external price.
+    pub(crate) fn open_oracle_age_bound(profile: &state::AssetOracleProfileV16) -> Option<u64> {
+        if oracle_v16::profile_is_auth_mark(profile) || oracle_v16::profile_is_ewma_mark(profile) {
+            Some(constants::OPEN_MAX_ORACLE_AGE_SLOTS)
+        } else {
+            None
+        }
+    }
+
+    /// v22dev item 3: the asset's oracle / mark is too old for an OPEN at `now_slot`.
+    pub(crate) fn oracle_stale_for_open(profile: &state::AssetOracleProfileV16, now_slot: u64) -> bool {
+        match open_oracle_age_bound(profile) {
+            Some(bound) => now_slot.saturating_sub(profile.last_good_oracle_slot) > bound,
+            None => false,
+        }
+    }
+
+    /// v22dev item 3 (A1-03 follow-up / R2-B,C P0 candidate): refuse a fill that OPENS or GROWS
+    /// this side's position while the asset's oracle / mark is stale
+    /// (`PercolatorError::OracleStaleOpen`). Called per side that CHOSE the fill, exactly like
+    /// the band rule: the taker on the matcher routes, both signers on NoCpi; never the passive
+    /// matcher LP of a CPI fill (its matcher governs it) and never a forced close. A fill that
+    /// only reduces or closes this side is never refused here. Before this, nothing in the
+    /// wrapper refused a stale open while `permissionless_resolve_stale_slots` was 0 (InitMarket
+    /// default), and the v2.2 matcher's own mark-age check lets an open through whenever the fill
+    /// reduces the LP's inventory (STALE_ALLOW_REDUCING) or the ext mode is 0.
+    #[inline(never)]
+    fn reject_stale_open_view(
+        profile: &state::AssetOracleProfileV16,
+        group: &state::MarketViewMutV16<'_>,
+        position_before: i128,
+        delta: i128,
+    ) -> ProgramResult {
+        if fill_opens_position(position_before, delta)
+            && oracle_stale_for_open(profile, authenticated_market_slot_or_fallback_view(group))
+        {
+            return Err(PercolatorError::OracleStaleOpen.into());
         }
         Ok(())
     }
