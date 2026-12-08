@@ -73,6 +73,24 @@
 //!     M7 (Hybrid keyed on max(last_good_oracle_slot, mark_ewma_last_slot), i.e. a trade print
 //!     refreshes it): `item3_hybrid_bound_is_exactly_150_slots` (+1 FILLED at 151) and the
 //!     after-hours test.
+//!
+//! Round 4 (fix seat fix831, after council prog831r3; orchestrator engineering/product call of
+//! 8 Dec 2026 under Khubair's 7 Dec 21:30 delegation: per-leg publish-age bound, upstream
+//! 8cc7741e ported, stalest leg decides, exits never refused). The Hybrid bound is now
+//! `min(max_staleness_secs, 60)` SECONDS of each leg's own stored publish time (the test clock is
+//! 1 s per slot); `item3_hybrid_bound_is_exactly_150_slots` is replaced by
+//! `item3_hybrid_bound_is_exactly_60_seconds_of_publish_age`; 8 `r4_*` tests are added (the
+//! council's risk / skeptic / upstream PoCs, the 8cc7741e public test, 60/61 s, creator
+//! max_staleness 86,400 and 30, stalest stored leg). 31 tests (logs: devnet/out/fix831-logs/r4/):
+//!   * round-3 head 8704fbd1 (`.so` 2fb91e15...): **9 RED / 22 GREEN**; every RED is a stale
+//!     Hybrid open that FILLED (61 s, 209 s, 900 s, a 1,000 s-old leg, a stale stored leg, mss 30
+//!     at 31 s) or the incoherent composite crank that was accepted.
+//!   * round-4 head: **31 / 31 GREEN**.
+//!   * mutants of the round-4 source, one build each, all RED: R4-M1 `>=` (4 tests), R4-M2
+//!     freshest leg decides (stalest_stored_leg), R4-M3 8cc7741e coherence dropped (2), R4-M4
+//!     flat 60 ignoring max_staleness (mss 30), R4-M5 max(max_staleness, 60) = prover P-MB (7),
+//!     R4-M6 Hybrid back on the 150-slot bound = round 3 (7), R4-M7 bound every mode (Manual),
+//!     R4-M8 Hybrid exempt (10), R4-M9 exits refused too (15).
 use litesvm::LiteSVM;
 use percolator::{SideV16, POS_SCALE};
 use percolator_prog::{
@@ -261,6 +279,10 @@ struct Env {
     mode: Mode,
     /// Hybrid only: the crank's portfolio (PermissionlessCrank needs one).
     keeper_portfolio: Option<Pubkey>,
+    /// Hybrid only: the configured leg feeds (leg 0 = `HYBRID_FEED`; round-4 multi-leg tests
+    /// add `HYBRID_FEED2` = 1.0 as a multiplying leg). The keeper publishes EVERY leg at one
+    /// common publish time (coherent, upstream 8cc7741e).
+    hybrid_feeds: Vec<[u8; 32]>,
 }
 
 /// Oracle mode of the test asset.
@@ -284,6 +306,16 @@ const HYBRID_FEED: [u8; 32] = [0x83; 32];
 const HYBRID_SOFT_STALE_SLOTS: u64 = 10;
 /// Hybrid: Pyth publish-age limit of the read (`max_staleness_secs`).
 const HYBRID_MAX_STALENESS_SECS: u64 = 60;
+/// Round 4: the second leg's Pyth feed id (a multiplying leg priced 1.0, so the composite is
+/// leg 0's price).
+const HYBRID_FEED2: [u8; 32] = [0x84; 32];
+/// Round 4: the second leg's price (1.0 at e6).
+const HYBRID_LEG2_PRICE: u64 = 1_000_000;
+/// Round 4: the open bound in seconds of publish age (`OPEN_MAX_ORACLE_PUBLISH_AGE_SECS`).
+const OPEN_PUBLISH_AGE_SECS: i64 = 60;
+/// Round 4: a creator-set `max_staleness_secs` at the program's ceiling (1 day): it must NOT
+/// loosen the open bound.
+const CREATOR_MAX_STALENESS_SECS: u64 = 86_400;
 /// Hybrid: the test clock's unix time is `HYBRID_TS0 + slot` (1 s per slot, so consecutive
 /// slots have distinct publish times).
 const HYBRID_TS0: i64 = 1_700_000_000;
@@ -367,6 +399,7 @@ impl Env {
             portfolio_account_len: state::portfolio_account_len_for_market_slots(1).unwrap(),
             mode,
             keeper_portfolio: None,
+            hybrid_feeds: vec![HYBRID_FEED],
         };
         let admin = env.admin.insecure_clone();
         env.send(
@@ -453,10 +486,15 @@ impl Env {
 
     /// A Pyth price-update account (receiver-owned) for `HYBRID_FEED` at `publish_time`.
     fn set_pyth(&mut self, price_e6: u64, publish_time: i64) -> Pubkey {
+        self.set_pyth_feed(HYBRID_FEED, price_e6, publish_time)
+    }
+
+    /// A Pyth price-update account (receiver-owned) for `feed` at `publish_time`.
+    fn set_pyth_feed(&mut self, feed: [u8; 32], price_e6: u64, publish_time: i64) -> Pubkey {
         let mut data = vec![0u8; 134];
         data[0..8].copy_from_slice(&[0x22, 0xf1, 0x23, 0x63, 0x9d, 0x7e, 0xf4, 0xcd]);
         data[40] = 1;
-        data[41..73].copy_from_slice(&HYBRID_FEED);
+        data[41..73].copy_from_slice(&feed);
         data[73..81].copy_from_slice(&(price_e6 as i64).to_le_bytes());
         data[81..89].copy_from_slice(&1u64.to_le_bytes());
         data[89..93].copy_from_slice(&(-6i32).to_le_bytes());
@@ -513,6 +551,103 @@ impl Env {
         )
     }
 
+    /// Round 4: re-run ConfigureHybridOracle (before any position exists) with `feeds` as the
+    /// legs (all published now, coherent) and a creator `max_staleness_secs`.
+    fn reconfigure_hybrid(&mut self, feeds: &[[u8; 32]], max_staleness_secs: u64) -> Result<u64, String> {
+        let (now_slot, now_unix_ts) = (self.slot(), self.unix_ts());
+        let legs = self.publish_legs_at(now_unix_ts, &feeds.to_vec(), PRICE);
+        let mut leg_feeds = [[0u8; 32]; 3];
+        leg_feeds[..feeds.len()].copy_from_slice(feeds);
+        let (observation_sequence, market_id) = (self.oracle_seq() + 1, self.market_id());
+        let (admin, m) = (self.admin.insecure_clone(), self.market);
+        let mut accounts = vec![AccountMeta::new(admin.pubkey(), true), AccountMeta::new(m, false)];
+        accounts.extend(legs.iter().map(|l| AccountMeta::new_readonly(*l, false)));
+        let r = self.send(
+            ProgInstruction::ConfigureHybridOracle {
+                market_id,
+                asset_index: 0,
+                now_slot,
+                now_unix_ts,
+                oracle_leg_count: feeds.len() as u8,
+                oracle_leg_flags: 0,
+                max_staleness_secs,
+                hybrid_soft_stale_slots: HYBRID_SOFT_STALE_SLOTS,
+                mark_ewma_halflife_slots: 10,
+                mark_min_fee: 0,
+                invert: 0,
+                unit_scale: 0,
+                conf_filter_bps: 500,
+                oracle_leg_feeds: leg_feeds,
+                observation_sequence,
+            },
+            accounts,
+            &[&admin],
+        );
+        if r.is_ok() {
+            self.hybrid_feeds = feeds.to_vec();
+        }
+        r
+    }
+
+    /// Round 4: one Pyth account per feed, all at `publish_time` (leg 0 at `price`, the others
+    /// at `HYBRID_LEG2_PRICE` = 1.0).
+    fn publish_legs_at(&mut self, publish_time: i64, feeds: &Vec<[u8; 32]>, price: u64) -> Vec<Pubkey> {
+        feeds
+            .iter()
+            .enumerate()
+            .map(|(i, f)| self.set_pyth_feed(*f, if i == 0 { price } else { HYBRID_LEG2_PRICE }, publish_time))
+            .collect()
+    }
+
+    /// Round 4: a PermissionlessCrank of asset 0 naming `kp`, with `legs` as its oracle tail.
+    fn crank_legs(&mut self, kp: Pubkey, legs: &[Pubkey]) -> Result<u64, String> {
+        let now_slot = self.slot();
+        let (payer, m) = (self.payer.pubkey(), self.market);
+        let mut accounts = vec![
+            AccountMeta::new(payer, true),
+            AccountMeta::new(m, false),
+            AccountMeta::new(kp, false),
+        ];
+        accounts.extend(legs.iter().map(|l| AccountMeta::new_readonly(*l, false)));
+        self.send(
+            ProgInstruction::PermissionlessCrank {
+                now_slot,
+                observations: vec![CrankObservationHint { asset_index: 0, oracle_accounts: legs.len() as u8 }],
+            },
+            accounts,
+            &[],
+        )
+    }
+
+    /// Round 4: crank `legs` (whatever they hold), then keep cranking them until the engine has
+    /// caught the asset up to the clock, then refresh `positioned` (22 = nothing to do is fine).
+    /// Returns the first crank's result. Catch-up cranks may answer OracleStale when the set is
+    /// incoherent inside the soft-stale window; past it they fall back to the after-hours EWMA.
+    fn crank_legs_and_catch_up(&mut self, legs: &[Pubkey], positioned: &[Pubkey]) -> Result<u64, String> {
+        let kp = self.keeper_portfolio.expect("hybrid keeper portfolio");
+        let first = self.crank_legs(kp, legs);
+        let now = self.slot();
+        let mut cranks = 1;
+        while self.asset_slot_last() < now {
+            assert!(cranks < 3_000, "hybrid catch-up did not finish");
+            if self.crank_legs(kp, legs).is_err() {
+                break;
+            }
+            cranks += 1;
+        }
+        for p in positioned {
+            let _ = self.crank_legs(*p, legs);
+        }
+        first
+    }
+
+    /// Round 4: the stored per-leg publish times (and leg count) of asset 0.
+    fn leg_publish_times(&self) -> (u8, [i64; 3]) {
+        let data = self.svm.get_account(&self.market).unwrap().data;
+        let p = state::read_asset_oracle_profile(&data, 0).unwrap();
+        (p.oracle_leg_count, p.oracle_leg_publish_times)
+    }
+
     /// Hybrid: a PermissionlessCrank of asset 0 at the current slot, with `leg` as its oracle
     /// tail (or no tail: the after-hours fallback).
     fn crank_hybrid(&mut self, leg: Option<Pubkey>) -> Result<u64, String> {
@@ -549,6 +684,13 @@ impl Env {
     /// reads it (an advanced external read). Returns the Pyth account.
     fn publish_and_crank(&mut self, price: u64) -> Pubkey {
         let ts = self.unix_ts();
+        if self.hybrid_feeds.len() > 1 {
+            let feeds = self.hybrid_feeds.clone();
+            let legs = self.publish_legs_at(ts, &feeds, price);
+            let kp = self.keeper_portfolio.expect("hybrid keeper portfolio");
+            self.crank_legs(kp, &legs).expect("hybrid crank of a fresh coherent publish");
+            return legs[0];
+        }
         let leg = self.set_pyth(price, ts);
         self.crank_hybrid(Some(leg)).expect("hybrid crank of a fresh Pyth publish");
         leg
@@ -558,9 +700,11 @@ impl Env {
     /// fresh read; it does not advance again) until the engine has caught the asset up to the
     /// clock, then refresh every positioned portfolio (a crank that finds nothing to do for
     /// one answers EngineNonProgress, 22, which is fine). Taking in a price after a gap leaves the
-    /// asset loss-stale (`slot_last < now`: a risk-increasing trade gets EngineLossStale, 121)
-    /// until the bounded catch-up (`max_accrual_dt_slots` = 1 here) completes. That is engine
-    /// behaviour, independent of the open-staleness guard (which answers 140).
+    /// asset loss-stale (`slot_last < now`) until the bounded catch-up (`max_accrual_dt_slots` =
+    /// 1 here) completes; in that window EVERY trade on the asset, reduces and exact closes
+    /// included, gets EngineLossStale (121) (round-4 correction of the R3-16 wording, which said
+    /// only risk-increasing trades). That is pre-existing engine behaviour, independent of the
+    /// open-staleness guard (which answers 140 for opens only).
     fn publish_and_catch_up(&mut self, price: u64, positioned: &[Pubkey]) {
         let leg = self.publish_and_crank(price);
         let now = self.slot();
@@ -1252,7 +1396,19 @@ fn shaped_mode(ewma: bool) -> (Env, Keypair, Pubkey, Keypair, Pubkey, Lp) {
 
 /// `shaped()` on an asset of oracle mode `mode` (not Manual: it needs a keeper).
 fn shaped_kind(mode: Mode) -> (Env, Keypair, Pubkey, Keypair, Pubkey, Lp) {
-    let mut env = Env::new_kind(mode);
+    shaped_env(Env::new_kind(mode))
+}
+
+/// Round 4: `shaped()` on a single-leg Hybrid asset whose creator set `max_staleness_secs`.
+fn shaped_hybrid_mss(max_staleness_secs: u64) -> (Env, Keypair, Pubkey, Keypair, Pubkey, Lp) {
+    let mut env = Env::new_kind(Mode::Hybrid);
+    env.reconfigure_hybrid(&[HYBRID_FEED], max_staleness_secs)
+        .expect("reconfigure single-leg hybrid");
+    shaped_env(env)
+}
+
+/// `shaped()` on an already configured env.
+fn shaped_env(mut env: Env) -> (Env, Keypair, Pubkey, Keypair, Pubkey, Lp) {
     assert_eq!(
         env.permissionless_resolve_stale_slots(),
         0,
@@ -1664,25 +1820,29 @@ fn item3_hybrid_stale_reduce_close_and_withdraw_never_refused() {
         .expect("Hybrid stale: withdraw after closing");
 }
 
-/// The Hybrid bound is EXACTLY 150 slots after the last advanced external read: an open at age
-/// 150 fills (in after-hours: 150 > soft-stale 10), 151 is refused, a reduce at 151 fills, and
-/// a fresh Pyth publish cranked in re-opens.
+/// The Hybrid bound is EXACTLY 60 s of the price's own publish age (round 4; the round-3
+/// version of this test pinned 150 slots since the last advanced read): with a fresh publish
+/// cranked at `last`, an open at publish age 60 fills (in after-hours: 60 > soft-stale 10), 61 is
+/// refused although only 61 slots (< 150) have passed, a reduce at 61 fills, and a fresh Pyth
+/// publish cranked in re-opens. RED on 8704fbd1 (the open at 61 s FILLED: slot bound 150).
 #[test]
-fn item3_hybrid_bound_is_exactly_150_slots() {
+fn item3_hybrid_bound_is_exactly_60_seconds_of_publish_age() {
     let (mut env, ta, a, _tb, b, lp) = shaped_kind(Mode::Hybrid);
     env.set_matcher_mark_age(&lp, 0);
     env.keeper_resumes();
     let last = env.last_good_oracle_slot();
-    env.warp(last + 150);
+    let published = env.unix_ts();
+    env.warp(last + 60);
+    assert_eq!(env.unix_ts() - published, OPEN_PUBLISH_AGE_SECS);
     env.trade_cpi(&ta, a, &lp, Q)
-        .expect("Hybrid oracle age exactly 150: the open fills");
+        .expect("Hybrid publish age exactly 60 s: the open fills");
     assert_eq!(env.pos(a), 6 * Q);
     assert_eq!(env.last_good_oracle_slot(), last, "a fill does not refresh the open bound");
-    env.warp(last + 151);
+    env.warp(last + 61);
     let r = env.trade_cpi(&ta, a, &lp, Q);
-    assert_stale_open_refused(&r, "Hybrid oracle age 151: taker open +1");
+    assert_stale_open_refused(&r, "Hybrid publish age 61 s (61 slots): taker open +1");
     assert_eq!(env.pos(a), 6 * Q, "refused open leaves the position");
-    env.trade_cpi(&ta, a, &lp, -Q).expect("Hybrid oracle age 151: a reduce fills");
+    env.trade_cpi(&ta, a, &lp, -Q).expect("Hybrid publish age 61 s: a reduce fills");
     assert_eq!(env.pos(a), 5 * Q);
     let s = env.slot() + 1;
     env.warp(s);
@@ -1762,4 +1922,236 @@ fn item3_manual_is_not_bound() {
     env.batch_nocpi(&ta, a, &tb, b, Q)
         .expect("Manual: BatchTradeNoCpi open fills (not bound)");
     assert_eq!((env.pos(a), env.pos(b)), (3 * Q, -3 * Q));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────────────────
+// Round 4 (fix seat fix831, after council prog831r3 finding 1; orchestrator engineering/product
+// call of 8 Dec 2026 under Khubair's 7 Dec 21:30 delegation): the Hybrid open bound is the OWN
+// publish age of each leg's price (stalest leg decides, min(max_staleness_secs, 60 s)), and
+// upstream 8cc7741e is ported (a composite whose legs disagree on publish time is rejected and
+// commits nothing). Exits are never refused.
+// ─────────────────────────────────────────────────────────────────────────────────────────
+
+/// A fresh two-leg Hybrid (leg 0 * leg 1, leg 1 = 1.0, both published at one time) with the
+/// creator ceiling `max_staleness_secs` = 86,400, two takers A long 2 / B short 2 (TradeNoCpi).
+fn two_leg_env() -> (Env, Keypair, Pubkey, Keypair, Pubkey) {
+    let mut env = Env::new_kind(Mode::Hybrid);
+    env.reconfigure_hybrid(&[HYBRID_FEED, HYBRID_FEED2], CREATOR_MAX_STALENESS_SECS)
+        .expect("configure two-leg hybrid (coherent legs)");
+    assert_eq!(env.leg_publish_times().0, 2);
+    let ta = Keypair::new();
+    let a = env.portfolio(&ta, DEPOSIT);
+    let tb = Keypair::new();
+    let b = env.portfolio(&tb, DEPOSIT);
+    env.keeper_resumes();
+    env.trade_nocpi(&ta, a, &tb, b, 2 * Q).expect("fresh two-leg hybrid: open fills");
+    (env, ta, a, tb, b)
+}
+
+/// RISK SEAT PoC (council prog831r3, seats/risk/run-poc.log), as a fail-first test: a two-leg
+/// Hybrid whose leg 1 is FROZEN while leg 0 keeps publishing. On 8704fbd1 the crank of a fresh
+/// leg 0 next to a 1,000 s old leg 1 counted as ADVANCED and the OPEN FILLED with leg 1 1,001 s
+/// old. Now: the incoherent leg set commits nothing (8cc7741e) AND the stalest leg's own age
+/// refuses the open (140). The exits still fill.
+#[test]
+fn r4_hybrid_two_leg_frozen_leg_does_not_refresh_the_open_bound() {
+    let (mut env, ta, a, tb, b) = two_leg_env();
+    let frozen_ts = env.unix_ts();
+    let frozen_leg = env.set_pyth_feed(HYBRID_FEED2, HYBRID_LEG2_PRICE, frozen_ts);
+    // 1,000 slots (= 1,000 s) later: leg 0 publishes fresh, leg 1 stays at frozen_ts.
+    let last = env.last_good_oracle_slot();
+    env.warp(last + 1_000);
+    let r = env.trade_nocpi(&ta, a, &tb, b, Q);
+    assert_stale_open_refused(&r, "control: no leg advanced for 1,000 s");
+    let fresh_leg0 = env.set_pyth(PRICE, env.unix_ts());
+    let (_, before) = env.leg_publish_times();
+    let crank = env.crank_legs_and_catch_up(&[fresh_leg0, frozen_leg], &[a, b]);
+    println!("crank of fresh leg 0 + frozen leg 1: {crank:?}");
+    let (_, after) = env.leg_publish_times();
+    let leg1_age = env.unix_ts() - after[1];
+    println!("leg 1 age {leg1_age} s, last_good {} now {}", env.last_good_oracle_slot(), env.slot());
+    assert!(leg1_age >= 1_000);
+    let r = env.trade_nocpi(&ta, a, &tb, b, Q);
+    assert_stale_open_refused(&r, "two-leg hybrid, leg 1 1,000 s old, leg 0 fresh: open");
+    assert_eq!(after, before, "an incoherent leg set commits no leg (8cc7741e)");
+    let r = env.batch_nocpi(&ta, a, &tb, b, Q);
+    assert_stale_open_refused(&r, "two-leg hybrid, leg 1 1,000 s old: batch open");
+    assert_eq!((env.pos(a), env.pos(b)), (2 * Q, -2 * Q), "refused opens leave positions");
+    // Exits: reduce, exact close, withdraw.
+    env.trade_nocpi(&ta, a, &tb, b, -Q).expect("stale two-leg: both reduce, fills");
+    env.batch_nocpi(&ta, a, &tb, b, -Q).expect("stale two-leg: batch exact close fills");
+    assert_eq!((env.pos(a), env.pos(b)), (0, 0));
+    env.withdraw(&ta, a, 1_000).expect("stale two-leg: withdraw after close");
+    env.withdraw(&tb, b, 1_000).expect("stale two-leg: withdraw after close");
+}
+
+/// Port of upstream 8cc7741e (`v16_program_temporally_skewed_composite_rejects_atomically_and_
+/// exit_stays_live`, adapted to this suite): inside the soft-stale window a crank whose two legs
+/// disagree on publish time (numerator-only, denominator-only-fresh, both-fresh-but-different)
+/// is rejected with OracleStale and changes no leg, no `last_good_oracle_slot`; an exit still
+/// fills meanwhile; a coherent report then lands and the open fills. RED on 8704fbd1 (the
+/// incoherent crank succeeded).
+#[test]
+fn r4_hybrid_incoherent_composite_crank_rejected_atomically_exit_stays_live() {
+    let (mut env, ta, a, tb, b) = two_leg_env();
+    let stale = format!("Custom({})", percolator_prog::error::PercolatorError::OracleStale as u32);
+    let kp = env.keeper_portfolio.unwrap();
+    let last = env.last_good_oracle_slot();
+    let t0 = env.unix_ts();
+    env.warp(last + 3); // inside the soft-stale window (10 slots)
+    let now = env.unix_ts();
+    let (_, before) = env.leg_publish_times();
+    let cases = [("leg 0 only fresh", now, t0), ("leg 1 only fresh", t0, now), ("both fresh, different", now, now - 1)];
+    for (what, t_leg0, t_leg1) in cases {
+        let l0 = env.set_pyth(PRICE, t_leg0);
+        let l1 = env.set_pyth_feed(HYBRID_FEED2, HYBRID_LEG2_PRICE, t_leg1);
+        let r = env.crank_legs(kp, &[l0, l1]);
+        println!("incoherent crank ({what}): {r:?}");
+        let e = r.expect_err("an incoherent composite crank is rejected");
+        assert!(e.contains(&stale), "{what}: expected OracleStale {stale}, got {e}");
+        assert_eq!(env.leg_publish_times().1, before, "{what}: no leg committed");
+        assert_eq!(env.last_good_oracle_slot(), last, "{what}: not a fresh read");
+    }
+    env.trade_nocpi(&ta, a, &tb, b, -Q).expect("exit while the legs are incoherent fills");
+    let l0 = env.set_pyth(PRICE, now);
+    let l1 = env.set_pyth_feed(HYBRID_FEED2, HYBRID_LEG2_PRICE, now);
+    env.crank_legs_and_catch_up(&[l0, l1], &[a, b]).expect("coherent report lands");
+    assert_eq!(env.leg_publish_times().1[..2], [now, now]);
+    assert_eq!(env.last_good_oracle_slot(), env.slot());
+    env.trade_nocpi(&ta, a, &tb, b, 2 * Q).expect("coherent fresh two-leg: open fills");
+    assert_eq!(env.pos(a), 3 * Q);
+}
+
+/// A FRESH two-leg Hybrid opens on every NoCpi route (the bound must not over-refuse multi-leg).
+#[test]
+fn r4_hybrid_fresh_two_leg_open_fills() {
+    let (mut env, ta, a, tb, b) = two_leg_env();
+    let s = env.slot() + 1;
+    env.warp(s);
+    env.trade_nocpi(&ta, a, &tb, b, Q).expect("fresh two-leg: TradeNoCpi open fills");
+    env.batch_nocpi(&ta, a, &tb, b, Q).expect("fresh two-leg: BatchTradeNoCpi open fills");
+    assert_eq!((env.pos(a), env.pos(b)), (4 * Q, -4 * Q));
+    // 60 s after the coherent publish still opens; 61 s refuses.
+    let last = env.last_good_oracle_slot();
+    env.warp(last + 60);
+    env.trade_nocpi(&ta, a, &tb, b, Q).expect("two-leg, publish age 60 s: open fills");
+    env.warp(last + 61);
+    let r = env.trade_nocpi(&ta, a, &tb, b, Q);
+    assert_stale_open_refused(&r, "two-leg, publish age 61 s: open");
+}
+
+/// The stalest leg decides even when the STORED leg times differ (a market whose legs were
+/// stored before the 8cc7741e port, or any future writer): leg 0 stored fresh, leg 1 stored
+/// 1,000 s old -> the open is refused; the exit fills. Written straight into the profile (no
+/// instruction can produce it any more). Kills the "freshest leg decides" mutant R4-M2.
+#[test]
+fn r4_hybrid_stalest_stored_leg_decides() {
+    let (mut env, ta, a, tb, b) = two_leg_env();
+    let s = env.slot() + 1;
+    env.warp(s);
+    let now = env.unix_ts();
+    let mut acct = env.svm.get_account(&env.market).unwrap();
+    let mut p = state::read_asset_oracle_profile(&acct.data, 0).unwrap();
+    p.oracle_leg_publish_times[0] = now;
+    p.oracle_leg_publish_times[1] = now - 1_000;
+    state::write_asset_oracle_profile(&mut acct.data, 0, &p).unwrap();
+    env.svm.set_account(env.market, acct).unwrap();
+    let r = env.trade_nocpi(&ta, a, &tb, b, Q);
+    assert_stale_open_refused(&r, "leg 0 stored fresh, leg 1 stored 1,000 s old: open");
+    env.trade_nocpi(&ta, a, &tb, b, -Q).expect("stalest-leg stale: reduce fills");
+    // And the mirror image: leg 1 fresh, leg 0 old.
+    let mut acct = env.svm.get_account(&env.market).unwrap();
+    let mut p = state::read_asset_oracle_profile(&acct.data, 0).unwrap();
+    p.oracle_leg_publish_times[0] = now - 1_000;
+    p.oracle_leg_publish_times[1] = now;
+    state::write_asset_oracle_profile(&mut acct.data, 0, &p).unwrap();
+    env.svm.set_account(env.market, acct).unwrap();
+    let r = env.trade_nocpi(&ta, a, &tb, b, Q);
+    assert_stale_open_refused(&r, "leg 0 stored 1,000 s old, leg 1 fresh: open");
+}
+
+/// SKEPTIC SEAT PoC (council prog831r3, seats/skeptic/run-poc-so-r3.log), as a fail-first
+/// test: creator `max_staleness_secs` = 86,400. After a 1,000 s keeper stall anyone cranks a
+/// genuine but 900 s old (never observed, so "newer") Pyth publish. On 8704fbd1 that re-armed
+/// the bound and the open FILLED on a 900 s old price. Now the stored publish time is 900 s old,
+/// so the open is refused; exits fill.
+#[test]
+fn r4_hybrid_old_but_newer_900s_publish_does_not_rearm_opens() {
+    let (mut env, ta, a, _tb, b, lp) = shaped_hybrid_mss(CREATOR_MAX_STALENESS_SECS);
+    env.set_matcher_mark_age(&lp, 0);
+    env.keeper_stalls();
+    let r = env.trade_cpi(&ta, a, &lp, Q);
+    assert_stale_open_refused(&r, "stale 1,000 s, before the old publish: open");
+    let old = env.set_pyth(PRICE, env.unix_ts() - 900);
+    env.crank_legs_and_catch_up(&[old], &[a, b, lp.account])
+        .expect("crank of a 900 s old but newer publish is accepted (inside 86,400)");
+    assert_eq!(env.last_good_oracle_slot(), env.slot(), "the read advanced");
+    assert_eq!(env.unix_ts() - env.leg_publish_times().1[0], 900, "the stored publish is 900 s old");
+    let r = env.trade_cpi(&ta, a, &lp, Q);
+    assert_stale_open_refused(&r, "after cranking a 900 s old publish: TradeCpi open");
+    let r = env.batch_cpi(&ta, a, &lp, Q);
+    assert_stale_open_refused(&r, "after cranking a 900 s old publish: BatchTradeCpi open");
+    env.trade_cpi(&ta, a, &lp, -Q).expect("900 s old price: a reduce fills");
+    env.trade_cpi(&ta, a, &lp, -4 * Q).expect("900 s old price: the exact close fills");
+    assert_eq!(env.pos(a), 0);
+    env.withdraw(&ta, a, 1_000).expect("900 s old price: withdraw after close");
+}
+
+/// UPSTREAM SEAT PoC (council prog831r3, seats/upstream/poc-run.log), as a fail-first test:
+/// after a stall, a 59 s old (never observed) publish at a cherry-picked price 1% lower is cranked
+/// in. It IS 59 s old, so an open right then is inside the 60 s bound and fills; 2 s later
+/// (61 s) and 150 slots later (209 s, where 8704fbd1 FILLED) the open is refused.
+#[test]
+fn r4_hybrid_old_but_newer_59s_publish_expires_by_its_own_age() {
+    let (mut env, ta, a, _tb, b, lp) = shaped_hybrid_mss(CREATOR_MAX_STALENESS_SECS);
+    env.set_matcher_mark_age(&lp, 0);
+    env.keeper_stalls();
+    let now = env.slot();
+    let published = env.unix_ts() - 59;
+    let old = env.set_pyth(PRICE - PRICE / 100, published);
+    env.crank_legs_and_catch_up(&[old], &[a, b, lp.account])
+        .expect("crank of a 59 s old but newer publish");
+    assert_eq!(env.last_good_oracle_slot(), now);
+    env.trade_cpi(&ta, a, &lp, Q).expect("publish age 59 s: the open fills");
+    env.warp(now + 2);
+    assert_eq!(env.unix_ts() - published, 61);
+    let r = env.trade_cpi(&ta, a, &lp, Q);
+    assert_stale_open_refused(&r, "publish age 61 s (2 slots after the crank): open");
+    env.warp(now + 150);
+    assert_eq!(env.unix_ts() - published, 209);
+    let r = env.trade_cpi(&ta, a, &lp, Q);
+    assert_stale_open_refused(&r, "publish age 209 s (150 slots after the crank): open");
+    env.trade_cpi(&ta, a, &lp, -Q).expect("publish age 209 s: a reduce fills");
+}
+
+/// A creator's `max_staleness_secs` = 86,400 does NOT loosen the 60 s open bound (kills council
+/// prover mutant P-MB, "the creator value loosens the bound", in its round-4 form
+/// max(60, max_staleness_secs)): a fresh publish, 60 s opens, 61 s refused.
+#[test]
+fn r4_hybrid_creator_max_staleness_does_not_loosen_the_60s_bound() {
+    let (mut env, ta, a, _tb, _b, lp) = shaped_hybrid_mss(CREATOR_MAX_STALENESS_SECS);
+    env.set_matcher_mark_age(&lp, 0);
+    env.keeper_resumes();
+    let last = env.last_good_oracle_slot();
+    env.warp(last + 60);
+    env.trade_cpi(&ta, a, &lp, Q).expect("max_staleness 86,400, publish age 60 s: open fills");
+    env.warp(last + 61);
+    let r = env.trade_cpi(&ta, a, &lp, Q);
+    assert_stale_open_refused(&r, "max_staleness 86,400, publish age 61 s: open");
+}
+
+/// A creator's `max_staleness_secs` BELOW 60 tightens the bound: with 30, a publish 30 s old
+/// opens and 31 s old is refused (kills the "flat 60, ignore max_staleness_secs" mutant).
+#[test]
+fn r4_hybrid_creator_max_staleness_below_60_tightens_the_bound() {
+    let (mut env, ta, a, _tb, _b, lp) = shaped_hybrid_mss(30);
+    env.set_matcher_mark_age(&lp, 0);
+    env.keeper_resumes();
+    let last = env.last_good_oracle_slot();
+    env.warp(last + 30);
+    env.trade_cpi(&ta, a, &lp, Q).expect("max_staleness 30, publish age 30 s: open fills");
+    env.warp(last + 31);
+    let r = env.trade_cpi(&ta, a, &lp, Q);
+    assert_stale_open_refused(&r, "max_staleness 30, publish age 31 s: open");
+    env.trade_cpi(&ta, a, &lp, -Q).expect("max_staleness 30, publish age 31 s: reduce fills");
 }
