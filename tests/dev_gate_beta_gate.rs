@@ -403,6 +403,15 @@ impl Env {
         self.svm.get_sysvar::<Clock>().slot
     }
 
+    /// Warp to `slot` and move the unix clock by `secs` (Hybrid legs age by publish time since
+    /// #831 round 4).
+    fn warp_secs(&mut self, slot: u64, secs: i64) {
+        let mut clock = self.svm.get_sysvar::<Clock>();
+        clock.slot = slot;
+        clock.unix_timestamp += secs;
+        self.svm.set_sysvar::<Clock>(&clock);
+    }
+
     fn warp(&mut self, slot: u64) {
         let mut clock = self.svm.get_sysvar::<Clock>();
         clock.slot = slot;
@@ -2471,7 +2480,7 @@ fn pyth_account(env: &mut Env, feed: &[u8; 32], price: i64, publish_time: i64) -
 }
 
 #[test]
-fn beta_gate_bounds_hybrid_opens_by_default_which_the_build_leaves_to_after_hours() {
+fn beta_gate_hybrid_opens_bounded_by_publish_age_on_the_gated_build() {
     let mut env = Env::bare();
     env.init_gate(DEFAULT_LIMITS).unwrap();
     env.set_launch(env.default_launch());
@@ -2514,18 +2523,18 @@ fn beta_gate_bounds_hybrid_opens_by_default_which_the_build_leaves_to_after_hour
     let lp = env.lp();
     let a = env.trader();
     env.open(&a, &lp, 2 * Q).expect("fresh Hybrid open");
-    // 100 slots with no newer publish read: inside the beta's default bound (150).
-    let s = env.last_good_oracle_slot() + 100;
-    env.warp(s);
-    env.open(&a, &lp, Q).expect("Hybrid open inside the default bound");
-    // 1,000 slots: inside the 100,000-slot soft-stale window, so the PLAIN build would fill it
-    // (after-hours); the BETA bounds Hybrid by default (decision E11) -> refused; reduce fine.
-    let s = env.last_good_oracle_slot() + 1_000;
-    env.warp(s);
-    assert_err(&env.open(&a, &lp, Q), E_STALE_OPEN, "Hybrid open past the beta default bound");
+    // #831 round 4 (merged): every build bounds a Hybrid open by each leg's own publish age,
+    // min(max_staleness_secs, 60 s). The beta adds nothing for Hybrid and loosens nothing.
+    // 60 s (and 150 slots) after the publish with no newer read: still openable.
+    let s = env.last_good_oracle_slot() + 150;
+    env.warp_secs(s, 60);
+    env.open(&a, &lp, Q).expect("Hybrid open at exactly 60 s of publish age");
+    // 61 s: refused (140); a reduce clears.
+    env.warp_secs(s + 1, 1);
+    assert_err(&env.open(&a, &lp, Q), E_STALE_OPEN, "Hybrid open at 61 s of publish age");
     env.trade_bare(&a, &lp, -Q).expect("Hybrid reduce past the bound");
     assert_eq!(env.pos(a.portfolio), 2 * Q);
-    // A gate value can only TIGHTEN it: 10,000 still reads as 150; 50 refuses at 100 slots.
+    // A gate value cannot loosen it.
     let mut l = env.current_limits();
     l.max_age = 10_000;
     env.set_limits(l);
@@ -2860,12 +2869,12 @@ fn hybrid_world() -> (Env, Lp, Trader) {
 #[test]
 fn beta_r3_hybrid_stale_exits_are_never_double_refused_on_the_gated_build() {
     // Round 3 stacking check: #831 round 3 bounds Hybrid opens on a stale external oracle on
-    // EVERY build; the beta gate (E11) bounds them too. Neither may refuse an exit: with the
-    // oracle 1,000 slots stale, a reduce, a close and a withdraw all clear, with and without
-    // the gate suffix.
+    // EVERY build (round 4: by each leg's publish age). Neither the build nor the gate may refuse
+    // an exit: with the legs' publish 1,000 s old, a reduce, a close and a withdraw all clear,
+    // with and without the gate suffix.
     let (mut env, lp, a) = hybrid_world();
     let s = env.last_good_oracle_slot() + 1_000;
-    env.warp(s);
+    env.warp_secs(s, 1_000); // ~1,000 slots / s: the legs' publish is 1,000 s old
     assert_err(&env.open(&a, &lp, Q), E_STALE_OPEN, "stale Hybrid open refused");
     let with_gate = env.suffix(&[a.kp.pubkey()], false);
     env.trade_cpi_with(&a, &lp, -Q, with_gate).expect("stale reduce WITH the gate suffix");
@@ -2879,7 +2888,7 @@ fn beta_r3_hybrid_stale_exits_are_never_double_refused_on_the_gated_build() {
     env.reduce_only_on_as(&g).unwrap();
     env.allow(&a.kp.pubkey(), 0, 0);
     let s = env.last_good_oracle_slot() + 1_000;
-    env.warp(s);
+    env.warp_secs(s, 1_000);
     env.trade_bare(&a, &lp, -2 * Q).expect("stale close, reduce-only, delisted");
     env.withdraw(&a, DEPOSIT / 2, false).expect("stale withdraw, reduce-only, delisted");
 }

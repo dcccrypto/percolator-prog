@@ -75,9 +75,9 @@
 //!   but an UNSET tag-93 cap no longer blocks anything: a fresh user market trades with no admin
 //!   transaction.
 //! * **Open staleness.** `max_open_oracle_age_slots` (0 = `OPEN_MAX_ORACLE_AGE_SLOTS`, 150) can
-//!   only TIGHTEN the item-3 bound every build enforces on AUTH_MARK / EWMA_MARK assets. On the
-//!   beta the same bound also applies to Hybrid assets, which the plain build leaves unbound for
-//!   after-hours trading (decision E11: after-hours opens are off on the beta) (140).
+//!   only TIGHTEN the item-3 slot bound every build enforces on AUTH_MARK / EWMA_MARK opens
+//!   (140). Hybrid: every build (#831 round 4) bounds an open by each leg's own publish age
+//!   (min(`max_staleness_secs`, 60 s)); the beta adds nothing to it and loosens nothing.
 //!
 //! Every limit the admin sets can only TIGHTEN the compile-time beta bounds below (`BUILD_*`).
 //!
