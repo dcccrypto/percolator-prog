@@ -19798,7 +19798,8 @@ pub mod processor {
             return Err(PercolatorError::EngineLockActive.into());
         }
         // Both owners sign `fee_bps`; a later policy update cannot increase either owner's base
-        // fee. Dynamic mark-movement fees remain derived by the shared trade path.
+        // fee. Dynamic mark-movement fees remain derived by the shared trade path, and the base
+        // plus that fee is at most the signed `fee_bps` (INV-046 finding 6, upstream 5e286a61).
         if cfg_pre.trade_fee_base_bps > fee_bps {
             return Err(PercolatorError::InvalidInstruction.into());
         }
@@ -21028,6 +21029,17 @@ pub mod processor {
             &[asset_index],
             max_market_slots,
         )?;
+        // INV-046 finding 6 (ADOPT upstream 5e286a61): min(taker's signed rate, LP's matcher cap).
+        // Departure (no upstream equivalent): the taker's signed `fee_bps` also covers the P2
+        // requested + utilisation fee charged on top of this ceiling (checked above), so that part
+        // comes out of the taker's rate first; with the channel off it is 0 and this is upstream's
+        // `min(fee_bps, lp_trade_fee_cap_bps)` exactly.
+        let cpi_fee_ceiling_bps = core::cmp::min(
+            fee_bps
+                .checked_sub(requested_fee_bps)
+                .ok_or(PercolatorError::InvalidInstruction)?,
+            u64::from(lp_trade_fee_cap_bps),
+        );
         let fill = handle_trade_nocpi_zero_copy(
             program_id,
             &Pubkey::new_from_array(account_a_owner),
@@ -21043,19 +21055,12 @@ pub mod processor {
             expected_market_id,
             ret.exec_size,
             ret.exec_price_e6,
-            // ADOPT upstream 42e70c84 (#489, wrapper-only, logic-only): account_b (the
-            // unsigned CPI/matcher-routed side) never signs `fee_bps`, and the matcher
-            // ABI carries no fee approval from it. Normally that's fine — the taker-only
-            // fee design means account_b pays nothing. But the engine's N1 maker-fallback
-            // (`charge_trade_fee_taker_only_not_atomic`) shifts the charge onto account_b
-            // whenever the taker's own charge resolves to a shortfall (negative-PnL
-            // waiver or capital exhaustion) — and that fallback amount was still derived
-            // from the taker's own floor-only-bounded `fee_bps`, letting a taker structure
-            // a losing/capital-exhausted leg to shift an inflated, self-chosen fee onto
-            // the never-signing counterparty. Pin the amount routed into the fee/fallback
-            // computation to the market's own `cfg_pre.trade_fee_base_bps` instead — the
-            // one fee figure account_b implicitly consents to by registering as an LP.
-            cfg_pre.trade_fee_base_bps,
+            // The fee ceiling (INV-046 finding 6, ADOPT upstream 5e286a61; it replaces the
+            // 42e70c84 pin to the base fee, which bounded only the base and let the mark fee
+            // reach the market maximum). The fill pays the market base plus any mark-movement
+            // fee, at most the taker's signed rate and at most the cap the unsigned LP configured
+            // for its matcher (the LP can pay under the engine's N1 maker fallback).
+            cpi_fee_ceiling_bps,
             // ADOPT upstream 2d9eb5e9: account_a's (the signing taker) own declared cap --
             // separate consent from account_b's below, and from the trade-fee floor above.
             Some(backing_fee_cap_bps),
@@ -22187,12 +22192,11 @@ pub mod processor {
                 market_id: leg.market_id,
                 size_q: ret.exec_size,
                 exec_price: ret.exec_price_e6,
-                // ADOPT upstream 42e70c84 (wrapper-only, logic-only): as in the single-CPI
-                // route above, account_b never signs `leg.fee_bps` and the matcher ABI
-                // carries no fee approval from it — pin the amount routed into the N1
-                // maker-fallback computation to the market's own base fee instead of the
-                // taker's caller-controlled, floor-only-bounded per-leg fee.
-                fee_bps: trade_fee_base_bps_pre,
+                // As in the single CPI route: the leg's fee ceiling is the smaller of the taker's
+                // signed rate and the LP's configured cap (INV-046 finding 6, ADOPT upstream
+                // 5e286a61; replaces the 42e70c84 pin to the base fee). No fee-request channel
+                // on the batch route, so nothing is charged on top.
+                fee_bps: core::cmp::min(leg.fee_bps, u64::from(lp_trade_fee_cap_bps)),
             });
         }
 
@@ -30265,7 +30269,7 @@ pub mod processor {
         //
         // This used to read asset 0's per-asset `insurance_authority` while writing
         // `cfg.trade_fee_base_bps`, which is NOT scoped to asset 0: it is the floor
-        // in `hybrid_trade_fee_bps_view` (`base = max(caller_fee_bps, ...)`) and in
+        // in `hybrid_trade_fee_bps_view` (every route's charged base) and in
         // `handle_trade_cpi` (`fee_floor_pre`), so it applies to every asset in the
         // market. A per-asset role therefore controlled a market-wide field.
         //
@@ -50571,10 +50575,25 @@ pub mod processor {
         asset_index: usize,
         size_q_abs: u128,
         exec_price: u64,
-        caller_fee_bps: u64,
+        fee_ceiling_bps: u64,
     ) -> Result<u64, ProgramError> {
-        let base = core::cmp::max(caller_fee_bps, cfg.trade_fee_base_bps);
-        let max_trading_fee_bps = group.header.config.max_trading_fee_bps.get();
+        // INV-046 (second read, finding 6; ADOPT upstream 5e286a61): every route charges the
+        // market's base fee, and the base plus any mark-movement fee is at most the rate the
+        // payer authorized: the signed `fee_bps` on the no-CPI routes, the smaller of the taker's
+        // signed rate and the LP's configured cap on the CPI routes. The fee is valued at the
+        // engine's effective price (every caller passes it as `exec_price`, F-TRADENOCPI-FEE).
+        // Departure from upstream: a mark fee above the ceiling refuses the fill (below), as a
+        // fee above the market maximum always did here; upstream instead charges the ceiling and
+        // moves the average only as far as the collected fee pays for
+        // (`collected_fee_supported_mark`, upstream c8cf4de8 #198, not in this tree).
+        let base = cfg.trade_fee_base_bps;
+        let market_max_fee_bps = group.header.config.max_trading_fee_bps.get();
+        // A signed rate above the market's maximum is refused, as it always was; within it, the
+        // signed rate is the payer's ceiling and the market's maximum still binds.
+        if fee_ceiling_bps > market_max_fee_bps {
+            return Err(PercolatorError::InvalidInstruction.into());
+        }
+        let max_trading_fee_bps = fee_ceiling_bps;
         if base > max_trading_fee_bps {
             return Err(PercolatorError::InvalidInstruction.into());
         }
@@ -50635,6 +50654,8 @@ pub mod processor {
         )
         .ok_or(PercolatorError::EngineInvalidConfig)?;
         let fee = core::cmp::max(base, required);
+        // INV-046 finding 6: `max_trading_fee_bps` is now the payer's ceiling, so a fill whose mark
+        // fee the payer did not authorize is refused rather than charged.
         if fee > max_trading_fee_bps {
             return Err(PercolatorError::EngineInvalidConfig.into());
         }

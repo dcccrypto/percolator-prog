@@ -2684,6 +2684,10 @@ fn v16_wrapper_fee_redirect_policy_is_admin_gated_and_trade_fees_bypass_domain_b
     // fill. (`two_sided_fee`, used here until 2026-07-24, has been the wrong
     // model since the taker-only rewrite.)
     let expected_fee_total = taker_only_fee(size_q, exec_price, fee_bps);
+    // INV-046 finding 6 (upstream 5e286a61): a signed `fee_bps` is a ceiling, not the charge;
+    // every route charges the market base (+ any mark fee). This test expects its signed rate
+    // to be charged, so it installs that rate as the market's base fee (as upstream did).
+    set_trade_fee_base_bps(&mut market, fee_bps);
     let (_, group_before_trade) = state::read_market(&market.data).unwrap();
     run_ix(
         Instruction::TradeNoCpi {
@@ -11787,7 +11791,8 @@ fn v16_wrapper_ewma_mark_trade_updates_mark_and_charges_dynamic_fee_without_orac
             asset_index: 0,
             size_q: size_q as i128,
             exec_price,
-            fee_bps: 1,
+            // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was `fee_bps: 1`).
+            fee_bps: market_max_fee_bps(&market),
             backing_fee_cap_bps: 10_000,
         },
         &mut [
@@ -14005,6 +14010,10 @@ fn v16_wrapper_tradenocpi_accepts_consented_wide_exec_price_without_moving_index
     let mut short_account = portfolio_account();
 
     init_market(&mut admin, &mut market);
+    // INV-046 finding 6 (upstream 5e286a61): a signed `fee_bps` is a ceiling, not the charge;
+    // every route charges the market base (+ any mark fee). This test expects its signed
+    // 100 bps to be charged, so it installs 100 bps as the market's base fee (as upstream did).
+    set_trade_fee_base_bps(&mut market, 100);
     init_portfolio(&mut long_owner, &mut market, &mut long_account);
     init_portfolio(&mut short_owner, &mut market, &mut short_account);
     deposit(&mut long_owner, &mut market, &mut long_account, 10_000_000);
@@ -14332,7 +14341,8 @@ Instruction::PermissionlessCrank {
             asset_index: percolator_prog::constants::WRAPPER_MAX_PORTFOLIO_ASSETS,
             size_q: POS_SCALE as i128,
             exec_price: 200,
-            fee_bps: 0,
+            // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was `fee_bps: 0`).
+            fee_bps: market_max_fee_bps(&market),
             backing_fee_cap_bps: 10_000,
         },
         &mut [
@@ -15049,7 +15059,8 @@ Instruction::PermissionlessCrank {
             asset_index: 0,
             size_q: size_q as i128,
             exec_price,
-            fee_bps: 1,
+            // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was `fee_bps: 1`).
+            fee_bps: market_max_fee_bps(&market),
             backing_fee_cap_bps: 10_000,
         },
         &mut [
@@ -15254,7 +15265,8 @@ fn v16_wrapper_hybrid_after_hours_downward_mark_moves_effective_price() {
             asset_index: 0,
             size_q: size_q as i128,
             exec_price,
-            fee_bps: 1,
+            // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was `fee_bps: 1`).
+            fee_bps: market_max_fee_bps(&market),
             backing_fee_cap_bps: 10_000,
         },
         &mut [
@@ -15380,7 +15392,8 @@ fn v16_wrapper_hybrid_after_hours_fee_floor_scales_with_next_crank_segment_budge
             asset_index: 0,
             size_q: size_q as i128,
             exec_price,
-            fee_bps: 1,
+            // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was `fee_bps: 1`).
+            fee_bps: market_max_fee_bps(&market),
             backing_fee_cap_bps: 10_000,
         },
         &mut [
@@ -15694,7 +15707,8 @@ fn v16_wrapper_convert_released_pnl_respects_cap_and_unlocks_withdrawal() {
             asset_index: 0,
             size_q: (2 * POS_SCALE) as i128,
             exec_price: 100,
-            fee_bps: 0,
+            // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was `fee_bps: 0`).
+            fee_bps: market_max_fee_bps(&market),
             backing_fee_cap_bps: 10_000,
         },
         &mut [
@@ -15725,7 +15739,8 @@ Instruction::PermissionlessCrank {
             asset_index: 0,
             size_q: (2 * POS_SCALE) as i128,
             exec_price: 101,
-            fee_bps: 0,
+            // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was `fee_bps: 0`).
+            fee_bps: market_max_fee_bps(&market),
             backing_fee_cap_bps: 10_000,
         },
         &mut [
@@ -16241,6 +16256,8 @@ fn v16_wrapper_tradecpi_hybrid_regular_and_after_hours_follow_mark_policy() {
     let (stale_cfg_before, stale_group_before) = state::read_market(&market.data).unwrap();
     let stale_exec_price = stale_group_before.assets[0].effective_price * 150 / 100;
     let insurance_before = stale_group_before.insurance;
+    // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was 1 bps).
+    let inv046_fee_bps = market_max_fee_bps(&market);
     run_trade_cpi_with_matcher(
         &mut owner_a,
         &mut owner_b,
@@ -16251,7 +16268,7 @@ fn v16_wrapper_tradecpi_hybrid_regular_and_after_hours_follow_mark_policy() {
         size_q as i128,
         size_q as i128,
         stale_exec_price,
-        1,
+        inv046_fee_bps,
         0,
     )
     .unwrap();
@@ -16329,6 +16346,8 @@ fn v16_wrapper_tradecpi_ewma_mark_trade_moves_mark_without_refreshing_liveness()
     let size_q = 10 * POS_SCALE;
     let exec_price = before_group.assets[0].effective_price * 150 / 100;
     p1_widen_exec_band_for_wide_price_test(&mut market, 0);
+    // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was 1 bps).
+    let inv046_fee_bps = market_max_fee_bps(&market);
     run_trade_cpi_with_matcher(
         &mut owner_a,
         &mut owner_b,
@@ -16339,7 +16358,7 @@ fn v16_wrapper_tradecpi_ewma_mark_trade_moves_mark_without_refreshing_liveness()
         size_q as i128,
         size_q as i128,
         exec_price,
-        1,
+        inv046_fee_bps,
         0,
     )
     .unwrap();
@@ -17000,7 +17019,8 @@ fn v16_wrapper_permissionless_crank_advances_account_local_market_progress() {
             asset_index: 0,
             size_q: POS_SCALE as i128,
             exec_price: 100,
-            fee_bps: 0,
+            // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was `fee_bps: 0`).
+            fee_bps: market_max_fee_bps(&market),
             backing_fee_cap_bps: 10_000,
         },
         &mut [
@@ -17146,7 +17166,8 @@ fn v16_wrapper_permissionless_crank_can_liquidate_unhealthy_candidate() {
             asset_index: 0,
             size_q: POS_SCALE as i128,
             exec_price: 100,
-            fee_bps: 0,
+            // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was `fee_bps: 0`).
+            fee_bps: market_max_fee_bps(&market),
             backing_fee_cap_bps: 10_000,
         },
         &mut [
@@ -17417,7 +17438,8 @@ fn v16_wrapper_liquidation_fee_policy_splits_retained_penalty_to_cranker() {
             asset_index: 0,
             size_q: (100 * POS_SCALE) as i128,
             exec_price: 100,
-            fee_bps: 0,
+            // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was `fee_bps: 0`).
+            fee_bps: market_max_fee_bps(&market),
             backing_fee_cap_bps: 10_000,
         },
         &mut [
@@ -17665,7 +17687,8 @@ fn v16_wrapper_liquidation_reward_account_is_optional_and_absent_keeps_fee_in_in
             asset_index: 0,
             size_q: (100 * POS_SCALE) as i128,
             exec_price: 100,
-            fee_bps: 0,
+            // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was `fee_bps: 0`).
+            fee_bps: market_max_fee_bps(&market),
             backing_fee_cap_bps: 10_000,
         },
         &mut [
@@ -20210,7 +20233,8 @@ fn v16_wrapper_oracle_attacker_cannot_drain_other_domains() {
             asset_index: 1,
             size_q: POS_SCALE as i128,
             exec_price: 100,
-            fee_bps: 0,
+            // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was `fee_bps: 0`).
+            fee_bps: market_max_fee_bps(&market),
             backing_fee_cap_bps: 10_000,
         },
         &mut [
@@ -20767,7 +20791,8 @@ fn v16_wrapper_trade_fee_floor_uses_per_asset_dt_not_group_dt() {
             asset_index: 1,
             size_q: POS_SCALE as i128,
             exec_price: 100,
-            fee_bps: 0,
+            // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was `fee_bps: 0`).
+            fee_bps: market_max_fee_bps(&market),
             backing_fee_cap_bps: 10_000,
         },
         &mut [
@@ -20807,6 +20832,10 @@ fn v16_wrapper_tradenocpi_accepts_degenerate_exec_price_billing_on_mark() {
         let mut long_account = portfolio_account();
         let mut short_account = portfolio_account();
         init_market(&mut admin, &mut market);
+        // INV-046 finding 6 (upstream 5e286a61): a signed `fee_bps` is a ceiling, not the charge;
+        // every route charges the market base (+ any mark fee). This test expects its signed
+        // 100 bps to be charged, so it installs 100 bps as the market's base fee (as upstream did).
+        set_trade_fee_base_bps(&mut market, 100);
         init_portfolio(&mut long_owner, &mut market, &mut long_account);
         init_portfolio(&mut short_owner, &mut market, &mut short_account);
         deposit(&mut long_owner, &mut market, &mut long_account, 10_000_000);
@@ -20872,6 +20901,10 @@ fn v16_attack_tradenocpi_fee_cannot_be_evaded_via_exec_price() {
         let mut long_account = portfolio_account();
         let mut short_account = portfolio_account();
         init_market(&mut admin, &mut market);
+        // INV-046 finding 6 (upstream 5e286a61): a signed `fee_bps` is a ceiling, not the charge;
+        // every route charges the market base (+ any mark fee). This test expects its signed
+        // 100 bps to be charged, so it installs 100 bps as the market's base fee (as upstream did).
+        set_trade_fee_base_bps(&mut market, 100);
         init_portfolio(&mut long_owner, &mut market, &mut long_account);
         init_portfolio(&mut short_owner, &mut market, &mut short_account);
         deposit(&mut long_owner, &mut market, &mut long_account, 10_000_000);
@@ -21083,6 +21116,19 @@ fn v16_wrapper_topup_backing_bucket_rejects_noncanonical_vault() {
 /// Bumps `trade_fee_base_bps` (and `max_trading_fee_bps` if needed) on an
 /// already-initialized market, bypassing the InitMarket wire so tests don't
 /// need to thread a custom mint through `init_market_ix_with`.
+/// INV-046 finding 6 (upstream 5e286a61): a signed `fee_bps` is the payer's ceiling for the
+/// market base plus any mark-movement fee. A test that signed 0 (or the base) on a mark-moving
+/// market and expects its trade to go through signs the market's maximum instead, which is what
+/// signing 0 authorized before (the mark fee could reach the market maximum). The charge is
+/// unchanged: base + mark fee, exactly as before.
+fn market_max_fee_bps(market: &TestAccount) -> u64 {
+    state::read_market(&market.data)
+        .unwrap()
+        .1
+        .config
+        .max_trading_fee_bps
+}
+
 fn set_trade_fee_base_bps(market: &mut TestAccount, bps: u64) {
     let (mut cfg, mut group) = state::read_market(&market.data).unwrap();
     cfg.trade_fee_base_bps = bps;
@@ -31547,4 +31593,83 @@ fn inv046_tradenocpi_full_signed_rate_pays_base_plus_mark_fee_only() {
         fee < taker_only_fee(size_q, effective, 1_000),
         "the signed rate is a ceiling, not the charge"
     );
+}
+
+/// The ceiling binds exactly. On the EWMA fixture the fill quotes base 10 + mark fee = 91 bps: a
+/// ceiling of 91 trades and pays exactly 91 bps, a ceiling of 90 is refused with nothing charged.
+/// No-CPI: the ceiling is the signed rate. CPI: the taker signs the market maximum and the LP's
+/// matcher cap is the ceiling.
+#[test]
+fn inv046_ceiling_binds_exactly_at_the_quoted_fee_on_nocpi_and_cpi() {
+    const QUOTED_BPS: u64 = 91;
+    let size_q = 10 * POS_SCALE;
+    for (route, ceiling) in [
+        ("nocpi", QUOTED_BPS),
+        ("nocpi", QUOTED_BPS - 1),
+        ("cpi", QUOTED_BPS),
+        ("cpi", QUOTED_BPS - 1),
+    ] {
+        let mut env = inv046_env(true);
+        let effective = state::read_market(&env.market.data).unwrap().1.assets[0].effective_price;
+        let capital_before = inv046_capital(&env.taker);
+        let result = if route == "nocpi" {
+            run_ix(
+                Instruction::TradeNoCpi {
+                    account_a_portfolio_id: portfolio_identity(&env.taker).0,
+                    account_a_position_epoch: portfolio_identity(&env.taker).2,
+                    account_b_portfolio_id: portfolio_identity(&env.maker).0,
+                    account_b_position_epoch: portfolio_identity(&env.maker).2,
+                    market_id: 1,
+                    asset_index: 0,
+                    size_q: size_q as i128,
+                    exec_price: effective * 3 / 2,
+                    fee_bps: ceiling,
+                    backing_fee_cap_bps: 10_000,
+                },
+                &mut [
+                    &mut env.taker_owner,
+                    &mut env.maker_owner,
+                    &mut env.market,
+                    &mut env.taker,
+                    &mut env.maker,
+                ],
+            )
+        } else {
+            p1_widen_exec_band_for_wide_price_test(&mut env.market, 0);
+            run_trade_cpi_with_matcher_lp_cap(
+                &mut env.taker_owner,
+                &mut env.maker_owner,
+                &mut env.market,
+                &mut env.taker,
+                &mut env.maker,
+                0,
+                size_q as i128,
+                size_q as i128,
+                effective * 3 / 2,
+                INV046_MAX_BPS,
+                0,
+                ceiling as u16,
+            )
+        };
+        let capital_after = inv046_capital(&env.taker);
+        if ceiling >= QUOTED_BPS {
+            result.unwrap_or_else(|e| panic!("{route} ceiling {ceiling}: {e:?}"));
+            let (fee, _) = inv046_charged(capital_before, capital_after, size_q, effective);
+            assert_eq!(
+                fee,
+                taker_only_fee(size_q, effective, QUOTED_BPS),
+                "{route} ceiling {ceiling}: pays the quoted base + mark fee exactly"
+            );
+        } else {
+            assert_eq!(
+                result,
+                Err(ProgramError::from(
+                    percolator_prog::error::PercolatorError::EngineInvalidConfig
+                )),
+                "{route} ceiling {ceiling}: one bps under the quote is refused"
+            );
+            assert_eq!(capital_before, capital_after);
+        }
+        let _ = &env.admin;
+    }
 }

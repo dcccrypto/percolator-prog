@@ -1256,6 +1256,14 @@ impl V16CuEnv {
         self.svm.set_account(token, account).unwrap();
     }
 
+    /// INV-046 finding 6 (upstream 5e286a61): a signed `fee_bps` is the payer's ceiling for the
+    /// market base plus any mark-movement fee. A test that signed 0 on a mark-moving market and
+    /// expects its trade to go through signs the market's maximum instead, which is what signing 0
+    /// authorized before (the mark fee could reach the market maximum). The charge is unchanged.
+    fn market_max_fee_bps(&self) -> u64 {
+        self.market_state().1.config.max_trading_fee_bps
+    }
+
     fn market_state(&self) -> (state::WrapperConfigV16, MarketGroupV16) {
         let account = self.svm.get_account(&self.market).expect("market account");
         state::read_market(&account.data).unwrap()
@@ -6221,6 +6229,10 @@ fn prog547_resolve_and_close_resolved_emit_events() {
 #[test]
 fn v16_bpf_tradenocpi_executes_and_is_bounded() {
     let mut env = V16CuEnv::new();
+    // INV-046 finding 6 (upstream 5e286a61): a signed `fee_bps` is a ceiling, not the charge;
+    // every route charges the market base (+ any mark fee). This test expects its signed rate
+    // to be charged, so it installs that rate as the market's base fee (as upstream did).
+    env.update_trade_fee_policy_with_cu(100);
     let long_owner = Keypair::new();
     let short_owner = Keypair::new();
     let long_account = env.create_portfolio(&long_owner);
@@ -6281,6 +6293,10 @@ fn v16_bpf_tradenocpi_fee_is_billed_on_mark_not_exec_price() {
     let mut prev: Option<u128> = None;
     for exec_price in [1u64, 50, 100, 100_000] {
         let mut env = V16CuEnv::new();
+        // INV-046 finding 6 (upstream 5e286a61): a signed `fee_bps` is a ceiling, not the charge;
+        // every route charges the market base (+ any mark fee). This test expects its signed rate
+        // to be charged, so it installs that rate as the market's base fee (as upstream did).
+        env.update_trade_fee_policy_with_cu(100);
         let long_owner = Keypair::new();
         let short_owner = Keypair::new();
         let long_account = env.create_portfolio(&long_owner);
@@ -7951,7 +7967,8 @@ fn v16_bpf_permissionless_crank_computes_funding_from_internal_mark_premium() {
         short_account,
         POS_SCALE as i128,
         INITIAL_PRICE,
-        0,
+        // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was 0).
+        env.market_max_fee_bps(),
     );
 
     env.svm.warp_to_slot(1);
@@ -8205,7 +8222,8 @@ fn v16_bpf_zero_move_funding_accrues_across_trade_without_crank() {
         short_account,
         POS_SCALE as i128,
         INITIAL_PRICE,
-        0,
+        // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was 0).
+        env.market_max_fee_bps(),
     );
     let (_, group_after_open) = env.market_state();
     assert_eq!(group_after_open.assets[0].f_long_num, 0);
@@ -8305,7 +8323,8 @@ ProgInstruction::PermissionlessCrank {
         short_account,
         -(POS_SCALE as i128),
         INITIAL_PRICE,
-        0,
+        // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was 0).
+        env.market_max_fee_bps(),
     );
     println!("v16 zero-move funding close trade CU: {close_cu}");
     assert_cu_within(
@@ -11829,7 +11848,8 @@ fn s1_23_crank_liquidation_advances_position_epoch_and_refuses_a_stale_owner_act
     env.deposit(&long_owner, long_account, 1_000_000);
     env.deposit(&short_owner, short_account, 100);
     env.configure_ewma_mark_with_cu(0, 100, 1, 0);
-    env.trade_with_cu(&long_owner, long_account, &short_owner, short_account, POS_SCALE as i128, 100, 0);
+    // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was 0).
+    env.trade_with_cu(&long_owner, long_account, &short_owner, short_account, POS_SCALE as i128, 100, env.market_max_fee_bps());
     let epoch_of = |env: &V16CuEnv, k: Pubkey| {
         state::read_portfolio_position_epoch(&env.svm.get_account(&k).unwrap().data).unwrap()
     };
@@ -11972,7 +11992,8 @@ fn v16_bpf_permissionless_liquidation_is_bounded() {
         short_account,
         POS_SCALE as i128,
         100,
-        0,
+        // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was 0).
+        env.market_max_fee_bps(),
     );
 
     // ADOPT upstream Group-B subsystem #2 (AutoCrankObservation): this used to reach full
@@ -12743,7 +12764,8 @@ fn v16_bpf_no_cranker_liquidation_rejects_invalid_final_market_shape() {
         short_account,
         POS_SCALE as i128,
         100,
-        0,
+        // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was 0).
+        env.market_max_fee_bps(),
     );
 
     env.svm.warp_to_slot(1);
@@ -12804,7 +12826,8 @@ fn v16_bpf_cranker_reward_liquidation_rejects_invalid_shape_without_paying_rewar
         short_account,
         POS_SCALE as i128,
         100,
-        0,
+        // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was 0).
+        env.market_max_fee_bps(),
     );
 
     env.svm.warp_to_slot(1);
@@ -12908,7 +12931,8 @@ fn v16_bpf_ewma_mark_liquidation_reward_never_reclaimable_by_self_cranked_attack
         short_account,
         POS_SCALE as i128,
         1_000_000,
-        0,
+        // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was 0).
+        env.market_max_fee_bps(),
     );
 
     // Push the EWMA mark up by 1% via an ADMIN-authenticated push -- since
@@ -13092,7 +13116,8 @@ fn v16_bpf_hybrid_trade_driven_liquidation_reward_is_not_reclaimable_by_self_cra
         attacker2_account,
         POS_SCALE as i128,
         2_000_000,
-        0,
+        // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was 0).
+        env.market_max_fee_bps(),
     );
     let (attacker_move_cfg, _) = env.market_state();
     assert!(
@@ -15164,7 +15189,8 @@ fn v16_bpf_hybrid_mark_uses_ewma_after_hours_then_oracle_when_fresh() {
         short_account,
         size_q as i128,
         after_hours_exec_price,
-        0,
+        // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was 0).
+        env.market_max_fee_bps(),
     );
     assert_cu_within("HybridMark after-hours open", open_cu, TRADE_CU_LIMIT);
     let (after_hours_cfg, after_hours_group) = env.market_state();
@@ -15188,7 +15214,8 @@ fn v16_bpf_hybrid_mark_uses_ewma_after_hours_then_oracle_when_fresh() {
         short_account,
         -(size_q as i128),
         after_hours_exec_price,
-        0,
+        // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was 0).
+        env.market_max_fee_bps(),
     );
     assert_cu_within("HybridMark after-hours close", close_cu, TRADE_CU_LIMIT);
     let (_, flat_group) = env.market_state();
@@ -16668,6 +16695,10 @@ fn v16_attack_non_active_asset_cannot_enable_backing_fee_batch_gate() {
 #[test]
 fn v16_bpf_batch_trade_nocpi_subatom_leg_charges_fee_on_ceil_notional() {
     let mut env = V16CuEnv::new();
+    // INV-046 finding 6 (upstream 5e286a61): a signed `fee_bps` is a ceiling, not the charge;
+    // every route charges the market base (+ any mark fee). This test expects its signed rate
+    // to be charged, so it installs that rate as the market's base fee (as upstream did).
+    env.update_trade_fee_policy_with_cu(1);
     let taker_owner = Keypair::new();
     let lp_owner = Keypair::new();
     let taker_account = env.create_portfolio(&taker_owner);
@@ -17284,7 +17315,8 @@ fn v16_fzs1_real_partial_adl_flat_accrual_mints_under_asymmetric_a() {
         short_account,
         (2 * POS_SCALE) as i128,
         INITIAL_PRICE,
-        0,
+        // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was 0).
+        env.market_max_fee_bps(),
     );
     let (_, g_pre) = env.market_state();
     assert_eq!(g_pre.assets[0].a_long, ADL_ONE, "pre-ADL a_long balanced");
@@ -25720,7 +25752,8 @@ fn v16_w2_autocrank_hint_crank_drives_engine_selected_plan() {
     env.deposit(&cp_owner, cp, 1_000_000);
     env.deposit(&victim_owner, victim, 100);
     env.configure_ewma_mark_with_cu(0, 100, 1, 0);
-    env.trade_with_cu(&cp_owner, cp, &victim_owner, victim, POS_SCALE as i128, 100, 0);
+    // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was 0).
+    env.trade_with_cu(&cp_owner, cp, &victim_owner, victim, POS_SCALE as i128, 100, env.market_max_fee_bps());
 
     // Call 1: a fresh account's only pending work is its own certification -- the plan
     // selector has nothing to do BUT RefreshAccount (no deficit exists yet). The wire
@@ -30560,7 +30593,8 @@ fn v16_attack_soft_stale_hybrid_target_does_not_depend_on_the_writer() {
         portfolios[0],
         POS_SCALE as i128,
         mark,
-        0,
+        // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was 0).
+        env.market_max_fee_bps(),
     )
     .expect("a one-unit reducing trade");
     record(&env, "reducing trade", &mut targets);
@@ -30900,7 +30934,8 @@ fn v16_bpf_low_mark_ewma_push_keeps_the_carry_on_a_same_side_target_change() {
         short_account,
         POS_SCALE as i128,
         LOW_PIN_PRICE,
-        0,
+        // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was 0).
+        env.market_max_fee_bps(),
     );
     let carry = |env: &V16CuEnv| {
         state::read_asset_oracle_profile(&env.svm.get_account(&env.market).unwrap().data, 0)
