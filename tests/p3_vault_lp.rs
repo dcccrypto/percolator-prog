@@ -489,6 +489,22 @@ impl Env {
         let (_, g) = self.market_state();
         let spl = self.tok(self.vault_token) as u128;
         assert_eq!(spl, g.vault, "[{what}] SPL vault {spl} != engine header.vault {}", g.vault);
+        // A4 (v22dev/dev-prog, 8 Dec 2026; ~/v22launch-1208/devnet/out/dev-prog-conservation-identity.md):
+        // the ledger identity V == C + I + E + floor(Fnum / BOUND_SCALE) + R with the junior residual
+        // R >= 0 -- the engine refuses any state with the senior stack above the vault
+        // (`validate_header_aggregate_totals`), but the wrapper also writes these header totals
+        // directly on the LP-vault / backing paths, so assert it after every step from outside.
+        let senior = g.c_tot + g.insurance + g.backing_provider_earnings_total
+            + g.source_fresh_backing_total_num / percolator::BOUND_SCALE;
+        assert!(
+            senior <= g.vault,
+            "[{what}] R < 0: C {} + I {} + E {} + Fa {} = {senior} > V {}",
+            g.c_tot,
+            g.insurance,
+            g.backing_provider_earnings_total,
+            g.source_fresh_backing_total_num / percolator::BOUND_SCALE,
+            g.vault
+        );
         assert_eq!(
             self.paid_in - self.paid_out,
             spl,
