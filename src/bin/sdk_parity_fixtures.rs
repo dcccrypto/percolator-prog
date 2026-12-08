@@ -205,10 +205,12 @@ fn variant_name(ix: &Instruction) -> &'static str {
         // v2.2 growth round 2 (R2.1 item 4), tag 123.
         Instruction::SetDepthSource { .. } => "SetDepthSource",
         Instruction::LevGuard { .. } => "LevGuard",
-        // fix832: tag 127 ops 4 (SET_LAUNCH) and 5 (SYNC) are the same tag and name.
+        // fix832: tag 127 ops 4 (SET_LAUNCH), 5 (SYNC) and 6 (RELEASE, round 3) are the same
+        // tag and name.
         Instruction::BetaGate { .. }
         | Instruction::BetaGateSetLaunch { .. }
-        | Instruction::BetaGateSync => "BetaGate",
+        | Instruction::BetaGateSync
+        | Instruction::BetaGateRelease => "BetaGate",
         Instruction::BetaAllowlist { .. } => "BetaAllowlist",
     }
 }
