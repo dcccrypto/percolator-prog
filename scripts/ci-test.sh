@@ -187,6 +187,9 @@ cargo build-sbf --features devnet,beta-gate || exit 1
 cp target/deploy/percolator_prog.so target/deploy/percolator_prog_beta_gate.so || exit 1
 echo "  built beta-gate wrapper: target/deploy/percolator_prog_beta_gate.so ($(wc -c < target/deploy/percolator_prog_beta_gate.so | tr -d ' ') B)"
 cargo build-sbf --features devnet || exit 1
+# fix832: the two images must be told apart by their flavor marker (council prog832 finding 5).
+./scripts/check-beta-sbf.sh gated target/deploy/percolator_prog_beta_gate.so || exit 1
+./scripts/check-beta-sbf.sh plain target/deploy/percolator_prog.so || exit 1
 echo "::endgroup::"
 
 echo "::group::cargo test --no-fail-fast"
@@ -199,6 +202,10 @@ cargo test --features devnet --no-fail-fast 2>&1 | tee /tmp/ci_test.log | tail -
 cargo_rc=${PIPESTATUS[0]}
 # CI colours cargo's status lines (ESC[1mESC[92m   Running ...): strip the escapes before counting.
 sed $'s/\x1b\\[[0-9;]*m//g' /tmp/ci_test.log > /tmp/ci_test.plain.log
+# fix832 (council prog832): the beta-gate suite's per-test lines, visible in the CI log (the tail
+# above hides them).
+echo "--- beta-gate tests (dev_gate_beta_gate + beta_gate_v22 units) ---"
+grep -E '^test (beta_|beta_gate_v22::|fix832_)' /tmp/ci_test.plain.log || true
 echo "::endgroup::"
 
 # Bare test names, as before, for the allowlist diff.

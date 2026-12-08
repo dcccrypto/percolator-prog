@@ -1,45 +1,77 @@
-//! v22dev item 5 (dev-gate, 2026-12-08): the BETA GATE.
+//! v22dev item 5 (dev-gate, 2026-12-08; reworked by seat fix832 after council prog832): the
+//! BETA GATE.
 //!
-//! A deployment built with the `beta-gate` cargo feature runs as a closed beta:
+//! The beta runs PERMISSIONLESS, user-launched markets under TIGHT CAPS (owner call, Khubair
+//! 2026-12-08 04:00 / 04:14 / 04:51 and the fix832 brief). The gate limits what a creator or a
+//! depositor can SET, never WHO may create a market. A deployment built with the `beta-gate`
+//! cargo feature (which requires `devnet`) enforces:
 //!
-//! * **InitMarket gate.** Every InitMarket variant must carry the gate PDA and be signed (its
-//!   `[0]` admin signer) by the gate `admin`. No gate, no market (fail closed).
+//! * **Launch rules (every InitMarket form).** Any wallet may create a market. The instruction
+//!   carries the gate suffix (`gate (w)`, the creator's `["beta_creator", creator]` record (w),
+//!   the system program) — public, derivable accounts, no admin signature anywhere — and the
+//!   PARAMETERS are refused (147 `BetaLaunchRule`) when they exceed the beta bounds:
+//!   insurance fronting (`max_front_bps`) must be 0; `initial_margin_bps` (max leverage) and
+//!   `maintenance_margin_bps` at or above the beta floors; the collateral mint on the gate's
+//!   allowed list and of the gate's decimals. 148 `BetaMarketLimit` when the creator already
+//!   launched `max_markets_per_creator` markets, or the deployment holds `max_markets_total`.
+//! * **Oracle rule (at the first OPEN, where it becomes effective).** InitMarket births every
+//!   asset in the Manual placeholder mode, so the oracle a creator later configures is judged
+//!   when someone opens a position on it: the mode must be on the allowed list (never Manual),
+//!   and a PUSHED mark (AUTH_MARK, EWMA_MARK) must be pushed by the gate's `mark_pusher` (the
+//!   protocol keeper), never a creator-chosen key. Else 147.
 //! * **Allowlist.** One PDA per wallet (`["beta_allow", wallet]`), written only by the narrow
-//!   `allowlist_authority` role (add / remove / per-wallet cap; it can move no funds). A trader
-//!   Deposit, an Earn / LP / bond deposit and every fill that OPENS or GROWS a signing side's
-//!   position need the signer's entry with `allowed = 1`.
-//! * **Deposit caps.** Trader Deposit (tag 2) counts against a per-wallet cap (entry `cap_atoms`,
-//!   0 = the gate's `default_wallet_cap_atoms`) and the gate's `global_deposit_cap_atoms`. Both
-//!   counters are NET: a Withdraw that carries the gate accounts releases what it pays out (never
-//!   below 0). Earn / LP / bond / insurance deposits are allowlist-checked but not counted.
+//!   `allowlist_authority` (add / remove / per-wallet cap; it can move no funds). A trader
+//!   Deposit, an Earn / LP / junior / bond / rescue deposit and every fill that OPENS or GROWS a
+//!   signing side's position need the signer's entry with `allowed = 1` (141).
+//! * **Per-wallet cap (trader Deposit).** The entry counts what the wallet put into up to
+//!   `ENTRY_SLOTS` portfolios. Each slot is `min(deposited, the portfolio's CURRENT capital)`: it
+//!   is synced DOWN to the on-chain capital at every Deposit into that portfolio, at a Withdraw
+//!   that carries the gate suffix, and by ANYONE through tag 127 op 5 `SYNC` (permissionless). A
+//!   counter can therefore never be held up by money that has left (withdrawn, lost, liquidated,
+//!   closed): nobody can fill it for free (142).
+//! * **Per-market TVL cap (every money-in path that buys a claim).** After a trader Deposit, an
+//!   Earn / LP deposit (75), junior (95) or bond (108) deposit, the market's vault token balance
+//!   must be at most `market_tvl_cap_atoms` (143). It is measured on the REAL vault balance, so it
+//!   cannot be filled without parking real money. A margin top-up into a portfolio that holds a
+//!   position is exempt (margin defence is never refused by a cap); RescueDeposit (112),
+//!   insurance / backing top-ups and CureAndCancelClose are exempt by decision (they add safety).
+//!   The deployment-wide bound is `max_markets_total × market_tvl_cap_atoms`.
 //! * **Protocol reduce-only switch.** Gate flag `FLAG_REDUCE_ONLY`: every opening fill is
-//!   refused. The `admin` sets and clears it; the `guardian` (incident key) can only SET it.
-//! * **Per-side OI cap.** The existing per-asset `side_oi_cap_q` (tag 93, upgrade authority).
-//!   On a gated deployment an opening fill is refused while that cap is unset (0 = engine max).
+//!   refused (144). The `admin` sets and clears it; the `guardian` can only SET it.
+//! * **Per-side OI cap (no admin step).** An opening fill may not grow an asset side's open
+//!   interest above the gate's `side_oi_cap_q` (0 = the build ceiling `BUILD_MAX_SIDE_OI_CAP_Q`;
+//!   tighten-only) (149). The per-asset tag-93 cap still applies on top (the engine's own check),
+//!   but an UNSET tag-93 cap no longer blocks anything: a fresh user market trades with no admin
+//!   transaction.
 //! * **Open staleness.** `max_open_oracle_age_slots` (0 = `OPEN_MAX_ORACLE_AGE_SLOTS`) can only
 //!   TIGHTEN the item-3 bound every build enforces on AUTH_MARK / EWMA_MARK assets; when nonzero
-//!   it ALSO bounds Hybrid assets, which the build leaves unbound to keep after-hours trading
-//!   (a 24/7 Pyth beta market should set it).
+//!   it ALSO bounds Hybrid assets (140).
+//!
+//! Every limit the admin sets can only TIGHTEN the compile-time beta bounds below (`BUILD_*`).
 //!
 //! NEVER gated: a fill that only reduces or closes, Withdraw, ClosePortfolio, resolve claims,
-//! liquidations, force closes, crank, ADL / wind-down. None of them needs a gate account, and a
-//! gate account that is passed to them is either ignored or (Withdraw) used best-effort only.
+//! liquidations, force closes, crank, ADL / wind-down, every LP / Earn / junior / bond exit. None
+//! of them needs a gate account, and a gate account passed to them is ignored or (Withdraw) used
+//! best-effort only.
 //!
-//! Gate accounts ride at the END of an instruction's account list (after any matcher tail and
-//! after a LevGuard) and are stripped before the instruction body sees its accounts. They are
-//! recognised by ADDRESS (the gate PDA, or the entry PDA of a known signer), so a missing one
-//! simply is not stripped.
+//! Gate accounts ride at the END of an instruction's account list and are stripped before the
+//! body sees its accounts. Fork-only and beta-only: upstream (Toly) has no beta gate; its
+//! equivalents are the per-asset DRAIN_ONLY lifecycle and the engine `MAX_OI_SIDE_Q`.
 //!
 //! This file is pure (no `AccountInfo`, no syscalls): layouts, PDA seeds and the admission
-//! arithmetic, unit-tested on the host. The handlers live in `processor` (`beta_gate_*`).
+//! arithmetic, unit-tested on the host and proved with Kani (`kani_*` below). The handlers live
+//! in `processor` (`beta_gate_*`).
 
 /// Gate PDA seed: `["beta_gate"]` (one per deployment).
 pub const GATE_SEED: &[u8] = b"beta_gate";
 /// Allowlist entry PDA seed: `["beta_allow", wallet]`.
 pub const ENTRY_SEED: &[u8] = b"beta_allow";
+/// Creator record PDA seed: `["beta_creator", creator]` (markets launched by that wallet).
+pub const CREATOR_SEED: &[u8] = b"beta_creator";
 
-pub const GATE_VERSION: u8 = 1;
-pub const ENTRY_VERSION: u8 = 1;
+pub const GATE_VERSION: u8 = 2;
+pub const ENTRY_VERSION: u8 = 2;
+pub const CREATOR_VERSION: u8 = 1;
 
 /// Gate flag bit 0: the protocol reduce-only switch.
 pub const FLAG_REDUCE_ONLY: u8 = 1 << 0;
@@ -48,35 +80,226 @@ pub const KNOWN_FLAGS: u8 = FLAG_REDUCE_ONLY;
 /// Tag 127 ops.
 /// Op 0 (upgrade authority): create the gate PDA with its roles and limits.
 pub const OP_INIT: u8 = 0;
-/// Op 1 (admin): set flags + caps + open-age bound.
+/// Op 1 (admin): set flags + market TVL cap + default wallet cap + open-age bound.
 pub const OP_SET_LIMITS: u8 = 1;
 /// Op 2 (admin): rotate admin / allowlist authority / guardian.
 pub const OP_SET_ROLES: u8 = 2;
 /// Op 3 (guardian or admin): turn the reduce-only switch ON (one way for the guardian).
 pub const OP_REDUCE_ONLY_ON: u8 = 3;
+/// Op 4 (admin): set the launch rules (tighten-only against `BUILD_*`).
+pub const OP_SET_LAUNCH: u8 = 4;
+/// Op 5 (PERMISSIONLESS): sync an allowlist entry's counted slots down to the named
+/// portfolios' current capital.
+pub const OP_SYNC: u8 = 5;
 
-/// The 16-byte wrapper account header (`state::HEADER_LEN`) precedes both bodies.
+// ── compile-time beta bounds (the gate can only tighten them) ───────────────────────────────
+/// Max leverage 10x: `initial_margin_bps >= 1_000`.
+pub const BUILD_MIN_INITIAL_MARGIN_BPS: u64 = 1_000;
+/// `maintenance_margin_bps >= 500` (5%).
+pub const BUILD_MIN_MAINTENANCE_MARGIN_BPS: u64 = 500;
+/// Per-side open-interest ceiling, in position units q (`POS_SCALE` = 1e6 per base unit, the
+/// tag-93 unit): 10,000 base units per side.
+pub const BUILD_MAX_SIDE_OI_CAP_Q: u128 = 10_000 * 1_000_000;
+/// Markets one wallet may launch on the gated deployment.
+pub const BUILD_MAX_MARKETS_PER_CREATOR: u32 = 3;
+/// Markets the gated deployment may hold (bounds total TVL with `market_tvl_cap_atoms`).
+pub const BUILD_MAX_MARKETS_TOTAL: u32 = 50;
+/// Oracle modes (`constants::ORACLE_MODE_*` as bits) an asset may be OPENED on: Hybrid (1),
+/// EWMA_MARK (2), AUTH_MARK (3). Manual (0) never.
+pub const ORACLE_MODE_MANUAL: u8 = 0;
+pub const ORACLE_MODE_HYBRID: u8 = 1;
+pub const ORACLE_MODE_EWMA_MARK: u8 = 2;
+pub const ORACLE_MODE_AUTH_MARK: u8 = 3;
+pub const BUILD_ALLOWED_ORACLE_MODES: u8 =
+    (1 << ORACLE_MODE_HYBRID) | (1 << ORACLE_MODE_EWMA_MARK) | (1 << ORACLE_MODE_AUTH_MARK);
+/// Allowed collateral mints on the gate.
+pub const MAX_COLLATERAL_MINTS: usize = 4;
+/// Portfolios one allowlist entry can count deposits into at once.
+pub const ENTRY_SLOTS: usize = 8;
+
+/// The 16-byte wrapper account header (`state::HEADER_LEN`) precedes every body.
 pub const HEADER_LEN: usize = 16;
 
-// ── gate body (after the header) ────────────────────────────────────────────────────────────
-//   0      version u8           1  flags u8            2  bump u8   3..8 reserved (0)
+// ── gate body (after the header), version 2 ─────────────────────────────────────────────────
+//   0 version u8   1 flags u8   2 bump u8   3 allowed_oracle_modes u8 (0 = build)
+//   4 collateral_mint_count u8   5 collateral_decimals u8   6..8 reserved (0)
 //   8..40  admin                40..72  allowlist_authority   72..104 guardian
-//   104..120 global_deposit_cap_atoms u128 LE
-//   120..136 global_deposited_atoms   u128 LE (net)
-//   136..152 default_wallet_cap_atoms u128 LE
-//   152..160 max_open_oracle_age_slots u64 LE (0 = protocol default)
-//   160..192 reserved (0)
-pub const GATE_BODY_LEN: usize = 192;
+//   104..120 market_tvl_cap_atoms u128 (per market vault; 0 = no money-in that buys a claim)
+//   120..136 reserved (0)
+//   136..152 default_wallet_cap_atoms u128
+//   152..160 max_open_oracle_age_slots u64 (0 = protocol default)
+//   160..176 side_oi_cap_q u128 (0 = BUILD_MAX_SIDE_OI_CAP_Q)
+//   176..184 min_initial_margin_bps u64 (0 = build)   184..192 min_maintenance_margin_bps u64
+//   192..196 max_markets_per_creator u32 (0 = build)  196..200 max_markets_total u32 (0 = build)
+//   200..204 markets_created u32   204..208 reserved (0)
+//   208..240 mark_pusher (zero = no pushed-mark asset may be opened)
+//   240..368 collateral_mints [4][32] (first `collateral_mint_count` set, the rest zero)
+//   368..384 reserved (0)
+pub const GATE_BODY_LEN: usize = 384;
 pub const GATE_ACCOUNT_LEN: usize = HEADER_LEN + GATE_BODY_LEN;
 
-// ── allowlist entry body ────────────────────────────────────────────────────────────────────
-//   0  version u8   1  allowed u8 (0/1)   2  bump u8   3..8 reserved (0)
+// ── allowlist entry body, version 2 ─────────────────────────────────────────────────────────
+//   0 version u8   1 allowed u8 (0/1)   2 bump u8   3..8 reserved (0)
 //   8..40   wallet
-//   40..56  cap_atoms u128 LE (0 = gate default_wallet_cap_atoms)
-//   56..72  deposited_atoms u128 LE (net)
-//   72..104 reserved (0)
-pub const ENTRY_BODY_LEN: usize = 104;
+//   40..56  cap_atoms u128 (0 = gate default_wallet_cap_atoms)
+//   56..72  deposited_atoms u128 (= the sum of the slots' counted)
+//   72..456 slots [8] { portfolio [32], counted u128 } (free slot = zero portfolio, counted 0)
+//   456..464 reserved (0)
+pub const ENTRY_BODY_LEN: usize = 464;
 pub const ENTRY_ACCOUNT_LEN: usize = HEADER_LEN + ENTRY_BODY_LEN;
+const ENTRY_SLOTS_OFF: usize = 72;
+const ENTRY_SLOT_LEN: usize = 48;
+
+// ── creator record body ─────────────────────────────────────────────────────────────────────
+//   0 version u8   1 bump u8   2..8 reserved (0)   8..40 creator   40..44 markets u32
+//   44..48 reserved (0)
+pub const CREATOR_BODY_LEN: usize = 48;
+pub const CREATOR_ACCOUNT_LEN: usize = HEADER_LEN + CREATOR_BODY_LEN;
+
+/// The launch rules the gate admin sets (tag 127 op 4). Zero numeric fields mean the build
+/// bound; nonzero ones can only tighten it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct LaunchRules {
+    pub min_initial_margin_bps: u64,
+    pub min_maintenance_margin_bps: u64,
+    pub side_oi_cap_q: u128,
+    pub max_markets_per_creator: u32,
+    pub max_markets_total: u32,
+    pub allowed_oracle_modes: u8,
+    pub collateral_decimals: u8,
+    pub mark_pusher: [u8; 32],
+    pub collateral_mint_count: u8,
+    pub collateral_mints: [[u8; 32]; MAX_COLLATERAL_MINTS],
+}
+
+impl LaunchRules {
+    /// Field rules: known oracle-mode bits only (never Manual), at most `MAX_COLLATERAL_MINTS`
+    /// distinct non-zero mints, the unused mint slots zero.
+    pub fn valid(&self) -> bool {
+        if self.allowed_oracle_modes & !BUILD_ALLOWED_ORACLE_MODES != 0 {
+            return false;
+        }
+        let n = self.collateral_mint_count as usize;
+        if n > MAX_COLLATERAL_MINTS {
+            return false;
+        }
+        let mut i = 0;
+        while i < MAX_COLLATERAL_MINTS {
+            let zero = self.collateral_mints[i] == [0u8; 32];
+            if (i < n) == zero {
+                return false;
+            }
+            let mut j = 0;
+            while j < i {
+                if i < n && self.collateral_mints[j] == self.collateral_mints[i] {
+                    return false;
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    /// Wire payload of tag 127 op 4: `min_im u64 | min_mm u64 | side_oi_cap_q u128 |
+    /// max_per_creator u32 | max_total u32 | oracle_modes u8 | collateral_decimals u8 |
+    /// mark_pusher [32] | count u8 | count x mint [32]` (75 + 32 x count bytes).
+    pub fn encode(&self, out: &mut alloc::vec::Vec<u8>) {
+        out.extend_from_slice(&self.min_initial_margin_bps.to_le_bytes());
+        out.extend_from_slice(&self.min_maintenance_margin_bps.to_le_bytes());
+        out.extend_from_slice(&self.side_oi_cap_q.to_le_bytes());
+        out.extend_from_slice(&self.max_markets_per_creator.to_le_bytes());
+        out.extend_from_slice(&self.max_markets_total.to_le_bytes());
+        out.push(self.allowed_oracle_modes);
+        out.push(self.collateral_decimals);
+        out.extend_from_slice(&self.mark_pusher);
+        out.push(self.collateral_mint_count);
+        let n = core::cmp::min(self.collateral_mint_count as usize, MAX_COLLATERAL_MINTS);
+        for m in self.collateral_mints.iter().take(n) {
+            out.extend_from_slice(m);
+        }
+    }
+
+    /// Decode the op-4 payload; returns the rules and the bytes consumed. `None` on a short or
+    /// malformed payload (count above `MAX_COLLATERAL_MINTS`).
+    pub fn decode(b: &[u8]) -> Option<(Self, usize)> {
+        if b.len() < 75 {
+            return None;
+        }
+        let mut r = Self {
+            min_initial_margin_bps: rd_u64(b, 0),
+            min_maintenance_margin_bps: rd_u64(b, 8),
+            side_oi_cap_q: rd_u128(b, 16),
+            max_markets_per_creator: rd_u32(b, 32),
+            max_markets_total: rd_u32(b, 36),
+            allowed_oracle_modes: b[40],
+            collateral_decimals: b[41],
+            mark_pusher: rd_key(b, 42),
+            collateral_mint_count: b[74],
+            collateral_mints: [[0u8; 32]; MAX_COLLATERAL_MINTS],
+        };
+        let n = r.collateral_mint_count as usize;
+        if n > MAX_COLLATERAL_MINTS || b.len() < 75 + 32 * n {
+            return None;
+        }
+        let mut i = 0;
+        while i < n {
+            r.collateral_mints[i] = rd_key(b, 75 + 32 * i);
+            i += 1;
+        }
+        Some((r, 75 + 32 * n))
+    }
+
+    pub fn eff_min_initial_margin_bps(&self) -> u64 {
+        core::cmp::max(self.min_initial_margin_bps, BUILD_MIN_INITIAL_MARGIN_BPS)
+    }
+
+    pub fn eff_min_maintenance_margin_bps(&self) -> u64 {
+        core::cmp::max(self.min_maintenance_margin_bps, BUILD_MIN_MAINTENANCE_MARGIN_BPS)
+    }
+
+    pub fn eff_side_oi_cap_q(&self) -> u128 {
+        tighten_u128(self.side_oi_cap_q, BUILD_MAX_SIDE_OI_CAP_Q)
+    }
+
+    pub fn eff_max_markets_per_creator(&self) -> u32 {
+        tighten_u32(self.max_markets_per_creator, BUILD_MAX_MARKETS_PER_CREATOR)
+    }
+
+    pub fn eff_max_markets_total(&self) -> u32 {
+        tighten_u32(self.max_markets_total, BUILD_MAX_MARKETS_TOTAL)
+    }
+
+    pub fn eff_oracle_modes(&self) -> u8 {
+        if self.allowed_oracle_modes == 0 {
+            BUILD_ALLOWED_ORACLE_MODES
+        } else {
+            self.allowed_oracle_modes & BUILD_ALLOWED_ORACLE_MODES
+        }
+    }
+
+    pub fn mint_allowed(&self, mint: &[u8; 32]) -> bool {
+        let n = core::cmp::min(self.collateral_mint_count as usize, MAX_COLLATERAL_MINTS);
+        *mint != [0u8; 32] && self.collateral_mints[..n].iter().any(|m| m == mint)
+    }
+}
+
+/// `stored` 0 = `build`; otherwise `min(stored, build)` (tighten-only).
+pub fn tighten_u128(stored: u128, build: u128) -> u128 {
+    if stored == 0 || stored > build {
+        build
+    } else {
+        stored
+    }
+}
+
+pub fn tighten_u32(stored: u32, build: u32) -> u32 {
+    if stored == 0 || stored > build {
+        build
+    } else {
+        stored
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct BetaGate {
@@ -86,10 +309,19 @@ pub struct BetaGate {
     pub admin: [u8; 32],
     pub allowlist_authority: [u8; 32],
     pub guardian: [u8; 32],
-    pub global_deposit_cap_atoms: u128,
-    pub global_deposited_atoms: u128,
+    /// Per-market cap on the market vault's token balance after a money-in that buys a claim.
+    pub market_tvl_cap_atoms: u128,
     pub default_wallet_cap_atoms: u128,
     pub max_open_oracle_age_slots: u64,
+    pub launch: LaunchRules,
+    /// Markets launched through the gate (InitMarket on this deployment).
+    pub markets_created: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct EntrySlot {
+    pub portfolio: [u8; 32],
+    pub counted: u128,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -99,24 +331,45 @@ pub struct AllowEntry {
     pub bump: u8,
     pub wallet: [u8; 32],
     pub cap_atoms: u128,
+    /// `sum(slots[i].counted)` (a decoded entry always satisfies it).
     pub deposited_atoms: u128,
+    pub slots: [EntrySlot; ENTRY_SLOTS],
 }
 
-/// Why the gate refused (mapped to `PercolatorError` 141..146 by the processor).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct CreatorRecord {
+    pub bump: u8,
+    pub creator: [u8; 32],
+    pub markets: u32,
+}
+
+/// Why the gate refused (mapped to `PercolatorError` 141..=149 by the processor; 146 is
+/// retired and never emitted).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
     /// 141: no allowlist entry for the signer, or `allowed = 0`.
     NotAllowlisted,
-    /// 142: the wallet's net deposits would exceed its cap.
+    /// 142: the wallet's counted deposits would exceed its cap (or all its slots are in use).
     WalletDepositCap,
-    /// 143: the deployment's net trader deposits would exceed the global cap.
-    GlobalDepositCap,
+    /// 143: the market vault would hold more than `market_tvl_cap_atoms`.
+    MarketTvlCap,
     /// 144: the protocol reduce-only switch is on.
     ReduceOnly,
-    /// 145: a gate account is missing / invalid, a bad op or signer, or an unset OI cap.
+    /// 145: a gate account is missing / invalid, a bad op, payload or signer.
     GateInvalid,
-    /// 146: InitMarket by anyone but the gate admin.
-    AdminOnly,
+    /// 147: a launch parameter (fronting, margin / leverage, collateral mint, oracle) is outside
+    /// the beta launch rules.
+    LaunchRule,
+    /// 148: the creator's market limit or the deployment's market total is reached.
+    MarketLimit,
+    /// 149: an opening fill would grow an asset side's open interest above the gate's cap.
+    OiCap,
+}
+
+fn rd_u32(b: &[u8], o: usize) -> u32 {
+    let mut a = [0u8; 4];
+    a.copy_from_slice(&b[o..o + 4]);
+    u32::from_le_bytes(a)
 }
 
 fn rd_u64(b: &[u8], o: usize) -> u64 {
@@ -137,14 +390,19 @@ fn rd_key(b: &[u8], o: usize) -> [u8; 32] {
     a
 }
 
+fn all_zero(b: &[u8]) -> bool {
+    b.iter().all(|x| *x == 0)
+}
+
 impl BetaGate {
     /// Field rules every stored gate satisfies: known flags only, an admin, an allowlist
-    /// authority and a guardian are all set (non-zero).
+    /// authority and a guardian are all set (non-zero), valid launch rules.
     pub fn valid(&self) -> bool {
         self.flags & !KNOWN_FLAGS == 0
             && self.admin != [0u8; 32]
             && self.allowlist_authority != [0u8; 32]
             && self.guardian != [0u8; 32]
+            && self.launch.valid()
     }
 
     pub fn reduce_only(&self) -> bool {
@@ -157,8 +415,18 @@ impl BetaGate {
         if b.len() < GATE_BODY_LEN || b[0] != GATE_VERSION {
             return None;
         }
-        if b[3..8].iter().any(|x| *x != 0) || b[160..GATE_BODY_LEN].iter().any(|x| *x != 0) {
+        if !all_zero(&b[6..8])
+            || !all_zero(&b[120..136])
+            || !all_zero(&b[204..208])
+            || !all_zero(&b[368..GATE_BODY_LEN])
+        {
             return None;
+        }
+        let mut mints = [[0u8; 32]; MAX_COLLATERAL_MINTS];
+        let mut i = 0;
+        while i < MAX_COLLATERAL_MINTS {
+            mints[i] = rd_key(b, 240 + 32 * i);
+            i += 1;
         }
         let g = Self {
             flags: b[1],
@@ -166,10 +434,22 @@ impl BetaGate {
             admin: rd_key(b, 8),
             allowlist_authority: rd_key(b, 40),
             guardian: rd_key(b, 72),
-            global_deposit_cap_atoms: rd_u128(b, 104),
-            global_deposited_atoms: rd_u128(b, 120),
+            market_tvl_cap_atoms: rd_u128(b, 104),
             default_wallet_cap_atoms: rd_u128(b, 136),
             max_open_oracle_age_slots: rd_u64(b, 152),
+            launch: LaunchRules {
+                min_initial_margin_bps: rd_u64(b, 176),
+                min_maintenance_margin_bps: rd_u64(b, 184),
+                side_oi_cap_q: rd_u128(b, 160),
+                max_markets_per_creator: rd_u32(b, 192),
+                max_markets_total: rd_u32(b, 196),
+                allowed_oracle_modes: b[3],
+                collateral_decimals: b[5],
+                mark_pusher: rd_key(b, 208),
+                collateral_mint_count: b[4],
+                collateral_mints: mints,
+            },
+            markets_created: rd_u32(b, 200),
         };
         if g.valid() {
             Some(g)
@@ -183,13 +463,27 @@ impl BetaGate {
         b[0] = GATE_VERSION;
         b[1] = self.flags;
         b[2] = self.bump;
+        b[3] = self.launch.allowed_oracle_modes;
+        b[4] = self.launch.collateral_mint_count;
+        b[5] = self.launch.collateral_decimals;
         b[8..40].copy_from_slice(&self.admin);
         b[40..72].copy_from_slice(&self.allowlist_authority);
         b[72..104].copy_from_slice(&self.guardian);
-        b[104..120].copy_from_slice(&self.global_deposit_cap_atoms.to_le_bytes());
-        b[120..136].copy_from_slice(&self.global_deposited_atoms.to_le_bytes());
+        b[104..120].copy_from_slice(&self.market_tvl_cap_atoms.to_le_bytes());
         b[136..152].copy_from_slice(&self.default_wallet_cap_atoms.to_le_bytes());
         b[152..160].copy_from_slice(&self.max_open_oracle_age_slots.to_le_bytes());
+        b[160..176].copy_from_slice(&self.launch.side_oi_cap_q.to_le_bytes());
+        b[176..184].copy_from_slice(&self.launch.min_initial_margin_bps.to_le_bytes());
+        b[184..192].copy_from_slice(&self.launch.min_maintenance_margin_bps.to_le_bytes());
+        b[192..196].copy_from_slice(&self.launch.max_markets_per_creator.to_le_bytes());
+        b[196..200].copy_from_slice(&self.launch.max_markets_total.to_le_bytes());
+        b[200..204].copy_from_slice(&self.markets_created.to_le_bytes());
+        b[208..240].copy_from_slice(&self.launch.mark_pusher);
+        let mut i = 0;
+        while i < MAX_COLLATERAL_MINTS {
+            b[240 + 32 * i..272 + 32 * i].copy_from_slice(&self.launch.collateral_mints[i]);
+            i += 1;
+        }
     }
 
     /// The open-staleness bound the gate imposes, in slots, given the build's own `default`:
@@ -213,20 +507,77 @@ impl BetaGate {
 }
 
 impl AllowEntry {
+    pub fn new(wallet: [u8; 32], bump: u8, allowed: bool, cap_atoms: u128) -> Self {
+        Self {
+            allowed,
+            bump,
+            wallet,
+            cap_atoms,
+            ..Self::default()
+        }
+    }
+
+    /// `sum(slots.counted)`, or `None` on overflow.
+    pub fn slot_sum(&self) -> Option<u128> {
+        let mut s: u128 = 0;
+        for slot in self.slots.iter() {
+            s = s.checked_add(slot.counted)?;
+        }
+        Some(s)
+    }
+
+    /// The slot that counts `portfolio`, if any.
+    pub fn slot_of(&self, portfolio: &[u8; 32]) -> Option<usize> {
+        if *portfolio == [0u8; 32] {
+            return None;
+        }
+        self.slots.iter().position(|s| s.portfolio == *portfolio)
+    }
+
     pub fn decode_body(b: &[u8]) -> Option<Self> {
         if b.len() < ENTRY_BODY_LEN || b[0] != ENTRY_VERSION || b[1] > 1 {
             return None;
         }
-        if b[3..8].iter().any(|x| *x != 0) || b[72..ENTRY_BODY_LEN].iter().any(|x| *x != 0) {
+        if !all_zero(&b[3..8]) || !all_zero(&b[456..ENTRY_BODY_LEN]) {
             return None;
         }
-        Some(Self {
+        let mut e = Self {
             allowed: b[1] == 1,
             bump: b[2],
             wallet: rd_key(b, 8),
             cap_atoms: rd_u128(b, 40),
             deposited_atoms: rd_u128(b, 56),
-        })
+            slots: [EntrySlot::default(); ENTRY_SLOTS],
+        };
+        let mut i = 0;
+        while i < ENTRY_SLOTS {
+            let o = ENTRY_SLOTS_OFF + ENTRY_SLOT_LEN * i;
+            e.slots[i] = EntrySlot {
+                portfolio: rd_key(b, o),
+                counted: rd_u128(b, o + 32),
+            };
+            i += 1;
+        }
+        if e.valid() {
+            Some(e)
+        } else {
+            None
+        }
+    }
+
+    /// A free slot is all-zero; a used slot counts > 0 for a non-zero, unique portfolio; the
+    /// total equals `deposited_atoms`.
+    pub fn valid(&self) -> bool {
+        for (i, s) in self.slots.iter().enumerate() {
+            let free = s.portfolio == [0u8; 32];
+            if free != (s.counted == 0) {
+                return false;
+            }
+            if !free && self.slots[..i].iter().any(|t| t.portfolio == s.portfolio) {
+                return false;
+            }
+        }
+        self.slot_sum() == Some(self.deposited_atoms)
     }
 
     pub fn encode_body(&self, b: &mut [u8]) {
@@ -237,70 +588,192 @@ impl AllowEntry {
         b[8..40].copy_from_slice(&self.wallet);
         b[40..56].copy_from_slice(&self.cap_atoms.to_le_bytes());
         b[56..72].copy_from_slice(&self.deposited_atoms.to_le_bytes());
+        let mut i = 0;
+        while i < ENTRY_SLOTS {
+            let o = ENTRY_SLOTS_OFF + ENTRY_SLOT_LEN * i;
+            b[o..o + 32].copy_from_slice(&self.slots[i].portfolio);
+            b[o + 32..o + 48].copy_from_slice(&self.slots[i].counted.to_le_bytes());
+            i += 1;
+        }
     }
 }
 
-/// Admission of a trader Deposit of `amount`: returns the new (global, wallet) net totals, or
-/// the refusal. Order: allowlist, wallet cap, global cap.
+impl CreatorRecord {
+    pub fn decode_body(b: &[u8]) -> Option<Self> {
+        if b.len() < CREATOR_BODY_LEN || b[0] != CREATOR_VERSION {
+            return None;
+        }
+        if !all_zero(&b[2..8]) || !all_zero(&b[44..CREATOR_BODY_LEN]) {
+            return None;
+        }
+        Some(Self {
+            bump: b[1],
+            creator: rd_key(b, 8),
+            markets: rd_u32(b, 40),
+        })
+    }
+
+    pub fn encode_body(&self, b: &mut [u8]) {
+        b[..CREATOR_BODY_LEN].fill(0);
+        b[0] = CREATOR_VERSION;
+        b[1] = self.bump;
+        b[8..40].copy_from_slice(&self.creator);
+        b[40..44].copy_from_slice(&self.markets.to_le_bytes());
+    }
+}
+
+/// Sync slot `i` DOWN to `capital` (the portfolio's current on-chain capital; 0 for a closed or
+/// unreadable portfolio): `counted = min(counted, capital)`; a slot that reaches 0 is freed.
+/// Never raises a counter. Returns what was released.
+pub fn sync_slot(entry: &mut AllowEntry, i: usize, capital: u128) -> u128 {
+    let s = entry.slots[i];
+    let keep = core::cmp::min(s.counted, capital);
+    let released = s.counted - keep;
+    entry.slots[i].counted = keep;
+    if keep == 0 {
+        entry.slots[i].portfolio = [0u8; 32];
+    }
+    // deposited == sum(slots) >= s.counted >= released: no underflow on a valid entry.
+    entry.deposited_atoms = entry.deposited_atoms.saturating_sub(released);
+    released
+}
+
+/// Admission of a trader Deposit of `amount` into `portfolio`, whose capital BEFORE the deposit
+/// is `capital_before`. Syncs that portfolio's slot first (so money that already left cannot
+/// hold the cap), then counts the deposit. Order: allowlist (141), wallet cap / free slot (142).
+/// Returns the updated entry.
 pub fn admit_deposit(
     gate: &BetaGate,
     entry: Option<&AllowEntry>,
+    portfolio: &[u8; 32],
+    capital_before: u128,
     amount: u128,
-) -> Result<(u128, u128), Refusal> {
-    let entry = match entry {
-        Some(e) if e.allowed => e,
+) -> Result<AllowEntry, Refusal> {
+    let mut e = match entry {
+        Some(e) if e.allowed => *e,
         _ => return Err(Refusal::NotAllowlisted),
     };
-    let wallet_after = entry
+    if *portfolio == [0u8; 32] {
+        return Err(Refusal::GateInvalid);
+    }
+    let i = match e.slot_of(portfolio) {
+        Some(i) => {
+            sync_slot(&mut e, i, capital_before);
+            i
+        }
+        None => match e.slots.iter().position(|s| s.portfolio == [0u8; 32]) {
+            Some(i) => i,
+            None => return Err(Refusal::WalletDepositCap),
+        },
+    };
+    let wallet_after = e
         .deposited_atoms
         .checked_add(amount)
         .ok_or(Refusal::WalletDepositCap)?;
-    if wallet_after > gate.wallet_cap(entry) {
+    if wallet_after > gate.wallet_cap(&e) {
         return Err(Refusal::WalletDepositCap);
     }
-    let global_after = gate
-        .global_deposited_atoms
-        .checked_add(amount)
-        .ok_or(Refusal::GlobalDepositCap)?;
-    if global_after > gate.global_deposit_cap_atoms {
-        return Err(Refusal::GlobalDepositCap);
+    if amount != 0 {
+        e.slots[i].portfolio = *portfolio;
+        e.slots[i].counted += amount; // <= wallet_after: no overflow
+        e.deposited_atoms = wallet_after;
     }
-    Ok((global_after, wallet_after))
+    Ok(e)
 }
 
-/// A Withdraw of `amount` that carried the gate accounts releases `min(amount, wallet net)` from
-/// both the wallet and the global net counters (never below 0). Returns (global, wallet) after.
-pub fn release_withdraw(gate: &BetaGate, entry: &AllowEntry, amount: u128) -> (u128, u128) {
-    let released = core::cmp::min(amount, entry.deposited_atoms);
-    (
-        gate.global_deposited_atoms.saturating_sub(released),
-        entry.deposited_atoms - released,
-    )
+/// The per-market TVL cap, checked AFTER a money-in: the vault may hold at most
+/// `market_tvl_cap_atoms`. `exempt` = a margin top-up into a positioned portfolio.
+pub fn admit_market_tvl(gate: &BetaGate, vault_after: u128, exempt: bool) -> Result<(), Refusal> {
+    if exempt || vault_after <= gate.market_tvl_cap_atoms {
+        Ok(())
+    } else {
+        Err(Refusal::MarketTvlCap)
+    }
 }
 
-/// Admission of an OPENING fill for one side. `entry` = the side's signer's entry (if passed).
-/// `side_oi_cap_q` = the asset's protocol cap (0 = unset). Order: reduce-only, allowlist, OI cap.
-pub fn admit_open(
-    gate: &BetaGate,
-    entry: Option<&AllowEntry>,
-    side_oi_cap_q: u128,
-) -> Result<(), Refusal> {
+/// The InitMarket parameters the launch rules judge. `max_front_bps` is the insurance-fronting
+/// cap (prog#820's InitMarket trailer); a tree whose InitMarket wire cannot carry it passes 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct LaunchParams {
+    pub initial_margin_bps: u64,
+    pub maintenance_margin_bps: u64,
+    pub max_front_bps: u16,
+    pub collateral_mint: [u8; 32],
+    pub collateral_decimals: u8,
+}
+
+/// The launch rules of every InitMarket form (147).
+pub fn check_launch(gate: &BetaGate, p: &LaunchParams) -> Result<(), Refusal> {
+    let r = &gate.launch;
+    if p.max_front_bps != 0
+        || p.initial_margin_bps < r.eff_min_initial_margin_bps()
+        || p.maintenance_margin_bps < r.eff_min_maintenance_margin_bps()
+        || !r.mint_allowed(&p.collateral_mint)
+        || p.collateral_decimals != r.collateral_decimals
+    {
+        return Err(Refusal::LaunchRule);
+    }
+    Ok(())
+}
+
+/// The creator / deployment market counts after one more launch, or 148.
+pub fn admit_creation(gate: &BetaGate, creator_markets: u32) -> Result<(u32, u32), Refusal> {
+    let r = &gate.launch;
+    if creator_markets >= r.eff_max_markets_per_creator()
+        || gate.markets_created >= r.eff_max_markets_total()
+    {
+        return Err(Refusal::MarketLimit);
+    }
+    Ok((gate.markets_created + 1, creator_markets + 1))
+}
+
+/// Admission of an OPENING fill for one side (before the oracle / OI / staleness checks).
+/// Order: reduce-only (144), allowlist (141).
+pub fn admit_open(gate: &BetaGate, entry: Option<&AllowEntry>) -> Result<(), Refusal> {
     if gate.reduce_only() {
         return Err(Refusal::ReduceOnly);
     }
     match entry {
-        Some(e) if e.allowed => {}
-        _ => return Err(Refusal::NotAllowlisted),
+        Some(e) if e.allowed => Ok(()),
+        _ => Err(Refusal::NotAllowlisted),
     }
-    if side_oi_cap_q == 0 {
-        return Err(Refusal::GateInvalid);
+}
+
+/// The oracle rule of an opened asset (147): the mode is allowed, and a pushed mark is pushed
+/// by the gate's `mark_pusher`.
+pub fn oracle_ok(gate: &BetaGate, mode: u8, oracle_authority: &[u8; 32]) -> Result<(), Refusal> {
+    if mode > 7 || gate.launch.eff_oracle_modes() & (1u8 << mode) == 0 {
+        return Err(Refusal::LaunchRule);
+    }
+    if (mode == ORACLE_MODE_AUTH_MARK || mode == ORACLE_MODE_EWMA_MARK)
+        && (gate.launch.mark_pusher == [0u8; 32] || *oracle_authority != gate.launch.mark_pusher)
+    {
+        return Err(Refusal::LaunchRule);
     }
     Ok(())
+}
+
+/// One side's open interest after an opening fill (149): growth only — a side already above
+/// the cap may shrink, never grow.
+pub fn oi_growth_ok(before: u128, after: u128, cap: u128) -> bool {
+    after <= before || after <= cap
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rules() -> LaunchRules {
+        let mut mints = [[0u8; 32]; MAX_COLLATERAL_MINTS];
+        mints[0] = [7; 32];
+        LaunchRules {
+            collateral_decimals: 6,
+            mark_pusher: [5; 32],
+            collateral_mint_count: 1,
+            collateral_mints: mints,
+            ..LaunchRules::default()
+        }
+    }
 
     fn gate() -> BetaGate {
         BetaGate {
@@ -309,44 +782,63 @@ mod tests {
             admin: [1; 32],
             allowlist_authority: [2; 32],
             guardian: [3; 32],
-            global_deposit_cap_atoms: 1_000,
-            global_deposited_atoms: 0,
+            market_tvl_cap_atoms: 1_000,
             default_wallet_cap_atoms: 100,
             max_open_oracle_age_slots: 0,
+            launch: rules(),
+            markets_created: 0,
         }
     }
 
     fn entry(allowed: bool) -> AllowEntry {
-        AllowEntry {
-            allowed,
-            bump: 253,
-            wallet: [9; 32],
-            cap_atoms: 0,
-            deposited_atoms: 0,
-        }
+        AllowEntry::new([9; 32], 253, allowed, 0)
     }
+
+    const P1: [u8; 32] = [11; 32];
+    const P2: [u8; 32] = [12; 32];
 
     #[test]
     fn gate_roundtrip_and_strict_decode() {
         let mut g = gate();
         g.flags = FLAG_REDUCE_ONLY;
-        g.global_deposited_atoms = 7;
         g.max_open_oracle_age_slots = 75;
+        g.markets_created = 4;
+        g.launch.side_oi_cap_q = 77;
+        g.launch.min_initial_margin_bps = 2_000;
+        g.launch.min_maintenance_margin_bps = 900;
+        g.launch.max_markets_per_creator = 2;
+        g.launch.max_markets_total = 9;
+        g.launch.allowed_oracle_modes = 1 << ORACLE_MODE_HYBRID;
         let mut b = [0u8; GATE_BODY_LEN];
         g.encode_body(&mut b);
         assert_eq!(BetaGate::decode_body(&b), Some(g));
+        for (idx, what) in [
+            (6usize, "reserved 6"),
+            (7, "reserved 7"),
+            (121, "old counter bytes"),
+            (205, "reserved 205"),
+            (370, "tail reserved"),
+            (300, "unused mint slot"),
+        ] {
+            let mut bad = b;
+            bad[idx] = 1;
+            assert_eq!(BetaGate::decode_body(&bad), None, "{what}");
+        }
         let mut bad = b;
-        bad[0] = 2;
-        assert_eq!(BetaGate::decode_body(&bad), None, "version");
+        bad[0] = 1;
+        assert_eq!(BetaGate::decode_body(&bad), None, "version 1 layout");
         let mut bad = b;
         bad[1] = 0x80;
         assert_eq!(BetaGate::decode_body(&bad), None, "unknown flag");
         let mut bad = b;
-        bad[5] = 1;
-        assert_eq!(BetaGate::decode_body(&bad), None, "reserved");
+        bad[3] = 1 << ORACLE_MODE_MANUAL;
+        assert_eq!(BetaGate::decode_body(&bad), None, "Manual can never be allowed");
         let mut bad = b;
-        bad[170] = 1;
-        assert_eq!(BetaGate::decode_body(&bad), None, "tail reserved");
+        bad[4] = 5;
+        assert_eq!(BetaGate::decode_body(&bad), None, "mint count above 4");
+        let mut bad = b;
+        bad[4] = 2;
+        assert_eq!(BetaGate::decode_body(&bad), None, "count 2 with a zero second mint");
         let mut bad = b;
         bad[8..40].fill(0);
         assert_eq!(BetaGate::decode_body(&bad), None, "no admin");
@@ -355,87 +847,215 @@ mod tests {
     }
 
     #[test]
+    fn launch_rules_codec_and_validity() {
+        let mut r = rules();
+        r.collateral_mint_count = 2;
+        r.collateral_mints[1] = [8; 32];
+        let mut out = alloc::vec::Vec::new();
+        r.encode(&mut out);
+        assert_eq!(out.len(), 75 + 64);
+        assert_eq!(LaunchRules::decode(&out), Some((r, out.len())));
+        assert_eq!(LaunchRules::decode(&out[..out.len() - 1]), None, "short");
+        let mut dup = r;
+        dup.collateral_mints[1] = [7; 32];
+        assert!(!dup.valid(), "duplicate mint");
+        let mut five = out.clone();
+        five[74] = 5;
+        assert_eq!(LaunchRules::decode(&five), None, "count above 4");
+    }
+
+    #[test]
     fn entry_roundtrip_and_strict_decode() {
-        let e = AllowEntry {
-            allowed: true,
-            bump: 7,
-            wallet: [4; 32],
-            cap_atoms: 55,
-            deposited_atoms: 44,
-        };
+        let mut e = AllowEntry::new([4; 32], 7, true, 55);
+        e.slots[3] = EntrySlot { portfolio: P1, counted: 30 };
+        e.slots[5] = EntrySlot { portfolio: P2, counted: 14 };
+        e.deposited_atoms = 44;
         let mut b = [0u8; ENTRY_BODY_LEN];
         e.encode_body(&mut b);
         assert_eq!(AllowEntry::decode_body(&b), Some(e));
         let mut bad = b;
         bad[1] = 2;
-        assert_eq!(AllowEntry::decode_body(&bad), None);
+        assert_eq!(AllowEntry::decode_body(&bad), None, "allowed > 1");
+        // M4 (council prog832 mutant): EVERY reserved byte is checked, 3..8 included.
+        for idx in [3usize, 4, 5, 6, 7, 460] {
+            let mut bad = b;
+            bad[idx] = 1;
+            assert_eq!(AllowEntry::decode_body(&bad), None, "reserved byte {idx}");
+        }
         let mut bad = b;
-        bad[100] = 1;
-        assert_eq!(AllowEntry::decode_body(&bad), None);
+        bad[56] ^= 1;
+        assert_eq!(AllowEntry::decode_body(&bad), None, "deposited != sum(slots)");
+        let mut bad = e;
+        bad.slots[5].portfolio = P1;
+        let mut bb = [0u8; ENTRY_BODY_LEN];
+        bad.encode_body(&mut bb);
+        assert_eq!(AllowEntry::decode_body(&bb), None, "duplicate portfolio");
+        let mut bad = e;
+        bad.slots[0].counted = 1;
+        bad.deposited_atoms = 45;
+        bad.encode_body(&mut bb);
+        assert_eq!(AllowEntry::decode_body(&bb), None, "counted on a free slot");
     }
 
     #[test]
-    fn deposit_admission_order_and_exact_boundaries() {
+    fn creator_record_roundtrip_and_strict_decode() {
+        let c = CreatorRecord { bump: 9, creator: [6; 32], markets: 2 };
+        let mut b = [0u8; CREATOR_BODY_LEN];
+        c.encode_body(&mut b);
+        assert_eq!(CreatorRecord::decode_body(&b), Some(c));
+        for idx in [2usize, 7, 44, 47] {
+            let mut bad = b;
+            bad[idx] = 1;
+            assert_eq!(CreatorRecord::decode_body(&bad), None, "reserved {idx}");
+        }
+        let mut bad = b;
+        bad[0] = 2;
+        assert_eq!(CreatorRecord::decode_body(&bad), None, "version");
+    }
+
+    #[test]
+    fn deposit_admission_order_slots_and_exact_boundaries() {
         let g = gate();
-        assert_eq!(admit_deposit(&g, None, 1), Err(Refusal::NotAllowlisted));
+        assert_eq!(admit_deposit(&g, None, &P1, 0, 1), Err(Refusal::NotAllowlisted));
         assert_eq!(
-            admit_deposit(&g, Some(&entry(false)), 1),
+            admit_deposit(&g, Some(&entry(false)), &P1, 0, 1),
             Err(Refusal::NotAllowlisted)
         );
-        let e = entry(true);
-        assert_eq!(admit_deposit(&g, Some(&e), 100), Ok((100, 100)), "cap exactly");
+        let e = admit_deposit(&g, Some(&entry(true)), &P1, 0, 100).expect("cap exactly");
+        assert_eq!((e.deposited_atoms, e.slots[0]), (100, EntrySlot { portfolio: P1, counted: 100 }));
         assert_eq!(
-            admit_deposit(&g, Some(&e), 101),
+            admit_deposit(&g, Some(&entry(true)), &P1, 0, 101),
             Err(Refusal::WalletDepositCap),
             "one atom over the wallet cap"
         );
-        let mut big = e;
-        big.cap_atoms = 10_000;
-        let mut g2 = g;
-        g2.global_deposited_atoms = 900;
-        assert_eq!(admit_deposit(&g2, Some(&big), 100), Ok((1_000, 100)));
-        assert_eq!(
-            admit_deposit(&g2, Some(&big), 101),
-            Err(Refusal::GlobalDepositCap),
-            "one atom over the global cap"
-        );
-        let mut full = e;
-        full.deposited_atoms = u128::MAX;
-        assert_eq!(
-            admit_deposit(&g, Some(&full), 1),
-            Err(Refusal::WalletDepositCap)
-        );
-        let mut g3 = g;
-        g3.global_deposited_atoms = u128::MAX;
-        assert_eq!(
-            admit_deposit(&g3, Some(&big), 1),
-            Err(Refusal::GlobalDepositCap)
-        );
+        // The same portfolio, still holding its 100: a further atom is over the cap.
+        assert_eq!(admit_deposit(&g, Some(&e), &P1, 100, 1), Err(Refusal::WalletDepositCap));
+        // The money LEFT the portfolio (withdrawn without the gate suffix, or lost): the deposit
+        // syncs the slot down to the capital first, so the cap is free again.
+        let e2 = admit_deposit(&g, Some(&e), &P1, 0, 100).expect("synced, then counted");
+        assert_eq!(e2.deposited_atoms, 100);
+        // A second portfolio takes a second slot.
+        let e3 = admit_deposit(&g, Some(&admit_deposit(&g, Some(&entry(true)), &P1, 0, 60).unwrap()), &P2, 0, 40)
+            .expect("second slot");
+        assert_eq!((e3.deposited_atoms, e3.slots[1].portfolio), (100, P2));
+        // All slots busy: a new portfolio is refused (142).
+        let mut full = entry(true);
+        full.cap_atoms = 10_000;
+        for i in 0..ENTRY_SLOTS {
+            full.slots[i] = EntrySlot { portfolio: [100 + i as u8; 32], counted: 1 };
+        }
+        full.deposited_atoms = ENTRY_SLOTS as u128;
+        assert_eq!(admit_deposit(&g, Some(&full), &P1, 0, 1), Err(Refusal::WalletDepositCap));
+        let mut huge = entry(true);
+        huge.cap_atoms = u128::MAX;
+        huge.slots[0] = EntrySlot { portfolio: P2, counted: u128::MAX };
+        huge.deposited_atoms = u128::MAX;
+        assert_eq!(admit_deposit(&g, Some(&huge), &P1, 0, 1), Err(Refusal::WalletDepositCap));
     }
 
     #[test]
-    fn withdraw_release_never_underflows_and_keeps_global_consistent() {
-        let mut g = gate();
-        g.global_deposited_atoms = 300;
+    fn sync_only_lowers_and_frees() {
         let mut e = entry(true);
+        e.slots[2] = EntrySlot { portfolio: P1, counted: 80 };
+        e.slots[4] = EntrySlot { portfolio: P2, counted: 20 };
         e.deposited_atoms = 100;
-        assert_eq!(release_withdraw(&g, &e, 40), (260, 60));
-        assert_eq!(release_withdraw(&g, &e, 500), (200, 0), "PnL withdrawn above net");
-        g.global_deposited_atoms = 50;
-        assert_eq!(release_withdraw(&g, &e, 100), (0, 0), "global saturates");
+        assert_eq!(sync_slot(&mut e, 2, 500), 0, "capital above counted: unchanged");
+        assert_eq!(e.deposited_atoms, 100);
+        assert_eq!(sync_slot(&mut e, 2, 30), 50);
+        assert_eq!((e.deposited_atoms, e.slots[2].counted), (50, 30));
+        assert_eq!(sync_slot(&mut e, 2, 0), 30);
+        assert_eq!(e.slots[2], EntrySlot::default(), "freed");
+        assert_eq!(e.deposited_atoms, 20);
+        assert!(e.valid());
     }
 
     #[test]
-    fn open_admission_order() {
+    fn market_tvl_cap_and_exemption() {
+        let g = gate();
+        assert_eq!(admit_market_tvl(&g, 1_000, false), Ok(()));
+        assert_eq!(admit_market_tvl(&g, 1_001, false), Err(Refusal::MarketTvlCap));
+        assert_eq!(admit_market_tvl(&g, 1_001, true), Ok(()), "positioned top-up");
+    }
+
+    #[test]
+    fn launch_rules_refuse_each_out_of_bound_parameter() {
+        let g = gate();
+        let ok = LaunchParams {
+            initial_margin_bps: 1_000,
+            maintenance_margin_bps: 500,
+            max_front_bps: 0,
+            collateral_mint: [7; 32],
+            collateral_decimals: 6,
+        };
+        assert_eq!(check_launch(&g, &ok), Ok(()));
+        let cases = [
+            (LaunchParams { max_front_bps: 1, ..ok }, "fronting on"),
+            (LaunchParams { initial_margin_bps: 999, ..ok }, "leverage above 10x"),
+            (LaunchParams { maintenance_margin_bps: 499, ..ok }, "MM below 5%"),
+            (LaunchParams { collateral_mint: [8; 32], ..ok }, "mint not allowed"),
+            (LaunchParams { collateral_decimals: 9, ..ok }, "decimals differ"),
+        ];
+        for (p, what) in cases {
+            assert_eq!(check_launch(&g, &p), Err(Refusal::LaunchRule), "{what}");
+        }
+        // The admin can tighten, never loosen.
+        let mut t = g;
+        t.launch.min_initial_margin_bps = 2_000;
+        assert_eq!(check_launch(&t, &ok), Err(Refusal::LaunchRule), "tightened IM");
+        t.launch.min_initial_margin_bps = 10;
+        assert_eq!(check_launch(&t, &ok), Ok(()), "a looser stored value reads as the build bound");
+        assert_eq!(
+            check_launch(&t, &LaunchParams { initial_margin_bps: 999, ..ok }),
+            Err(Refusal::LaunchRule)
+        );
+        let mut none = g;
+        none.launch.collateral_mint_count = 0;
+        none.launch.collateral_mints = [[0u8; 32]; MAX_COLLATERAL_MINTS];
+        assert_eq!(check_launch(&none, &ok), Err(Refusal::LaunchRule), "no mint configured");
+    }
+
+    #[test]
+    fn creation_limits() {
+        let mut g = gate();
+        assert_eq!(admit_creation(&g, 0), Ok((1, 1)));
+        assert_eq!(admit_creation(&g, BUILD_MAX_MARKETS_PER_CREATOR - 1), Ok((1, 3)));
+        assert_eq!(admit_creation(&g, BUILD_MAX_MARKETS_PER_CREATOR), Err(Refusal::MarketLimit));
+        g.launch.max_markets_per_creator = 1;
+        assert_eq!(admit_creation(&g, 1), Err(Refusal::MarketLimit), "tightened");
+        g.launch.max_markets_per_creator = 99;
+        assert_eq!(admit_creation(&g, 3), Err(Refusal::MarketLimit), "cannot loosen");
+        g.markets_created = BUILD_MAX_MARKETS_TOTAL;
+        assert_eq!(admit_creation(&g, 0), Err(Refusal::MarketLimit), "deployment total");
+    }
+
+    #[test]
+    fn open_admission_oracle_and_oi() {
         let mut g = gate();
         let e = entry(true);
-        assert_eq!(admit_open(&g, Some(&e), 10), Ok(()));
-        assert_eq!(admit_open(&g, None, 10), Err(Refusal::NotAllowlisted));
-        assert_eq!(admit_open(&g, Some(&entry(false)), 10), Err(Refusal::NotAllowlisted));
-        assert_eq!(admit_open(&g, Some(&e), 0), Err(Refusal::GateInvalid));
+        assert_eq!(admit_open(&g, Some(&e)), Ok(()));
+        assert_eq!(admit_open(&g, None), Err(Refusal::NotAllowlisted));
+        assert_eq!(admit_open(&g, Some(&entry(false))), Err(Refusal::NotAllowlisted));
         g.flags = FLAG_REDUCE_ONLY;
-        assert_eq!(admit_open(&g, Some(&e), 10), Err(Refusal::ReduceOnly));
-        assert_eq!(admit_open(&g, None, 0), Err(Refusal::ReduceOnly), "reduce-only first");
+        assert_eq!(admit_open(&g, Some(&e)), Err(Refusal::ReduceOnly));
+        assert_eq!(admit_open(&g, None), Err(Refusal::ReduceOnly), "reduce-only first");
+        let g = gate();
+        assert_eq!(oracle_ok(&g, ORACLE_MODE_MANUAL, &[0; 32]), Err(Refusal::LaunchRule));
+        assert_eq!(oracle_ok(&g, ORACLE_MODE_HYBRID, &[0; 32]), Ok(()));
+        assert_eq!(oracle_ok(&g, ORACLE_MODE_AUTH_MARK, &[5; 32]), Ok(()), "keeper pushes");
+        assert_eq!(oracle_ok(&g, ORACLE_MODE_AUTH_MARK, &[6; 32]), Err(Refusal::LaunchRule), "creator pushes");
+        assert_eq!(oracle_ok(&g, ORACLE_MODE_EWMA_MARK, &[6; 32]), Err(Refusal::LaunchRule));
+        assert_eq!(oracle_ok(&g, 9, &[5; 32]), Err(Refusal::LaunchRule));
+        let mut h = g;
+        h.launch.allowed_oracle_modes = 1 << ORACLE_MODE_HYBRID;
+        assert_eq!(oracle_ok(&h, ORACLE_MODE_AUTH_MARK, &[5; 32]), Err(Refusal::LaunchRule), "tightened");
+        h.launch.mark_pusher = [0; 32];
+        h.launch.allowed_oracle_modes = 0;
+        assert_eq!(oracle_ok(&h, ORACLE_MODE_AUTH_MARK, &[0; 32]), Err(Refusal::LaunchRule), "no pusher set");
+        assert_eq!(gate().launch.eff_side_oi_cap_q(), BUILD_MAX_SIDE_OI_CAP_Q);
+        assert!(oi_growth_ok(10, 10, 5), "unchanged above the cap");
+        assert!(oi_growth_ok(10, 7, 5), "shrinks above the cap");
+        assert!(oi_growth_ok(0, 5, 5), "cap exactly");
+        assert!(!oi_growth_ok(0, 6, 5), "one over");
     }
 
     #[test]
@@ -455,5 +1075,154 @@ mod tests {
         assert_eq!(g.wallet_cap(&e), 100);
         e.cap_atoms = 7;
         assert_eq!(g.wallet_cap(&e), 7);
+    }
+
+    /// Council prog832 attacker PoC, as pure arithmetic: Deposit / Withdraw-without-the-suffix
+    /// cycles cannot ratchet the counter, because the next Deposit (or anyone's SYNC) sees the
+    /// capital is gone.
+    #[test]
+    fn deposit_withdraw_cycles_cannot_fill_the_counter() {
+        let g = gate();
+        let mut e = entry(true);
+        for _ in 0..10 {
+            // deposit 100 into P1 (capital before = 0: the previous 100 was withdrawn)
+            e = admit_deposit(&g, Some(&e), &P1, 0, 100).expect("never stuck");
+            assert_eq!(e.deposited_atoms, 100);
+        }
+        let i = e.slot_of(&P1).unwrap();
+        sync_slot(&mut e, i, 0);
+        assert_eq!(e.deposited_atoms, 0, "anyone's SYNC frees it");
+    }
+}
+
+/// Kani: the pure gate kernels (council prog832 finding 4). Cheap, fully decidable harnesses
+/// over symbolic u128 / u64 values; each has a `kani::cover!` so a vacuous pass is visible.
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    fn any_entry_2() -> AllowEntry {
+        // Two live slots + the rest free: enough to exercise find / free-slot / sum logic.
+        let a: u128 = kani::any();
+        let b: u128 = kani::any();
+        kani::assume(a > 0 && b > 0 && a <= u128::MAX / 2 && b <= u128::MAX / 2);
+        let mut e = AllowEntry::new([9; 32], 1, kani::any(), kani::any());
+        e.slots[0] = EntrySlot { portfolio: [1; 32], counted: a };
+        e.slots[1] = EntrySlot { portfolio: [2; 32], counted: b };
+        e.deposited_atoms = a + b;
+        e
+    }
+
+    /// Sync never raises a counter, keeps `deposited == sum(slots)` and the entry valid.
+    #[kani::proof]
+    fn kani_sync_slot_only_lowers_and_keeps_the_sum() {
+        let mut e = any_entry_2();
+        let before = e;
+        let i: usize = kani::any();
+        kani::assume(i < 2);
+        let capital: u128 = kani::any();
+        let released = sync_slot(&mut e, i, capital);
+        assert!(e.slots[i].counted <= before.slots[i].counted);
+        assert!(e.deposited_atoms + released == before.deposited_atoms);
+        assert!(e.slot_sum() == Some(e.deposited_atoms));
+        assert!(e.slots[i].counted <= capital);
+        kani::cover!(released > 0 && e.slots[i].counted > 0);
+    }
+
+    /// An admitted deposit keeps the wallet within its cap, counts exactly `amount` more than
+    /// the synced counter, and keeps `deposited == sum(slots)`.
+    #[kani::proof]
+    fn kani_admit_deposit_bounded_and_exact() {
+        let e = any_entry_2();
+        let g = BetaGate {
+            default_wallet_cap_atoms: kani::any(),
+            ..BetaGate::default()
+        };
+        let which: u8 = kani::any();
+        kani::assume(which < 3);
+        let portfolio = [which + 1; 32];
+        let capital: u128 = kani::any();
+        let amount: u128 = kani::any();
+        if let Ok(after) = admit_deposit(&g, Some(&e), &portfolio, capital, amount) {
+            assert!(e.allowed);
+            assert!(after.deposited_atoms <= g.wallet_cap(&after));
+            assert!(after.slot_sum() == Some(after.deposited_atoms));
+            assert!(e
+                .deposited_atoms
+                .checked_add(amount)
+                .map_or(true, |m| after.deposited_atoms <= m));
+            kani::cover!(amount > 0 && after.deposited_atoms > e.deposited_atoms);
+        }
+    }
+
+    /// The staleness bound and every launch bound only tighten the build bound.
+    #[kani::proof]
+    fn kani_bounds_only_tighten() {
+        let g = BetaGate {
+            max_open_oracle_age_slots: kani::any(),
+            launch: LaunchRules {
+                min_initial_margin_bps: kani::any(),
+                min_maintenance_margin_bps: kani::any(),
+                side_oi_cap_q: kani::any(),
+                max_markets_per_creator: kani::any(),
+                max_markets_total: kani::any(),
+                allowed_oracle_modes: kani::any(),
+                ..LaunchRules::default()
+            },
+            ..BetaGate::default()
+        };
+        let d: u64 = kani::any();
+        assert!(g.open_age_bound(d) <= d);
+        let r = &g.launch;
+        assert!(r.eff_min_initial_margin_bps() >= BUILD_MIN_INITIAL_MARGIN_BPS);
+        assert!(r.eff_min_maintenance_margin_bps() >= BUILD_MIN_MAINTENANCE_MARGIN_BPS);
+        assert!(r.eff_side_oi_cap_q() <= BUILD_MAX_SIDE_OI_CAP_Q && r.eff_side_oi_cap_q() > 0);
+        assert!(r.eff_max_markets_per_creator() <= BUILD_MAX_MARKETS_PER_CREATOR);
+        assert!(r.eff_max_markets_total() <= BUILD_MAX_MARKETS_TOTAL);
+        assert!(r.eff_oracle_modes() & (1 << ORACLE_MODE_MANUAL) == 0);
+        kani::cover!(g.open_age_bound(d) < d);
+    }
+
+    /// No launch with fronting, with leverage above the build bound, or a mint off the list.
+    #[kani::proof]
+    fn kani_launch_rules_hold() {
+        let mut g = BetaGate::default();
+        g.launch.collateral_mint_count = 1;
+        g.launch.collateral_mints[0] = [7; 32];
+        g.launch.min_initial_margin_bps = kani::any();
+        let p = LaunchParams {
+            initial_margin_bps: kani::any(),
+            maintenance_margin_bps: kani::any(),
+            max_front_bps: kani::any(),
+            collateral_mint: if kani::any() { [7; 32] } else { [8; 32] },
+            collateral_decimals: 0,
+        };
+        if check_launch(&g, &p).is_ok() {
+            assert!(p.max_front_bps == 0);
+            assert!(p.initial_margin_bps >= BUILD_MIN_INITIAL_MARGIN_BPS);
+            assert!(p.maintenance_margin_bps >= BUILD_MIN_MAINTENANCE_MARGIN_BPS);
+            assert!(p.collateral_mint == [7; 32]);
+            kani::cover!(true);
+        }
+    }
+
+    /// The creator / deployment counts stay within their effective limits.
+    #[kani::proof]
+    fn kani_creation_counts_bounded() {
+        let g = BetaGate {
+            markets_created: kani::any(),
+            launch: LaunchRules {
+                max_markets_per_creator: kani::any(),
+                max_markets_total: kani::any(),
+                ..LaunchRules::default()
+            },
+            ..BetaGate::default()
+        };
+        let c: u32 = kani::any();
+        if let Ok((total, mine)) = admit_creation(&g, c) {
+            assert!(total <= g.launch.eff_max_markets_total());
+            assert!(mine <= g.launch.eff_max_markets_per_creator());
+            kani::cover!(total == g.launch.eff_max_markets_total());
+        }
     }
 }
