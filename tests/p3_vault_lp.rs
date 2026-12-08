@@ -334,7 +334,6 @@ impl Env {
                 max_account_b_settlement_chunks: 1,
                 max_bankrupt_close_chunks: 1,
                 max_bankrupt_close_lifetime_slots: 100,
-                public_b_chunk_atoms: percolator::MAX_VAULT_TVL,
                 maintenance_fee_per_slot: p.maint_fee,
             };
         let init = match p.growth {
@@ -2873,13 +2872,15 @@ fn p3_init_vault_lp_former_protocol_path_is_refused() {
 // ═══════════════════════════════════════════════════════════════════════════════════════
 
 fn p2_matcher_so() -> PathBuf {
-    // Same resolution as tests/p1_fee_channel.rs: env, else the CI sibling checkout.
+    // env, else the DEPLOYED matcher line (MATCHER_DEPLOYED 2b08537, ../percolator-match), as ci.yml does.
+    // NOT ../percolator-match-p2 (4a0f696): it predates the ext-v2 inventory wire the wrapper sends and
+    // answers InvalidInstructionData after 639 CU (J-20261117-PROG-P2MATCHER-PINCHECK).
     if let Some(p) = std::env::var_os("P2_MATCHER_SO") {
         return PathBuf::from(p);
     }
     let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     p.pop();
-    p.push("percolator-match-p2/target/deploy/percolator_match.so");
+    p.push("percolator-match/target/deploy/percolator_match.so");
     assert!(p.exists(), "P2 matcher BPF not found at {p:?} (set P2_MATCHER_SO)");
     p
 }
@@ -3101,8 +3102,23 @@ impl Env {
     }
 }
 
+/// authfreeze-d5d3ee7 round 2: InitMarket births asset 0's insurance authority + operator = the stake vault_auth,
+/// FROZEN. The tests that call this exercise tag 51/56/57 with the CREATOR as the asset-0 insurance authority, a state
+/// only pre-freeze markets have: plant it (both keys = the creator, FROZEN bit cleared).
+fn af_plant_pre_freeze_creator_insurance_authority(env: &mut Env) {
+    let creator = env.admin.pubkey().to_bytes();
+    let mut acct = env.svm.get_account(&env.market).unwrap();
+    let mut p = state::read_asset_oracle_profile(&acct.data, 0).unwrap();
+    p.insurance_authority = creator;
+    p.insurance_operator = creator;
+    p._padding0[1] &= !0x10;
+    state::write_asset_oracle_profile(&mut acct.data, 0, &p).unwrap();
+    env.svm.set_account(env.market, acct).unwrap();
+}
+
 fn b12_run(bound: bool) {
     let mut env = Env::new(Params { fee_bps: 30, ..Params::default() });
+    af_plant_pre_freeze_creator_insurance_authority(&mut env);
     let admin = env.admin.insecure_clone();
     let walked_away = env.new_trader(5_000_000);
     let lp = if bound {
@@ -5347,8 +5363,10 @@ fn p3u_e1_bound_earnings_gate_checks_gross_not_the_lp_slice() {
 #[test]
 fn p3u_d_tag51_refuses_nonzero_backing_fee_on_a_bound_pot() {
     let mut ctrl = Env::new(Params::default());
+    af_plant_pre_freeze_creator_insurance_authority(&mut ctrl);
     ctrl.sec_set_backing_fee(0, 100, 0).expect("control: unbound market takes a backing fee policy");
     let mut env = Env::new(Params::default());
+    af_plant_pre_freeze_creator_insurance_authority(&mut env);
     let _lp = env.bind(1_000);
     for d in [0u16, 1] {
         err_has(&env.sec_set_backing_fee(d, 100, 0), PercolatorError::VaultLpAlreadyBound);
@@ -5366,6 +5384,7 @@ fn p3u_d_tag51_refuses_nonzero_backing_fee_on_a_bound_pot() {
 fn p3u_d_bind_refused_while_a_pot_has_a_backing_fee_policy() {
     for d in [0u16, 1] {
         let mut env = Env::new(Params::default());
+        af_plant_pre_freeze_creator_insurance_authority(&mut env);
         env.sec_set_backing_fee(d, 100, 0).expect("policy on the unbound pot");
         let admin = env.admin.insecure_clone();
         let m = env.matcher;
@@ -7413,6 +7432,61 @@ fn f2_world2() -> (Env, Lp, Vec<Trader>, Trader) {
     (env, lp, ts, h)
 }
 
+/// A matched liquidation (tag 5 with the bound vault LP appended) reshapes the vault LP outside
+/// any matcher. The crank handler applies the band-forced-close policy to it (matcher capability
+/// invalidated, `position_epoch` NOT advanced); the instruction-level port135 sweep must not then
+/// advance it anyway. Otherwise every trade a user signed against the vault LP's epoch before an
+/// unrelated liquidation is refused with `EngineStale`, on every liquidation in a cascade.
+#[test]
+fn f2_matched_liquidation_keeps_the_vault_lp_position_epoch() {
+    let (mut env, lp, t) = f2_world();
+    // A second user builds a TradeCpi against the vault LP before the liquidation lands.
+    let u = env.new_trader(5_000_000);
+    let (u_id, _, u_epoch) = env.identity(u.portfolio);
+    let (lp_id, lp_seq, lp_epoch0) = env.identity(lp.portfolio);
+    let lp_pos0 = env.position(lp.portfolio);
+    f2_liquidate(&mut env, &t, Some(lp.portfolio));
+    assert_ne!(env.position(lp.portfolio), lp_pos0, "fixture: the close was matched against the vault LP");
+    // The user's trade, built against the pre-liquidation epoch, still lands.
+    let (cfg, _) = env.market_state();
+    let market_id =
+        state::read_market_trade_preflight(&env.svm.get_account(&env.market).unwrap().data, 0).unwrap().3;
+    let kp = u.kp.insecure_clone();
+    env.svm.expire_blockhash();
+    env.send(
+        ProgInstruction::TradeCpi {
+            account_a_portfolio_id: u_id,
+            account_a_position_epoch: u_epoch,
+            account_b_portfolio_id: lp_id,
+            account_b_position_epoch: lp_epoch0,
+            market_id,
+            account_b_matcher_sequence: lp_seq,
+            asset_index: 0,
+            size_q: POS,
+            fee_bps: cfg.trade_fee_base_bps,
+            limit_price: 0,
+            backing_fee_cap_bps: 10_000,
+        },
+        vec![
+            AccountMeta::new(u.kp.pubkey(), true),
+            AccountMeta::new(env.market, false),
+            AccountMeta::new(u.portfolio, false),
+            AccountMeta::new(lp.portfolio, false),
+            AccountMeta::new_readonly(env.matcher, false),
+            AccountMeta::new(lp.ctx, false),
+            AccountMeta::new_readonly(lp.delegate, false),
+        ],
+        &[&kp],
+    )
+    .expect("a trade signed against the vault LP before the liquidation still lands");
+    let (_, _, lp_epoch1) = env.identity(lp.portfolio);
+    assert_eq!(
+        lp_epoch1, lp_epoch0,
+        "a matched liquidation must not advance the vault LP's position_epoch"
+    );
+    env.assert_conserved("matched liquidation keeps the LP epoch");
+}
+
 #[test]
 fn f2_regression_tag5_sequential_matched_liquidations_then_opens_both_ways() {
     let (mut env, lp, ts, h) = f2_world2();
@@ -7622,4 +7696,93 @@ fn audit660_f4101_crank_never_grows_a_non_portfolio_program_account() {
     // The ledger and registry still pass their own exact-length checks: Earn deposits work.
     let d2 = env.new_depositor();
     env.earn_deposit(&d2, 1_000_000, None).expect("ledger + registry still usable after the attack");
+}
+
+/// #749 (fork-only path): VaultLpSettleResolved (tag 101) is permissionless and its payout goes to
+/// the junior owner's token account. A stranger cannot route that payout to the creator's
+/// secondary mint; the junior owner itself, signing as the caller, may.
+#[test]
+fn issue749_settle_resolved_junior_payout_is_primary_mint_unless_the_junior_signs() {
+    let run = |caller_is_junior: bool| -> Result<(), String> {
+        let mut env = Env::new(Params::default());
+        let admin = env.admin.insecure_clone();
+        // Tag 60 (vault still empty): a secondary mint of the creator's making.
+        let junk = Pubkey::new_unique();
+        env.svm
+            .set_account(
+                junk,
+                Account {
+                    lamports: 1_000_000_000,
+                    data: make_mint_data(),
+                    owner: spl_token::ID,
+                    executable: false,
+                    rent_epoch: 0,
+                },
+            )
+            .unwrap();
+        let authority_epoch =
+            state::read_asset_control_sequences(&env.svm.get_account(&env.market).unwrap().data, 0)
+                .unwrap()
+                .authority_epoch;
+        let mint = env.mint;
+        let market = env.market;
+        env.send(
+            ProgInstruction::UpdateBaseUnitMints {
+                primary_mint: mint.to_bytes(),
+                secondary_mint: junk.to_bytes(),
+                authority_epoch,
+            },
+            vec![
+                AccountMeta::new(admin.pubkey(), true),
+                AccountMeta::new(market, false),
+                AccountMeta::new_readonly(mint, false),
+                AccountMeta::new_readonly(junk, false),
+            ],
+            &[&admin],
+        )
+        .expect("tag 60 on an empty vault");
+        let lp = env.bind(1_000);
+        let d = env.new_depositor();
+        env.earn_deposit(&d, 10_000_000, Some(lp.portfolio)).expect("earn");
+        env.junior_deposit_as(&admin, lp.portfolio, 20_000_000).expect("junior");
+        env.resolve();
+        let junk_vault = canonical_vault_ata(&env.vault_authority, &junk);
+        env.svm
+            .set_account(
+                junk_vault,
+                Account {
+                    lamports: 1_000_000_000,
+                    data: make_token_data(junk, env.vault_authority, 20_000_000),
+                    owner: spl_token::ID,
+                    executable: false,
+                    rent_epoch: 0,
+                },
+            )
+            .unwrap();
+        let junk_dest = env.token_account(junk, admin.pubkey(), 0);
+        let caller = if caller_is_junior { admin.insecure_clone() } else { Keypair::new() };
+        env.svm.airdrop(&caller.pubkey(), 10_000_000_000).unwrap();
+        env.svm.expire_blockhash();
+        env.send(
+            ProgInstruction::VaultLpSettleResolved { topup: 0 },
+            vec![
+                AccountMeta::new(caller.pubkey(), true),
+                AccountMeta::new(env.market, false),
+                AccountMeta::new_readonly(env.registry, false),
+                AccountMeta::new(env.vault_lp, false),
+                AccountMeta::new(lp.portfolio, false),
+                AccountMeta::new(env.ledger, false),
+                AccountMeta::new_readonly(env.sibling, false),
+                AccountMeta::new(junk_dest, false),
+                AccountMeta::new(junk_vault, false),
+                AccountMeta::new_readonly(env.vault_authority, false),
+                AccountMeta::new_readonly(spl_token::ID, false),
+                AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
+            ],
+            &[&caller],
+        )
+    };
+    let stranger = run(false);
+    err_has(&stranger, PercolatorError::InvalidMint);
+    run(true).expect("the junior owner, signing, may name the secondary mint");
 }
