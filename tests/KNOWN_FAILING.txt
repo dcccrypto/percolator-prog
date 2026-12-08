@@ -57,12 +57,13 @@
 #    2  v16_nft_e2e                                  [UNDIAGNOSED - tracked]
 #
 # Reducing this list is tracked work, not a licence to ignore failures.
-# 2026-12-08 (v22dev/dev-prog, KNOWN_FAILING triage, readiness item 6): 12 entries REMOVED, they pass.
+# 2026-12-08 (v22dev/dev-prog, KNOWN_FAILING triage, readiness item 6): 13 entries REMOVED, they pass.
 # The "19 x sol_invoke_signed not available" cause above was wrong (the default host stub returns Ok).
 # Measured causes, fixed in tests/v16_wrapper.rs WITHOUT touching src/ or weakening a check:
 #   - the harness served no Clock; WithdrawInsurance / WithdrawInsuranceAsset read Clock::get()? and
 #     fail closed (F-1, #395) -> the harness now serves the market's current_slot to those two only;
-#   - ClosePortfolio rent goes to the writable CLOSER since #398 (tests asserted the market slab);
+#   - ClosePortfolio rent goes to the writable CLOSER since #398 (tests asserted the market slab; the
+#     shared close_portfolio helper now passes the closer writable); creator fees are per asset (GH#420);
 #   - SyncMaintenanceFee no longer auto-closes / takes rent (VULN-03, #393; tests pinned the old
 #     behaviour), and a cranker reward needs the cranker owner's signature at [3];
 #   - a fresh zeroed canonical backing ledger per call lost the top-up's state (one PDA = one account);
@@ -75,7 +76,6 @@
 #   - asset 0's insurance keys are the stake vault_auth PDA (authfreeze-d5d3ee7): ledger tests place a
 #     signable key; CloseSlab leaves a 16-byte tombstone, not zeroes.
 # The remaining v16_wrapper entries have measured causes in ~/v22launch-1208/devnet/out/dev-prog.md.
-v16_wrapper_fee_redirect_policy_is_admin_gated_and_trade_fees_bypass_domain_budgets
 v16_wrapper_insurance_policy_deposit_only_leaves_fee_growth_behind
 v16_wrapper_insurance_policy_enforces_bps_cap_and_cooldown
 v16_wrapper_resolved_insurance_authority_can_withdraw_all_remaining_insurance

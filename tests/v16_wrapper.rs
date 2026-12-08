@@ -1658,6 +1658,9 @@ fn close_portfolio(
     portfolio: &mut TestAccount,
 ) {
     let (portfolio_id, expected_sequence, position_epoch) = portfolio_identity(portfolio);
+    // #398: the rent goes to the closer, which must be writable (a real client passes the owner's
+    // wallet writable as the fee payer).
+    closer.is_writable = true;
     run_ix(
         Instruction::ClosePortfolio {
             portfolio_id,
