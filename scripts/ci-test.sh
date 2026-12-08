@@ -180,6 +180,12 @@ echo "::group::build wrapper BPF"
 # matcher d4d4f1c):
 #   --no-default-features : passed=596 failed=30  -> 9 NEW failures vs the allowlist
 #   --features devnet     : passed=603 failed=21  -> exact allowlist match, 0 new, 0 stale
+# v22dev item 5 (dev-gate): the BETA-GATE build (`--features devnet,beta-gate`, the devnet beta
+# RC) for tests/dev_gate_beta_gate.rs, copied aside BEFORE the plain devnet build below
+# overwrites target/deploy/percolator_prog.so. Every other suite runs the plain devnet build.
+cargo build-sbf --features devnet,beta-gate || exit 1
+cp target/deploy/percolator_prog.so target/deploy/percolator_prog_beta_gate.so || exit 1
+echo "  built beta-gate wrapper: target/deploy/percolator_prog_beta_gate.so ($(wc -c < target/deploy/percolator_prog_beta_gate.so | tr -d ' ') B)"
 cargo build-sbf --features devnet || exit 1
 echo "::endgroup::"
 

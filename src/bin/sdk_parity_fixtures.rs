@@ -205,6 +205,8 @@ fn variant_name(ix: &Instruction) -> &'static str {
         // v2.2 growth round 2 (R2.1 item 4), tag 123.
         Instruction::SetDepthSource { .. } => "SetDepthSource",
         Instruction::LevGuard { .. } => "LevGuard",
+        Instruction::BetaGate { .. } => "BetaGate",
+        Instruction::BetaAllowlist { .. } => "BetaAllowlist",
     }
 }
 

@@ -94,6 +94,11 @@ pub mod insurance_auth_freeze_v22;
 /// In-place db019142 (4059 B) → 514e416d (4107 B) market rewrite (tag 126).
 pub mod migrate_market_4107;
 
+/// v22dev item 5 (dev-gate, 2026-12-08): the beta gate (tags 127 / 128, PDA kinds 20 / 21):
+/// allowlist + role, global / per-wallet deposit caps, protocol reduce-only switch, InitMarket
+/// gate. Enforced only in a `beta-gate` build. Pure layouts and admission rules.
+pub mod beta_gate_v22;
+
 pub mod constants {
     use core::mem::size_of;
     use percolator::{
@@ -699,6 +704,17 @@ pub mod constants {
     /// Wire `[130, asset_index:u16, now_slot:u64]`; accounts `[0] cranker (signer, pays only)`,
     /// `[1] market (w)`, `[2] portfolio (w)`. No owner signature, no counterparty.
     pub const TAG_CLOSE_RECOVERY_LEG_AT_MARK: u8 = 130;
+    /// v22dev item 5 (dev-gate): the beta gate's config instruction (ops in
+    /// `beta_gate_v22::OP_*`). Op 0 upgrade authority; ops 1/2 the gate admin; op 3 the
+    /// guardian or admin (reduce-only ON only). Enforcement only in a `beta-gate` build; an
+    /// ungated build refuses both tags (`BetaGateInvalid`).
+    pub const TAG_BETA_GATE: u8 = 127;
+    /// v22dev item 5: set one wallet's allowlist entry (the gate's `allowlist_authority`).
+    pub const TAG_BETA_ALLOWLIST: u8 = 128;
+    /// v22dev item 5: `BetaGateV22` at `["beta_gate"]` (one per deployment).
+    pub const KIND_BETA_GATE: u8 = 20;
+    /// v22dev item 5: `BetaAllowEntryV22` at `["beta_allow", wallet]`.
+    pub const KIND_BETA_ALLOWLIST: u8 = 21;
     /// prog#587: `CreatorFeePayeeV22` at `["creator_fee_payee", market, asset_index_le]`.
     pub const KIND_CREATOR_FEE_PAYEE: u8 = 19;
     /// Mainnet builds refuse a risk-increasing fill on ANY clamp-enforced growth asset without a
@@ -741,7 +757,7 @@ pub mod constants {
         }
         true
     }
-    pub const ALL_NAMED_TAGS: [u8; 42] = [
+    pub const ALL_NAMED_TAGS: [u8; 44] = [
         TAG_SET_ASSET_RISK_LIMITS, TAG_INIT_VAULT_LP, TAG_VAULT_LP_SET_MATCHER,
         TAG_DEPOSIT_JUNIOR_TRANCHE, TAG_WITHDRAW_JUNIOR_TRANCHE, TAG_VAULT_LP_RECALL,
         TAG_SET_VAULT_LP_RISK, TAG_VAULT_LP_CONVERT_PNL, TAG_VAULT_LP_SETTLE_RESOLVED,
@@ -756,7 +772,7 @@ pub mod constants {
         // padding entries (distinct sentinels above any real tag) keep the array length fixed
         TAG_EVICT_AND_TRADE_CPI, TAG_PROPOSE_G9_FEED_ALLOWLIST, TAG_COMMIT_G9_FEED_ALLOWLIST,
         TAG_INIT_LP_SHARE_METADATA, TAG_SET_DEPTH_SOURCE, TAG_LEV_GUARD, TAG_SET_CREATOR_FEE_PAYEE, TAG_MIGRATE_MARKET_LAYOUT,
-        TAG_CLOSE_RECOVERY_LEG_AT_MARK,
+        TAG_CLOSE_RECOVERY_LEG_AT_MARK, TAG_BETA_GATE, TAG_BETA_ALLOWLIST,
     ];
     const _: () = assert!(all_distinct_u8(&ALL_NAMED_TAGS), "duplicate instruction tag");
     pub const MARKET_GROUP_LEN: usize = size_of::<MarketGroupV16HeaderAccount>();
@@ -2103,10 +2119,35 @@ VaultLpMultiAssetMarket,
         /// matcher LP of a CPI fill, nor for a forced close. Custom(140); 139 is #820's
         /// `MaxFrontBpsInvalid`. SDK agent: `OracleStaleOpen = 140`.
         OracleStaleOpen = 140,
+        // ── v22dev item 5 (dev-gate) beta gate, 141..=146 (ledger v22-allocations.md) ──
+        /// Beta gate: the signing wallet has no allowlist entry (`["beta_allow", wallet]`) or it
+        /// is `allowed = 0`, on a trader Deposit, an Earn / LP / bond deposit or an OPENING fill.
+        /// Custom(141). SDK agent: `BetaNotAllowlisted = 141`.
+        BetaNotAllowlisted = 141,
+        /// Beta gate: the wallet's net trader deposits would exceed its cap. Custom(142).
+        BetaWalletDepositCap = 142,
+        /// Beta gate: the deployment's net trader deposits would exceed the global cap.
+        /// Custom(143).
+        BetaGlobalDepositCap = 143,
+        /// Beta gate: the protocol reduce-only switch is on; an opening fill is refused.
+        /// Custom(144).
+        BetaReduceOnly = 144,
+        /// Beta gate: a required gate account is missing / not the gate PDA / not initialised; a
+        /// bad tag-127/128 op, payload or signer; an opening fill on an asset with no side OI cap;
+        /// or tag 127/128 on a build without the `beta-gate` feature. Custom(145).
+        BetaGateInvalid = 145,
+        /// Beta gate: InitMarket signed by anyone but the gate `admin`. Custom(146).
+        BetaAdminOnly = 146,
     }
     const _: () = assert!(PercolatorError::CloseSlabAuxRentOpen as u32 == 137);
     const _: () = assert!(PercolatorError::InsuranceAuthorityFrozen as u32 == 138);
     const _: () = assert!(PercolatorError::OracleStaleOpen as u32 == 140);
+    const _: () = assert!(PercolatorError::BetaNotAllowlisted as u32 == 141);
+    const _: () = assert!(PercolatorError::BetaWalletDepositCap as u32 == 142);
+    const _: () = assert!(PercolatorError::BetaGlobalDepositCap as u32 == 143);
+    const _: () = assert!(PercolatorError::BetaReduceOnly as u32 == 144);
+    const _: () = assert!(PercolatorError::BetaGateInvalid as u32 == 145);
+    const _: () = assert!(PercolatorError::BetaAdminOnly as u32 == 146);
     const _: () = assert!(PercolatorError::CreatorFeePayeeInvalid as u32 == 136);
     const _: () = assert!(PercolatorError::DepthInputInvalid as u32 == 128);
     const _: () = assert!(PercolatorError::DepthSourceInvalid as u32 == 129);
@@ -2133,7 +2174,7 @@ VaultLpMultiAssetMarket,
     const _: () = assert!(PercolatorError::InsuranceBackstopRefused as u32 == 116);
     /// v2.2 combined release: every error code of the Phase 2b / v2.2 block, pinned DISTINCT at
     /// compile time (rustc also rejects duplicate enum discriminants; this keeps the claim visible).
-    const V22_ERROR_CODES: [u32; 33] = [
+    const V22_ERROR_CODES: [u32; 39] = [
         PercolatorError::GrowthUtilisationFeeRequiresTradeCpi as u32,
         PercolatorError::VaultLpAllocateRefused as u32,
         101, 102, 103,
@@ -2163,6 +2204,12 @@ VaultLpMultiAssetMarket,
         PercolatorError::DepthSourceInvalid as u32,
         PercolatorError::GrowthTierConfigInvalid as u32,
         PercolatorError::OracleStaleOpen as u32,
+        PercolatorError::BetaNotAllowlisted as u32,
+        PercolatorError::BetaWalletDepositCap as u32,
+        PercolatorError::BetaGlobalDepositCap as u32,
+        PercolatorError::BetaReduceOnly as u32,
+        PercolatorError::BetaGateInvalid as u32,
+        PercolatorError::BetaAdminOnly as u32,
     ];
     const fn all_distinct_u32(a: &[u32]) -> bool {
         let mut i = 0;
@@ -10299,6 +10346,35 @@ pub mod ix {
         /// `t0 u64` (0 = now); op 1: `key [32]`; op 2: `j_dump u16, m_ind u16, l_cap u16,
         /// n_mult u16`; ops 3 / 4 / 5: nothing.
         LevGuard { op: u8, t0: u64, key: [u8; 32], report: [u16; 4] },
+        /// v22dev item 5 (dev-gate), tag 127: the beta gate config (`beta_gate_v22::OP_*`).
+        /// Wire `[127][op u8]` then
+        /// op 0 INIT: `admin[32] allowlist_authority[32] guardian[32] flags u8
+        ///   global_deposit_cap_atoms u128 default_wallet_cap_atoms u128
+        ///   max_open_oracle_age_slots u64` (137 B payload);
+        /// op 1 SET_LIMITS: `flags u8 global_deposit_cap_atoms u128 default_wallet_cap_atoms u128
+        ///   max_open_oracle_age_slots u64` (41 B);
+        /// op 2 SET_ROLES: `admin[32] allowlist_authority[32] guardian[32]` (96 B);
+        /// op 3 REDUCE_ONLY_ON: nothing.
+        /// Accounts: op 0 `[0]` upgrade authority (signer, w, pays rent) · `[1]` program data ·
+        /// `[2]` gate PDA `["beta_gate"]` (w) · `[3]` system program. Ops 1-3: `[0]` admin (ops
+        /// 1/2) or guardian/admin (op 3) signer · `[1]` gate PDA (w). Unused fields encode as 0.
+        BetaGate {
+            op: u8,
+            admin: [u8; 32],
+            allowlist_authority: [u8; 32],
+            guardian: [u8; 32],
+            flags: u8,
+            global_deposit_cap_atoms: u128,
+            default_wallet_cap_atoms: u128,
+            max_open_oracle_age_slots: u64,
+        },
+        /// v22dev item 5 (dev-gate), tag 128: create / update one wallet's allowlist entry.
+        /// Wire `[128][wallet 32][allowed u8 (0/1)][cap_atoms u128]` (49 B payload;
+        /// `cap_atoms` 0 = the gate's default wallet cap). Accounts: `[0]` the gate's
+        /// `allowlist_authority` (signer, w, pays rent) · `[1]` gate PDA · `[2]` entry PDA
+        /// `["beta_allow", wallet]` (w) · `[3]` system program. Never touches funds or the
+        /// entry's deposit counter.
+        BetaAllowlist { wallet: [u8; 32], allowed: u8, cap_atoms: u128 },
     }
 
     impl Instruction {
@@ -11197,6 +11273,52 @@ pub mod ix {
                         market_id: read_u64(&mut rest)?,
                     }
                 }
+                crate::constants::TAG_BETA_GATE => {
+                    use crate::beta_gate_v22 as bg;
+                    let op = read_u8(&mut rest)?;
+                    let mut ix = Self::BetaGate {
+                        op,
+                        admin: [0u8; 32],
+                        allowlist_authority: [0u8; 32],
+                        guardian: [0u8; 32],
+                        flags: 0,
+                        global_deposit_cap_atoms: 0,
+                        default_wallet_cap_atoms: 0,
+                        max_open_oracle_age_slots: 0,
+                    };
+                    if let Self::BetaGate {
+                        admin,
+                        allowlist_authority,
+                        guardian,
+                        flags,
+                        global_deposit_cap_atoms,
+                        default_wallet_cap_atoms,
+                        max_open_oracle_age_slots,
+                        ..
+                    } = &mut ix
+                    {
+                        if op == bg::OP_INIT || op == bg::OP_SET_ROLES {
+                            *admin = read_bytes32(&mut rest)?;
+                            *allowlist_authority = read_bytes32(&mut rest)?;
+                            *guardian = read_bytes32(&mut rest)?;
+                        }
+                        if op == bg::OP_INIT || op == bg::OP_SET_LIMITS {
+                            *flags = read_u8(&mut rest)?;
+                            *global_deposit_cap_atoms = read_u128(&mut rest)?;
+                            *default_wallet_cap_atoms = read_u128(&mut rest)?;
+                            *max_open_oracle_age_slots = read_u64(&mut rest)?;
+                        }
+                        if op > bg::OP_REDUCE_ONLY_ON {
+                            return Err(ProgramError::InvalidInstructionData);
+                        }
+                    }
+                    ix
+                }
+                crate::constants::TAG_BETA_ALLOWLIST => Self::BetaAllowlist {
+                    wallet: read_bytes32(&mut rest)?,
+                    allowed: read_u8(&mut rest)?,
+                    cap_atoms: read_u128(&mut rest)?,
+                },
                 _ => return Err(ProgramError::InvalidInstructionData),
             };
             if !rest.is_empty() {
@@ -12419,6 +12541,41 @@ pub mod ix {
                         }
                         _ => {}
                     }
+                }
+                Self::BetaGate {
+                    op,
+                    admin,
+                    allowlist_authority,
+                    guardian,
+                    flags,
+                    global_deposit_cap_atoms,
+                    default_wallet_cap_atoms,
+                    max_open_oracle_age_slots,
+                } => {
+                    use crate::beta_gate_v22 as bg;
+                    out.push(crate::constants::TAG_BETA_GATE);
+                    out.push(op);
+                    if op == bg::OP_INIT || op == bg::OP_SET_ROLES {
+                        out.extend_from_slice(&admin);
+                        out.extend_from_slice(&allowlist_authority);
+                        out.extend_from_slice(&guardian);
+                    }
+                    if op == bg::OP_INIT || op == bg::OP_SET_LIMITS {
+                        out.push(flags);
+                        push_u128(&mut out, global_deposit_cap_atoms);
+                        push_u128(&mut out, default_wallet_cap_atoms);
+                        push_u64(&mut out, max_open_oracle_age_slots);
+                    }
+                }
+                Self::BetaAllowlist {
+                    wallet,
+                    allowed,
+                    cap_atoms,
+                } => {
+                    out.push(crate::constants::TAG_BETA_ALLOWLIST);
+                    out.extend_from_slice(&wallet);
+                    out.push(allowed);
+                    push_u128(&mut out, cap_atoms);
                 }
             }
             out
@@ -14505,6 +14662,8 @@ pub mod lag_policy {
             Instruction::CommitG9FeedAllowlist => entry("CommitG9FeedAllowlist", LagPolicy::MarkFree, "upgrade-authority config (timelock commit)"),
             Instruction::InitLpShareMetadata { .. } => entry("InitLpShareMetadata", LagPolicy::MarkFree, "tag 122: writes the share mint's Metaplex name; reads no price, moves no value"),
             Instruction::SetDepthSource { .. } => entry("SetDepthSource", LagPolicy::MarkFree, "tag 123: upgrade-authority pin of the DEX depth source; reads no price, moves no value"),
+            Instruction::BetaGate { .. } => entry("BetaGate", LagPolicy::MarkFree, "tag 127: beta gate config; moves no value and reads no price"),
+            Instruction::BetaAllowlist { .. } => entry("BetaAllowlist", LagPolicy::MarkFree, "tag 128: one allowlist entry; moves no value and reads no price"),
             Instruction::LevGuard { .. } => entry("LevGuard", LagPolicy::Gated, "tag 124: guard config / reports / samples move no value; op 5 (W1) is a forced bilateral reduce at P_last, refused while the asset lags (as tag 118)"),
         }
     }
@@ -16354,11 +16513,17 @@ pub mod processor {
             _ => None,
         };
         let ix = Instruction::decode(instruction_data)?;
+        // v22dev item 5: a `beta-gate` build strips the trailing gate accounts, admits InitMarket
+        // and deposits, and snapshots what the post-body opening-fill check needs.
+        #[cfg(feature = "beta-gate")]
+        let (accounts, beta_post) = beta_gate_pre(program_id, accounts, &ix)?;
         // port135 (upstream 0c5d4f4f, att645 F1/F1b): the instruction-level out-of-matcher
         // position sweep. See `out_of_matcher_sweep_snapshot`.
         let sweep = out_of_matcher_sweep_snapshot(program_id, accounts, &ix);
         dispatch_decoded(program_id, accounts, ix)?;
         out_of_matcher_sweep_apply(accounts, sweep)?;
+        #[cfg(feature = "beta-gate")]
+        beta_gate_post(program_id, beta_post)?;
         if let Some(before) = reserve {
             resolved_receipt_reserve_check(program_id, accounts, &before)?;
         }
@@ -16696,6 +16861,36 @@ pub mod processor {
                 },
             ),
             Instruction::InitPortfolio => handle_init_portfolio(program_id, accounts),
+            Instruction::BetaGate {
+                op,
+                admin,
+                allowlist_authority,
+                guardian,
+                flags,
+                global_deposit_cap_atoms,
+                default_wallet_cap_atoms,
+                max_open_oracle_age_slots,
+            } => handle_beta_gate(
+                program_id,
+                accounts,
+                op,
+                crate::beta_gate_v22::BetaGate {
+                    flags,
+                    bump: 0,
+                    admin,
+                    allowlist_authority,
+                    guardian,
+                    global_deposit_cap_atoms,
+                    global_deposited_atoms: 0,
+                    default_wallet_cap_atoms,
+                    max_open_oracle_age_slots,
+                },
+            ),
+            Instruction::BetaAllowlist {
+                wallet,
+                allowed,
+                cap_atoms,
+            } => handle_beta_allowlist(program_id, accounts, wallet, allowed, cap_atoms),
             Instruction::Deposit {
                 portfolio_id,
                 expected_sequence,
@@ -52511,6 +52706,580 @@ pub mod processor {
         }
         let data = program_data_ai.try_borrow_data()?;
         parse_program_data_upgrade_authority_bytes(&data)
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════════════════════
+    // v22dev item 5 (dev-gate, 2026-12-08): the BETA GATE. Tags 127 / 128 (config, allowlist)
+    // and, in a `beta-gate` build only, the instruction-boundary enforcement
+    // (`beta_gate_pre` before the body, `beta_gate_post` after it). Pure rules and layouts:
+    // `crate::beta_gate_v22`. Exits are never gated (see that module's doc).
+    // ═══════════════════════════════════════════════════════════════════════════════════════
+
+    #[cfg_attr(not(feature = "beta-gate"), allow(dead_code))]
+    fn beta_err(r: crate::beta_gate_v22::Refusal) -> ProgramError {
+        use crate::beta_gate_v22::Refusal as R;
+        match r {
+            R::NotAllowlisted => PercolatorError::BetaNotAllowlisted,
+            R::WalletDepositCap => PercolatorError::BetaWalletDepositCap,
+            R::GlobalDepositCap => PercolatorError::BetaGlobalDepositCap,
+            R::ReduceOnly => PercolatorError::BetaReduceOnly,
+            R::GateInvalid => PercolatorError::BetaGateInvalid,
+            R::AdminOnly => PercolatorError::BetaAdminOnly,
+        }
+        .into()
+    }
+
+    fn beta_invalid() -> ProgramError {
+        PercolatorError::BetaGateInvalid.into()
+    }
+
+    /// The wrapper's 16-byte account header for a gate PDA (magic, layout version, kind).
+    fn beta_write_header(data: &mut [u8], kind: u8) {
+        data[0..8].copy_from_slice(&constants::MAGIC.to_le_bytes());
+        data[8..10].copy_from_slice(&constants::VERSION.to_le_bytes());
+        data[10] = kind;
+        data[11..constants::HEADER_LEN].fill(0);
+    }
+
+    /// Magic + kind only (not the layout VERSION: a later market-layout bump must not orphan the
+    /// gate PDAs, whose own body carries its own version byte).
+    fn beta_header_ok(data: &[u8], kind: u8) -> bool {
+        data.len() >= constants::HEADER_LEN
+            && data[0..8] == constants::MAGIC.to_le_bytes()
+            && data[10] == kind
+    }
+
+    /// The gate in `ai`, verified: owned by this program, kind 20, a valid body, and the
+    /// account IS `["beta_gate"]` (with the stored bump).
+    fn beta_gate_read(
+        program_id: &Pubkey,
+        ai: &AccountInfo,
+    ) -> Result<crate::beta_gate_v22::BetaGate, ProgramError> {
+        use crate::beta_gate_v22 as bg;
+        if ai.owner != program_id {
+            return Err(beta_invalid());
+        }
+        let data = ai.try_borrow_data()?;
+        if data.len() < bg::GATE_ACCOUNT_LEN || !beta_header_ok(&data, constants::KIND_BETA_GATE) {
+            return Err(beta_invalid());
+        }
+        let g = bg::BetaGate::decode_body(&data[bg::HEADER_LEN..]).ok_or_else(beta_invalid)?;
+        let addr = Pubkey::create_program_address(&[bg::GATE_SEED, &[g.bump]], program_id)
+            .map_err(|_| beta_invalid())?;
+        if addr != *ai.key {
+            return Err(beta_invalid());
+        }
+        Ok(g)
+    }
+
+    fn beta_gate_write(ai: &AccountInfo, g: &crate::beta_gate_v22::BetaGate) -> ProgramResult {
+        use crate::beta_gate_v22 as bg;
+        if !ai.is_writable {
+            return Err(beta_invalid());
+        }
+        let mut data = ai.try_borrow_mut_data()?;
+        g.encode_body(&mut data[bg::HEADER_LEN..bg::GATE_ACCOUNT_LEN]);
+        Ok(())
+    }
+
+    /// The allowlist entry in `ai`, verified: owned by this program, kind 21, a valid body, and
+    /// the account IS `["beta_allow", entry.wallet]` (with the stored bump).
+    fn beta_entry_read(
+        program_id: &Pubkey,
+        ai: &AccountInfo,
+    ) -> Result<crate::beta_gate_v22::AllowEntry, ProgramError> {
+        use crate::beta_gate_v22 as bg;
+        if ai.owner != program_id {
+            return Err(beta_invalid());
+        }
+        let data = ai.try_borrow_data()?;
+        if data.len() < bg::ENTRY_ACCOUNT_LEN
+            || !beta_header_ok(&data, constants::KIND_BETA_ALLOWLIST)
+        {
+            return Err(beta_invalid());
+        }
+        let e = bg::AllowEntry::decode_body(&data[bg::HEADER_LEN..]).ok_or_else(beta_invalid)?;
+        let addr = Pubkey::create_program_address(&[bg::ENTRY_SEED, &e.wallet, &[e.bump]], program_id)
+            .map_err(|_| beta_invalid())?;
+        if addr != *ai.key {
+            return Err(beta_invalid());
+        }
+        Ok(e)
+    }
+
+    fn beta_entry_write(ai: &AccountInfo, e: &crate::beta_gate_v22::AllowEntry) -> ProgramResult {
+        use crate::beta_gate_v22 as bg;
+        if !ai.is_writable {
+            return Err(beta_invalid());
+        }
+        let mut data = ai.try_borrow_mut_data()?;
+        e.encode_body(&mut data[bg::HEADER_LEN..bg::ENTRY_ACCOUNT_LEN]);
+        Ok(())
+    }
+
+    /// Tag 127. See `Instruction::BetaGate`. Refused on a build without `beta-gate`.
+    #[inline(never)]
+    fn handle_beta_gate<'a>(
+        program_id: &Pubkey,
+        accounts: &'a [AccountInfo<'a>],
+        op: u8,
+        new: crate::beta_gate_v22::BetaGate,
+    ) -> ProgramResult {
+        use crate::beta_gate_v22 as bg;
+        if !cfg!(feature = "beta-gate") {
+            return Err(beta_invalid());
+        }
+        if op == bg::OP_INIT {
+            let ua = account(accounts, 0)?;
+            let program_data_ai = account(accounts, 1)?;
+            let gate_ai = account(accounts, 2)?;
+            let system_program_ai = account(accounts, 3)?;
+            expect_signer(ua)?;
+            expect_writable(ua)?;
+            expect_writable(gate_ai)?;
+            let (program_data_key, _) = derive_program_data_address(program_id);
+            expect_key(program_data_ai, &program_data_key)?;
+            if read_program_data_upgrade_authority(program_data_ai)? != Some(*ua.key) {
+                return Err(PercolatorError::Unauthorized.into());
+            }
+            expect_key(system_program_ai, &system_program::ID)?;
+            let (addr, bump) = Pubkey::find_program_address(&[bg::GATE_SEED], program_id);
+            if addr != *gate_ai.key {
+                return Err(beta_invalid());
+            }
+            let mut g = new;
+            g.bump = bump;
+            g.global_deposited_atoms = 0;
+            if !g.valid() {
+                return Err(beta_invalid());
+            }
+            create_pda_account(
+                ua,
+                gate_ai,
+                system_program_ai,
+                bg::GATE_ACCOUNT_LEN,
+                program_id,
+                &[bg::GATE_SEED, &[bump]],
+            )?;
+            let mut data = gate_ai.try_borrow_mut_data()?;
+            beta_write_header(&mut data, constants::KIND_BETA_GATE);
+            g.encode_body(&mut data[bg::HEADER_LEN..bg::GATE_ACCOUNT_LEN]);
+            return Ok(());
+        }
+        let signer = account(accounts, 0)?;
+        let gate_ai = account(accounts, 1)?;
+        expect_signer(signer)?;
+        expect_writable(gate_ai)?;
+        let mut g = beta_gate_read(program_id, gate_ai)?;
+        let who = signer.key.to_bytes();
+        match op {
+            bg::OP_SET_LIMITS => {
+                if who != g.admin {
+                    return Err(PercolatorError::Unauthorized.into());
+                }
+                g.flags = new.flags;
+                g.global_deposit_cap_atoms = new.global_deposit_cap_atoms;
+                g.default_wallet_cap_atoms = new.default_wallet_cap_atoms;
+                g.max_open_oracle_age_slots = new.max_open_oracle_age_slots;
+            }
+            bg::OP_SET_ROLES => {
+                if who != g.admin {
+                    return Err(PercolatorError::Unauthorized.into());
+                }
+                g.admin = new.admin;
+                g.allowlist_authority = new.allowlist_authority;
+                g.guardian = new.guardian;
+            }
+            bg::OP_REDUCE_ONLY_ON => {
+                if who != g.admin && who != g.guardian {
+                    return Err(PercolatorError::Unauthorized.into());
+                }
+                g.flags |= bg::FLAG_REDUCE_ONLY;
+            }
+            _ => return Err(beta_invalid()),
+        }
+        if !g.valid() {
+            return Err(beta_invalid());
+        }
+        beta_gate_write(gate_ai, &g)
+    }
+
+    /// Tag 128. See `Instruction::BetaAllowlist`. Refused on a build without `beta-gate`.
+    #[inline(never)]
+    fn handle_beta_allowlist<'a>(
+        program_id: &Pubkey,
+        accounts: &'a [AccountInfo<'a>],
+        wallet: [u8; 32],
+        allowed: u8,
+        cap_atoms: u128,
+    ) -> ProgramResult {
+        use crate::beta_gate_v22 as bg;
+        if !cfg!(feature = "beta-gate") {
+            return Err(beta_invalid());
+        }
+        let authority = account(accounts, 0)?;
+        let gate_ai = account(accounts, 1)?;
+        let entry_ai = account(accounts, 2)?;
+        expect_signer(authority)?;
+        expect_writable(entry_ai)?;
+        if allowed > 1 || wallet == [0u8; 32] {
+            return Err(beta_invalid());
+        }
+        let g = beta_gate_read(program_id, gate_ai)?;
+        if authority.key.to_bytes() != g.allowlist_authority {
+            return Err(PercolatorError::Unauthorized.into());
+        }
+        if entry_ai.owner == program_id {
+            let mut e = beta_entry_read(program_id, entry_ai)?;
+            if e.wallet != wallet {
+                return Err(beta_invalid());
+            }
+            e.allowed = allowed == 1;
+            e.cap_atoms = cap_atoms;
+            return beta_entry_write(entry_ai, &e);
+        }
+        let system_program_ai = account(accounts, 3)?;
+        expect_writable(authority)?;
+        expect_key(system_program_ai, &system_program::ID)?;
+        let (addr, bump) = Pubkey::find_program_address(&[bg::ENTRY_SEED, &wallet], program_id);
+        if addr != *entry_ai.key {
+            return Err(beta_invalid());
+        }
+        create_pda_account(
+            authority,
+            entry_ai,
+            system_program_ai,
+            bg::ENTRY_ACCOUNT_LEN,
+            program_id,
+            &[bg::ENTRY_SEED, &wallet, &[bump]],
+        )?;
+        let e = bg::AllowEntry {
+            allowed: allowed == 1,
+            bump,
+            wallet,
+            cap_atoms,
+            deposited_atoms: 0,
+        };
+        let mut data = entry_ai.try_borrow_mut_data()?;
+        beta_write_header(&mut data, constants::KIND_BETA_ALLOWLIST);
+        e.encode_body(&mut data[bg::HEADER_LEN..bg::ENTRY_ACCOUNT_LEN]);
+        Ok(())
+    }
+
+    /// What `beta_gate_post` must do once the instruction body has succeeded.
+    #[cfg(feature = "beta-gate")]
+    pub(crate) enum BetaPost<'a> {
+        Nothing,
+        /// Best-effort release of the wallet's / global net deposit counters.
+        Withdraw {
+            gate: &'a AccountInfo<'a>,
+            entry: &'a AccountInfo<'a>,
+            amount: u128,
+        },
+        /// Opening-fill admission per signing side, against the pre-body positions.
+        Opens {
+            gate: Option<&'a AccountInfo<'a>>,
+            market: &'a AccountInfo<'a>,
+            assets: Vec<u16>,
+            sides: Vec<BetaSide<'a>>,
+        },
+    }
+
+    #[cfg(feature = "beta-gate")]
+    pub(crate) struct BetaSide<'a> {
+        portfolio: &'a AccountInfo<'a>,
+        signer: Pubkey,
+        entry: Option<&'a AccountInfo<'a>>,
+        before: Vec<i128>,
+    }
+
+    /// Strip the TRAILING beta-gate accounts off `accounts`. The suffix is anchored on the gate
+    /// PDA (verified by owner, kind and address) within the last three accounts; the 0..=2
+    /// accounts after it are the entry region and are always stripped. Each is returned with its
+    /// wallet only if it is an initialised entry (verified by owner, kind and address): an entry
+    /// PDA that does not exist yet simply counts as "no entry". No gate in the last three
+    /// accounts: nothing is stripped.
+    #[cfg(feature = "beta-gate")]
+    #[allow(clippy::type_complexity)]
+    fn beta_split<'a>(
+        program_id: &Pubkey,
+        accounts: &'a [AccountInfo<'a>],
+    ) -> (
+        &'a [AccountInfo<'a>],
+        Option<&'a AccountInfo<'a>>,
+        [Option<(&'a AccountInfo<'a>, [u8; 32])>; 2],
+    ) {
+        let mut entries: [Option<(&'a AccountInfo<'a>, [u8; 32])>; 2] = [None, None];
+        let n = accounts.len();
+        for back in 1..=core::cmp::min(3, n) {
+            let gi = n - back;
+            if beta_gate_read(program_id, &accounts[gi]).is_ok() {
+                for (k, ai) in accounts[gi + 1..].iter().enumerate() {
+                    if let Ok(e) = beta_entry_read(program_id, ai) {
+                        entries[k] = Some((ai, e.wallet));
+                    }
+                }
+                return (&accounts[..gi], Some(&accounts[gi]), entries);
+            }
+        }
+        (accounts, None, entries)
+    }
+
+    /// Signed positions of `portfolio_ai` on `assets` (the executors' own reader).
+    #[cfg(feature = "beta-gate")]
+    fn beta_positions(
+        market_ai: &AccountInfo<'_>,
+        portfolio_ai: &AccountInfo<'_>,
+        assets: &[u16],
+    ) -> Result<Vec<i128>, ProgramError> {
+        let (_, _, max_market_slots, _) =
+            state::read_market_config_mode_and_capacity(&market_ai.try_borrow_data()?)?;
+        let mut market_data = market_ai.try_borrow_mut_data()?;
+        let (_, group) = state::market_view_mut(&mut market_data)?;
+        let mut portfolio_data = portfolio_ai.try_borrow_mut_data()?;
+        let portfolio =
+            state::portfolio_view_mut_for_market_slots(&mut portfolio_data, max_market_slots)?;
+        assets
+            .iter()
+            .map(|a| signed_position_for_asset_view(&group, &portfolio, *a as usize))
+            .collect()
+    }
+
+    /// `beta-gate` build, before the body: strip the trailing gate accounts, run the InitMarket /
+    /// deposit admissions (writing the deposit counters: the transaction is atomic), and snapshot
+    /// what the post-check needs. Every other instruction passes through untouched.
+    #[cfg(feature = "beta-gate")]
+    #[inline(never)]
+    pub(crate) fn beta_gate_pre<'a>(
+        program_id: &Pubkey,
+        accounts: &'a [AccountInfo<'a>],
+        ix: &Instruction,
+    ) -> Result<(&'a [AccountInfo<'a>], BetaPost<'a>), ProgramError> {
+        use crate::beta_gate_v22 as bg;
+        let gated = matches!(
+            ix,
+            Instruction::InitMarket { .. }
+                | Instruction::InitMarketV19 { .. }
+                | Instruction::InitMarketLotV22 { .. }
+                | Instruction::InitMarketV22 { .. }
+                | Instruction::Deposit { .. }
+                | Instruction::Withdraw { .. }
+                | Instruction::DepositToLpVault { .. }
+                | Instruction::DepositJuniorTranche { .. }
+                | Instruction::BondDeposit { .. }
+                | Instruction::TradeNoCpi { .. }
+                | Instruction::TradeCpi { .. }
+                | Instruction::BatchTradeNoCpi { .. }
+                | Instruction::BatchTradeCpi { .. }
+                | Instruction::EvictAndTradeCpi { .. }
+        );
+        if !gated {
+            return Ok((accounts, BetaPost::Nothing));
+        }
+        let (body, gate_ai, entries) = beta_split(program_id, accounts);
+        let entry_for = |wallet: &Pubkey| -> Option<&'a AccountInfo<'a>> {
+            let w = wallet.to_bytes();
+            entries
+                .iter()
+                .flatten()
+                .find(|(_, ew)| *ew == w)
+                .map(|(ai, _)| *ai)
+        };
+        match ix {
+            Instruction::InitMarket { .. }
+            | Instruction::InitMarketV19 { .. }
+            | Instruction::InitMarketLotV22 { .. }
+            | Instruction::InitMarketV22 { .. } => {
+                let admin = account(body, 0)?;
+                let g = match gate_ai {
+                    Some(ai) => beta_gate_read(program_id, ai)?,
+                    None => return Err(beta_err(bg::Refusal::AdminOnly)),
+                };
+                if !admin.is_signer || admin.key.to_bytes() != g.admin {
+                    return Err(beta_err(bg::Refusal::AdminOnly));
+                }
+                Ok((body, BetaPost::Nothing))
+            }
+            Instruction::Deposit { amount, .. } => {
+                let owner = account(body, 0)?;
+                let gate_ai = gate_ai.ok_or_else(beta_invalid)?;
+                let mut g = beta_gate_read(program_id, gate_ai)?;
+                let entry_ai = entry_for(owner.key);
+                let entry = match entry_ai {
+                    Some(ai) => Some(beta_entry_read(program_id, ai)?),
+                    None => None,
+                };
+                let (global_after, wallet_after) =
+                    bg::admit_deposit(&g, entry.as_ref(), *amount).map_err(beta_err)?;
+                let (Some(entry_ai), Some(mut e)) = (entry_ai, entry) else {
+                    return Err(beta_err(bg::Refusal::NotAllowlisted));
+                };
+                g.global_deposited_atoms = global_after;
+                e.deposited_atoms = wallet_after;
+                beta_gate_write(gate_ai, &g)?;
+                beta_entry_write(entry_ai, &e)?;
+                Ok((body, BetaPost::Nothing))
+            }
+            Instruction::Withdraw { amount, .. } => {
+                // Never refused: the gate accounts, if any, are only used to release counters.
+                let post = match (gate_ai, body.first().and_then(|o| entry_for(o.key))) {
+                    (Some(gate), Some(entry)) => BetaPost::Withdraw {
+                        gate,
+                        entry,
+                        amount: *amount,
+                    },
+                    _ => BetaPost::Nothing,
+                };
+                Ok((body, post))
+            }
+            Instruction::DepositToLpVault { .. }
+            | Instruction::DepositJuniorTranche { .. }
+            | Instruction::BondDeposit { .. } => {
+                let depositor = account(body, 0)?;
+                beta_gate_read(program_id, gate_ai.ok_or_else(beta_invalid)?)?;
+                match entry_for(depositor.key).map(|ai| beta_entry_read(program_id, ai)) {
+                    Some(Ok(e)) if e.allowed => Ok((body, BetaPost::Nothing)),
+                    _ => Err(beta_err(bg::Refusal::NotAllowlisted)),
+                }
+            }
+            _ => {
+                // Trades: (market index, [(portfolio index, signer index)], assets).
+                const NOCPI: &[(usize, usize)] = &[(3, 0), (4, 1)];
+                const CPI: &[(usize, usize)] = &[(2, 0)];
+                const EVICT: &[(usize, usize)] = &[(3, 1)];
+                let (market_idx, sides_idx, assets): (usize, &[(usize, usize)], Vec<u16>) = match ix {
+                    Instruction::TradeNoCpi { asset_index, .. } => {
+                        (2, NOCPI, alloc::vec![*asset_index])
+                    }
+                    Instruction::TradeCpi { asset_index, .. } => (1, CPI, alloc::vec![*asset_index]),
+                    Instruction::BatchTradeNoCpi { legs, .. } => {
+                        (2, NOCPI, legs.iter().map(|l| l.asset_index).collect())
+                    }
+                    Instruction::BatchTradeCpi { legs, .. } => {
+                        (1, CPI, legs.iter().map(|l| l.asset_index).collect())
+                    }
+                    Instruction::EvictAndTradeCpi { trade } => match **trade {
+                        Instruction::TradeCpi { asset_index, .. } => {
+                            (2, EVICT, alloc::vec![asset_index])
+                        }
+                        _ => return Ok((body, BetaPost::Nothing)),
+                    },
+                    _ => return Ok((body, BetaPost::Nothing)),
+                };
+                let market = account(body, market_idx)?;
+                let mut sides = Vec::with_capacity(sides_idx.len());
+                for &(p, s) in sides_idx {
+                    let portfolio = account(body, p)?;
+                    let signer = *account(body, s)?.key;
+                    let before = beta_positions(market, portfolio, &assets)?;
+                    sides.push(BetaSide {
+                        portfolio,
+                        signer,
+                        entry: entry_for(&signer),
+                        before,
+                    });
+                }
+                Ok((
+                    body,
+                    BetaPost::Opens {
+                        gate: gate_ai,
+                        market,
+                        assets,
+                        sides,
+                    },
+                ))
+            }
+        }
+    }
+
+    /// `beta-gate` build, after a successful body: the Withdraw release (best-effort, never an
+    /// error) and the opening-fill admission of every signing side whose position OPENED or GREW
+    /// (`fill_opens_position`, the item-3 classification): gate present, reduce-only off, the
+    /// signer allowlisted, the asset's side OI cap set, and the gate's (tighten-only) staleness
+    /// bound.
+    #[cfg(feature = "beta-gate")]
+    #[inline(never)]
+    pub(crate) fn beta_gate_post(program_id: &Pubkey, post: BetaPost<'_>) -> ProgramResult {
+        use crate::beta_gate_v22 as bg;
+        match post {
+            BetaPost::Nothing => Ok(()),
+            BetaPost::Withdraw {
+                gate,
+                entry,
+                amount,
+            } => {
+                let _ = (|| -> ProgramResult {
+                    let mut g = beta_gate_read(program_id, gate)?;
+                    let mut e = beta_entry_read(program_id, entry)?;
+                    let (global_after, wallet_after) = bg::release_withdraw(&g, &e, amount);
+                    g.global_deposited_atoms = global_after;
+                    e.deposited_atoms = wallet_after;
+                    if gate.is_writable && entry.is_writable {
+                        beta_gate_write(gate, &g)?;
+                        beta_entry_write(entry, &e)?;
+                    }
+                    Ok(())
+                })();
+                Ok(())
+            }
+            BetaPost::Opens {
+                gate,
+                market,
+                assets,
+                sides,
+            } => {
+                let mut opened: Vec<(usize, usize)> = Vec::new();
+                for (si, side) in sides.iter().enumerate() {
+                    let after = beta_positions(market, side.portfolio, &assets)?;
+                    for (ai, (b, a)) in side.before.iter().zip(after.iter()).enumerate() {
+                        let delta = a.checked_sub(*b).ok_or(PercolatorError::InvalidInstruction)?;
+                        if fill_opens_position(*b, delta) {
+                            opened.push((si, ai));
+                        }
+                    }
+                }
+                if opened.is_empty() {
+                    return Ok(());
+                }
+                let g = beta_gate_read(program_id, gate.ok_or_else(beta_invalid)?)?;
+                let market_data = market.try_borrow_data()?;
+                let now = core::cmp::max(
+                    Clock::get()?.slot,
+                    state::read_market_trade_preflight(&market_data, 0)?.2,
+                );
+                for (si, ai) in opened {
+                    let side = &sides[si];
+                    let asset = assets[ai] as usize;
+                    let entry = match side.entry {
+                        Some(e_ai) => beta_entry_read(program_id, e_ai)
+                            .ok()
+                            .filter(|e| e.wallet == side.signer.to_bytes()),
+                        None => None,
+                    };
+                    let limits = state::read_asset_risk_limits(&market_data, asset)?;
+                    bg::admit_open(&g, entry.as_ref(), limits.side_oi_cap_q).map_err(beta_err)?;
+                    let profile = state::read_asset_oracle_profile(&market_data, asset)?;
+                    // AUTH_MARK / EWMA_MARK: the build bound, tightened by the gate. Hybrid (not
+                    // bound by the build, to keep after-hours trading): bound only when the gate
+                    // sets `max_open_oracle_age_slots`, which a 24/7-feed beta market should.
+                    let bound = match open_oracle_age_bound(&profile) {
+                        Some(b) => Some(g.open_age_bound(b)),
+                        None if oracle_v16::profile_is_hybrid(&profile)
+                            && g.max_open_oracle_age_slots != 0 =>
+                        {
+                            Some(g.max_open_oracle_age_slots)
+                        }
+                        None => None,
+                    };
+                    if let Some(bound) = bound {
+                        if now.saturating_sub(profile.last_good_oracle_slot) > bound {
+                            return Err(PercolatorError::OracleStaleOpen.into());
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
     }
 
     /// The SPL Associated Token Account program — used to derive the single CANONICAL vault address.
