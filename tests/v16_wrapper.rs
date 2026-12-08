@@ -8045,6 +8045,10 @@ fn v16_wrapper_resolved_insurance_authority_can_withdraw_all_remaining_insurance
     let mut admin = signer();
     let mut market = market_account();
     let mint = init_market(&mut admin, &mut market);
+    // authfreeze-d5d3ee7: InitMarket writes the stake vault_auth PDA into asset 0's insurance
+    // authority/operator, so the admin's terminal withdrawal capacity is 0 (EngineLockActive). This
+    // test's subject is the withdrawal gate, so place a signable key the established way.
+    af_place_asset0_insurance_keys(&mut market, Some(admin.key.to_bytes()), Some(admin.key.to_bytes()));
     let mut source = user_token_account(admin.key, mint, 100);
     let mut vault = vault_token_account(&market, mint, 100);
     let mut token_program = token_program_account();
@@ -10458,6 +10462,10 @@ fn v16_wrapper_insurance_policy_deposit_only_leaves_fee_growth_behind() {
     let mut market = market_account();
 
     let mint = init_market(&mut admin, &mut market);
+    // authfreeze-d5d3ee7: InitMarket writes the stake vault_auth PDA into asset 0's insurance
+    // authority/operator, so the admin's terminal withdrawal capacity is 0 (EngineLockActive). This
+    // test's subject is the withdrawal gate, so place a signable key the established way.
+    af_place_asset0_insurance_keys(&mut market, Some(admin.key.to_bytes()), Some(admin.key.to_bytes()));
     let mut source = user_token_account(admin.key, mint, 100);
     let mut vault = vault_token_account(&market, mint, 150);
     let mut token_program = token_program_account();
@@ -10608,6 +10616,10 @@ fn v16_wrapper_insurance_policy_enforces_bps_cap_and_cooldown() {
     let mut market = market_account();
 
     let mint = init_market(&mut admin, &mut market);
+    // authfreeze-d5d3ee7: InitMarket writes the stake vault_auth PDA into asset 0's insurance
+    // authority/operator, so the admin's terminal withdrawal capacity is 0 (EngineLockActive). This
+    // test's subject is the withdrawal gate, so place a signable key the established way.
+    af_place_asset0_insurance_keys(&mut market, Some(admin.key.to_bytes()), Some(admin.key.to_bytes()));
     let mut source = user_token_account(admin.key, mint, 100);
     let mut vault = vault_token_account(&market, mint, 100);
     let mut token_program = token_program_account();
@@ -10671,6 +10683,10 @@ fn v16_wrapper_withdraw_insurance_requires_operator_and_healthy_market() {
     let mut attacker = signer();
 
     let mint = init_market(&mut admin, &mut market);
+    // authfreeze-d5d3ee7: InitMarket writes the stake vault_auth PDA into asset 0's insurance
+    // authority/operator, so the admin's terminal withdrawal capacity is 0 (EngineLockActive). This
+    // test's subject is the withdrawal gate, so place a signable key the established way.
+    af_place_asset0_insurance_keys(&mut market, Some(admin.key.to_bytes()), Some(admin.key.to_bytes()));
     let mut source = user_token_account(admin.key, mint, 100);
     let mut vault = vault_token_account(&market, mint, 100);
     let mut token_program = token_program_account();

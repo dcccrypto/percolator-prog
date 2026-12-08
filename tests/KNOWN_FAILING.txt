@@ -57,7 +57,7 @@
 #    2  v16_nft_e2e                                  [UNDIAGNOSED - tracked]
 #
 # Reducing this list is tracked work, not a licence to ignore failures.
-# 2026-12-08 (v22dev/dev-prog, KNOWN_FAILING triage, readiness item 6): 13 entries REMOVED, they pass.
+# 2026-12-08 (v22dev/dev-prog, KNOWN_FAILING triage, readiness item 6): 17 entries REMOVED, they pass.
 # The "19 x sol_invoke_signed not available" cause above was wrong (the default host stub returns Ok).
 # Measured causes, fixed in tests/v16_wrapper.rs WITHOUT touching src/ or weakening a check:
 #   - the harness served no Clock; WithdrawInsurance / WithdrawInsuranceAsset read Clock::get()? and
@@ -73,15 +73,11 @@
 #     BEFORE the data pointer (runtime input layout); on a bare Vec that corrupted a neighbouring heap
 #     allocation (seen as byte 12,280 -> 16 in other tests' markets) and hid every shrink. run_ix now
 #     runs the processor on loader-shaped buffers (process_on_host_buffers);
-#   - asset 0's insurance keys are the stake vault_auth PDA (authfreeze-d5d3ee7): ledger tests place a
-#     signable key; CloseSlab leaves a 16-byte tombstone, not zeroes.
+#   - asset 0's insurance keys are the stake vault_auth PDA (authfreeze-d5d3ee7): ledger and terminal-
+#     withdrawal tests place a signable key (af_place_asset0_insurance_keys) -- else capacity 0 -> LockActive; CloseSlab leaves a 16-byte tombstone, not zeroes.
 # The remaining v16_wrapper entries have measured causes in ~/v22launch-1208/devnet/out/dev-prog.md.
-v16_wrapper_insurance_policy_deposit_only_leaves_fee_growth_behind
-v16_wrapper_insurance_policy_enforces_bps_cap_and_cooldown
-v16_wrapper_resolved_insurance_authority_can_withdraw_all_remaining_insurance
 v16_wrapper_shutdown_admin_drain_timeout_ledgers_and_backing_earnings
 v16_wrapper_shutdown_asset_force_closes_drains_retires_and_reuses_slot
-v16_wrapper_withdraw_insurance_requires_operator_and_healthy_market
 
 #    1  BatchTradeCpi 14-leg x 4-tail exceeds the CU ceiling  [REAL FINDING - tracked]
 #       v16_cu is now 98 passed / 1 failed. The other ten former entries here are FIXED:
