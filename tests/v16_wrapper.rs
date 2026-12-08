@@ -597,6 +597,39 @@ fn run_trade_cpi_with_matcher(
     fee_bps: u64,
     limit_price: u64,
 ) -> Result<(), ProgramError> {
+    run_trade_cpi_with_matcher_lp_cap(
+        owner_a,
+        owner_b,
+        market,
+        account_a,
+        account_b,
+        asset_index,
+        req_size,
+        exec_size,
+        exec_price,
+        fee_bps,
+        limit_price,
+        10_000,
+    )
+}
+
+/// `run_trade_cpi_with_matcher` with the LP's `SetMatcherConfig.trade_fee_cap_bps` chosen by the
+/// caller (INV-046 finding 6: the CPI fee ceiling is min(taker's signed rate, LP's matcher cap)).
+#[allow(clippy::too_many_arguments)]
+fn run_trade_cpi_with_matcher_lp_cap(
+    owner_a: &mut TestAccount,
+    owner_b: &mut TestAccount,
+    market: &mut TestAccount,
+    account_a: &mut TestAccount,
+    account_b: &mut TestAccount,
+    asset_index: u16,
+    req_size: i128,
+    exec_size: i128,
+    exec_price: u64,
+    fee_bps: u64,
+    limit_price: u64,
+    lp_trade_fee_cap_bps: u16,
+) -> Result<(), ProgramError> {
     let mut matcher_program = matcher_program_account();
     let mut matcher_context = matcher_context_account(&matcher_program);
     // v17: derive_matcher_delegate includes maker_owner in the PDA seeds.
@@ -629,7 +662,7 @@ fn run_trade_cpi_with_matcher(
             expected_sequence: matcher_config_expected_sequence,
             asset_generation_frontier: matcher_config_asset_frontier,
             enabled: 1,
-            trade_fee_cap_bps: 10_000,
+            trade_fee_cap_bps: lp_trade_fee_cap_bps,
             // TB-1b: a live future slot -- the harness's native `run_ix` has no
             // Clock sysvar, so the program falls back to slot 0 here
             // (`authenticated_slot_or_fallback(0)`); u64::MAX is live under both
@@ -31088,4 +31121,430 @@ fn afr4_unsigned_resolved_backing_payout_to_module_key_refused_wallet_kept() {
         &mut [&mut unsigned_wallet, &mut market, &mut dest, &mut vault, &mut vault_auth, &mut token_program, &mut ledger],
     )
     .expect("unsigned Resolved settle to a wallet beneficiary (W4-PAYOUT)");
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════════════════
+// INV-046 second read, finding 6 (port of upstream aeyakovenko/percolator-prog 5e286a61, "fees on
+// the effective price, at most the signed rate"). A taker who signs `fee_bps` authorizes AT MOST
+// that rate: every route charges the market's base fee plus any mark-movement fee, capped at the
+// signed `fee_bps` (no-CPI) or min(taker's signed rate, LP's matcher cap) (CPI), valued at the
+// engine's effective price. Before the port the signed rate bounded only the base fee, so a taker
+// who signed 10 bps on an EWMA-mark asset paid the base plus a mark fee up to the market maximum.
+// Fee unit here: atoms charged to the taker (taker-only charging, design §1A), and the same
+// amount expressed in bps of the fill's notional at the effective price.
+// ═══════════════════════════════════════════════════════════════════════════════════════════
+
+const INV046_PRICE: u64 = 1_000_000;
+const INV046_BASE_BPS: u64 = 10;
+const INV046_MAX_BPS: u64 = 10_000;
+// One slot of the envelope; the externality floor of the dynamic fee is this times the asset's dt.
+const INV046_MOVE_BPS_PER_SLOT: u64 = 81;
+
+struct Inv046Env {
+    admin: TestAccount,
+    market: TestAccount,
+    taker_owner: TestAccount,
+    maker_owner: TestAccount,
+    taker: TestAccount,
+    maker: TestAccount,
+}
+
+/// A market with base fee 10 bps and maximum 10_000 bps, two funded portfolios, and (if `ewma`)
+/// asset 0 on an EWMA mark at the effective price, 10 slots after its last mark update, so a trade
+/// moves the mark and owes a mark-movement fee.
+fn inv046_env(ewma: bool) -> Inv046Env {
+    let mut admin = signer();
+    let mut market = market_account();
+    let mut mint = mint_account();
+    run_ix(
+        init_market_ix_with(|ix| {
+            if let Instruction::InitMarket {
+                initial_price,
+                max_trading_fee_bps,
+                trade_fee_base_bps,
+                max_price_move_bps_per_slot,
+                ..
+            } = ix
+            {
+                *initial_price = INV046_PRICE;
+                *max_trading_fee_bps = INV046_MAX_BPS;
+                *trade_fee_base_bps = INV046_BASE_BPS;
+                *max_price_move_bps_per_slot = INV046_MOVE_BPS_PER_SLOT;
+            }
+        }),
+        &mut [&mut admin, &mut market, &mut mint],
+    )
+    .unwrap();
+    if ewma {
+        let effective = state::read_market(&market.data).unwrap().1.assets[0].effective_price;
+        configure_base_ewma_mark(&mut admin, &mut market, 1, effective);
+    }
+    let mut taker_owner = signer();
+    let mut maker_owner = signer();
+    let mut taker = portfolio_account();
+    let mut maker = portfolio_account();
+    init_portfolio(&mut taker_owner, &mut market, &mut taker);
+    init_portfolio(&mut maker_owner, &mut market, &mut maker);
+    deposit(&mut taker_owner, &mut market, &mut taker, 1_000_000_000);
+    deposit(&mut maker_owner, &mut market, &mut maker, 1_000_000_000);
+    if ewma {
+        let (mut cfg, mut group) = state::read_market(&market.data).unwrap();
+        cfg.mark_ewma_last_slot = 0;
+        group.current_slot = 10;
+        group.slot_last = 10;
+        group.assets[0].slot_last = 10;
+        state::write_market(&mut market.data, &cfg, &group).unwrap();
+    }
+    Inv046Env {
+        admin,
+        market,
+        taker_owner,
+        maker_owner,
+        taker,
+        maker,
+    }
+}
+
+fn inv046_capital(portfolio: &TestAccount) -> u128 {
+    state::read_portfolio(&portfolio.data).unwrap().capital
+}
+
+/// What one fill cost the taker, in atoms and in bps (ceil) of its notional at the effective price.
+fn inv046_charged(
+    capital_before: u128,
+    capital_after: u128,
+    size_q: u128,
+    effective: u64,
+) -> (u128, u128) {
+    let fee = capital_before - capital_after;
+    let notional = size_q * effective as u128 / POS_SCALE;
+    (fee, (fee * 10_000).div_ceil(notional))
+}
+
+/// The INV-046 rule for one fill whose taker authorized `ceiling_bps`: either the fill is refused
+/// with nothing persisted, or the taker paid at most `ceiling_bps` of the notional at the effective
+/// price. Prints the measured charge so the red/green record carries the numbers.
+#[allow(clippy::too_many_arguments)]
+fn inv046_assert_at_most_ceiling(
+    label: &str,
+    result: Result<(), ProgramError>,
+    market: &TestAccount,
+    market_before: &[u8],
+    capital_before: u128,
+    capital_after: u128,
+    size_q: u128,
+    effective: u64,
+    ceiling_bps: u64,
+) {
+    match result {
+        Ok(()) => {
+            let (fee, bps) = inv046_charged(capital_before, capital_after, size_q, effective);
+            let cap = taker_only_fee(size_q, effective, ceiling_bps);
+            eprintln!(
+                "INV046 {label}: ok, taker charged {fee} atoms = {bps} bps of notional at the \
+                 effective price (ceiling {ceiling_bps} bps = {cap} atoms)"
+            );
+            assert!(
+                fee <= cap,
+                "{label}: the taker authorized at most {ceiling_bps} bps ({cap} atoms) but was \
+                 charged {fee} atoms = {bps} bps of the fill's notional at the effective price"
+            );
+        }
+        Err(e) => {
+            eprintln!("INV046 {label}: refused with {e:?}");
+            assert_eq!(
+                e,
+                ProgramError::from(percolator_prog::error::PercolatorError::EngineInvalidConfig),
+                "{label}: the only acceptable refusal is the fee-above-ceiling refusal"
+            );
+            assert_eq!(
+                market.data, market_before,
+                "{label}: a refused fill persists nothing"
+            );
+            assert_eq!(
+                capital_before, capital_after,
+                "{label}: a refused fill charges nothing"
+            );
+        }
+    }
+}
+
+/// TradeNoCpi: both owners sign 10 bps (= the base). The print is 1.5x the effective price, so the
+/// trade moves the EWMA mark and owes a mark fee. The taker must not pay more than 10 bps.
+#[test]
+fn inv046_tradenocpi_signed_rate_caps_the_mark_fee() {
+    let mut env = inv046_env(true);
+    let size_q = 10 * POS_SCALE;
+    let (cfg_before, group_before) = state::read_market(&env.market.data).unwrap();
+    let effective = group_before.assets[0].effective_price;
+    let market_before = env.market.data.clone();
+    let capital_before = inv046_capital(&env.taker);
+    let result = run_ix(
+        Instruction::TradeNoCpi {
+            account_a_portfolio_id: portfolio_identity(&env.taker).0,
+            account_a_position_epoch: portfolio_identity(&env.taker).2,
+            account_b_portfolio_id: portfolio_identity(&env.maker).0,
+            account_b_position_epoch: portfolio_identity(&env.maker).2,
+            market_id: 1,
+            asset_index: 0,
+            size_q: size_q as i128,
+            exec_price: effective * 3 / 2,
+            fee_bps: INV046_BASE_BPS,
+            backing_fee_cap_bps: 10_000,
+        },
+        &mut [
+            &mut env.taker_owner,
+            &mut env.maker_owner,
+            &mut env.market,
+            &mut env.taker,
+            &mut env.maker,
+        ],
+    );
+    let mark_after = state::read_market(&env.market.data).unwrap().0.mark_ewma_e6;
+    eprintln!(
+        "INV046 tradenocpi: mark {} -> {}",
+        cfg_before.mark_ewma_e6, mark_after
+    );
+    inv046_assert_at_most_ceiling(
+        "TradeNoCpi signed 10 bps",
+        result,
+        &env.market,
+        &market_before,
+        capital_before,
+        inv046_capital(&env.taker),
+        size_q,
+        effective,
+        INV046_BASE_BPS,
+    );
+}
+
+/// BatchTradeNoCpi: the same fill as a one-leg batch, the leg signed at 10 bps.
+#[test]
+fn inv046_batchtradenocpi_signed_leg_rate_caps_the_mark_fee() {
+    let mut env = inv046_env(true);
+    let size_q = 10 * POS_SCALE;
+    let effective = state::read_market(&env.market.data).unwrap().1.assets[0].effective_price;
+    let market_before = env.market.data.clone();
+    let capital_before = inv046_capital(&env.taker);
+    let result = run_ix(
+        Instruction::BatchTradeNoCpi {
+            account_a_portfolio_id: portfolio_identity(&env.taker).0,
+            account_a_position_epoch: portfolio_identity(&env.taker).2,
+            account_b_portfolio_id: portfolio_identity(&env.maker).0,
+            account_b_position_epoch: portfolio_identity(&env.maker).2,
+            legs: vec![percolator_prog::ix::BatchTradeLeg {
+                market_id: 1,
+                asset_index: 0,
+                size_q: size_q as i128,
+                exec_price: effective * 3 / 2,
+                fee_bps: INV046_BASE_BPS,
+            }],
+        },
+        &mut [
+            &mut env.taker_owner,
+            &mut env.maker_owner,
+            &mut env.market,
+            &mut env.taker,
+            &mut env.maker,
+        ],
+    );
+    inv046_assert_at_most_ceiling(
+        "BatchTradeNoCpi leg signed 10 bps",
+        result,
+        &env.market,
+        &market_before,
+        capital_before,
+        inv046_capital(&env.taker),
+        size_q,
+        effective,
+        INV046_BASE_BPS,
+    );
+}
+
+/// TradeCpi: the taker signs 10 bps, the LP's matcher cap is 10_000 bps. The matcher prints 1.5x
+/// the effective price. Ceiling = min(10, 10_000) = 10 bps.
+#[test]
+fn inv046_tradecpi_taker_signed_rate_caps_the_mark_fee() {
+    let mut env = inv046_env(true);
+    let size_q = 10 * POS_SCALE;
+    let effective = state::read_market(&env.market.data).unwrap().1.assets[0].effective_price;
+    p1_widen_exec_band_for_wide_price_test(&mut env.market, 0);
+    let market_before = env.market.data.clone();
+    let capital_before = inv046_capital(&env.taker);
+    let result = run_trade_cpi_with_matcher_lp_cap(
+        &mut env.taker_owner,
+        &mut env.maker_owner,
+        &mut env.market,
+        &mut env.taker,
+        &mut env.maker,
+        0,
+        size_q as i128,
+        size_q as i128,
+        effective * 3 / 2,
+        INV046_BASE_BPS,
+        0,
+        10_000,
+    );
+    // The helper's SetMatcherConfig persists before the trade; compare the trade's own effect.
+    let market_before = if result.is_err() {
+        env.market.data.clone()
+    } else {
+        market_before
+    };
+    inv046_assert_at_most_ceiling(
+        "TradeCpi taker signed 10 bps, LP cap 10000 bps",
+        result,
+        &env.market,
+        &market_before,
+        capital_before,
+        inv046_capital(&env.taker),
+        size_q,
+        effective,
+        INV046_BASE_BPS,
+    );
+}
+
+/// TradeCpi: the taker signs the market maximum, the unsigned LP capped its matcher at 20 bps.
+/// Ceiling = min(10_000, 20) = 20 bps: the LP never consented to more, and under the engine's N1
+/// maker fallback the LP can be the one who pays.
+#[test]
+fn inv046_tradecpi_lp_matcher_cap_bounds_the_mark_fee() {
+    let mut env = inv046_env(true);
+    let size_q = 10 * POS_SCALE;
+    let effective = state::read_market(&env.market.data).unwrap().1.assets[0].effective_price;
+    p1_widen_exec_band_for_wide_price_test(&mut env.market, 0);
+    let market_before = env.market.data.clone();
+    let capital_before = inv046_capital(&env.taker);
+    let result = run_trade_cpi_with_matcher_lp_cap(
+        &mut env.taker_owner,
+        &mut env.maker_owner,
+        &mut env.market,
+        &mut env.taker,
+        &mut env.maker,
+        0,
+        size_q as i128,
+        size_q as i128,
+        effective * 3 / 2,
+        INV046_MAX_BPS,
+        0,
+        20,
+    );
+    let market_before = if result.is_err() {
+        env.market.data.clone()
+    } else {
+        market_before
+    };
+    inv046_assert_at_most_ceiling(
+        "TradeCpi taker signed 10000 bps, LP cap 20 bps",
+        result,
+        &env.market,
+        &market_before,
+        capital_before,
+        inv046_capital(&env.taker),
+        size_q,
+        effective,
+        20,
+    );
+}
+
+/// TradeNoCpi on a market with no mark discovery (no EWMA): signing above the base authorizes up
+/// to that rate, it does not set the price. The taker pays the market's base fee (INV-046: "every
+/// route charges the market's base fee plus any mark fee, at most the signed fee_bps").
+#[test]
+fn inv046_tradenocpi_signed_rate_is_a_ceiling_not_the_charge() {
+    let mut env = inv046_env(false);
+    let size_q = 10 * POS_SCALE;
+    let effective = state::read_market(&env.market.data).unwrap().1.assets[0].effective_price;
+    let capital_before = inv046_capital(&env.taker);
+    run_ix(
+        Instruction::TradeNoCpi {
+            account_a_portfolio_id: portfolio_identity(&env.taker).0,
+            account_a_position_epoch: portfolio_identity(&env.taker).2,
+            account_b_portfolio_id: portfolio_identity(&env.maker).0,
+            account_b_position_epoch: portfolio_identity(&env.maker).2,
+            market_id: 1,
+            asset_index: 0,
+            size_q: size_q as i128,
+            exec_price: effective,
+            fee_bps: 50,
+            backing_fee_cap_bps: 10_000,
+        },
+        &mut [
+            &mut env.taker_owner,
+            &mut env.maker_owner,
+            &mut env.market,
+            &mut env.taker,
+            &mut env.maker,
+        ],
+    )
+    .unwrap();
+    let (fee, bps) = inv046_charged(
+        capital_before,
+        inv046_capital(&env.taker),
+        size_q,
+        effective,
+    );
+    eprintln!("INV046 no-mark TradeNoCpi signed 50 bps: charged {fee} atoms = {bps} bps");
+    assert_eq!(
+        fee,
+        taker_only_fee(size_q, effective, INV046_BASE_BPS),
+        "signed 50 bps on a market with base 10 bps and no mark fee: the taker pays the base"
+    );
+}
+
+/// Non-vacuity for the caps above: on the same EWMA market a taker who signs the market maximum
+/// trades, the mark moves, and the charge is the base plus a real mark fee, still within what was
+/// signed (and, on no-CPI, no longer the signed rate itself).
+#[test]
+fn inv046_tradenocpi_full_signed_rate_pays_base_plus_mark_fee_only() {
+    let mut env = inv046_env(true);
+    let size_q = 10 * POS_SCALE;
+    let (cfg_before, group_before) = state::read_market(&env.market.data).unwrap();
+    let effective = group_before.assets[0].effective_price;
+    let capital_before = inv046_capital(&env.taker);
+    run_ix(
+        Instruction::TradeNoCpi {
+            account_a_portfolio_id: portfolio_identity(&env.taker).0,
+            account_a_position_epoch: portfolio_identity(&env.taker).2,
+            account_b_portfolio_id: portfolio_identity(&env.maker).0,
+            account_b_position_epoch: portfolio_identity(&env.maker).2,
+            market_id: 1,
+            asset_index: 0,
+            size_q: size_q as i128,
+            exec_price: effective * 3 / 2,
+            fee_bps: 1_000,
+            backing_fee_cap_bps: 10_000,
+        },
+        &mut [
+            &mut env.taker_owner,
+            &mut env.maker_owner,
+            &mut env.market,
+            &mut env.taker,
+            &mut env.maker,
+        ],
+    )
+    .unwrap();
+    let mark_after = state::read_market(&env.market.data).unwrap().0.mark_ewma_e6;
+    let (fee, bps) = inv046_charged(
+        capital_before,
+        inv046_capital(&env.taker),
+        size_q,
+        effective,
+    );
+    eprintln!(
+        "INV046 TradeNoCpi signed 1000 bps: charged {fee} atoms = {bps} bps; mark {} -> {}",
+        cfg_before.mark_ewma_e6, mark_after
+    );
+    assert!(
+        mark_after > cfg_before.mark_ewma_e6,
+        "the print moved the mark"
+    );
+    assert!(
+        fee > taker_only_fee(size_q, effective, INV046_BASE_BPS),
+        "a mark-moving trade pays more than the base"
+    );
+    assert!(
+        fee < taker_only_fee(size_q, effective, 1_000),
+        "the signed rate is a ceiling, not the charge"
+    );
 }

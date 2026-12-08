@@ -31307,6 +31307,144 @@ fn issue749_unsigned_terminal_insurance_payout_is_primary_mint_only() {
         .expect("a signing insurer may take the secondary mint");
     assert_eq!(env.token_amount(junk_dest), 100);
 }
+// INV-046 second read, finding 6 (port of upstream aeyakovenko/percolator-prog 5e286a61): the
+// BatchTradeCpi route, which only a real runtime can drive (the host harness has no
+// get_return_data). Each leg's fee ceiling is min(taker's signed leg rate, LP's matcher cap); the
+// base fee plus any mark-movement fee may not exceed it. The market is on an EWMA mark (base
+// 10 bps, maximum 10_000 bps, 81 bps per slot of mark envelope), so a one-leg batch owes a mark
+// fee. Before the port the leg ceiling passed to the shared executor was the market base, which
+// bounded only the base: the taker paid the base plus a mark fee up to the market maximum.
+fn inv046_batchtradecpi_one_leg(leg_fee_bps: u64, lp_cap_bps: u16) {
+    const PRICE: u64 = 1_000_000;
+    const BASE_BPS: u64 = 10;
+    let size_q = 10 * POS_SCALE;
+    // The leg's ceiling: min(leg fee_bps signed by the taker, LP matcher cap).
+    {
+        let ceiling = core::cmp::min(leg_fee_bps, u64::from(lp_cap_bps));
+        let mut env = V16CuEnv::new_with_init_params(V16CuMarketParams {
+            initial_price: PRICE,
+            max_trading_fee_bps: 10_000,
+            trade_fee_base_bps: BASE_BPS,
+            max_price_move_bps_per_slot: 81,
+            max_accrual_dt_slots: 1,
+            ..V16CuMarketParams::default()
+        });
+        env.svm.warp_to_slot(0);
+        env.configure_ewma_mark_with_cu(0, PRICE, 1, 0);
+        let matcher_program = Pubkey::new_unique();
+        let matcher_bytes = std::fs::read(matcher_program_path()).expect("read matcher BPF");
+        env.svm.add_program(matcher_program, &matcher_bytes);
+        let taker = Keypair::new();
+        let lp = Keypair::new();
+        let taker_account = env.create_portfolio(&taker);
+        let lp_account = env.create_portfolio(&lp);
+        env.deposit(&taker, taker_account, 1_000_000_000);
+        env.deposit(&lp, lp_account, 1_000_000_000);
+        let (ctx, delegate, _) = env.init_matcher_context(&lp, matcher_program, lp_account);
+        if lp_cap_bps != 10_000 {
+            env.svm.expire_blockhash();
+            let (portfolio_id, expected_sequence, _) = env.portfolio_identity(lp_account);
+            env.send(
+                ProgInstruction::SetMatcherConfig {
+                    portfolio_id,
+                    expected_sequence,
+                    asset_generation_frontier: state::read_market_asset_generation_frontier(
+                        &env.svm.get_account(&env.market).unwrap().data,
+                    )
+                    .unwrap(),
+                    enabled: 1,
+                    trade_fee_cap_bps: lp_cap_bps,
+                    expiry_slot: u64::MAX,
+                },
+                vec![
+                    AccountMeta::new(lp.pubkey(), true),
+                    AccountMeta::new_readonly(env.market, false),
+                    AccountMeta::new(lp_account, false),
+                    AccountMeta::new_readonly(matcher_program, false),
+                    AccountMeta::new_readonly(ctx, false),
+                    AccountMeta::new_readonly(delegate, false),
+                ],
+                &[&lp],
+            )
+            .expect("LP sets its matcher fee cap");
+        }
+        let effective = env.market_state().1.assets[0].effective_price;
+        let capital_before = env.portfolio_state(taker_account).capital;
+        let market_before = env.svm.get_account(&env.market).unwrap();
+        env.svm.expire_blockhash();
+        let (taker_portfolio_id, _, taker_position_epoch) = env.portfolio_identity(taker_account);
+        let (lp_portfolio_id, lp_matcher_sequence, lp_position_epoch) =
+            env.portfolio_identity(lp_account);
+        let r = env.send(
+            ProgInstruction::BatchTradeCpi {
+                account_a_portfolio_id: taker_portfolio_id,
+                account_a_position_epoch: taker_position_epoch,
+                account_b_portfolio_id: lp_portfolio_id,
+                account_b_position_epoch: lp_position_epoch,
+                account_b_matcher_sequence: lp_matcher_sequence,
+                max_slippage_atoms: u128::MAX,
+                max_fee_atoms: u128::MAX,
+                legs: vec![percolator_prog::ix::BatchTradeCpiLeg {
+                    asset_index: 0,
+                    market_id: 1,
+                    size_q: size_q as i128,
+                    fee_bps: leg_fee_bps,
+                    limit_price: 0,
+                }],
+            },
+            vec![
+                AccountMeta::new(taker.pubkey(), true),
+                AccountMeta::new(env.market, false),
+                AccountMeta::new(taker_account, false),
+                AccountMeta::new(lp_account, false),
+                AccountMeta::new_readonly(matcher_program, false),
+                AccountMeta::new(ctx, false),
+                AccountMeta::new_readonly(delegate, false),
+            ],
+            &[&taker],
+        );
+        let capital_after = env.portfolio_state(taker_account).capital;
+        let label = format!("BatchTradeCpi leg signed {leg_fee_bps} bps, LP cap {lp_cap_bps} bps");
+        match r {
+            Ok(_) => {
+                let fee = capital_before - capital_after;
+                let notional = size_q * effective as u128 / POS_SCALE;
+                let cap = (notional * ceiling as u128).div_ceil(10_000);
+                eprintln!(
+                    "INV046 {label}: ok, taker charged {fee} atoms = {} bps of notional {notional} \
+                     at the effective price (ceiling {ceiling} bps = {cap} atoms)",
+                    (fee * 10_000).div_ceil(notional)
+                );
+                assert!(
+                    fee <= cap,
+                    "{label}: the leg's ceiling is {ceiling} bps ({cap} atoms) but the taker was \
+                     charged {fee} atoms"
+                );
+            }
+            Err(e) => {
+                eprintln!("INV046 {label}: refused: {e}");
+                assert!(
+                    e.contains("Custom(14)"),
+                    "{label}: the only acceptable refusal is the fee-above-ceiling refusal: {e}"
+                );
+                assert_eq!(env.svm.get_account(&env.market).unwrap(), market_before);
+                assert_eq!(capital_before, capital_after);
+            }
+        }
+    }
+}
+
+#[test]
+fn v16_bpf_inv046_batchtradecpi_signed_leg_rate_caps_the_mark_fee() {
+    // Taker signs the base (10 bps), the LP's matcher cap is 10_000: ceiling 10 bps.
+    inv046_batchtradecpi_one_leg(10, 10_000);
+}
+
+#[test]
+fn v16_bpf_inv046_batchtradecpi_lp_matcher_cap_bounds_the_mark_fee() {
+    // Taker signs the market maximum, the unsigned LP capped its matcher at 20 bps: ceiling 20.
+    inv046_batchtradecpi_one_leg(10_000, 20);
+}
 
 // ════════════════════════ audit2/money F2 (ours) ════════════════════════
 fn f2_set_deposits_only(env: &mut V16CuEnv) {
