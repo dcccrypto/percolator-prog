@@ -53519,8 +53519,9 @@ pub mod processor {
             // can be born with fronting. WHEN prog#820 MERGES (it adds `phase4.max_front_bps`),
             // PASS IT HERE: `check_launch` refuses any nonzero value (owner call 2026-12-08
             // 04:14, fronting off for the first release). tests/dev_gate_beta_gate.rs
-            // `beta_launch_refuses_fronting_on_every_form` goes red if a fronting trailer is
-            // ever accepted.
+            // `beta_launch_rules_refuse_out_of_bound_parameters_on_every_form` goes red if a
+            // fronting trailer is ever accepted (council prog832r2 LOW: the old comment named a
+            // test that does not exist).
             max_front_bps: 0,
             collateral_mint: mint_ai.key.to_bytes(),
             collateral_decimals,

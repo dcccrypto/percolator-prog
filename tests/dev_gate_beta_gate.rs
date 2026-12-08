@@ -2522,7 +2522,8 @@ fn beta_r3_bond_refunded_on_clean_close_only_and_never_twice() {
     assert!(held >= BOND, "record holds the bond");
     env.resolve_market().unwrap();
     let (ivy0, t0) = (env.lamports(&ivy.pubkey()), env.lamports(&treasury));
-    env.release(m1, ivy.pubkey()).expect("clean release");
+    let cu = env.release(m1, ivy.pubkey()).expect("clean release");
+    println!("R3 CU tag 127 op 6 RELEASE (clean, slot + bond in one call) = {cu}");
     assert_eq!(env.lamports(&ivy.pubkey()) - ivy0, held, "clean: bond + rent refunded exactly");
     assert_eq!(env.lamports(&treasury), t0, "clean: nothing forfeited");
     assert!(env.market_record(&m1).is_none(), "record emptied");

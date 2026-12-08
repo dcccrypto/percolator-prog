@@ -13,7 +13,22 @@
 //!   insurance fronting (`max_front_bps`) must be 0; `initial_margin_bps` (max leverage) and
 //!   `maintenance_margin_bps` at or above the beta floors; the collateral mint on the gate's
 //!   allowed list and of the gate's decimals. 148 `BetaMarketLimit` when the creator already
-//!   launched `max_markets_per_creator` markets, or the deployment holds `max_markets_total`.
+//!   holds `max_markets_per_creator` LIVE markets, or the deployment holds `max_markets_total`
+//!   LIVE markets.
+//! * **Creation bond + live counting (round 3, council prog832r2 finding 1; orchestrator call).**
+//!   Every gated InitMarket also creates the market's `["beta_market", market]` record and pays
+//!   the creation bond into it (native SOL lamports, `eff_creation_bond_lamports`: devnet
+//!   default 1 SOL, admin-settable within `BUILD_[MIN|MAX]_CREATION_BOND_LAMPORTS`), so filling
+//!   the 50-market deployment cap costs 50 bonds. Tag 127 op 6 RELEASE (permissionless) gives a
+//!   market's live slot back once it can no longer be traded or deposited into (Resolved or
+//!   closed) and settles the bond once every position is settled: refunded to the creator on a
+//!   CLEAN close (resolved, not abandoned, winners paid at par), forfeited to the gate's bond
+//!   treasury otherwise (`release_decision`). The record is emptied when the bond settles, so it
+//!   can never pay twice.
+//! * **Fees only go down once traded (round 3, finding 2).** `UpdateTradeFeePolicy`,
+//!   `UpdateBackingFeePolicy` and `UpdateMaintenanceFeePerSlot` may not RAISE their fee on a
+//!   market that has traded (open interest, a position, a pending leg, or any accrued trade fee)
+//!   (150 `BetaFeeRaise`); lowering is always allowed, so an exit signed at the old rate clears.
 //! * **Oracle rule (at the first OPEN, where it becomes effective).** InitMarket births every
 //!   asset in the Manual placeholder mode, so the oracle a creator later configures is judged
 //!   when someone opens a position on it: the mode must be on the allowed list (never Manual),
@@ -32,10 +47,15 @@
 //! * **Per-market TVL cap (every money-in path that buys a claim).** After a trader Deposit, an
 //!   Earn / LP deposit (75), junior (96) or bond (108) deposit, the market's vault token balance
 //!   must be at most `market_tvl_cap_atoms` (143). It is measured on the REAL vault balance, so it
-//!   cannot be filled without parking real money. A margin top-up into a portfolio that holds a
-//!   position is exempt (margin defence is never refused by a cap); RescueDeposit (112),
-//!   insurance / backing top-ups and CureAndCancelClose are exempt by decision (they add safety).
-//!   The deployment-wide bound is `max_markets_total × market_tvl_cap_atoms`.
+//!   cannot be filled without parking real money. Round 3: a backing top-up (tag 24) buys a
+//!   withdrawable claim too, so it is allowlisted and market-capped the same way. A margin top-up
+//!   into a portfolio that holds a position is exempt (margin defence is never refused by a
+//!   cap); RescueDeposit (112), insurance top-ups and CureAndCancelClose are exempt by decision
+//!   (they add safety). Round 3 (finding 3, claim corrected): because positioned top-ups are
+//!   exempt, a market vault CAN exceed its cap — by positioned top-ups only, each still counted
+//!   against its wallet's cap — so the deployment-wide bound on new-claim money is
+//!   `max_markets_total × market_tvl_cap_atoms`, plus at most the allowlisted wallets' caps in
+//!   margin top-ups.
 //! * **Protocol reduce-only switch.** Gate flag `FLAG_REDUCE_ONLY`: every opening fill is
 //!   refused (144). The `admin` sets and clears it; the `guardian` can only SET it.
 //! * **Per-side OI cap (no admin step).** An opening fill may not grow an asset side's open
