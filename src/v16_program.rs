@@ -16481,7 +16481,9 @@ pub mod processor {
     ///   victims per AUD-S1-23, the vault LP / taker invalidated.
     /// Every OTHER instruction is swept: whatever handler or helper moved a writable portfolio's
     /// position vector (an engine Refresh clearing a side-reset leg, a liquidation, a wind-down,
-    /// a resolved close, ...), it did so outside that portfolio's matcher.
+    /// a resolved close, ...), it did so outside that portfolio's matcher. One account is left
+    /// out: PermissionlessCrank's matched-liquidation counterparty (the bound vault LP), which the
+    /// crank handler treats like the band forced closes do (`crank_vault_lp_counterparty_key`).
     pub(crate) fn instruction_manages_own_position_policy(ix: &Instruction) -> bool {
         match ix {
             Instruction::TradeNoCpi { .. }
@@ -16514,11 +16516,15 @@ pub mod processor {
         if instruction_manages_own_position_policy(ix) {
             return out;
         }
+        let crank_counterparty = crank_vault_lp_counterparty_key(program_id, accounts, ix);
         for (i, ai) in accounts.iter().enumerate() {
             if ai.owner != program_id || !ai.is_writable {
                 continue;
             }
             if accounts[..i].iter().any(|prev| prev.key == ai.key) {
+                continue;
+            }
+            if crank_counterparty.as_ref() == Some(ai.key) {
                 continue;
             }
             let Ok(data) = ai.try_borrow_data() else {
@@ -16533,6 +16539,32 @@ pub mod processor {
             out.push((i, epoch, vector));
         }
         out
+    }
+
+    /// The PermissionlessCrank's matched-liquidation counterparty, if this instruction carries one:
+    /// the market's bound vault-LP portfolio as the LAST account, other than the cranked portfolio
+    /// itself (the same rule as `split_vault_lp_counterparty`). The crank handler applies the
+    /// band-forced-close policy to it (matcher capability invalidated, `position_epoch` NOT
+    /// advanced), so the sweep leaves it alone instead of advancing its epoch anyway, which would
+    /// refuse every trade signed against the vault LP before an unrelated liquidation. Any read
+    /// failure returns `None`, and the account is then swept exactly as before.
+    fn crank_vault_lp_counterparty_key(
+        program_id: &Pubkey,
+        accounts: &[AccountInfo<'_>],
+        ix: &Instruction,
+    ) -> Option<Pubkey> {
+        if !matches!(ix, Instruction::PermissionlessCrank { .. }) || accounts.len() < 4 {
+            return None;
+        }
+        let (market_ai, portfolio_ai, last) = (&accounts[1], &accounts[2], accounts.last()?);
+        if market_ai.owner != program_id || last.owner != program_id || last.key == portfolio_ai.key {
+            return None;
+        }
+        let mut market_data = market_ai.try_borrow_mut_data().ok()?;
+        let (_cfg, group) = state::market_view_mut(&mut market_data).ok()?;
+        let asset = market_bound_vault_asset(&group).ok()??;
+        let bound = read_asset_vault_lp_from_view(&group, asset).ok()?.vault_lp_portfolio;
+        (bound == last.key.to_bytes()).then_some(*last.key)
     }
 
     /// port135: after the instruction succeeded, every swept portfolio whose position vector
@@ -23505,13 +23537,20 @@ pub mod processor {
         // check the other permissionless payout paths already carry.
         // sync(W4-TOKEN22): folded into `require_unencumbered_dest` on the widened
         // `verify_withdrawable_token_accounts` instead of a second standalone call.
-        let vault_balance = verify_withdrawable_token_accounts(
+        let (vault_balance, paid_mint) = verify_withdrawable_token_accounts_with_mint(
             dest_token,
             &Pubkey::new_from_array(beneficiary),
             vault_token,
             &vault_authority,
             &cfg,
             !authority.is_signer,
+        )?;
+        // #749: unless the recorded beneficiary itself signed (a marketauth signature, or no
+        // signature in Resolved, is not the payee's consent), the reserve is paid in the primary mint.
+        require_primary_mint_unless_payee_signed(
+            &cfg,
+            &paid_mint,
+            authority.is_signer && local_authorized,
         )?;
         let amount_u64 = amount_to_u64(amount)?;
         require_token_balance(vault_balance, amount_u64)?;
@@ -24477,7 +24516,7 @@ pub mod processor {
         // permissionless), so `require_unencumbered_dest` is unconditionally `true`.
         // sync(W4-TOKEN22): folded into the widened `verify_withdrawable_token_accounts`
         // instead of a second standalone call.
-        let vault_balance = verify_withdrawable_token_accounts(
+        let (vault_balance, paid_mint) = verify_withdrawable_token_accounts_with_mint(
             dest_token,
             authority.key,
             vault_token,
@@ -24485,6 +24524,9 @@ pub mod processor {
             &cfg_pre,
             true,
         )?;
+        // #749: `authority.key` is the bound beneficiary; unless it signed, its terminal
+        // insurance reserve is paid in the primary mint.
+        require_primary_mint_unless_payee_signed(&cfg_pre, &paid_mint, authority.is_signer)?;
 
         // F-1 / F-2: persist the policy update (cooldown slot + deposits-only ceiling decrement).
         // Skipped when no insurance-withdrawal policy is configured, preserving exact prior
@@ -25044,6 +25086,13 @@ pub mod processor {
                     if *dest_token.key != canonical_vault_address(&payee, &dest_mint) {
                         return Err(PercolatorError::CreatorFeePayeeInvalid.into());
                     }
+                    // #749: the payee route is permissionless; unless the payee itself signed,
+                    // the fee is paid in the primary mint.
+                    require_primary_mint_unless_payee_signed(
+                        &cfg,
+                        &dest_mint,
+                        authority.is_signer && *authority.key == payee,
+                    )?;
                     balance
                 }
             };
@@ -31480,7 +31529,7 @@ pub mod processor {
             verify_token_program(token_program)?;
             let (vault_authority, bump) = derive_vault_authority(program_id, market_ai.key);
             expect_key(vault_authority_ai, &vault_authority)?;
-            let vault_balance = verify_withdrawable_token_accounts(
+            let (vault_balance, paid_mint) = verify_withdrawable_token_accounts_with_mint(
                 dest_token,
                 owner.key,
                 vault_token,
@@ -31488,6 +31537,9 @@ pub mod processor {
                 &cfg_after,
                 true,
             )?;
+            // #749 (upstream 0b06131f, #477): a resolved payout the stored owner did not sign is
+            // made in the primary mint; with its own signature the owner may take either mint.
+            require_primary_mint_unless_payee_signed(&cfg_after, &paid_mint, owner.is_signer)?;
             // GH#496: this payout is permissionless and its destination is bound to an
             // UNSIGNED `owner` key. An NFT-escrowed portfolio's owner is the NFT
             // program's mint-authority PDA, which can never sign an SPL transfer, so
@@ -31604,7 +31656,7 @@ pub mod processor {
             verify_token_program(token_program)?;
             let (vault_authority, bump) = derive_vault_authority(program_id, market_ai.key);
             expect_key(vault_authority_ai, &vault_authority)?;
-            let vault_balance = verify_withdrawable_token_accounts(
+            let (vault_balance, paid_mint) = verify_withdrawable_token_accounts_with_mint(
                 dest_token,
                 owner.key,
                 vault_token,
@@ -31612,6 +31664,8 @@ pub mod processor {
                 &cfg,
                 true,
             )?;
+            // #749: as in `handle_close_resolved`, an unsigned top-up is paid in the primary mint.
+            require_primary_mint_unless_payee_signed(&cfg, &paid_mint, owner.is_signer)?;
             // GH#496 — see the mirror in `handle_close_resolved` above and the doc on
             // `require_signer_for_escrowed_terminal_payout`. Same shape, same trio base.
             require_signer_for_escrowed_terminal_payout(
@@ -43571,13 +43625,20 @@ pub mod processor {
         let (vault_authority, vault_bump) = derive_vault_authority(program_id, market_ai.key);
         expect_key(vault_authority_ai, &vault_authority)?;
         let junior_owner = Pubkey::new_from_array(st.junior_owner);
-        let vault_balance = verify_withdrawable_token_accounts(
+        let (vault_balance, paid_mint) = verify_withdrawable_token_accounts_with_mint(
             junior_dest,
             &junior_owner,
             vault_token,
             &vault_authority,
             &cfg0,
             true,
+        )?;
+        // #749: the settle is permissionless; unless the junior owner itself is the signing
+        // caller, the junior's payout is made in the primary mint.
+        require_primary_mint_unless_payee_signed(
+            &cfg0,
+            &paid_mint,
+            caller.is_signer && *caller.key == junior_owner,
         )?;
         // P3 senior draw: fund an insolvent vault LP and book any pending draw FIRST.
         vault_lp_draw_then_book(
@@ -52597,6 +52658,27 @@ pub mod processor {
             require_unencumbered_dest,
         )
         .map(|(vault_balance, _mint)| vault_balance)
+    }
+
+    // #749 (upstream `0b06131f` #477 + `048085cf` part 1): a payout its payee did NOT sign is
+    // made in the PRIMARY collateral mint. `marketauth` (an untrusted market creator) names the
+    // secondary base-unit mint with tag 60, which checks decimals only, and anyone can fund that
+    // mint's canonical vault. If an unsigned payout could pick the secondary mint, the creator
+    // could pay every depositor / backer / insurer their claim in a token of its own making,
+    // clearing the claim while the real collateral stayed in the primary vault for CloseSlab to
+    // sweep to the creator. Every inflow is in the primary mint, so the primary vault covers
+    // every unsigned claim. A payee that signs its own payout keeps the either-mint choice.
+    // `paid_mint` is the mint `verify_withdrawable_token_accounts_with_mint` already validated
+    // (dest.mint == vault.mint), so no account is parsed a second time.
+    fn require_primary_mint_unless_payee_signed(
+        cfg: &WrapperConfigV16,
+        paid_mint: &Pubkey,
+        payee_signed: bool,
+    ) -> ProgramResult {
+        if !payee_signed && paid_mint.to_bytes() != cfg.collateral_mint {
+            return Err(PercolatorError::InvalidMint.into());
+        }
+        Ok(())
     }
 
     // prog#587: same canonical parse, also threading back the validated mint (dest.mint ==

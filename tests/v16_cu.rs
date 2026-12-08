@@ -31057,3 +31057,253 @@ fn v16_engine_pin_keeps_the_carry_on_a_same_side_target_change() {
         .accrue_asset_path_to_not_atomic(0, 2, 20, &[restarted], true)
         .expect("a restarted carry is accepted after a reversal");
 }
+
+// ---------------------------------------------------------------------------------------------
+// #749 (upstream 0b06131f #477 + 048085cf part 1): a payout its payee did not sign is made in the
+// PRIMARY collateral mint. A market creator names the secondary mint (tag 60, decimals check
+// only) and anyone can fund its canonical vault, so an unsigned payout in that mint would clear
+// the payee's claim with a token of the creator's making, leaving the real collateral in the
+// primary vault for CloseSlab to sweep to the creator. A payee that signs keeps either mint.
+// ---------------------------------------------------------------------------------------------
+
+fn issue749_close_resolved_metas(
+    env: &V16CuEnv,
+    owner: &Keypair,
+    portfolio: Pubkey,
+    dest: Pubkey,
+    vault: Pubkey,
+    owner_signs: bool,
+) -> Vec<AccountMeta> {
+    vec![
+        AccountMeta { pubkey: owner.pubkey(), is_signer: owner_signs, is_writable: false },
+        AccountMeta::new(env.market, false),
+        AccountMeta::new(portfolio, false),
+        AccountMeta::new(dest, false),
+        AccountMeta::new(vault, false),
+        AccountMeta::new_readonly(env.vault_authority, false),
+        AccountMeta::new_readonly(spl_token::ID, false),
+        AccountMeta::new_readonly(nft_registry_pda(&env.market), false),
+    ]
+}
+
+/// #749 PoC: the creator arms a junk secondary mint before any deposit, resolves, and pays the
+/// victim through the permissionless CloseResolved in that mint. That unsigned payout is now
+/// refused with InvalidMint and leaves the claim untouched; the same unsigned payout in the
+/// primary mint still pays the victim in full.
+#[test]
+fn issue749_unsigned_close_resolved_cannot_pay_the_secondary_mint() {
+    let mut env = V16CuEnv::new();
+    let junk = env.create_mint();
+    env.update_base_unit_mints_with_cu(env.mint, junk);
+    let victim = Keypair::new();
+    let portfolio = env.create_portfolio(&victim);
+    env.deposit(&victim, portfolio, 1_000_000);
+    env.resolve();
+    let junk_vault = env.vault_token_for_mint(junk, 1_000_000);
+    let junk_dest = env.token_account_for_mint(junk, victim.pubkey(), 0);
+    let r = env.send(
+        ProgInstruction::CloseResolved { fee_rate_per_slot: 0 },
+        issue749_close_resolved_metas(&env, &victim, portfolio, junk_dest, junk_vault, false),
+        &[],
+    );
+    assert_eq!(
+        r.as_ref().err().and_then(|e| custom_code(e)),
+        Some(PercolatorError::InvalidMint as u32),
+        "#749: an unsigned CloseResolved paid the victim in the creator's secondary mint: {r:?}"
+    );
+    assert_eq!(env.token_amount(junk_dest), 0, "no junk paid");
+    assert_eq!(env.portfolio_state(portfolio).capital, 1_000_000, "the claim is untouched");
+
+    env.svm.expire_blockhash();
+    let primary_dest = env.token_account_for_mint(env.mint, victim.pubkey(), 0);
+    let vault = env.vault;
+    env.send(
+        ProgInstruction::CloseResolved { fee_rate_per_slot: 0 },
+        issue749_close_resolved_metas(&env, &victim, portfolio, primary_dest, vault, false),
+        &[],
+    )
+    .expect("an unsigned CloseResolved in the primary mint still pays");
+    assert_eq!(env.token_amount(primary_dest), 1_000_000, "paid in the primary mint");
+    assert_eq!(env.portfolio_state(portfolio).capital, 0, "claim settled");
+}
+
+/// #749: the owner may still take the secondary mint when it signs its own CloseResolved.
+#[test]
+fn issue749_signed_close_resolved_may_take_the_secondary_mint() {
+    let mut env = V16CuEnv::new();
+    let second = env.create_mint();
+    env.update_base_unit_mints_with_cu(env.mint, second);
+    let owner = Keypair::new();
+    let portfolio = env.create_portfolio(&owner);
+    env.deposit(&owner, portfolio, 1_000_000);
+    env.resolve();
+    let second_vault = env.vault_token_for_mint(second, 1_000_000);
+    let second_dest = env.token_account_for_mint(second, owner.pubkey(), 0);
+    env.send(
+        ProgInstruction::CloseResolved { fee_rate_per_slot: 0 },
+        issue749_close_resolved_metas(&env, &owner, portfolio, second_dest, second_vault, true),
+        &[&owner],
+    )
+    .expect("a signing owner may take the secondary mint");
+    assert_eq!(env.token_amount(second_dest), 1_000_000);
+    assert_eq!(env.portfolio_state(portfolio).capital, 0);
+}
+
+/// #749 reserve payouts (WithdrawBackingBucket, tag 50, permissionless once Resolved): a third
+/// party's backing principal cannot be force-paid in the creator's secondary mint; unsigned it
+/// is paid in the primary mint, and a signing beneficiary keeps either mint.
+#[test]
+fn issue749_unsigned_backing_reserve_payout_is_primary_mint_only() {
+    fn setup() -> (V16CuEnv, Keypair, Pubkey) {
+        let mut env = V16CuEnv::new();
+        let creator = env.admin.insecure_clone();
+        let backer = Keypair::new();
+        env.svm.airdrop(&backer.pubkey(), 1_000_000_000).unwrap();
+        let junk = env.create_mint();
+        env.update_base_unit_mints_with_cu(env.mint, junk);
+        env.activate_asset_with_authorities(
+            1,
+            1,
+            100,
+            creator.pubkey(),
+            creator.pubkey(),
+            backer.pubkey(),
+            creator.pubkey(),
+        );
+        env.top_up_backing_bucket_with_authority(&backer, 2, 1_000_000, u64::MAX);
+        env.resolve();
+        (env, backer, junk)
+    }
+    fn withdraw(
+        env: &mut V16CuEnv,
+        backer: &Keypair,
+        dest: Pubkey,
+        vault: Pubkey,
+        signs: bool,
+    ) -> Result<u64, String> {
+        let market_id =
+            state::read_market_trade_preflight(&env.svm.get_account(&env.market).unwrap().data, 1)
+                .unwrap()
+                .3;
+        let authority_epoch = env.backing_withdraw_authority_epoch(2, &backer.pubkey());
+        let ledger = env.canonical_backing_domain_ledger_account(2);
+        let metas = vec![
+            AccountMeta { pubkey: backer.pubkey(), is_signer: signs, is_writable: false },
+            AccountMeta::new(env.market, false),
+            AccountMeta::new(dest, false),
+            AccountMeta::new(vault, false),
+            AccountMeta::new_readonly(env.vault_authority, false),
+            AccountMeta::new_readonly(spl_token::ID, false),
+            AccountMeta::new(ledger, false),
+        ];
+        let ix = ProgInstruction::WithdrawBackingBucket {
+            market_id,
+            domain: 2,
+            amount: 1_000_000,
+            authority_epoch,
+        };
+        if signs {
+            env.send(ix, metas, &[backer])
+        } else {
+            env.send(ix, metas, &[])
+        }
+    }
+
+    // Unsigned, secondary mint: refused; the backer's primary stays put.
+    let (mut env, backer, junk) = setup();
+    let junk_vault = env.vault_token_for_mint(junk, 1_000_000);
+    let junk_dest = env.token_account_for_mint(junk, backer.pubkey(), 0);
+    let r = withdraw(&mut env, &backer, junk_dest, junk_vault, false);
+    assert_eq!(
+        r.as_ref().err().and_then(|e| custom_code(e)),
+        Some(PercolatorError::InvalidMint as u32),
+        "#749: an unsigned backing payout was made in the secondary mint: {r:?}"
+    );
+    assert_eq!(env.token_amount(junk_dest), 0);
+    assert_eq!(env.token_amount(env.vault), 1_000_000, "the backer's primary is untouched");
+
+    // Unsigned, primary mint: paid (liveness kept).
+    let (mut env, backer, _) = setup();
+    let primary_dest = env.token_account_for_mint(env.mint, backer.pubkey(), 0);
+    let vault = env.vault;
+    withdraw(&mut env, &backer, primary_dest, vault, false)
+        .expect("an unsigned backing payout in the primary mint still works");
+    assert_eq!(env.token_amount(primary_dest), 1_000_000);
+
+    // Signed by the beneficiary, secondary mint: allowed.
+    let (mut env, backer, junk) = setup();
+    let junk_vault = env.vault_token_for_mint(junk, 1_000_000);
+    let junk_dest = env.token_account_for_mint(junk, backer.pubkey(), 0);
+    withdraw(&mut env, &backer, junk_dest, junk_vault, true)
+        .expect("a signing beneficiary may take the secondary mint");
+    assert_eq!(env.token_amount(junk_dest), 1_000_000);
+}
+
+/// #749 terminal insurance (WithdrawInsurance, tag 41, Resolved-only and permissionless): a third
+/// party insurer's reserve cannot be force-paid in the creator's secondary mint.
+#[test]
+fn issue749_unsigned_terminal_insurance_payout_is_primary_mint_only() {
+    fn setup() -> (V16CuEnv, Keypair, Pubkey) {
+        let mut env = V16CuEnv::new();
+        let insurer = Keypair::new();
+        let operator = Keypair::new();
+        env.svm.airdrop(&insurer.pubkey(), 1_000_000_000).unwrap();
+        env.svm.airdrop(&operator.pubkey(), 1_000_000_000).unwrap();
+        let junk = env.create_mint();
+        env.update_base_unit_mints_with_cu(env.mint, junk);
+        let admin = env.admin.pubkey();
+        env.activate_asset_with_authorities(1, 1, 100, insurer.pubkey(), operator.pubkey(), admin, admin);
+        env.top_up_insurance_domain_with_authority(&insurer, 2, 100);
+        env.resolve();
+        (env, insurer, junk)
+    }
+    fn withdraw(
+        env: &mut V16CuEnv,
+        insurer: &Keypair,
+        dest: Pubkey,
+        vault: Pubkey,
+        signs: bool,
+    ) -> Result<u64, String> {
+        let metas = vec![
+            AccountMeta { pubkey: insurer.pubkey(), is_signer: signs, is_writable: true },
+            AccountMeta::new(env.market, false),
+            AccountMeta::new(dest, false),
+            AccountMeta::new(vault, false),
+            AccountMeta::new_readonly(env.vault_authority, false),
+            AccountMeta::new_readonly(spl_token::ID, false),
+        ];
+        let ix = ProgInstruction::WithdrawInsurance { amount: 100 };
+        if signs {
+            env.send(ix, metas, &[insurer])
+        } else {
+            env.send(ix, metas, &[])
+        }
+    }
+
+    let (mut env, insurer, junk) = setup();
+    let junk_vault = env.vault_token_for_mint(junk, 100);
+    let junk_dest = env.token_account_for_mint(junk, insurer.pubkey(), 0);
+    let primary_before = env.token_amount(env.vault);
+    let r = withdraw(&mut env, &insurer, junk_dest, junk_vault, false);
+    assert_eq!(
+        r.as_ref().err().and_then(|e| custom_code(e)),
+        Some(PercolatorError::InvalidMint as u32),
+        "#749: an unsigned terminal insurance payout was made in the secondary mint: {r:?}"
+    );
+    assert_eq!(env.token_amount(junk_dest), 0);
+    assert_eq!(env.token_amount(env.vault), primary_before, "the insurer's primary is untouched");
+
+    let (mut env, insurer, _) = setup();
+    let primary_dest = env.token_account_for_mint(env.mint, insurer.pubkey(), 0);
+    let vault = env.vault;
+    withdraw(&mut env, &insurer, primary_dest, vault, false)
+        .expect("an unsigned terminal insurance payout in the primary mint still works");
+    assert_eq!(env.token_amount(primary_dest), 100);
+
+    let (mut env, insurer, junk) = setup();
+    let junk_vault = env.vault_token_for_mint(junk, 100);
+    let junk_dest = env.token_account_for_mint(junk, insurer.pubkey(), 0);
+    withdraw(&mut env, &insurer, junk_dest, junk_vault, true)
+        .expect("a signing insurer may take the secondary mint");
+    assert_eq!(env.token_amount(junk_dest), 100);
+}
