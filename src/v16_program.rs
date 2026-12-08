@@ -849,11 +849,12 @@ pub mod constants {
     pub const ORACLE_MODE_AUTH_MARK: u8 = 3;
     /// v22dev item 3 (dev-gate): the oldest `last_good_oracle_slot` (in slots behind the
     /// authenticated clock) at which a fill may still OPEN or GROW a position on an AUTH_MARK /
-    /// EWMA_MARK asset (`PercolatorError::OracleStaleOpen`). 150 slots ~= 60 s at 400 ms, the
-    /// v2.2 matcher's own `DEFAULT_MAX_MARK_AGE_SLOTS`. Hybrid assets keep their designed
-    /// after-hours trading and are not bound by this constant (a `beta-gate` deployment can bound
-    /// them); Manual assets have no external price. Reductions, closes, withdrawals and forced
-    /// closes are never refused for staleness.
+    /// EWMA_MARK asset (`PercolatorError::OracleStaleOpen`). An age of exactly 150 still opens;
+    /// 151 is refused. 150 slots ~= 60 s at 400 ms, the v2.2 matcher's own
+    /// `DEFAULT_MAX_MARK_AGE_SLOTS`. Hard-coded (not per market) by owner decision
+    /// (dev-gate-decisions.md #831). Hybrid assets are NOT bound by this build (see
+    /// `open_oracle_age_bound`); Manual assets have no external price. Reductions, closes,
+    /// withdrawals and forced closes are never refused for staleness.
     pub const OPEN_MAX_ORACLE_AGE_SLOTS: u64 = 150;
     // FIX (ADOPT upstream 01ec6161, "preserve Hybrid liquidation reward
     // provenance", adapted): `AssetOracleProfileV16::effective_price_provenance`
@@ -2098,9 +2099,9 @@ VaultLpMultiAssetMarket,
         InsuranceAuthorityFrozen = 138,
         /// v22dev item 3 (dev-gate): a fill that OPENS or GROWS a signing side's position on an
         /// asset whose last good oracle / mark observation (`last_good_oracle_slot`) is older than
-        /// `constants::OPEN_MAX_ORACLE_AGE_SLOTS` on an AUTH_MARK / EWMA_MARK asset (a `beta-gate`
-        /// build can also bound Hybrid assets). Never returned for a fill that only reduces or closes, nor for the passive
-        /// matcher LP of a CPI fill, nor for a forced close. Custom(140); 139 is #820's
+        /// `constants::OPEN_MAX_ORACLE_AGE_SLOTS` on an AUTH_MARK / EWMA_MARK asset (Hybrid and
+        /// Manual assets are not bound in this build). Never returned for a fill that only
+        /// reduces or closes, nor for the passive matcher LP of a CPI fill, nor for a forced close. Custom(140); 139 is #820's
         /// `MaxFrontBpsInvalid`. SDK agent: `OracleStaleOpen = 140`.
         OracleStaleOpen = 140,
     }
@@ -50808,13 +50809,27 @@ pub mod processor {
 
     /// v22dev item 3: the open-staleness bound of an asset (slots its `last_good_oracle_slot`
     /// may lag the clock before an open is refused), or `None` = not gated by this build.
-    /// AUTH_MARK / EWMA_MARK: the authority's push IS the price and nothing else refreshes it,
-    /// so a stalled pusher freezes a tradeable price: bound `OPEN_MAX_ORACLE_AGE_SLOTS`.
-    /// Hybrid: NOT gated here. Its after-hours mode is a designed, tested feature (past
-    /// `hybrid_soft_stale_slots` the target follows the trade EWMA, under the after-hours fee
-    /// floor; `hard_stale_matured` stops trading entirely), and a build-wide bound would remove
-    /// it. A `beta-gate` deployment can bound Hybrid opens through the gate's
-    /// `max_open_oracle_age_slots`. Manual: no external price.
+    /// The bound is measured against `last_good_oracle_slot`, which on these two modes only an
+    /// authority-signed instruction writes: ConfigureAuthMark / PushAuthMark /
+    /// PushAuthMarkDepth (AUTH_MARK) and ConfigureEwmaMark / PushEwmaMark (EWMA_MARK). No fill
+    /// or crank advances it on these modes (the one other write is the move to Recovery, after
+    /// which nothing opens).
+    /// AUTH_MARK: the push IS the price, so a stalled pusher freezes a tradeable price: bound
+    /// `OPEN_MAX_ORACLE_AGE_SLOTS`.
+    /// EWMA_MARK: same bound. A trade print DOES move `mark_ewma_e6` / `mark_ewma_last_slot`
+    /// (`update_hybrid_mark_after_trade_view`), but it does not refresh this bound: an
+    /// EWMA_MARK market that is trading but receives no PushEwmaMark refuses OPENS 150 slots
+    /// after the last push (exits keep working). Deliberate (dev-gate-decisions.md #831):
+    /// keying on the trade-moved slot would let traders keep opens alive by printing to each
+    /// other with no authority input. Pinned by
+    /// `item3_ewma_mark_trade_prints_do_not_refresh_the_open_bound`.
+    /// Hybrid: NOT gated here (owner decision, dev-gate-decisions.md #831). Its after-hours
+    /// mode is a designed, tested feature (past `hybrid_soft_stale_slots` the target follows
+    /// the trade EWMA, under the after-hours fee floor) and a build-wide bound would remove it.
+    /// There is NO other stale-open stop for Hybrid in this build: the hard-stale stop
+    /// (`hard_stale_matured`) never fires while `permissionless_resolve_stale_slots` is 0,
+    /// the InitMarket default. A Hybrid market must therefore not launch until a Hybrid open
+    /// bound exists (proposed in #832; not in this tree). Manual: no external price, not gated.
     pub(crate) fn open_oracle_age_bound(profile: &state::AssetOracleProfileV16) -> Option<u64> {
         if oracle_v16::profile_is_auth_mark(profile) || oracle_v16::profile_is_ewma_mark(profile) {
             Some(constants::OPEN_MAX_ORACLE_AGE_SLOTS)
