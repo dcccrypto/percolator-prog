@@ -791,7 +791,16 @@ fn taker_only_fee(size_q: u128, price: u64, fee_bps: u64) -> u128 {
     (notional * fee_bps as u128 + 9_999) / 10_000
 }
 
+/// Serializes instruction execution across test threads (tests still run in parallel). The
+/// native harness runs the processor on solana-program's PROCESS-GLOBAL host syscall stubs
+/// (`program_stubs::SYSCALL_STUBS`, return data, CPI); once the insurance-withdrawal handlers get
+/// a Clock and run their full path, concurrent instructions on other test threads were observed
+/// to see one foreign byte in their market (12280: 0 -> 16) after a rejected call -- 3 different
+/// victim tests over 8 runs, never with execution serialized. See the 2026-12-08 triage notes.
+static RUN_IX_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn run_ix_data(data: &[u8], accounts: &mut [&mut TestAccount]) -> Result<(), ProgramError> {
+    let _serial = RUN_IX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let snapshots: Vec<(u64, Vec<u8>)> = accounts
         .iter()
         .map(|a| (a.lamports, a.data.clone()))
@@ -838,7 +847,41 @@ fn v16_wrapper_permissionless_crank_rejects_w3_legacy_wire_fields() {
 }
 
 fn run_ix(ix: Instruction, accounts: &mut [&mut TestAccount]) -> Result<(), ProgramError> {
-    with_d26_init_signer(&ix, accounts, |a| run_ix_data(&ix.encode(), a))
+    let clock_slot = harness_clock_slot_for(&ix, accounts);
+    with_harness_clock(clock_slot, || {
+        with_d26_init_signer(&ix, accounts, |a| run_ix_data(&ix.encode(), a))
+    })
+}
+
+// 2026-12-08 (v22dev/dev-prog, KNOWN_FAILING triage): an authenticated Clock for the handlers that
+// FAIL CLOSED without one. `handle_withdraw_insurance` / `handle_withdraw_insurance_asset` read
+// `Clock::get()?.slot` up front (F-1, #395: "fail closed if the clock syscall fails"), and this native
+// harness served no Clock, so every insurance-withdrawal success path died with UnsupportedSysvar
+// before the behaviour under test ran (11 allowlisted tests) -- and the refusal tests on the same
+// instructions passed on that error rather than on the refusal they name. The clock is served ONLY
+// for those two instructions and ONLY for the duration of the call, at the market's own
+// `current_slot` (what a validator's Clock is at least equal to); every other instruction still sees
+// UnsupportedSysvar exactly as before, so `authenticated_slot_or_fallback` callers keep their fallback.
+thread_local! {
+    static HARNESS_CLOCK_SLOT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+fn harness_clock_slot_for(ix: &Instruction, accounts: &[&mut TestAccount]) -> Option<u64> {
+    match ix {
+        Instruction::WithdrawInsurance { .. } | Instruction::WithdrawInsuranceAsset { .. } => accounts
+            .get(1)
+            .and_then(|m| state::read_market(&m.data).ok())
+            .map(|(_, g)| g.current_slot),
+        _ => None,
+    }
+}
+
+fn with_harness_clock<R>(slot: Option<u64>, f: impl FnOnce() -> R) -> R {
+    install_rent_sysvar_stub();
+    let prev = HARNESS_CLOCK_SLOT.with(|c| c.replace(slot));
+    let out = f();
+    HARNESS_CLOCK_SLOT.with(|c| c.set(prev));
+    out
 }
 
 /// #668: InitPortfolio reads the live rent sysvar (`Rent::get()`). This binary calls the
@@ -852,6 +895,18 @@ fn install_rent_sysvar_stub() {
             // SAFETY: `Rent::get()` passes a pointer to a properly aligned `Rent`.
             unsafe { *(var_addr as *mut solana_program::rent::Rent) = Default::default() };
             solana_program::entrypoint::SUCCESS
+        }
+        /// Unsupported (the default) unless `with_harness_clock` set a slot for this call.
+        fn sol_get_clock_sysvar(&self, var_addr: *mut u8) -> u64 {
+            match HARNESS_CLOCK_SLOT.with(|c| c.get()) {
+                Some(slot) => {
+                    let clock = solana_program::clock::Clock { slot, ..Default::default() };
+                    // SAFETY: `Clock::get()` passes a pointer to a properly aligned `Clock`.
+                    unsafe { *(var_addr as *mut solana_program::clock::Clock) = clock };
+                    solana_program::entrypoint::SUCCESS
+                }
+                None => solana_program::program_error::UNSUPPORTED_SYSVAR,
+            }
         }
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -1320,6 +1375,23 @@ fn sync_maintenance_fee_with_cranker(
     )
 }
 
+/// SyncMaintenanceFee with a cranker reward paid to `cranker`, whose OWNER signs at [3]. The handler
+/// refuses a reward routed to a portfolio the caller does not own unless that owner signs (the
+/// cranker-ownership check in `handle_sync_maintenance_fee`); the 3-account form above is kept for
+/// the same-key case, which needs no owner.
+fn sync_maintenance_fee_with_cranker_owner(
+    market: &mut TestAccount,
+    portfolio: &mut TestAccount,
+    cranker: &mut TestAccount,
+    cranker_owner: &mut TestAccount,
+    now_slot: u64,
+) -> Result<(), ProgramError> {
+    run_ix(
+        Instruction::SyncMaintenanceFee { now_slot },
+        &mut [market, portfolio, cranker, cranker_owner],
+    )
+}
+
 /// TB-1b: read the account's CURRENT portfolio_id/sequence/position_epoch
 /// directly off its raw bytes, right before building an instruction that
 /// binds to them. Always correct regardless of how many prior Deposits/
@@ -1369,12 +1441,26 @@ fn top_up_backing_bucket(
     amount: u128,
     expiry_slot: u64,
 ) {
+    let mut ledger = canonical_backing_ledger_account(market, domain);
+    top_up_backing_bucket_with_ledger(authority, market, domain, amount, expiry_slot, &mut ledger);
+}
+
+/// `top_up_backing_bucket` against a caller-held canonical ledger account. One PDA is one account:
+/// a test that later withdraws from the same domain must pass the SAME `TestAccount`, or the
+/// withdrawal reads a fresh zeroed ledger (principal 0 -> EngineCounterUnderflow).
+fn top_up_backing_bucket_with_ledger(
+    authority: &mut TestAccount,
+    market: &mut TestAccount,
+    domain: u16,
+    amount: u128,
+    expiry_slot: u64,
+    ledger: &mut TestAccount,
+) {
     let mint = Pubkey::new_from_array(state::read_market(&market.data).unwrap().0.collateral_mint);
     let amount_u64 = u64::try_from(amount).unwrap();
     let mut source = user_token_account(authority.key, mint, amount_u64);
     let mut vault = vault_token_account(market, mint, 0);
     let mut token_program = token_program_account();
-    let mut __lg1 = canonical_backing_ledger_account(&market, domain);
     let mut __sp1 = system_program_account();
     let market_id = state::read_market_trade_preflight(&market.data, domain as usize / 2)
         .unwrap()
@@ -1394,7 +1480,7 @@ fn top_up_backing_bucket(
             &mut source,
             &mut vault,
             &mut token_program,
-            &mut __lg1,
+            ledger,
             &mut __sp1,
         ],
     )
@@ -1969,7 +2055,7 @@ Instruction::PermissionlessCrank {
 fn v16_wrapper_maintenance_fee_is_permissionless_and_capital_capped() {
     let mut admin = signer();
     let mut market = market_account();
-    let mut owner = signer();
+    let mut owner = signer().writable();
     let mut portfolio = portfolio_account();
     init_market_with_ix(
         &mut admin,
@@ -1996,12 +2082,31 @@ fn v16_wrapper_maintenance_fee_is_permissionless_and_capital_capped() {
     let (_, group) = state::read_market(&market.data).unwrap();
     assert_eq!(group.insurance, 75);
     assert_eq!(group.c_tot, 0);
+    // VULN-03 (#393, 69bc27ad): a PERMISSIONLESS fee sync no longer auto-closes the emptied
+    // portfolio or sweeps its rent into the market slab (that let anyone seize a user's rent).
+    // The account stays materialized with zero capital; only its owner closes it, and the rent
+    // goes back to the owner (#398). This test pinned the pre-#393 behaviour.
+    assert_eq!(group.materialized_portfolio_count, 1);
+    assert_eq!(market.lamports, market_lamports_before, "VULN-03: sync takes no rent");
+    assert_eq!(portfolio.lamports, portfolio_lamports_before, "VULN-03: sync takes no rent");
+    assert!(state::is_initialized(&portfolio.data));
+    assert_eq!(state::read_portfolio(&portfolio.data).unwrap().capital, 0);
+
+    // The owner's exit: close the emptied portfolio, rent back to the owner.
+    let owner_lamports_before = owner.lamports;
+    run_ix(
+        Instruction::ClosePortfolio {
+            portfolio_id: portfolio_identity(&portfolio).0,
+            expected_sequence: portfolio_identity(&portfolio).1,
+            position_epoch: portfolio_identity(&portfolio).2,
+        },
+        &mut [&mut owner, &mut market, &mut portfolio],
+    )
+    .unwrap();
+    let (_, group) = state::read_market(&market.data).unwrap();
     assert_eq!(group.materialized_portfolio_count, 0);
-    assert_eq!(
-        market.lamports,
-        market_lamports_before + portfolio_lamports_before,
-        "dust-closed portfolio rent should be swept into the market slab"
-    );
+    assert_eq!(owner.lamports, owner_lamports_before + portfolio_lamports_before);
+    assert_eq!(market.lamports, market_lamports_before);
     assert_eq!(portfolio.lamports, 0);
     assert!(portfolio.data.iter().all(|b| *b == 0));
     assert!(!state::is_initialized(&portfolio.data));
@@ -2011,7 +2116,7 @@ fn v16_wrapper_maintenance_fee_is_permissionless_and_capital_capped() {
 fn v16_wrapper_underfunded_flat_sync_sweeps_remaining_capital_once() {
     let mut admin = signer();
     let mut market = market_account();
-    let mut long_owner = signer();
+    let mut long_owner = signer().writable();
     let mut short_owner = signer();
     let mut long_account = portfolio_account();
     let mut short_account = portfolio_account();
@@ -2041,13 +2146,29 @@ fn v16_wrapper_underfunded_flat_sync_sweeps_remaining_capital_once() {
         group_after_flat_sync.insurance, 1,
         "underfunded flat sync sweeps the remaining capital into insurance"
     );
-    assert_eq!(group_after_flat_sync.materialized_portfolio_count, 1);
-    assert_eq!(long_account.lamports, 0);
+    // VULN-03 (#393): the sync sweeps the capital but no longer closes the portfolio or takes
+    // its rent; the owner closes it (rent back to the owner, #398). Pre-#393 this asserted the
+    // permissionless dust close.
+    assert_eq!(group_after_flat_sync.materialized_portfolio_count, 2);
+    assert_eq!(long_account.lamports, long_lamports_before, "VULN-03: sync takes no rent");
+    assert_eq!(market.lamports, market_lamports_before, "VULN-03: sync takes no rent");
+    assert_eq!(state::read_portfolio(&long_account.data).unwrap().capital, 0);
+    let long_owner_lamports_before = long_owner.lamports;
+    run_ix(
+        Instruction::ClosePortfolio {
+            portfolio_id: portfolio_identity(&long_account).0,
+            expected_sequence: portfolio_identity(&long_account).1,
+            position_epoch: portfolio_identity(&long_account).2,
+        },
+        &mut [&mut long_owner, &mut market, &mut long_account],
+    )
+    .unwrap();
     assert_eq!(
-        market.lamports,
-        market_lamports_before + long_lamports_before,
-        "closed dust portfolio rent should accrue to the market slab"
+        state::read_market(&market.data).unwrap().1.materialized_portfolio_count,
+        1
     );
+    assert_eq!(long_owner.lamports, long_owner_lamports_before + long_lamports_before);
+    assert_eq!(long_account.lamports, 0);
     assert!(long_account.data.iter().all(|b| *b == 0));
     assert!(!state::is_initialized(&long_account.data));
 
@@ -2135,7 +2256,9 @@ fn v16_wrapper_maintenance_fee_policy_splits_optional_cranker_share() {
     )
     .unwrap();
 
-    sync_maintenance_fee_with_cranker(&mut market, &mut payer, &mut cranker, 10).unwrap();
+    // The cranker's owner signs for its reward portfolio (cranker-ownership check).
+    sync_maintenance_fee_with_cranker_owner(&mut market, &mut payer, &mut cranker, &mut cranker_owner, 10)
+        .unwrap();
 
     let (_, group) = state::read_market(&market.data).unwrap();
     let payer = state::read_portfolio(&payer.data).unwrap();
@@ -2525,10 +2648,17 @@ fn v16_wrapper_fee_redirect_policy_is_admin_gated_and_trade_fees_bypass_domain_b
         expected_creator_cut, 0,
         "the fixture must produce a nonzero creator leg, or the assertions below are no-ops"
     );
+    // GH#420: the creator leg accrues to the TRADED asset's own counter (asset 1 here), not to a
+    // market-wide one that asset 0's admin could drain. This fixture predates GH#420 and read asset 0.
+    assert_eq!(
+        creator_claimable(&market, 1),
+        expected_creator_cut as u64,
+        "the non-main asset's creator leg accrues to ITS OWN claimable counter (GH#420)"
+    );
     assert_eq!(
         creator_claimable(&market, 0),
-        expected_creator_cut as u64,
-        "the non-main asset's creator leg accrues to the claimable counter"
+        0,
+        "GH#420: asset 0's creator counter takes nothing from asset 1's trade"
     );
     assert_eq!(
         group.insurance_domain_budget, group_before_trade.insurance_domain_budget,
@@ -2627,9 +2757,9 @@ fn v16_wrapper_fee_redirect_policy_is_admin_gated_and_trade_fees_bypass_domain_b
         "the whole fee stays in insurance, unreachable through the domain-budget exit"
     );
     assert_eq!(
-        creator_claimable(&market, 0),
+        creator_claimable(&market, 1),
         expected_creator_cut as u64,
-        "and the creator's leg is still sitting on its own counter, claimable only via tag 90"
+        "and the creator's leg is still sitting on asset 1's own counter, claimable only via tag 90"
     );
 }
 
@@ -3214,7 +3344,7 @@ fn v16_wrapper_permissionless_dynamic_market_drains_after_positions_close() {
     )
     .unwrap();
     let mut backing_dest = user_token_account(backing_authority.key, mint, 0);
-    let mut __lg1 = canonical_backing_ledger_account(&market, 2);
+    // the SAME canonical ledger the top-up above wrote (one PDA = one account)
     run_ix(
         Instruction::WithdrawBackingBucket {
             market_id: state::read_market_trade_preflight(&market.data, ((2) as usize) / 2).unwrap().3,
@@ -3229,7 +3359,7 @@ fn v16_wrapper_permissionless_dynamic_market_drains_after_positions_close() {
             &mut vault,
             &mut vault_auth,
             &mut token_program,
-            &mut __lg1,
+            &mut __lg2,
         ],
     )
     .unwrap();
@@ -3327,8 +3457,12 @@ fn v16_wrapper_shutdown_asset_force_closes_drains_retires_and_reuses_slot() {
         )
         .unwrap();
     }
-    top_up_backing_bucket(&mut backing_authority, &mut market, 2, 20, 20);
-    top_up_backing_bucket(&mut backing_authority, &mut market, 3, 25, 20);
+    // One PDA = one account: keep the canonical ledgers the top-ups write and hand the same
+    // objects to the withdrawals below (fresh zeroed copies read principal 0 -> underflow).
+    let mut ledger2 = canonical_backing_ledger_account(&market, 2);
+    let mut ledger3 = canonical_backing_ledger_account(&market, 3);
+    top_up_backing_bucket_with_ledger(&mut backing_authority, &mut market, 2, 20, 20, &mut ledger2);
+    top_up_backing_bucket_with_ledger(&mut backing_authority, &mut market, 3, 25, 20, &mut ledger3);
 
     init_portfolio(&mut long_owner, &mut market, &mut long_account);
     init_portfolio(&mut short_owner, &mut market, &mut short_account);
@@ -3505,7 +3639,6 @@ fn v16_wrapper_shutdown_asset_force_closes_drains_retires_and_reuses_slot() {
     )
     .unwrap();
     let mut local_backing_dest = user_token_account(backing_authority.key, mint, 0);
-    let mut __lg2 = canonical_backing_ledger_account(&market, 2);
     run_ix(
         Instruction::WithdrawBackingBucket {
             market_id: state::read_market_trade_preflight(&market.data, ((2) as usize) / 2).unwrap().3,
@@ -3520,12 +3653,11 @@ fn v16_wrapper_shutdown_asset_force_closes_drains_retires_and_reuses_slot() {
             &mut vault,
             &mut vault_auth,
             &mut token_program,
-            &mut __lg2,
+            &mut ledger2,
         ],
     )
     .unwrap();
     let mut admin_backing_dest = user_token_account(admin.key, mint, 0);
-    let mut __lg3 = canonical_backing_ledger_account(&market, 3);
     run_ix(
         Instruction::WithdrawBackingBucket {
             market_id: state::read_market_trade_preflight(&market.data, ((3) as usize) / 2).unwrap().3,
@@ -3540,7 +3672,7 @@ fn v16_wrapper_shutdown_asset_force_closes_drains_retires_and_reuses_slot() {
             &mut vault,
             &mut vault_auth,
             &mut token_program,
-            &mut __lg3,
+            &mut ledger3,
         ],
     )
     .unwrap();
@@ -4101,7 +4233,9 @@ fn v16_wrapper_shutdown_admin_drain_timeout_ledgers_and_backing_earnings() {
             &mut backing_source,
             &mut vault,
             &mut token_program,
-            &mut local_backing_ledger,
+            // the canonical PDA ledger (as `top_up_backing_bucket` and every passing caller pass);
+            // the non-PDA `local_backing_ledger` was refused (InvalidArgument) before anything ran.
+            &mut __lg3,
             &mut __sp3,
         ],
     )
@@ -4260,7 +4394,6 @@ fn v16_wrapper_shutdown_admin_drain_timeout_ledgers_and_backing_earnings() {
     assert_eq!(admin_backing_ledger_state.authority, admin.key.to_bytes());
     assert_eq!(admin_backing_ledger_state.total_earnings_withdrawn_atoms, 5);
 
-    let mut __lg5 = canonical_backing_ledger_account(&market, 2);
     run_ix(
         Instruction::WithdrawBackingBucket {
             market_id: state::read_market_trade_preflight(&market.data, ((2) as usize) / 2).unwrap().3,
@@ -4275,7 +4408,7 @@ fn v16_wrapper_shutdown_admin_drain_timeout_ledgers_and_backing_earnings() {
             &mut vault,
             &mut vault_auth,
             &mut token_program,
-            &mut __lg5,
+            &mut __lg3, // the same canonical ledger the top-up wrote
         ],
     )
     .unwrap();
@@ -9583,7 +9716,13 @@ fn v16_wrapper_insurance_ledger_tracks_topup_profit_loss_and_withdrawal() {
     .unwrap();
     let ledger_state = state::read_insurance_ledger(&ledger.data).unwrap();
     assert_eq!(ledger_state.market_group, market.key.to_bytes());
-    assert_eq!(ledger_state.authority, admin.key.to_bytes());
+    // The ledger is keyed to asset 0's INSURANCE AUTHORITY (`read_or_new_insurance_ledger(..,
+    // asset0_insurance_authority, ..)` in the top-up core), not to whichever key signed the
+    // top-up (here the marketauth). The fixture predates that and compared with the admin.
+    assert_eq!(
+        ledger_state.authority,
+        state::read_asset_oracle_profile(&market.data, 0).unwrap().insurance_authority
+    );
     assert_eq!(ledger_state.total_principal_atoms, 100);
     assert_eq!(ledger_state.total_deposited_atoms, 100);
     assert_eq!(ledger_state.last_observed_insurance_atoms, 100);
@@ -11724,7 +11863,9 @@ fn v16_wrapper_update_authority_allows_chained_admin_rotation_without_old_key_re
 fn v16_wrapper_close_portfolio_rejects_non_empty_and_closes_empty() {
     let mut admin = signer();
     let mut market = market_account();
-    let mut owner = signer();
+    // #398 (62067ef1): ClosePortfolio returns the portfolio's rent to the CLOSER, which must be
+    // writable; this test still had the pre-#398 "rent into the market slab" contract.
+    let mut owner = signer().writable();
     let mut portfolio = portfolio_account();
 
     init_market(&mut admin, &mut market);
@@ -11748,6 +11889,7 @@ fn v16_wrapper_close_portfolio_rejects_non_empty_and_closes_empty() {
 
     withdraw(&mut owner, &mut market, &mut portfolio, 1_000);
     let market_lamports_before_close = market.lamports;
+    let owner_lamports_before_close = owner.lamports;
     let portfolio_lamports_before_close = portfolio.lamports;
     run_ix(
         Instruction::ClosePortfolio {
@@ -11765,9 +11907,13 @@ fn v16_wrapper_close_portfolio_rejects_non_empty_and_closes_empty() {
     let (_, group) = state::read_market(&market.data).unwrap();
     assert_eq!(group.materialized_portfolio_count, 0);
     assert_eq!(
-        market.lamports,
-        market_lamports_before_close + portfolio_lamports_before_close,
-        "portfolio close should send rent into the market slab"
+        owner.lamports,
+        owner_lamports_before_close + portfolio_lamports_before_close,
+        "#398: portfolio close returns the rent to the closing owner"
+    );
+    assert_eq!(
+        market.lamports, market_lamports_before_close,
+        "#398: the market slab keeps none of the portfolio's rent"
     );
     assert_eq!(portfolio.lamports, 0);
     assert!(portfolio.data.iter().all(|b| *b == 0));
@@ -11779,7 +11925,7 @@ fn v16_wrapper_close_slab_requires_admin_resolved_empty_market() {
     let mut admin = signer().writable();
     let mut market = market_account();
     let mut attacker = signer().writable();
-    let mut owner = signer();
+    let mut owner = signer().writable(); // #398: ClosePortfolio pays rent to the writable closer
     let mut portfolio = portfolio_account();
 
     let mint = init_market(&mut admin, &mut market);

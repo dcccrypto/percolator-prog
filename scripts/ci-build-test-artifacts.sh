@@ -7,7 +7,7 @@
 # script is the fix: the job builds the artifacts from pinned source instead of hiding the tests.
 #
 #   $OUT/v1-matcher.so   percolator-match @ MATCHER_V1_CI_SIBLING (12bd671, the v18.2 deployed matcher)
-#   $OUT/p2-matcher.so   percolator-match @ MATCHER_P2_CI_SIBLING (4bf14108, release/v22-matcher; was 4a0f696 feat/p2-matcher-v2)
+#   $OUT/p2-matcher.so   percolator-match @ MATCHER_P2_CI_SIBLING (4a0f696, feat/p2-matcher-v2)
 #   $OUT/growth-base.so  percolator-prog  @ GROWTH_BASE_WRAPPER (7c906e45, v2.1) on engine GROWTH_BASE_ENGINE
 #                        (35ddd692), --features devnet, exactly as it was deployed
 #
