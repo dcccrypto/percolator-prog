@@ -791,24 +791,75 @@ fn taker_only_fee(size_q: u128, price: u64, fee_bps: u64) -> u128 {
     (notional * fee_bps as u128 + 9_999) / 10_000
 }
 
-/// Serializes instruction execution across test threads (tests still run in parallel). The
-/// native harness runs the processor on solana-program's PROCESS-GLOBAL host syscall stubs
-/// (`program_stubs::SYSCALL_STUBS`, return data, CPI); once the insurance-withdrawal handlers get
-/// a Clock and run their full path, concurrent instructions on other test threads were observed
-/// to see one foreign byte in their market (12280: 0 -> 16) after a rejected call -- 3 different
-/// victim tests over 8 runs, never with execution serialized. See the 2026-12-08 triage notes.
-static RUN_IX_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// 2026-12-08 (v22dev/dev-prog): run the processor on BPF-SHAPED copies of the accounts.
+///
+/// solana-program 1.18's `AccountInfo::realloc` assumes the runtime's serialized input layout: it
+/// writes the new length as a u64 into the 8 bytes BEFORE the data pointer and reads the original
+/// length from the 4 bytes BEFORE the key. `TestAccount::to_info` hands it a bare `Vec` and a struct
+/// field, so every shrinking realloc (CloseSlab's tombstone, ClosePortfolio's realloc(0)) wrote
+/// `new_len` into whatever heap allocation sat in front of the Vec -- measured as one foreign byte
+/// (offset 12,280 = a 12,288-byte allocation minus 8, value 16 = HEADER_LEN) in OTHER tests' markets,
+/// intermittently, under parallel tests -- and the shrink itself was invisible to the test (the Vec
+/// kept its length). Here every account gets [u64 len][data][MAX_PERMITTED_DATA_INCREASE] and its
+/// key a 4-byte original-length prefix, exactly as the loader serializes them; on success the data
+/// (at its post-instruction length) is copied back. Lamports and owner are the TestAccount's own.
+fn process_on_host_buffers(
+    accounts: &mut [&mut TestAccount],
+    ix_data: &[u8],
+) -> Result<(), ProgramError> {
+    #[repr(C)]
+    struct HostKey {
+        original_len: u32,
+        key: Pubkey,
+    }
+    const PAD: usize = solana_program::entrypoint::MAX_PERMITTED_DATA_INCREASE;
+    let keys: Vec<HostKey> = accounts
+        .iter()
+        .map(|a| HostKey { original_len: a.data.len() as u32, key: a.key })
+        .collect();
+    let mut bufs: Vec<Vec<u8>> = accounts
+        .iter()
+        .map(|a| {
+            let mut b = vec![0u8; 8 + a.data.len() + PAD];
+            b[..8].copy_from_slice(&(a.data.len() as u64).to_le_bytes());
+            b[8..8 + a.data.len()].copy_from_slice(&a.data);
+            b
+        })
+        .collect();
+    let (result, new_lens) = {
+        let mut infos: Vec<AccountInfo> = Vec::with_capacity(accounts.len());
+        for ((a, k), b) in accounts.iter_mut().zip(keys.iter()).zip(bufs.iter_mut()) {
+            let TestAccount { owner, lamports, data, is_signer, is_writable, executable, .. } = &mut **a;
+            let len = data.len();
+            infos.push(AccountInfo::new(
+                &k.key,
+                *is_signer,
+                *is_writable,
+                lamports,
+                &mut b[8..8 + len],
+                owner,
+                *executable,
+                0,
+            ));
+        }
+        let result = processor::process_instruction(&program_id(), &infos, ix_data);
+        let new_lens: Vec<usize> = infos.iter().map(|i| i.data_len()).collect();
+        (result, new_lens)
+    };
+    if result.is_ok() {
+        for ((a, b), n) in accounts.iter_mut().zip(bufs.iter()).zip(new_lens) {
+            a.data = b[8..8 + n].to_vec();
+        }
+    }
+    result
+}
 
 fn run_ix_data(data: &[u8], accounts: &mut [&mut TestAccount]) -> Result<(), ProgramError> {
-    let _serial = RUN_IX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let snapshots: Vec<(u64, Vec<u8>)> = accounts
         .iter()
         .map(|a| (a.lamports, a.data.clone()))
         .collect();
-    let result = {
-        let infos: Vec<AccountInfo> = accounts.iter_mut().map(|a| a.to_info()).collect();
-        processor::process_instruction(&program_id(), &infos, data)
-    };
+    let result = process_on_host_buffers(accounts, data);
     if result.is_err() {
         for (account, (lamports, data)) in accounts.iter_mut().zip(snapshots) {
             account.lamports = lamports;
@@ -980,10 +1031,7 @@ fn run_ix_no_rollback(
     ix: Instruction,
     accounts: &mut [&mut TestAccount],
 ) -> Result<(), ProgramError> {
-    with_d26_init_signer(&ix, accounts, |accounts| {
-        let infos: Vec<AccountInfo> = accounts.iter_mut().map(|a| a.to_info()).collect();
-        processor::process_instruction(&program_id(), &infos, &ix.encode())
-    })
+    with_d26_init_signer(&ix, accounts, |accounts| process_on_host_buffers(accounts, &ix.encode()))
 }
 
 fn configure_base_ewma_mark(
@@ -9702,6 +9750,10 @@ fn v16_wrapper_insurance_ledger_tracks_topup_profit_loss_and_withdrawal() {
     let mut market = market_account();
     let mut ledger = insurance_ledger_account();
     let mint = init_market(&mut admin, &mut market);
+    // authfreeze-d5d3ee7: InitMarket writes the stake vault_auth (a PDA) into asset 0's insurance
+    // authority/operator, so the admin can no longer sync or withdraw the ledger. This test's subject is the
+    // LEDGER, so place a signable authority the established way (`af_place_asset0_insurance_keys`).
+    af_place_asset0_insurance_keys(&mut market, Some(admin.key.to_bytes()), Some(admin.key.to_bytes()));
 
     let mut source = user_token_account(admin.key, mint, 100);
     let mut vault = vault_token_account(&market, mint, 0);
@@ -10782,6 +10834,12 @@ fn v16_wrapper_withdraw_insurance_limited_is_live_only_and_terminal_uses_authori
     assert_eq!(group.insurance, 0);
     assert_eq!(group.vault, 0);
 
+    // A real market account is rent-exempt from creation; CloseSlab keeps
+    // CLOSED_MARKET_TOMBSTONE_RENT_LAMPORTS on the tombstone and refunds the rest, refusing
+    // RentExemptRequired (64) below that. The harness market starts at 0 lamports.
+    market.lamports = market
+        .lamports
+        .max(solana_program::rent::Rent::default().minimum_balance(market.data.len()));
     let mut close_dest = user_token_account(admin.key, mint, 0);
     run_ix(
         Instruction::CloseSlab {
@@ -10797,7 +10855,13 @@ fn v16_wrapper_withdraw_insurance_limited_is_live_only_and_terminal_uses_authori
         ],
     )
     .unwrap();
-    assert!(market.data.iter().all(|b| *b == 0));
+    // CloseSlab no longer zeroes the account: it leaves a 16-byte KIND_CLOSED_MARKET tombstone so the
+    // pubkey can never be re-initialized (same contract as
+    // `v16_wrapper_close_slab_requires_admin_resolved_empty_market`). The pre-tombstone assertion was
+    // "every byte is zero".
+    assert_eq!(market.data.len(), HEADER_LEN);
+    assert_eq!(market.data[10], KIND_CLOSED_MARKET);
+    assert!(state::is_initialized(&market.data));
 }
 
 #[test]
@@ -12000,6 +12064,12 @@ fn v16_wrapper_close_slab_requires_admin_resolved_empty_market() {
             &mut portfolio],
     )
     .unwrap();
+    // A real market account is rent-exempt from creation; CloseSlab keeps
+    // CLOSED_MARKET_TOMBSTONE_RENT_LAMPORTS on the tombstone and refunds the rest, refusing
+    // RentExemptRequired (64) below that. The harness market starts at 0 lamports.
+    market.lamports = market
+        .lamports
+        .max(solana_program::rent::Rent::default().minimum_balance(market.data.len()));
     let market_lamports = market.lamports;
     let admin_lamports = admin.lamports;
     run_ix(

@@ -57,7 +57,7 @@
 #    2  v16_nft_e2e                                  [UNDIAGNOSED - tracked]
 #
 # Reducing this list is tracked work, not a licence to ignore failures.
-# 2026-12-08 (v22dev/dev-prog, KNOWN_FAILING triage, readiness item 6): 9 entries REMOVED, they pass.
+# 2026-12-08 (v22dev/dev-prog, KNOWN_FAILING triage, readiness item 6): 12 entries REMOVED, they pass.
 # The "19 x sol_invoke_signed not available" cause above was wrong (the default host stub returns Ok).
 # Measured causes, fixed in tests/v16_wrapper.rs WITHOUT touching src/ or weakening a check:
 #   - the harness served no Clock; WithdrawInsurance / WithdrawInsuranceAsset read Clock::get()? and
@@ -67,17 +67,20 @@
 #     behaviour), and a cranker reward needs the cranker owner's signature at [3];
 #   - a fresh zeroed canonical backing ledger per call lost the top-up's state (one PDA = one account);
 #     one test derived the DOMAIN-0 ledger PDA for domain-2/3 withdrawals; earnings withdrawals pin the
-#     canonical ledger PDA (AUD-S1-14), so self-made ledgers were refused InvalidArgument.
+#     canonical ledger PDA (AUD-S1-14), so self-made ledgers were refused InvalidArgument;
+#   - HARNESS MEMORY BUG: solana-program 1.18 AccountInfo::realloc writes the new length into the 8 bytes
+#     BEFORE the data pointer (runtime input layout); on a bare Vec that corrupted a neighbouring heap
+#     allocation (seen as byte 12,280 -> 16 in other tests' markets) and hid every shrink. run_ix now
+#     runs the processor on loader-shaped buffers (process_on_host_buffers);
+#   - asset 0's insurance keys are the stake vault_auth PDA (authfreeze-d5d3ee7): ledger tests place a
+#     signable key; CloseSlab leaves a 16-byte tombstone, not zeroes.
 # The remaining v16_wrapper entries have measured causes in ~/v22launch-1208/devnet/out/dev-prog.md.
-v16_wrapper_close_slab_requires_admin_resolved_empty_market
 v16_wrapper_fee_redirect_policy_is_admin_gated_and_trade_fees_bypass_domain_budgets
-v16_wrapper_insurance_ledger_tracks_topup_profit_loss_and_withdrawal
 v16_wrapper_insurance_policy_deposit_only_leaves_fee_growth_behind
 v16_wrapper_insurance_policy_enforces_bps_cap_and_cooldown
 v16_wrapper_resolved_insurance_authority_can_withdraw_all_remaining_insurance
 v16_wrapper_shutdown_admin_drain_timeout_ledgers_and_backing_earnings
 v16_wrapper_shutdown_asset_force_closes_drains_retires_and_reuses_slot
-v16_wrapper_withdraw_insurance_limited_is_live_only_and_terminal_uses_authority
 v16_wrapper_withdraw_insurance_requires_operator_and_healthy_market
 
 #    1  BatchTradeCpi 14-leg x 4-tail exceeds the CU ceiling  [REAL FINDING - tracked]
