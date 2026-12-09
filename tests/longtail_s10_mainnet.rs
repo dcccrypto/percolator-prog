@@ -2091,3 +2091,109 @@ fn s10_devnet_unpinned_open_fills_residual() {
     println!("LT3_OUT so={} result={}", program_path().display(), err_string(&r));
     expect_fills(&s.env, &r, &t, 0, q, "lt3 devnet open fills");
 }
+
+// ---------------------------------------------------------------------------------------------------
+// S10 (round 2): a ONE-slot OFF-band growth market is refused at InitMarket on a MAINNET build with
+// Custom(105) (PriceBandConfigInvalid) even when the holding-rent block is valid; the devnet build
+// accepts the same instruction (the residual the devnet tests above document).
+// Build under test: env LT3_SO (mainnet default). Only InitMarketV22 is sent (no vault, no trades).
+// ---------------------------------------------------------------------------------------------------
+fn init_one_slot_offband_growth() -> Result<(), String> {
+    let p = Params { rent: true, assets: 1, ..growth_params() };
+    let mut svm = LiteSVM::new();
+    let pid = percolator_prog::id();
+    svm.add_program(pid, &std::fs::read(program_path()).unwrap());
+    svm.add_program(spl_token::ID, &std::fs::read(spl_token_program_path()).unwrap());
+    let payer = fresh_kp();
+    let admin = fresh_kp();
+    let market_kp = fresh_kp();
+    let mint = fresh_key();
+    svm.airdrop(&payer.pubkey(), 1_000_000_000_000).unwrap();
+    svm.airdrop(&admin.pubkey(), 1_000_000_000_000).unwrap();
+    svm.set_account(
+        mint,
+        Account { lamports: 1_000_000_000, data: make_mint_data(), owner: spl_token::ID, executable: false, rent_epoch: 0 },
+    )
+    .unwrap();
+    svm.set_account(
+        market_kp.pubkey(),
+        Account {
+            lamports: 1_000_000_000,
+            data: vec![0u8; state::market_account_len_for_capacity(p.assets as usize).unwrap()],
+            owner: pid,
+            executable: false,
+            rent_epoch: 0,
+        },
+    )
+    .unwrap();
+    svm.warp_to_slot(1);
+    let base = ProgInstruction::InitMarket {
+        max_portfolio_assets: p.assets,
+        h_min: 0,
+        h_max: 10,
+        initial_price: p.price,
+        min_nonzero_mm_req: 1,
+        min_nonzero_im_req: 2,
+        maintenance_margin_bps: p.mm_bps,
+        initial_margin_bps: p.im_bps,
+        max_trading_fee_bps: 10_000,
+        trade_fee_base_bps: p.fee_bps,
+        liquidation_fee_bps: 0,
+        liquidation_fee_cap: 0,
+        min_liquidation_abs: 0,
+        max_price_move_bps_per_slot: p.move_bps,
+        max_accrual_dt_slots: 1,
+        max_abs_funding_e9_per_slot: p.funding,
+        min_funding_lifetime_slots: 1,
+        max_account_b_settlement_chunks: 1,
+        max_bankrupt_close_chunks: 1,
+        max_bankrupt_close_lifetime_slots: 100,
+        maintenance_fee_per_slot: p.maint_fee,
+    };
+    let (r, l) = p.growth.unwrap();
+    let init = ProgInstruction::InitMarketV22 {
+        market: Box::new(base),
+        growth_r_gap_bps: r,
+        growth_l_launch_x100: l,
+        lot_exp: 0,
+        // a VALID off-band rent block (band_bps = 0): the same values the mainnet-accepted 2-slot fixture uses
+        phase4: percolator_prog::ix::InitMarketPhase4 {
+            rent_max_e9_per_slot: 23,
+            rent_kink_bps: 8_000,
+            band_bps: 0,
+            band_max_epoch_slots: 0,
+            band_max_pin_slots: 0,
+            band_min_leg_notional: 0,
+        },
+    };
+    let ix = Instruction {
+        program_id: pid,
+        accounts: vec![
+            AccountMeta::new(admin.pubkey(), true),
+            AccountMeta::new(market_kp.pubkey(), true),
+            AccountMeta::new_readonly(mint, false),
+        ],
+        data: init.encode(),
+    };
+    let ixs = vec![ComputeBudgetInstruction::set_compute_unit_limit(1_400_000), ix];
+    svm.expire_blockhash();
+    let tx = Transaction::new_signed_with_payer(&ixs, Some(&payer.pubkey()), &[&payer, &admin, &market_kp], svm.latest_blockhash());
+    svm.send_transaction(tx).map(|_| ()).map_err(|e| format!("{e:?}"))
+}
+
+#[test]
+fn s10_mainnet_offband_one_slot_growth_init_refused_105() {
+    println!("LT3_SO program_path={}", program_path().display());
+    let r = init_one_slot_offband_growth();
+    println!("LT3_OUT so={} init_result={}", program_path().display(), err_string(&r));
+    // Any build other than the default mainnet .so (LT3_SO=<devnet .so>) is a devnet run.
+    let devnet = program_path() != PathBuf::from("/tmp/lt-mainnet-tgt/deploy/percolator_prog.so");
+    if devnet {
+        assert!(r.is_ok(), "devnet build: the 1-slot off-band growth InitMarket must succeed, got {}", err_string(&r));
+    } else {
+        match &r {
+            Err(e) => assert!(e.contains("Custom(105)"), "mainnet build: expected Custom(105), got {e}"),
+            Ok(()) => panic!("mainnet build: the 1-slot off-band growth InitMarket SUCCEEDED; expected Custom(105)"),
+        }
+    }
+}

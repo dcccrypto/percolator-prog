@@ -641,24 +641,29 @@ pub const PYTH_SOL_USD_PUSH_FEED: Pubkey =
 /// Wrapped SOL.
 pub const WSOL_MINT: [u8; 32] = solana_program::pubkey!("So11111111111111111111111111111111111111112").to_bytes();
 
-/// How many pool accounts precede the depth-source PDA in a spot proof: pool, base vault, quote
-/// vault, and for a WSOL-quoted pin the Pyth SOL/USD push feed. Decided by the STORED pin, never by
-/// the caller.
 /// longtail LT-1: a user-chosen close on a spot-gated asset that would book at `p_e6` (P_last)
-/// waits while the pinned pool's whole spot range `[lo, hi]` shows that price is BETTER for the
-/// closer than spot by more than `g_bps`: a long sells at `p_e6`, favourable iff
-/// `hi < p * (1 - g)`; a short buys at `p_e6`, favourable iff `lo > p * (1 + g)`. Exactly `g`
-/// is not favourable. An unusable range (`lo == 0`, `lo > hi`, `p == 0`, `g >= 1e4`) is never
-/// favourable: the close proceeds as today. No division (U128; inputs are u64).
+/// waits while the pinned pool's spot range `[lo, hi]` shows that price is BETTER for the closer
+/// than spot by more than `g_bps`. A long sells at `p_e6`; a short buys at it.
+/// * Narrow range (`hi - lo <= g * p`): judged at the LP-protecting end: a long is favourable iff
+///   `lo < p * (1 - g)`, a short iff `hi > p * (1 + g)`. Never a trap: once the mark has caught up
+///   to any point `k` of the range, `lo >= k - g*k` so the close passes.
+/// * Wide range (`hi - lo > g * p`, e.g. PumpSwap unclaimed fees / virtual reserves): judged at the
+///   closer-friendly end (`hi < p(1-g)` / `lo > p(1+g)`), which also never traps; the residual
+///   (up to the width) is the price of not trapping. Opens on such a range are refused anyway.
+/// Exactly `g` is not favourable. An unusable range (`lo == 0`, `lo > hi`, `p == 0`,
+/// `g >= 1e4`) is never favourable: the close proceeds as today. No division (u128; u64 inputs).
 pub fn spot_exit_favourable(p_e6: u64, lo: u64, hi: u64, g_bps: u64, closing_long: bool) -> bool {
     if p_e6 == 0 || lo == 0 || lo > hi || g_bps >= 10_000 {
         return false;
     }
     let p = p_e6 as u128;
+    let narrow = ((hi - lo) as u128) * 10_000 <= p * (g_bps as u128);
     if closing_long {
-        (hi as u128) * 10_000 < p * (10_000 - g_bps as u128)
+        let x = if narrow { lo } else { hi };
+        (x as u128) * 10_000 < p * (10_000 - g_bps as u128)
     } else {
-        (lo as u128) * 10_000 > p * (10_000 + g_bps as u128)
+        let x = if narrow { hi } else { lo };
+        (x as u128) * 10_000 > p * (10_000 + g_bps as u128)
     }
 }
 
@@ -681,6 +686,9 @@ pub fn spot_proof_keys_match(pin: &DepthSourceV22, keys: &[[u8; 32]]) -> bool {
         && (n == 3 || keys[3] == PYTH_SOL_USD_PUSH_FEED.to_bytes())
 }
 
+/// How many pool accounts precede the depth-source PDA in a spot proof: pool, base vault, quote
+/// vault, and for a WSOL-quoted pin the Pyth SOL/USD push feed. Decided by the STORED pin, never by
+/// the caller.
 pub fn spot_proof_pool_accounts(pin: &DepthSourceV22) -> usize {
     if pin.quote_mint == WSOL_MINT {
         4

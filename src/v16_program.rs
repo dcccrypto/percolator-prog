@@ -18846,18 +18846,9 @@ pub mod processor {
                         roles.spot,
                     )?;
                 }
-                // longtail LT-1: no favourable-side close vs the pinned spot (same sides).
-                reject_spot_favourable_exit_view(&oracle_profile, &group, asset_index as usize, account_a_position, size_q, roles.spot)?;
-                if !roles.cpi {
-                    reject_spot_favourable_exit_view(
-                        &oracle_profile,
-                        &group,
-                        asset_index as usize,
-                        account_b_position,
-                        size_q.checked_neg().ok_or(PercolatorError::InvalidInstruction)?,
-                        roles.spot,
-                    )?;
-                }
+                // longtail LT-1: no favourable-side close vs the pinned spot (same sides; one
+                // out-of-line call keeps this pinned executor frame unchanged).
+                reject_spot_favourable_exit_sides_view(&oracle_profile, &group, asset_index as usize, account_a_position, account_b_position, size_q, roles.cpi, roles.spot)?;
             }
             // v2.2 band: account_b is the asset's BOUND vault LP. It is the one standing
             // counterparty the engine exempts from the band minimum-leg and position-cap rules
@@ -19496,17 +19487,7 @@ pub mod processor {
                     )?;
                 }
                 // longtail LT-1: no favourable-side close vs the pinned spot, per leg.
-                reject_spot_favourable_exit_view(&oracle_profile, &group, asset_index, account_a_position_for_accrual, leg.size_q, roles.spot)?;
-                if !roles.cpi {
-                    reject_spot_favourable_exit_view(
-                        &oracle_profile,
-                        &group,
-                        asset_index,
-                        account_b_position_for_accrual,
-                        leg.size_q.checked_neg().ok_or(PercolatorError::InvalidInstruction)?,
-                        roles.spot,
-                    )?;
-                }
+                reject_spot_favourable_exit_sides_view(&oracle_profile, &group, asset_index, account_a_position_for_accrual, account_b_position_for_accrual, leg.size_q, roles.cpi, roles.spot)?;
                 let fee_bps_eff = hybrid_trade_fee_bps_view(
                     &cfg,
                     &oracle_profile,
@@ -27978,9 +27959,10 @@ pub mod processor {
                     return Err(V16Error::BandPinned);
                 }
             }
-            // longtail LT-1: the spot-gated favourable-close rule binds this user-chosen close too
-            // (same verdict as the trade executors; fails closed if the leg cannot be read).
-            if group.header.config.band_bps.get() == 0 {
+            // longtail LT-1: the spot-gated favourable-close rule binds this user-chosen close too,
+            // on band and off-band markets alike (same verdict as the trade executors). An
+            // unreadable leg is left to the engine's reduce below, which refuses it.
+            {
                 if let Some(pos) = position_before {
                     let magnitude =
                         i128::try_from(reduce_q.min(pos.unsigned_abs())).unwrap_or(i128::MAX);
@@ -51535,19 +51517,31 @@ pub mod processor {
         Ok(None)
     }
 
-    /// `spot_exit_refusal_view` as a `ProgramResult` (the trade executors).
-    fn reject_spot_favourable_exit_view(
+    /// `spot_exit_refusal_view` as a `ProgramResult` for the trade executors: account A (the taker
+    /// on CPI routes, a signer on NoCpi) always; account B (the other signer) only on NoCpi, never
+    /// the passive CPI LP. Out of line so the pinned executor frames do not grow (SBF frame gate).
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn reject_spot_favourable_exit_sides_view(
         profile: &state::AssetOracleProfileV16,
         group: &state::MarketViewMutV16<'_>,
         asset_index: usize,
-        position_before: i128,
-        delta: i128,
+        position_a: i128,
+        position_b: i128,
+        size_q: i128,
+        cpi: bool,
         spot: SpotProof,
     ) -> ProgramResult {
-        match spot_exit_refusal_view(profile, group, asset_index, position_before, delta, spot)? {
-            Some(e) => Err(e.into()),
-            None => Ok(()),
+        if let Some(e) = spot_exit_refusal_view(profile, group, asset_index, position_a, size_q, spot)? {
+            return Err(e.into());
         }
+        if !cpi {
+            let delta_b = size_q.checked_neg().ok_or(PercolatorError::InvalidInstruction)?;
+            if let Some(e) = spot_exit_refusal_view(profile, group, asset_index, position_b, delta_b, spot)? {
+                return Err(e.into());
+            }
+        }
+        Ok(())
     }
 
     /// Round 3 item 7 (design GAP-15): the graduation RATCHET alone (no rent routing, no rent

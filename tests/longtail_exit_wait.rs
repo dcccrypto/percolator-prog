@@ -1902,7 +1902,11 @@ impl Scn {
 /// pinned address. `pin_now` = pin + two mode-2 readings at once; else the market stays UNPINNED so a
 /// position can be opened with no proof (needed to test exits against the base binary).
 fn scn(kind: Kind, shallow: u64, pin_now: bool, label: &str) -> Scn {
-    let mut env = Env::new(growth_params());
+    scn_p(growth_params(), kind, shallow, pin_now, label)
+}
+
+fn scn_p(params: Params, kind: Kind, shallow: u64, pin_now: bool, label: &str) -> Scn {
+    let mut env = Env::new(params);
     let lp = env.bind(2_000);
     let admin = env.admin.insecure_clone();
     env.junior_deposit_as(&admin, lp.portfolio, 10_000_000_000).expect("junior $10k");
@@ -2405,6 +2409,7 @@ fn lt1_unpinned_market_unchanged() {
 // =====================================================================================================
 #[test]
 fn lt1_liquidation_not_gated() {
+    println!("LT1 .so under test: {}", program_path().display());
     let mut s = scn(Kind::RaydiumColl, 1, false, "lt1-11");
     let lp = lp_of(&s);
     let pool = s.pool;
@@ -2423,7 +2428,10 @@ fn lt1_liquidation_not_gated() {
     // 5% by keeper pushes, so target < P_last while the account goes under maintenance
     let target = pct(p, 95);
     s.env.set_spot(&pool, pct(p, 90));
+    let proof = s.env.proof(&pool);
     let mut liquidated_at = None;
+    let mut controls = 0usize;
+    let mut last_control: Option<String> = None;
     for i in 0..400 {
         s.env.next_slot();
         s.env.push_mark_only(target).expect("keeper mark push");
@@ -2431,18 +2439,28 @@ fn lt1_liquidation_not_gated() {
         s.crank_all();
         let pos = s.env.position(t.portfolio);
         if pos != q {
-            liquidated_at = Some((i, pos));
+            liquidated_at = Some((i, pos, s.env.eff_price()));
             break;
         }
+        // POSITIVE CONTROL (same state, account still open, pool 10% below the mark, target < P_last):
+        // the owner's own full close with the proof is a favourable-side close and must be refused 104.
+        // The liquidation that follows in this state is therefore NOT stopped by the same gate by luck.
+        let r = s.env.trade_with_tail(&t, &lp, -q, &proof);
+        expect_refused(&s.env, &r, C104, &t, q, "liquidation positive control: owner close with proof, same state");
+        controls += 1;
+        last_control = Some(err_string(&r));
     }
     println!(
-        "LT1-LIQ liquidated_at={:?} P_last={} target={target} pool_spot_e6={}",
+        "LT1-LIQ liquidated_at={:?} P_last={} target={target} pool_spot_e6={} owner-close controls (all 104)={controls} last={:?}",
         liquidated_at,
         s.env.eff_price(),
-        pct(p, 90)
+        pct(p, 90),
+        last_control.as_ref().map(|e| e.chars().take(40).collect::<String>())
     );
-    assert!(liquidated_at.is_some(), "the under-margined account must be liquidated while the pool is 10% off the mark");
-    assert!(s.env.eff_price() > target || true);
+    assert!(controls > 0, "at least one 104 control ran before the liquidation");
+    let (_, pos_after, p_last_liq) = liquidated_at.expect("the under-margined account must be liquidated while the pool is 10% off the mark");
+    assert_ne!(pos_after, q, "the liquidation changed the position");
+    assert!(p_last_liq > target, "the liquidation happened while P_last ({p_last_liq}) was still above the keeper target ({target})");
 }
 
 // =====================================================================================================
@@ -2515,4 +2533,186 @@ fn lt1_exit_lag_pair_attack() {
     }
     assert!(h.a_pos_after_close != 0, "HEAD: refused close changes nothing");
     assert!(h.pair_delta < b.pair_delta, "HEAD pair delta {} must be below BASE {}", h.pair_delta, b.pair_delta);
+}
+
+// =====================================================================================================
+// Round 2 additions (LT-1): NoCpi b-leg, narrow / wide spot ranges, band-market tag 44.
+// =====================================================================================================
+impl Env {
+    /// TradeNoCpi between two plain portfolios (both owners sign), with read-only `extra` accounts
+    /// (the spot proof) appended after the 5 fixed accounts. `size_q` is account A's signed change.
+    fn nocpi_with_tail(&mut self, a: &Trader, b: &Trader, size_q: i128, exec_price: u64, extra: &[Pubkey]) -> Result<(), String> {
+        let (a_id, _, a_epoch) = self.identity(a.portfolio);
+        let (b_id, _, b_epoch) = self.identity(b.portfolio);
+        let market_id =
+            state::read_market_trade_preflight(&self.svm.get_account(&self.market).unwrap().data, 0).unwrap().3;
+        let (ka, kb) = (a.kp.insecure_clone(), b.kp.insecure_clone());
+        let market = self.market;
+        let mut accounts = vec![
+            AccountMeta::new(ka.pubkey(), true),
+            AccountMeta::new(kb.pubkey(), true),
+            AccountMeta::new(market, false),
+            AccountMeta::new(a.portfolio, false),
+            AccountMeta::new(b.portfolio, false),
+        ];
+        accounts.extend(extra.iter().map(|x| AccountMeta::new_readonly(*x, false)));
+        self.send(
+            ProgInstruction::TradeNoCpi {
+                account_a_portfolio_id: a_id,
+                account_a_position_epoch: a_epoch,
+                account_b_portfolio_id: b_id,
+                account_b_position_epoch: b_epoch,
+                asset_index: 0,
+                market_id,
+                size_q,
+                exec_price,
+                fee_bps: 0,
+                backing_fee_cap_bps: 10_000,
+            },
+            accounts,
+            &[&ka, &kb],
+        )
+    }
+
+    /// Write the PumpSwap pool's unclaimed protocol / creator fee fields (u64 @271 / @279).
+    fn set_pump_fees(&mut self, p: &Pool, protocol: u64, creator: u64) {
+        let mut acc = self.svm.get_account(&p.pool).unwrap();
+        acc.data[ds::PUMPSWAP_OFF_PROTOCOL_FEES..ds::PUMPSWAP_OFF_PROTOCOL_FEES + 8].copy_from_slice(&protocol.to_le_bytes());
+        acc.data[ds::PUMPSWAP_OFF_CREATOR_FEES..ds::PUMPSWAP_OFF_CREATOR_FEES + 8].copy_from_slice(&creator.to_le_bytes());
+        self.svm.set_account(p.pool, acc).unwrap();
+    }
+}
+
+/// Pinned scenario of `kind` on the given params, spot == P_last.
+fn pinned_with(params: Params, kind: Kind, label: &str) -> Pin {
+    let s = scn_p(params, kind, 1, true, label);
+    let lp = lp_of(&s);
+    let pool = s.pool;
+    let p_last = s.env.eff_price();
+    assert_eq!(p_last % 200, 0, "setup: P_last divisible by 200");
+    Pin { s, lp, pool, p_last }
+}
+
+// a ---------------------------------------------------------------------------------------------
+#[test]
+fn lt1_nocpi_b_leg_favourable_close_104() {
+    println!("LT1 .so under test: {}", program_path().display());
+    let mut c = pinned("lt1-a");
+    // Growth opens need the bound vault LP as counterparty (Custom 95 on a plain NoCpi open), so both
+    // legs are opened against the LP in band WITH the proof; the NoCpi fill below only REDUCES both.
+    let (a, q) = c.open(2 * OPEN_USD, true);
+    let (b, qb) = c.open(2 * OPEN_USD, false);
+    assert_eq!(qb, -q);
+    let p = c.p_last;
+    let proof = c.proof();
+    // pool spot +2%, no keeper push. A sells q at P_last (< spot: ADVERSE for A, allowed);
+    // B buys q back at P_last (< spot: FAVOURABLE for the short B) -> only the b-leg check can refuse.
+    c.s.tick();
+    c.s.env.set_spot(&c.pool, pct(p, 102));
+    let px = c.s.env.eff_price();
+    assert_eq!(px, p, "setup: P_last has not moved");
+    let r = c.s.env.nocpi_with_tail(&a, &b, -q, px, &[]);
+    expect_refused(&c.s.env, &r, C150, &b, -q, "NoCpi A sells / B's short closes, no proof");
+    let r = c.s.env.nocpi_with_tail(&a, &b, -q, px, &proof);
+    expect_refused(&c.s.env, &r, C104, &b, -q, "NoCpi A sells (adverse) / B's short closes (favourable), proof");
+    assert_eq!(c.s.env.position(a.portfolio), q, "A untouched too");
+    // control: spot back at P_last (nothing favourable) -> the very same NoCpi fill goes through
+    c.s.tick();
+    c.s.env.set_spot(&c.pool, p);
+    let px = c.s.env.eff_price();
+    let r = c.s.env.nocpi_with_tail(&a, &b, -q, px, &proof);
+    println!("GATE_OUT [NoCpi control, spot == P_last] result={}", err_string(&r));
+    assert!(r.is_ok(), "control: the same NoCpi close with spot == P_last must fill: {}", err_string(&r));
+    assert_eq!(c.s.env.position(a.portfolio), 0);
+    assert_eq!(c.s.env.position(b.portfolio), 0);
+}
+
+// c ---------------------------------------------------------------------------------------------
+#[test]
+fn lt1_narrow_range_lp_end_104() {
+    println!("LT1 .so under test: {}", program_path().display());
+    let mut c = pinned_with(growth_params(), Kind::PumpWsol, "lt1-c");
+    let (t, q) = c.open(2 * OPEN_USD, true);
+    let p = c.p_last;
+    // PumpSwap quote side range = [vault - fees, vault]. Vault spot hi = 0.997 P (inside the 50 bps
+    // band), unclaimed creator fees 0.3% of the vault -> lo ~ 0.994 P (outside). Width ~ 30 bps <= g.
+    c.s.tick();
+    let hi = p * 997 / 1000;
+    c.s.env.set_spot(&c.pool, hi);
+    let vault = c.s.env.tok(c.pool.quote_vault);
+    let fees = vault * 3 / 1000;
+    c.s.env.set_pump_fees(&c.pool, 0, fees);
+    let lo_est = (hi as u128 * (vault - fees) as u128 / vault as u128) as u64;
+    println!("LT1-C range ~[{lo_est}, {hi}] P_last={p} band_lo={}", p * 995 / 1000);
+    assert!(lo_est < p * 995 / 1000 && hi >= p * 995 / 1000, "setup: lo outside, hi inside the 50 bps band");
+    assert!((hi - lo_est) * 10_000 <= p * 50, "setup: narrow range (width <= g * p)");
+    let proof = c.proof();
+    let r = c.reduce_now(&t, -q, &[]);
+    expect_refused(&c.s.env, &r, C150, &t, q, "narrow range, long close, no proof");
+    let r = c.reduce_now(&t, -q, &proof);
+    expect_refused(&c.s.env, &r, C104, &t, q, "narrow range, lo > g below P_last, long close with proof");
+    // control: fees claimed -> the point spot 0.997 P is inside the band -> the same close fills
+    c.s.env.set_pump_fees(&c.pool, 0, 0);
+    let r = c.reduce_now(&t, -q, &proof);
+    expect_fills(&c.s.env, &r, &t, q, -q, "control: fees claimed (range == point inside band), long close");
+}
+
+// d ---------------------------------------------------------------------------------------------
+#[test]
+fn lt1_wide_range_fallback_documented() {
+    println!("LT1 .so under test: {}", program_path().display());
+    let mut c = pinned_with(growth_params(), Kind::PumpWsol, "lt1-d");
+    let (t, q) = c.open(2 * OPEN_USD, true);
+    let opener = c.s.trader();
+    let qo = open_q(&c.s.env, OPEN_USD);
+    let p = c.p_last;
+    // unclaimed creator fees = 3% of the quote vault, vault spot = P_last: range ~[0.97 P, P] (300 bps wide)
+    c.s.tick();
+    c.s.env.set_spot(&c.pool, p);
+    let vault = c.s.env.tok(c.pool.quote_vault);
+    c.s.env.set_pump_fees(&c.pool, 0, vault * 3 / 100);
+    let proof = c.proof();
+    // an OPEN on this range is refused by the gate (lo is far outside the band)
+    let r = c.reduce_now(&opener, qo, &proof);
+    println!("LT1-D open on the wide range: {}", code_of(&r).map(|x| format!("Custom({x})")).unwrap_or_else(|| err_string(&r)));
+    assert!(
+        matches!(code_of(&r), Some(150) | Some(151)),
+        "open on a wide (300 bps) range must be refused 151/150, got {}",
+        err_string(&r)
+    );
+    assert_eq!(c.s.env.position(opener.portfolio), 0, "a refused open changes nothing");
+    // DOCUMENTED RESIDUAL: the long close judges a wide range at the closer-friendly end (hi = P,
+    // not below the band) -> it FILLS even though lo is 3% below P_last.
+    let r = c.reduce_now(&t, -q, &proof);
+    expect_fills(&c.s.env, &r, &t, q, -q, "wide range (unclaimed fees 3%), long close fills (documented residual)");
+}
+
+// e ---------------------------------------------------------------------------------------------
+#[test]
+fn lt1_band_pinned_rebalance_reduce_bound() {
+    println!("LT1 .so under test: {}", program_path().display());
+    let params = Params { band: Some(100), ..growth_params() };
+    let mut c = pinned_with(params, Kind::RaydiumColl, "lt1-e");
+    let (t, q) = c.open(2 * OPEN_USD, true);
+    let p = c.p_last;
+    let low = pct(p, 98);
+    let proof = c.proof();
+    let rq = (q / 4) as u128;
+    // spot -2%, no keeper push: a long reduce at P_last is favourable vs spot
+    c.s.tick();
+    c.s.env.set_spot(&c.pool, low);
+    let r = c.s.env.rebalance_with_tail(&t, rq, &proof);
+    expect_refused(&c.s.env, &r, C104, &t, q, "band market, tag 44 long reduce, spot -2%, proof tail");
+    c.s.tick();
+    c.s.env.set_spot(&c.pool, low);
+    let r = c.s.env.rebalance_with_tail(&t, rq, &[]);
+    expect_refused(&c.s.env, &r, C150, &t, q, "band market, tag 44 long reduce, no tail");
+    // control: adverse (spot +2%) fills
+    c.s.tick();
+    c.s.env.set_spot(&c.pool, pct(p, 102));
+    let r = c.s.env.rebalance_with_tail(&t, rq, &proof);
+    println!("GATE_OUT [band tag 44 adverse] result={}", err_string(&r));
+    assert!(r.is_ok(), "adverse tag 44 reduce on the band market must fill: {}", err_string(&r));
+    let after = c.s.env.position(t.portfolio);
+    assert!(after > 0 && after < q, "tag 44 adverse reduce moved the position {q} -> {after}");
 }
