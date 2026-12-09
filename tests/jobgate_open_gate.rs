@@ -2135,21 +2135,35 @@ fn gate_exits_allowed_while_diverged() {
     s.env.set_spot(&pool, p_last * 11_000 / 10_000); // +10%
     s.env.assert_pinned("t4 spot +10%");
 
-    // reduce half, no proof
+    // longtail LT-1 restatement: the pool is +10% above the mark. A LONG closer sells at P_last, below
+    // spot: ADVERSE for it, so it still fills; but on a spot-gated asset every user close now carries
+    // the pinned spot proof (no proof -> 150 SpotGateUnavailable). Liquidation is never gated.
+    let proof = s.env.proof(&pool);
     let r = s.env.trade_with_tail(&t1, &lp, -(q1 / 2), &[]);
-    expect_fills(&s.env, &r, &t1, q1, -(q1 / 2), "reduce half, no proof, spot +10%");
-    // close to 0, no proof
+    expect_refused(&s.env, &r, C_REFUSED_UNAVAILABLE, &t1, q1, "longtail LT-1: reduce half, no proof, spot +10%");
+    let r = s.env.trade_with_tail(&t1, &lp, -(q1 / 2), &proof);
+    expect_fills(&s.env, &r, &t1, q1, -(q1 / 2), "reduce half, proof, spot +10% (adverse for a long)");
+    // close to 0, proof
     let rest = s.env.position(t1.portfolio);
     s.tick();
-    let r = s.env.trade_with_tail(&t1, &lp, -rest, &[]);
-    expect_fills(&s.env, &r, &t1, rest, -rest, "close to 0, no proof, spot +10%");
+    s.env.set_spot(&pool, p_last * 11_000 / 10_000);
+    let r = s.env.trade_with_tail(&t1, &lp, -rest, &proof);
+    expect_fills(&s.env, &r, &t1, rest, -rest, "close to 0, proof, spot +10% (adverse for a long)");
     assert_eq!(s.env.position(t1.portfolio), 0);
-    // close WITH a junk/wrong proof (none of the accounts is the pinned pool or its PDA)
-    let junk = [fresh_key(), fresh_key(), fresh_key(), fresh_key()];
+    // longtail LT-1 restatement: the SHORT closer buys at P_last, below spot: FAVOURABLE for it. A junk
+    // proof (not the pinned keys) -> 150; the real proof -> 104 while the mark lags; it fills once the
+    // keeper's mark has caught up to the pool.
     let q2 = s.env.position(t2.portfolio);
     s.tick();
+    s.env.set_spot(&pool, p_last * 11_000 / 10_000);
+    let junk = [fresh_key(), fresh_key(), fresh_key(), fresh_key()];
     let r = s.env.trade_with_tail(&t2, &lp, -q2, &junk);
-    expect_fills(&s.env, &r, &t2, q2, -q2, "close to 0, junk proof, spot +10%");
+    expect_refused(&s.env, &r, C_REFUSED_UNAVAILABLE, &t2, q2, "longtail LT-1: short close, junk proof, spot +10%");
+    let r = s.env.trade_with_tail(&t2, &lp, -q2, &proof);
+    expect_refused(&s.env, &r, "Custom(104)", &t2, q2, "longtail LT-1: short close, real proof, spot +10% (favourable: waits)");
+    lt1_catch_up(&mut s, p_last * 11_000 / 10_000);
+    let r = s.env.trade_with_tail(&t2, &lp, -q2, &proof);
+    expect_fills(&s.env, &r, &t2, q2, -q2, "longtail LT-1: short close after the mark caught up");
     // withdraw capital
     s.tick();
     let paid = s.env.withdraw_all(&t1).expect("withdraw capital while the pool is +10% off");
@@ -2180,8 +2194,12 @@ fn gate_flip_is_an_open_refused_151() {
     // executes is a pure close: it is never refused and never crosses zero. (The flip predicate
     // itself is #831's `fill_opens_position`, shared with the stale-open rule.)
     let flip = -(q + q / 2);
+    // longtail LT-1 restatement: the clipped flip is a close, so on the pinned asset it needs the proof
+    // (no proof -> 150); with the proof the long closer is at the ADVERSE side of spot +10% and fills.
     let r = s.env.trade_with_tail(&t, &lp, flip, &[]);
-    println!("GATE_OUT [flip clipped to close, no proof, spot +10%] result={}", err_string(&r));
+    expect_refused(&s.env, &r, C_REFUSED_UNAVAILABLE, &t, q, "longtail LT-1: clipped flip (a close), no proof");
+    let r = s.env.trade_with_tail(&t, &lp, flip, &proof);
+    println!("GATE_OUT [flip clipped to close, proof, spot +10%] result={}", err_string(&r));
     assert!(r.is_ok(), "the clipped flip (a close) must not be refused: {}", err_string(&r));
     assert_eq!(s.env.position(t.portfolio), 0, "the flip executed as a close to exactly 0, never past it");
 }
@@ -2235,8 +2253,13 @@ fn gate_depth_cap_refuses_over_cap_open_and_allows_exit() {
     // the existing position (opened before the pin) closes freely, no proof
     let q = s.env.position(t_exit.portfolio);
     s.tick();
+    // longtail LT-1 restatement: a user close on the pinned asset carries the spot proof (no proof ->
+    // 150); with it (spot == P_last, not favourable) the existing position still closes in full.
     let r = s.env.trade_with_tail(&t_exit, &lp, -q, &[]);
-    expect_fills(&s.env, &r, &t_exit, q, -q, "close existing position on the shallow pinned market");
+    expect_refused(&s.env, &r, C_REFUSED_UNAVAILABLE, &t_exit, q, "longtail LT-1: close existing position, no proof");
+    let proof = s.env.proof(&pool);
+    let r = s.env.trade_with_tail(&t_exit, &lp, -q, &proof);
+    expect_fills(&s.env, &r, &t_exit, q, -q, "close existing position on the shallow pinned market (with proof)");
 }
 
 #[test]
@@ -2307,8 +2330,12 @@ fn gate_wsol_pyth_fresh_ok_stale_refused() {
     // exits fill with a stale Pyth: no proof, then with the real proof
     s.env.set_pyth_at(pinned_addr, feed_id(), TS0 - 3_600);
     let q1 = s.env.position(t_exit.portfolio);
+    // longtail LT-1 restatement: no proof -> 150; the real proof with a stale Pyth names the right keys but
+    // gives no range, so the close proceeds (LT-1 never refuses on unusable data).
     let r = s.env.trade_with_tail(&t_exit, &lp, -q1, &[]);
-    expect_fills(&s.env, &r, &t_exit, q1, -q1, "exit, stale Pyth, no proof");
+    expect_refused(&s.env, &r, C_REFUSED_UNAVAILABLE, &t_exit, q1, "longtail LT-1: exit, stale Pyth, no proof");
+    let r = s.env.trade_with_tail(&t_exit, &lp, -q1, &s.env.proof(&pool));
+    expect_fills(&s.env, &r, &t_exit, q1, -q1, "exit, stale Pyth, real proof (right keys, no range)");
     s.tick();
     let q2 = s.env.position(t_exit2.portfolio);
     let r = s.env.trade_with_tail(&t_exit2, &lp, -q2, &s.env.proof(&pool));
@@ -2423,20 +2450,34 @@ fn gate_griefer_cannot_block_exits() {
         println!("GATE_OUT [t9 crank {who} while pool +30%] result={}", err_string(&r).chars().take(60).collect::<String>());
         assert!(r.is_ok() || err_string(&r).contains("Custom(22)"), "crank {who} must run while the pool is +30%: {}", err_string(&r));
     }
-    // victim closes (no proof) and withdraws
+    // longtail LT-1 restatement: the pool is +30% above the mark. The LONG victim sells at P_last, below
+    // spot (adverse): it closes with the pinned proof (no proof -> 150) and withdraws.
     let q = s.env.position(victim.portfolio);
     s.tick();
+    s.env.set_spot(&pool, p_last * 13_000 / 10_000);
     let r = s.env.trade_with_tail(&victim, &lp, -q, &[]);
-    expect_fills(&s.env, &r, &victim, q, -q, "victim close while griefed");
+    expect_refused(&s.env, &r, C_REFUSED_UNAVAILABLE, &victim, q, "longtail LT-1: victim close, no proof, griefed");
+    let proof = s.env.proof(&pool);
+    let r = s.env.trade_with_tail(&victim, &lp, -q, &proof);
+    expect_fills(&s.env, &r, &victim, q, -q, "victim close (proof) while griefed");
     s.tick();
     let paid = s.env.withdraw_all(&victim).expect("victim withdraw while griefed");
     assert!(paid > 0);
     // the short victim closes with a junk proof too
     let q2 = s.env.position(victim2.portfolio);
     s.tick();
+    s.env.set_spot(&pool, p_last * 13_000 / 10_000);
     let junk = [fresh_key(), fresh_key(), fresh_key(), fresh_key()];
+    // longtail LT-1 restatement: the SHORT victim buys at P_last, below spot (favourable for it): junk
+    // proof -> 150, real proof -> 104 while the mark lags the pool, fills once the keeper's mark catches
+    // up. The griefer cannot trap it beyond the staircase, and never blocks a liquidation (cranks above).
     let r = s.env.trade_with_tail(&victim2, &lp, -q2, &junk);
-    expect_fills(&s.env, &r, &victim2, q2, -q2, "victim2 close (junk proof) while griefed");
+    expect_refused(&s.env, &r, C_REFUSED_UNAVAILABLE, &victim2, q2, "longtail LT-1: victim2 close, junk proof, griefed");
+    let r = s.env.trade_with_tail(&victim2, &lp, -q2, &proof);
+    expect_refused(&s.env, &r, "Custom(104)", &victim2, q2, "longtail LT-1: victim2 close, real proof, griefed (waits)");
+    lt1_catch_up(&mut s, p_last * 13_000 / 10_000);
+    let r = s.env.trade_with_tail(&victim2, &lp, -q2, &proof);
+    expect_fills(&s.env, &r, &victim2, q2, -q2, "victim2 close after the mark caught up");
     let r = s.env.crank(lp.portfolio);
     assert!(r.is_ok() || err_string(&r).contains("Custom(22)"), "crank lp after exits: {}", err_string(&r));
 }
@@ -2467,6 +2508,23 @@ fn so_paths() -> Option<(String, String)> {
 
 fn stair(s: &mut Scn, target: u64) {
     s.tick_mark(Some(target));
+}
+
+/// longtail LT-1 restatement helper: keeper pushes `target` (mode 2 from the pool, mark-only if that
+/// push is refused) one slot at a time, cranking everyone, until P_last == target.
+fn lt1_catch_up(s: &mut Scn, target: u64) {
+    for _ in 0..1_500 {
+        s.env.next_slot();
+        let pool = s.pool;
+        if s.env.push_dex_at(&pool, target).is_err() {
+            s.env.push_mark_only(target).expect("keeper mark-only push");
+        }
+        s.crank_all();
+        if s.env.eff_price() == target {
+            return;
+        }
+    }
+    panic!("P_last never reached {target}");
 }
 
 /// The deterministic script. `attested`: Some(depth) => mode-1 depth pushes, else mark-only.
@@ -2844,8 +2902,16 @@ fn gate_batch_trade_cpi_open_gated_exit_allowed() {
         // report whichever pre-existing rule fires, then retry with fee 0
         println!("GATE_BATCH reduce refused with Custom({c}) at growth fee; retrying fee 0");
     }
-    let r = if r.is_err() { s.tick(); s.env.set_spot(&pool, p_last * 11_000 / 10_000); s.env.batch_with_tail(&t_exit, &lp, -(q_exit / 2), 0, &[]) } else { r };
-    expect_fills(&s.env, &r, &t_exit, q_exit, -(q_exit / 2), "batch reduce-only leg, no proof, spot +10%");
+    // longtail LT-1 restatement: a batch reduce leg on the pinned asset also needs the spot proof. No proof
+    // -> 150 (fee 0, past the pre-existing growth-fee rule); with the proof the long (spot +10% = adverse
+    // for a seller at P_last) still fills.
+    s.tick();
+    s.env.set_spot(&pool, p_last * 11_000 / 10_000);
+    let r = s.env.batch_with_tail(&t_exit, &lp, -(q_exit / 2), 0, &[]);
+    expect_refused(&s.env, &r, C_REFUSED_UNAVAILABLE, &t_exit, q_exit, "longtail LT-1: batch reduce-only leg, no proof, spot +10%");
+    let proof = s.env.proof(&pool);
+    let r = s.env.batch_with_tail(&t_exit, &lp, -(q_exit / 2), 0, &proof);
+    expect_fills(&s.env, &r, &t_exit, q_exit, -(q_exit / 2), "batch reduce-only leg, proof, spot +10% (adverse for a long)");
 }
 
 #[test]

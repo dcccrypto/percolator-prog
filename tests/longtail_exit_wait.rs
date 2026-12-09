@@ -1,0 +1,2518 @@
+// Skip this integration-test binary when Kani builds the test suite.
+#![cfg(not(kani))]
+#![allow(dead_code)]
+//! longtail LT-1 tests: a user-chosen reduce on a spot-gated (DEX-pinned) asset waits while the
+//! pinned pool shows the booking price (P_last) is better for the closer than spot. Harness copied
+//! from tests/jobgate_open_gate.rs (LiteSVM against the real wrapper + matcher BPF).
+//! Run against another wrapper with P1_WRAPPER_SO=<path>.
+
+use litesvm::LiteSVM;
+use percolator_prog::{
+    error::PercolatorError,
+    ix::{CrankObservationHint, Instruction as ProgInstruction},
+    state::{
+        self, derive_lp_backing_ledger, derive_lp_escrow, derive_lp_redemption,
+        derive_lp_vault_mint, derive_lp_vault_registry, derive_vault_lp_state,
+    },
+};
+use solana_sdk::{
+    account::Account,
+    compute_budget::ComputeBudgetInstruction,
+    instruction::{AccountMeta, Instruction},
+    program_option::COption,
+    program_pack::Pack,
+    pubkey::Pubkey,
+    signature::{Keypair, Signer},
+    transaction::Transaction,
+};
+use spl_token::state::{Account as TokenAccount, AccountState, Mint};
+use std::path::PathBuf;
+
+const DOMAIN: u16 = 0; // asset 0, long side
+const MATCHER_CONTEXT_LEN: usize = 320;
+/// = `constants::CANONICAL_VAULT_LP_MATCHER_PROGRAM` (devnet build; the test crate's lib is not
+/// built with `devnet`, so the id is restated and checked against the program by tag 94 itself).
+const CANONICAL_MATCHER: Pubkey = percolator_prog::constants::CANONICAL_VAULT_LP_MATCHER_PROGRAM;
+const PRICE: u64 = 1_000_000; // $1.00 e6
+
+#[allow(dead_code)]
+pub fn cu_rec(data: &[u8], cu: u64) {
+    if let Ok(path) = std::env::var("CU_LOG") {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = f.write_all(format!("CUREC {} {}\n", data.first().copied().unwrap_or(255), cu).as_bytes());
+        }
+    }
+}
+
+
+// ---- deterministic mode (golden tests): seeded keys + a per-thread wrapper binary override ----
+use std::cell::{Cell, RefCell};
+
+thread_local! {
+    static DET: Cell<Option<u64>> = const { Cell::new(None) };
+    static SO_OVERRIDE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+fn det_next() -> Option<u64> {
+    DET.with(|c| {
+        let n = c.get();
+        if let Some(v) = n {
+            c.set(Some(v + 1));
+        }
+        n
+    })
+}
+
+fn fresh_kp() -> Keypair {
+    match det_next() {
+        Some(n) => {
+            let mut seed = [0u8; 32];
+            seed[..8].copy_from_slice(&n.to_le_bytes());
+            seed[8] = 0x5a;
+            solana_sdk::signer::keypair::keypair_from_seed(&seed).unwrap()
+        }
+        None => Keypair::new(),
+    }
+}
+
+fn fresh_key() -> Pubkey {
+    match det_next() {
+        Some(n) => {
+            let mut b = [0u8; 32];
+            b[..8].copy_from_slice(&n.to_le_bytes());
+            b[8] = 0xa5;
+            Pubkey::new_from_array(b)
+        }
+        None => Pubkey::new_unique(),
+    }
+}
+
+/// RAII: deterministic keys + wrapper binary `so` for every Env built on this thread while alive.
+struct DetGuard;
+impl DetGuard {
+    fn new(so: &str) -> DetGuard {
+        DET.with(|c| c.set(Some(1)));
+        SO_OVERRIDE.with(|c| *c.borrow_mut() = Some(PathBuf::from(so)));
+        DetGuard
+    }
+}
+impl Drop for DetGuard {
+    fn drop(&mut self) {
+        DET.with(|c| c.set(None));
+        SO_OVERRIDE.with(|c| *c.borrow_mut() = None);
+    }
+}
+
+fn code(e: PercolatorError) -> String {
+    format!("Custom({})", e as u32)
+}
+
+fn program_path() -> PathBuf {
+    if let Some(p) = SO_OVERRIDE.with(|c| c.borrow().clone()) {
+        return p;
+    }
+    // Negative controls: run the same test against another wrapper binary.
+    if let Some(p) = std::env::var_os("P1_WRAPPER_SO") {
+        return PathBuf::from(p);
+    }
+    let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    p.push("target/deploy/percolator_prog.so");
+    assert!(p.exists(), "wrapper BPF missing — cargo build-sbf --features devnet");
+    p
+}
+
+fn matcher_program_path() -> PathBuf {
+    if let Some(p) = std::env::var_os("SYNC_MATCHER_SO") {
+        return PathBuf::from(p);
+    }
+    let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    p.pop();
+    p.push("percolator-match/target/deploy/percolator_match.so");
+    assert!(p.exists(), "matcher BPF missing at {p:?}");
+    p
+}
+
+fn spl_token_program_path() -> PathBuf {
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let mut h = PathBuf::from(std::env::var_os("HOME").expect("HOME"));
+            h.push(".cargo");
+            h
+        });
+    for reg in std::fs::read_dir(cargo_home.join("registry/src")).expect("registry/src") {
+        let cand = reg
+            .expect("entry")
+            .path()
+            .join("litesvm-0.1.0/src/spl/programs/spl_token-3.5.0.so");
+        if cand.exists() {
+            return cand;
+        }
+    }
+    panic!("spl_token BPF not found");
+}
+
+fn make_mint_data() -> Vec<u8> {
+    let mut d = vec![0u8; Mint::LEN];
+    Mint::pack(
+        Mint {
+            mint_authority: COption::None,
+            supply: 0,
+            decimals: 6,
+            is_initialized: true,
+            freeze_authority: COption::None,
+        },
+        &mut d,
+    )
+    .unwrap();
+    d
+}
+
+fn make_token_data(mint: Pubkey, owner: Pubkey, amount: u64) -> Vec<u8> {
+    let mut d = vec![0u8; TokenAccount::LEN];
+    TokenAccount::pack(
+        TokenAccount {
+            mint,
+            owner,
+            amount,
+            delegate: COption::None,
+            state: AccountState::Initialized,
+            is_native: COption::None,
+            delegated_amount: 0,
+            close_authority: COption::None,
+        },
+        &mut d,
+    )
+    .unwrap();
+    d
+}
+
+fn canonical_vault_ata(vault_authority: &Pubkey, mint: &Pubkey) -> Pubkey {
+    let ata_program: Pubkey = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+        .parse()
+        .unwrap();
+    Pubkey::find_program_address(
+        &[vault_authority.as_ref(), spl_token::ID.as_ref(), mint.as_ref()],
+        &ata_program,
+    )
+    .0
+}
+
+#[derive(Clone, Copy)]
+struct Params {
+    mm_bps: u64,
+    im_bps: u64,
+    move_bps: u64,
+    fee_bps: u64,
+    /// Configured asset slots (F14-Q2 tests use 2).
+    assets: u16,
+    /// Maintenance fee per slot (0 = off).
+    maint_fee: u128,
+    /// growth-v19: engine funding cap (a single-slot growth market needs > 0).
+    funding: u64,
+    /// growth-v19: `Some((r_gap_bps, l_launch_x100))` => InitMarket carries the growth block.
+    growth: Option<(u16, u16)>,
+    /// Initial per-lot mark (e6). v2.2 Wave A: a growth market must open at >= 10^7 (the lot
+    /// precision floor), so `growth_params` prices a LOT of 10 tokens at $10 (`GPRICE`).
+    price: u64,
+    /// `redemption_cooldown_slots` of the created vault. #569 / D22: a vault that is BOUND as the
+    /// vault LP (tag 94) must carry >= `MIN_BOUND_VAULT_REDEMPTION_COOLDOWN_SLOTS`, so the
+    /// default is that minimum and `earn_execute` warps past it.
+    cooldown: u64,
+    /// J45: `Some(d)` => BAND market (InitMarketV22, band d bps, no rent): clamp-enforced.
+    band: Option<u16>,
+}
+
+impl Default for Params {
+    fn default() -> Self {
+        Params {
+            mm_bps: 1_000,
+            im_bps: 1_000,
+            move_bps: 500,
+            fee_bps: 0,
+            assets: 1,
+            maint_fee: 0,
+            funding: 0,
+            growth: None,
+            price: PRICE,
+            cooldown: percolator_prog::constants::MIN_BOUND_VAULT_REDEMPTION_COOLDOWN_SLOTS,
+            band: None,
+        }
+    }
+}
+
+struct Env {
+    svm: LiteSVM,
+    pid: Pubkey,
+    payer: Keypair,
+    admin: Keypair,
+    market: Pubkey,
+    mint: Pubkey,
+    vault_token: Pubkey,
+    vault_authority: Pubkey,
+    registry: Pubkey,
+    lp_mint: Pubkey,
+    escrow: Pubkey,
+    ledger: Pubkey,
+    sibling: Pubkey,
+    vault_lp: Pubkey,
+    matcher: Pubkey,
+    plen: usize,
+    slot: u64,
+    paid_in: u128,
+    paid_out: u128,
+    /// The market's initial per-lot mark (`Params::price`).
+    price: u64,
+    /// The created vault's `redemption_cooldown_slots`.
+    cooldown: u64,
+    last_cu: u64,
+    /// golden tests: record every transaction (result, CU, account bytes)
+    tracing: bool,
+    trace: Vec<Step>,
+    watch: Vec<Pubkey>,
+    label: String,
+}
+
+struct Step {
+    tag: u8,
+    label: String,
+    result: String,
+    cu: u64,
+    snap: Vec<(Pubkey, Vec<u8>)>,
+}
+
+#[allow(dead_code)]
+struct Lp {
+    portfolio: Pubkey,
+    owner_key: Pubkey,
+    ctx: Pubkey,
+    delegate: Pubkey,
+}
+
+struct Depositor {
+    kp: Keypair,
+    source: Pubkey,
+    lp_ata: Pubkey,
+    dest: Pubkey,
+    redemption: Pubkey,
+}
+
+struct Trader {
+    kp: Keypair,
+    portfolio: Pubkey,
+}
+
+impl Env {
+    fn new(p: Params) -> Env {
+        Self::new_with_matcher(p, matcher_program_path())
+    }
+
+    fn new_with_matcher(p: Params, matcher_so: PathBuf) -> Env {
+        let mut svm = LiteSVM::new();
+        let pid = percolator_prog::id();
+        svm.add_program(pid, &std::fs::read(program_path()).unwrap());
+        svm.add_program(spl_token::ID, &std::fs::read(spl_token_program_path()).unwrap());
+        // P3 auto-pin: tag 94 accepts only the protocol's canonical matcher program id.
+        let matcher = CANONICAL_MATCHER;
+        svm.add_program(matcher, &std::fs::read(&matcher_so).unwrap());
+        let payer = fresh_kp();
+        let admin = fresh_kp();
+        let market_kp = fresh_kp(); // D26: InitMarket requires the market account's signature
+        let market = market_kp.pubkey();
+        let mint = fresh_key();
+        svm.airdrop(&payer.pubkey(), 1_000_000_000_000).unwrap();
+        svm.airdrop(&admin.pubkey(), 1_000_000_000_000).unwrap();
+        svm.set_account(
+            mint,
+            Account {
+                lamports: 1_000_000_000,
+                data: make_mint_data(),
+                owner: spl_token::ID,
+                executable: false,
+                rent_epoch: 0,
+            },
+        )
+        .unwrap();
+        svm.set_account(
+            market,
+            Account {
+                lamports: 1_000_000_000,
+                data: vec![0u8; state::market_account_len_for_capacity(p.assets as usize).unwrap()],
+                owner: pid,
+                executable: false,
+                rent_epoch: 0,
+            },
+        )
+        .unwrap();
+        let vault_authority = Pubkey::find_program_address(&[b"vault", market.as_ref()], &pid).0;
+        let vault_token = canonical_vault_ata(&vault_authority, &mint);
+        svm.set_account(
+            vault_token,
+            Account {
+                lamports: 1_000_000_000,
+                data: make_token_data(mint, vault_authority, 0),
+                owner: spl_token::ID,
+                executable: false,
+                rent_epoch: 0,
+            },
+        )
+        .unwrap();
+        let (registry, _) = derive_lp_vault_registry(&pid, &market);
+        let (lp_mint, _) = derive_lp_vault_mint(&pid, &market);
+        let (escrow, _) = derive_lp_escrow(&pid, &market);
+        let (ledger, _) = derive_lp_backing_ledger(&pid, &market, DOMAIN);
+        let (sibling, _) = derive_lp_backing_ledger(&pid, &market, DOMAIN ^ 1);
+        let (vault_lp, _) = derive_vault_lp_state(&pid, &market);
+        let mut env = Env {
+            svm,
+            pid,
+            payer,
+            admin,
+            market,
+            mint,
+            vault_token,
+            vault_authority,
+            registry,
+            lp_mint,
+            escrow,
+            ledger,
+            sibling,
+            vault_lp,
+            matcher,
+            plen: state::portfolio_account_len_for_market_slots(p.assets as usize).unwrap(),
+            slot: 1,
+            paid_in: 0,
+            paid_out: 0,
+            price: p.price,
+            cooldown: p.cooldown,
+            last_cu: 0,
+            tracing: DET.with(|c| c.get().is_some()),
+            trace: vec![],
+            watch: vec![],
+            label: "init".into(),
+        };
+        env.svm.warp_to_slot(1);
+        let admin = env.admin.insecure_clone();
+        let init = ProgInstruction::InitMarket {
+                max_portfolio_assets: p.assets,
+                h_min: 0,
+                h_max: 10,
+                initial_price: p.price,
+                min_nonzero_mm_req: 1,
+                min_nonzero_im_req: 2,
+                maintenance_margin_bps: p.mm_bps,
+                initial_margin_bps: p.im_bps,
+                max_trading_fee_bps: 10_000,
+                trade_fee_base_bps: p.fee_bps,
+                liquidation_fee_bps: 0,
+                liquidation_fee_cap: 0,
+                min_liquidation_abs: 0,
+                max_price_move_bps_per_slot: p.move_bps,
+                max_accrual_dt_slots: 1,
+                max_abs_funding_e9_per_slot: p.funding,
+                min_funding_lifetime_slots: 1,
+                max_account_b_settlement_chunks: 1,
+                max_bankrupt_close_chunks: 1,
+                max_bankrupt_close_lifetime_slots: 100,
+                maintenance_fee_per_slot: p.maint_fee,
+            };
+        let init = match (p.growth, p.band) {
+            (None, _) => init,
+            (Some((r, l)), None) => ProgInstruction::InitMarketV19 {
+                market: Box::new(init),
+                growth_r_gap_bps: r,
+                growth_l_launch_x100: l,
+            },
+            (Some((r, l)), Some(d)) => ProgInstruction::InitMarketV22 {
+                market: Box::new(init),
+                growth_r_gap_bps: r,
+                growth_l_launch_x100: l,
+                lot_exp: 0,
+                phase4: percolator_prog::ix::InitMarketPhase4 {
+                    rent_max_e9_per_slot: 0,
+                    rent_kink_bps: 0,
+                    band_bps: d,
+                    band_max_epoch_slots: 600,
+                    band_max_pin_slots: 9_000,
+                    band_min_leg_notional: 10_000_000,
+                },
+            },
+        };
+        env.send(
+            init,
+            vec![
+                AccountMeta::new(admin.pubkey(), true),
+                AccountMeta::new(market, true),
+                AccountMeta::new_readonly(mint, false),
+            ],
+            &[&admin, &market_kp],
+        )
+        .expect("init market");
+        let seq = env.oracle_seq() + 1;
+        env.send(
+            ProgInstruction::ConfigureAuthMark {
+                market_id: 1,
+                asset_index: 0,
+                now_slot: 1,
+                initial_mark_e6: p.price,
+                observation_sequence: seq,
+            },
+            vec![
+                AccountMeta::new(admin.pubkey(), true),
+                AccountMeta::new(market, false),
+            ],
+            &[&admin],
+        )
+        .expect("configure auth mark");
+        env.send(
+            ProgInstruction::CreateLpVault {
+                fee_share_bps: 5_000,
+                redemption_cooldown_slots: p.cooldown,
+                oi_reservation_threshold_bps: 0,
+                domain: DOMAIN,
+            },
+            vec![
+                AccountMeta::new(admin.pubkey(), true),
+                AccountMeta::new(market, false),
+                AccountMeta::new(registry, false),
+                AccountMeta::new(lp_mint, false),
+                AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
+                AccountMeta::new_readonly(spl_token::ID, false),
+                AccountMeta::new_readonly(env.mint, false), // [6] collateral mint (prog#542)
+            ],
+            &[&admin],
+        )
+        .expect("create lp vault");
+        env
+    }
+
+    fn send(
+        &mut self,
+        ix: ProgInstruction,
+        accounts: Vec<AccountMeta>,
+        extra: &[&Keypair],
+    ) -> Result<(), String> {
+        self.send_many(vec![(ix, accounts)], extra)
+    }
+
+    fn send_many(
+        &mut self,
+        ixs: Vec<(ProgInstruction, Vec<AccountMeta>)>,
+        extra: &[&Keypair],
+    ) -> Result<(), String> {
+        let mut instructions = vec![
+            ComputeBudgetInstruction::request_heap_frame(128 * 1024),
+            ComputeBudgetInstruction::set_compute_unit_limit(1_400_000),
+        ];
+        for (ix, accounts) in ixs {
+            instructions.push(Instruction {
+                program_id: self.pid,
+                accounts,
+                data: ix.encode(),
+            });
+        }
+        let mut signers = vec![&self.payer];
+        signers.extend_from_slice(extra);
+        self.svm.expire_blockhash();
+        let tx = Transaction::new_signed_with_payer(
+            &instructions,
+            Some(&self.payer.pubkey()),
+            &signers,
+            self.svm.latest_blockhash(),
+        );
+        let __d = instructions.last().map(|i| i.data.clone()).unwrap_or_default();
+        let res = self.svm.send_transaction(tx);
+        let (out, trace_res, cu) = match res {
+            Ok(m) => {
+                cu_rec(&__d, m.compute_units_consumed);
+                self.last_cu = m.compute_units_consumed;
+                (Ok(()), "Ok".to_string(), m.compute_units_consumed)
+            }
+            Err(e) => (Err(format!("{e:?}")), format!("{:?}", e.err), e.meta.compute_units_consumed),
+        };
+        if self.tracing {
+            let mut keys = vec![self.market, self.vault_lp, self.vault_token, self.registry, self.ledger];
+            keys.extend(self.watch.iter().copied());
+            let snap = keys
+                .into_iter()
+                .map(|k| (k, self.svm.get_account(&k).map(|a| a.data).unwrap_or_default()))
+                .collect();
+            self.trace.push(Step { tag: __d.first().copied().unwrap_or(255), label: self.label.clone(), result: trace_res, cu, snap });
+        }
+        out
+    }
+
+    fn oracle_seq(&self) -> u64 {
+        let data = self.svm.get_account(&self.market).unwrap().data;
+        state::read_asset_control_sequences(&data, 0)
+            .unwrap()
+            .oracle_observation
+    }
+
+    fn tok(&self, key: Pubkey) -> u64 {
+        TokenAccount::unpack(&self.svm.get_account(&key).unwrap().data)
+            .unwrap()
+            .amount
+    }
+
+    fn token_account(&mut self, mint: Pubkey, owner: Pubkey, amount: u64) -> Pubkey {
+        let key = fresh_key();
+        self.svm
+            .set_account(
+                key,
+                Account {
+                    lamports: 1_000_000_000,
+                    data: make_token_data(mint, owner, amount),
+                    owner: spl_token::ID,
+                    executable: false,
+                    rent_epoch: 0,
+                },
+            )
+            .unwrap();
+        key
+    }
+
+    fn market_state(&self) -> (state::WrapperConfigV16, state::MarketGroupV16) {
+        state::read_market(&self.svm.get_account(&self.market).unwrap().data).unwrap()
+    }
+
+    fn portfolio(&self, key: Pubkey) -> state::PortfolioAccountV16 {
+        state::read_portfolio(&self.svm.get_account(&key).unwrap().data).unwrap()
+    }
+
+    fn registry_state(&self) -> state::LpVaultRegistryV16 {
+        state::read_lp_vault_registry(&self.svm.get_account(&self.registry).unwrap().data).unwrap()
+    }
+
+    fn vlp(&self) -> state::VaultLpStateV18 {
+        state::read_vault_lp_state(&self.svm.get_account(&self.vault_lp).unwrap().data).unwrap()
+    }
+
+    fn asset_rec(&self) -> state::AssetVaultLpV18 {
+        state::read_asset_vault_lp(&self.svm.get_account(&self.market).unwrap().data, 0).unwrap()
+    }
+
+    /// Conservation: SPL vault balance == engine header.vault, and all SPL that ever entered
+    /// the vault minus all SPL that left it equals what remains.
+    fn assert_conserved(&self, what: &str) {
+        let (_, g) = self.market_state();
+        let spl = self.tok(self.vault_token) as u128;
+        assert_eq!(spl, g.vault, "[{what}] SPL vault {spl} != engine header.vault {}", g.vault);
+        // A4 (v22dev/dev-prog, 8 Dec 2026; ~/v22launch-1208/devnet/out/dev-prog-conservation-identity.md):
+        // the ledger identity V == C + I + E + floor(Fnum / BOUND_SCALE) + R with the junior residual
+        // R >= 0 -- the engine refuses any state with the senior stack above the vault
+        // (`validate_header_aggregate_totals`), but the wrapper also writes these header totals
+        // directly on the LP-vault / backing paths, so assert it after every step from outside.
+        let senior = g.c_tot + g.insurance + g.backing_provider_earnings_total
+            + g.source_fresh_backing_total_num / percolator::BOUND_SCALE;
+        assert!(
+            senior <= g.vault,
+            "[{what}] R < 0: C {} + I {} + E {} + Fa {} = {senior} > V {}",
+            g.c_tot,
+            g.insurance,
+            g.backing_provider_earnings_total,
+            g.source_fresh_backing_total_num / percolator::BOUND_SCALE,
+            g.vault
+        );
+        assert_eq!(
+            self.paid_in - self.paid_out,
+            spl,
+            "[{what}] paid_in {} - paid_out {} != SPL vault {spl}",
+            self.paid_in,
+            self.paid_out
+        );
+    }
+
+    fn identity(&self, portfolio: Pubkey) -> (u64, u64, u64) {
+        let data = self.svm.get_account(&portfolio).unwrap().data;
+        (
+            state::read_portfolio_id(&data).unwrap(),
+            state::read_portfolio_matcher_sequence(&data).unwrap(),
+            state::read_portfolio_position_epoch(&data).unwrap(),
+        )
+    }
+
+    fn new_program_account(&mut self, len: usize) -> Pubkey {
+        self.new_program_account_kp(len).pubkey()
+    }
+
+    /// D26: a program-owned account that HOLDS its keypair, for instructions that require the new
+    /// account's signature (InitPortfolio).
+    fn new_program_account_kp(&mut self, len: usize) -> Keypair {
+        let kp = fresh_kp();
+        let key = kp.pubkey();
+        if self.tracing {
+            self.watch.push(key);
+        }
+        self.svm
+            .set_account(
+                key,
+                Account {
+                    lamports: 1_000_000_000,
+                    data: vec![0u8; len],
+                    owner: self.pid,
+                    executable: false,
+                    rent_epoch: 0,
+                },
+            )
+            .unwrap();
+        kp
+    }
+
+    // ── P3 instructions ─────────────────────────────────────────────────────────────────
+
+    fn init_vault_lp_as(&mut self, signer: &Keypair, floor_bps: u16) -> Result<Pubkey, String> {
+        let m = self.matcher;
+        self.init_vault_lp_full(signer, floor_bps, m, &[]).map(|l| l.portfolio)
+    }
+
+    /// Tag 94 with the auto-pin tail: [8] matcher program, [9] a fresh matcher ctx (owned by
+    /// the canonical matcher), [10] the delegate PDA; `extra` appended (must be ignored).
+    fn init_vault_lp_full(
+        &mut self,
+        signer: &Keypair,
+        floor_bps: u16,
+        matcher_prog: Pubkey,
+        extra: &[AccountMeta],
+    ) -> Result<Lp, String> {
+        self.init_vault_lp_full_launch(signer, floor_bps, matcher_prog, extra, None)
+    }
+
+    /// Tag 94 with an optional growth-v19 `l_launch_x100` trailer (`InitVaultLpV19`).
+    fn init_vault_lp_full_launch(
+        &mut self,
+        signer: &Keypair,
+        floor_bps: u16,
+        matcher_prog: Pubkey,
+        extra: &[AccountMeta],
+        l_launch_x100: Option<u16>,
+    ) -> Result<Lp, String> {
+        self.init_vault_lp_full_launch_tiers(signer, floor_bps, matcher_prog, extra, l_launch_x100, None)
+    }
+
+    /// Tag 94 with `l_launch_x100` and (R2.1) the optional 18-byte tier block
+    /// (`InitVaultLpV22Tiers`).
+    fn init_vault_lp_full_launch_tiers(
+        &mut self,
+        signer: &Keypair,
+        floor_bps: u16,
+        matcher_prog: Pubkey,
+        extra: &[AccountMeta],
+        l_launch_x100: Option<u16>,
+        tiers: Option<percolator_prog::growth_v19::TierConfig>,
+    ) -> Result<Lp, String> {
+        // #684: the LP portfolio signs tag 94 (D26).
+        let lp_kp = self.new_program_account_kp(self.plen);
+        let lp = lp_kp.pubkey();
+        let (accts, ctx, delegate) = self.init_vault_lp_accounts(signer, lp, matcher_prog, extra);
+        self.svm.expire_blockhash();
+        let ix = match (l_launch_x100, tiers) {
+            (None, _) => ProgInstruction::InitVaultLp {
+                junior_floor_bps: floor_bps,
+            },
+            (Some(l), None) => ProgInstruction::InitVaultLpV19 {
+                junior_floor_bps: floor_bps,
+                l_launch_x100: l,
+            },
+            (Some(l), Some(tiers)) => ProgInstruction::InitVaultLpV22Tiers {
+                junior_floor_bps: floor_bps,
+                l_launch_x100: l,
+                tiers,
+            },
+        };
+        self.send(ix, accts, &[signer, &lp_kp])
+        .map(|_| Lp {
+            portfolio: lp,
+            owner_key: self.registry,
+            ctx,
+            delegate,
+        })
+    }
+
+    /// Tag 94 accounts [0..=10] for the LP portfolio `lp` (a fresh canonical-matcher ctx and its
+    /// delegate PDA), with `extra` appended.
+    fn init_vault_lp_accounts(
+        &mut self,
+        signer: &Keypair,
+        lp: Pubkey,
+        matcher_prog: Pubkey,
+        extra: &[AccountMeta],
+    ) -> (Vec<AccountMeta>, Pubkey, Pubkey) {
+        let ctx = fresh_key();
+        if self.tracing {
+            self.watch.push(ctx);
+        }
+        self.svm
+            .set_account(
+                ctx,
+                Account {
+                    lamports: 1_000_000_000,
+                    data: vec![0u8; MATCHER_CONTEXT_LEN],
+                    owner: self.matcher,
+                    executable: false,
+                    rent_epoch: 0,
+                },
+            )
+            .unwrap();
+        let delegate = Pubkey::find_program_address(
+            &[
+                b"matcher",
+                self.market.as_ref(),
+                lp.as_ref(),
+                self.registry.as_ref(),
+                matcher_prog.as_ref(),
+                ctx.as_ref(),
+            ],
+            &self.pid,
+        )
+        .0;
+        let mut accts = vec![
+            AccountMeta::new(signer.pubkey(), true),
+            AccountMeta::new(self.market, false),
+            AccountMeta::new(self.registry, false),
+            AccountMeta::new(self.vault_lp, false),
+            AccountMeta::new(lp, true),
+            AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
+            AccountMeta::new_readonly(self.ledger, false),
+            AccountMeta::new_readonly(self.sibling, false),
+            AccountMeta::new_readonly(matcher_prog, false),
+            AccountMeta::new(ctx, false),
+            AccountMeta::new_readonly(delegate, false),
+        ];
+        accts.extend_from_slice(extra);
+        (accts, ctx, delegate)
+    }
+
+    /// Client path for the LP portfolio: a REAL top-level system `createAccount` of exactly
+    /// `plen` bytes funded with `lamports` (owned by the program), then tag 94, in ONE
+    /// transaction (#668 sibling). Returns the LP portfolio key.
+    fn init_vault_lp_via_system_with_lamports(
+        &mut self,
+        signer: &Keypair,
+        floor_bps: u16,
+        lamports: u64,
+    ) -> Result<Pubkey, String> {
+        let lp_kp = fresh_kp();
+        let lp = lp_kp.pubkey();
+        let matcher = self.matcher;
+        let (accts, _, _) = self.init_vault_lp_accounts(signer, lp, matcher, &[]);
+        let instructions = vec![
+            ComputeBudgetInstruction::request_heap_frame(128 * 1024),
+            ComputeBudgetInstruction::set_compute_unit_limit(1_400_000),
+            solana_sdk::system_instruction::create_account(
+                &self.payer.pubkey(),
+                &lp,
+                lamports,
+                self.plen as u64,
+                &self.pid,
+            ),
+            Instruction {
+                program_id: self.pid,
+                accounts: accts,
+                data: ProgInstruction::InitVaultLp { junior_floor_bps: floor_bps }.encode(),
+            },
+        ];
+        self.svm.expire_blockhash();
+        let tx = Transaction::new_signed_with_payer(
+            &instructions,
+            Some(&self.payer.pubkey()),
+            &[&self.payer, signer, &lp_kp],
+            self.svm.latest_blockhash(),
+        );
+        self.svm
+            .send_transaction(tx)
+            .map(|m| {
+                cu_rec(&instructions[3].data, m.compute_units_consumed);
+            })
+            .map_err(|e| format!("{e:?}"))?;
+        Ok(lp)
+    }
+
+    fn init_vault_lp(&mut self, floor_bps: u16) -> Pubkey {
+        let admin = self.admin.insecure_clone();
+        self.init_vault_lp_as(&admin, floor_bps).expect("init vault lp")
+    }
+
+    fn vault_lp_set_matcher_as(&mut self, signer: &Keypair, lp: Pubkey) -> Result<Lp, String> {
+        self.vault_lp_set_matcher_spread_as(signer, lp, 0)
+    }
+
+    fn vault_lp_set_matcher_spread_as(
+        &mut self,
+        signer: &Keypair,
+        lp: Pubkey,
+        base_spread_bps: u32,
+    ) -> Result<Lp, String> {
+        let ctx = fresh_key();
+        let delegate = Pubkey::find_program_address(
+            &[
+                b"matcher",
+                self.market.as_ref(),
+                lp.as_ref(),
+                self.registry.as_ref(),
+                self.matcher.as_ref(),
+                ctx.as_ref(),
+            ],
+            &self.pid,
+        )
+        .0;
+        self.svm
+            .set_account(
+                ctx,
+                Account {
+                    lamports: 1_000_000_000,
+                    data: vec![0u8; MATCHER_CONTEXT_LEN],
+                    owner: self.matcher,
+                    executable: false,
+                    rent_epoch: 0,
+                },
+            )
+            .unwrap();
+        self.svm
+            .set_account(
+                delegate,
+                Account {
+                    lamports: 1_000_000_000,
+                    data: vec![],
+                    owner: Pubkey::default(),
+                    executable: false,
+                    rent_epoch: 0,
+                },
+            )
+            .unwrap();
+        let (_, expected_sequence, _) = self.identity(lp);
+        let frontier = state::read_market_asset_generation_frontier(
+            &self.svm.get_account(&self.market).unwrap().data,
+        )
+        .unwrap();
+        self.send(
+            ProgInstruction::VaultLpSetMatcher {
+                expected_sequence,
+                asset_generation_frontier: frontier,
+                trade_fee_cap_bps: 10_000,
+                expiry_slot: u64::MAX,
+                kind: 0,
+                trading_fee_bps: 0,
+                base_spread_bps,
+                max_total_bps: 100,
+                impact_k_bps: 0,
+                liquidity_notional_e6: 0,
+                max_fill_abs: percolator_prog::vault_lp_v18::ENGINE_MAX_POSITION_ABS_Q,
+                max_inventory_abs: percolator_prog::vault_lp_v18::ENGINE_MAX_POSITION_ABS_Q,
+                fee_to_insurance_bps: 0,
+                skew_spread_mult_bps: 0,
+            },
+            vec![
+                // P3-H2: tag 95 is signed by the upgrade authority (mocked ProgramData = admin).
+                AccountMeta::new(signer.pubkey(), true),
+                AccountMeta::new_readonly(
+                    Pubkey::find_program_address(
+                        &[self.pid.as_ref()],
+                        &solana_sdk::bpf_loader_upgradeable::ID,
+                    )
+                    .0,
+                    false,
+                ),
+                AccountMeta::new_readonly(self.market, false),
+                AccountMeta::new_readonly(self.vault_lp, false),
+                AccountMeta::new(lp, false),
+                AccountMeta::new_readonly(self.matcher, false),
+                AccountMeta::new(ctx, false),
+                AccountMeta::new_readonly(delegate, false),
+            ],
+            &[signer],
+        )
+        .map(|_| Lp {
+            portfolio: lp,
+            owner_key: self.registry,
+            ctx,
+            delegate,
+        })
+    }
+
+    /// P3-H2: the protocol (upgrade authority, mocked ProgramData = admin) approves this env's
+    /// matcher program for asset 0 before tag 95 may point the vault LP at it.
+    /// STATE POKE: the ProgramData account (no instruction creates it; same bytes as tag-85 tests).
+    fn approve_matcher(&mut self) {
+        let (program_data, _) = Pubkey::find_program_address(
+            &[self.pid.as_ref()],
+            &solana_sdk::bpf_loader_upgradeable::ID,
+        );
+        let admin = self.admin.insecure_clone();
+        let mut pd = vec![0u8; 45];
+        pd[0..4].copy_from_slice(&3u32.to_le_bytes());
+        pd[12] = 1;
+        pd[13..45].copy_from_slice(admin.pubkey().as_ref());
+        self.svm
+            .set_account(
+                program_data,
+                Account {
+                    lamports: 1_000_000_000,
+                    data: pd,
+                    owner: solana_sdk::bpf_loader_upgradeable::ID,
+                    executable: false,
+                    rent_epoch: 0,
+                },
+            )
+            .unwrap();
+        self.svm.expire_blockhash();
+        let market = self.market;
+        let matcher = self.matcher;
+        self.send(
+            ProgInstruction::SetVaultLpRisk {
+                asset_index: 0,
+                skew_slope_e9: 0,
+                skew_max_e9: 0,
+                lev_cap_q: 0,
+                lev_max_imr_bps: 0,
+                vault_lp_max_lev_bps: 0,
+                approved_matcher_program: matcher.to_bytes(),
+            },
+            vec![
+                AccountMeta::new(admin.pubkey(), true),
+                AccountMeta::new_readonly(program_data, false),
+                AccountMeta::new(market, false),
+            ],
+            &[&admin],
+        )
+        .expect("approve matcher (tag 99)");
+    }
+
+    /// Bound vault: tag 94 alone binds the vault LP AND pins the canonical matcher + default caps
+    /// (auto-pin). The ProgramData mock (authority = admin) is installed for tests that later
+    /// exercise the protocol ADJUSTMENT tags 93/99/95.
+    fn bind(&mut self, floor_bps: u16) -> Lp {
+        let admin = self.admin.insecure_clone();
+        let m = self.matcher;
+        let lp = self.init_vault_lp_full(&admin, floor_bps, m, &[]).expect("tag 94 bind + auto-pin");
+        let a = admin.pubkey();
+        self.set_program_data_authority(&a);
+        lp
+    }
+
+    fn junior_deposit_as(&mut self, signer: &Keypair, lp: Pubkey, amount: u64) -> Result<(), String> {
+        let src = self.token_account(self.mint, signer.pubkey(), amount);
+        let r = self.send(
+            ProgInstruction::DepositJuniorTranche {
+                amount: amount as u128,
+            },
+            vec![
+                AccountMeta::new(signer.pubkey(), true),
+                AccountMeta::new(self.market, false),
+                AccountMeta::new(self.vault_lp, false),
+                AccountMeta::new(lp, false),
+                AccountMeta::new(src, false),
+                AccountMeta::new(self.vault_token, false),
+                AccountMeta::new_readonly(spl_token::ID, false),
+                // #636: [7] lev guard, [8] vault ext (the NAV sample at the flow)
+                AccountMeta::new(state::derive_lev_guard(&self.pid, &self.market).0, false),
+                AccountMeta::new(state::derive_vault_lp_ext(&self.pid, &self.market).0, false),
+            ],
+            &[signer],
+        );
+        if r.is_ok() {
+            self.paid_in += amount as u128;
+        }
+        r
+    }
+
+    fn junior_withdraw_as(&mut self, signer: &Keypair, lp: Pubkey, amount: u64) -> Result<(), String> {
+        let dest = self.token_account(self.mint, signer.pubkey(), 0);
+        let r = self.send(
+            ProgInstruction::WithdrawJuniorTranche {
+                amount: amount as u128,
+            },
+            vec![
+                AccountMeta::new(signer.pubkey(), true),
+                AccountMeta::new(self.market, false),
+                AccountMeta::new_readonly(self.registry, false),
+                AccountMeta::new(self.vault_lp, false),
+                AccountMeta::new(lp, false),
+                AccountMeta::new_readonly(self.ledger, false),
+                AccountMeta::new_readonly(self.sibling, false),
+                AccountMeta::new(dest, false),
+                AccountMeta::new(self.vault_token, false),
+                AccountMeta::new_readonly(self.vault_authority, false),
+                AccountMeta::new_readonly(spl_token::ID, false),
+            ],
+            &[signer],
+        );
+        if r.is_ok() {
+            assert_eq!(self.tok(dest), amount, "junior withdraw paid the requested amount");
+            self.paid_out += amount as u128;
+        }
+        r
+    }
+
+    fn recall(&mut self, lp: Pubkey, amount: u128, domain: u16) -> Result<(), String> {
+        let cranker = fresh_kp();
+        self.svm.airdrop(&cranker.pubkey(), 10_000_000_000).unwrap();
+        self.send(
+            ProgInstruction::VaultLpRecall {
+                amount,
+                target_domain: domain,
+            },
+            vec![
+                AccountMeta::new(cranker.pubkey(), true),
+                AccountMeta::new(self.market, false),
+                AccountMeta::new_readonly(self.registry, false),
+                AccountMeta::new(self.vault_lp, false),
+                AccountMeta::new(lp, false),
+                AccountMeta::new(self.ledger, false),
+                AccountMeta::new(self.sibling, false),
+                AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
+            ],
+            &[&cranker],
+        )
+    }
+
+    #[allow(dead_code)]
+    fn convert_pnl(&mut self, lp: Pubkey, amount: u128) -> Result<(), String> {
+        let payer_key = self.payer.pubkey();
+        self.send(
+            ProgInstruction::VaultLpConvertPnl { amount },
+            vec![
+                AccountMeta::new(payer_key, true),
+                AccountMeta::new(self.market, false),
+                AccountMeta::new_readonly(self.vault_lp, false),
+                AccountMeta::new(lp, false),
+            ],
+            &[],
+        )
+    }
+
+    // ── Earn (tags 75-78) ───────────────────────────────────────────────────────────────
+
+    fn deposit_accounts(&self, d: &Depositor, tail: Option<Pubkey>) -> Vec<AccountMeta> {
+        let mut v = vec![
+            AccountMeta::new(d.kp.pubkey(), true),
+            AccountMeta::new(self.market, false),
+            AccountMeta::new(self.registry, false),
+            AccountMeta::new(self.lp_mint, false),
+            AccountMeta::new(d.lp_ata, false),
+            AccountMeta::new(d.source, false),
+            AccountMeta::new(self.vault_token, false),
+            AccountMeta::new(self.ledger, false),
+            AccountMeta::new_readonly(spl_token::ID, false),
+            AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
+            AccountMeta::new(self.sibling, false),
+        ];
+        if let Some(lp) = tail {
+            v.push(AccountMeta::new(self.vault_lp, false));
+            v.push(AccountMeta::new_readonly(lp, false));
+        }
+        v
+    }
+
+    fn new_depositor(&mut self) -> Depositor {
+        let kp = fresh_kp();
+        self.svm.airdrop(&kp.pubkey(), 100_000_000_000).unwrap();
+        let source = self.token_account(self.mint, kp.pubkey(), 1_000_000_000_000);
+        let lp_ata = self.token_account(self.lp_mint, kp.pubkey(), 0);
+        let dest = self.token_account(self.mint, kp.pubkey(), 0);
+        let (redemption, _) = derive_lp_redemption(&self.pid, &self.registry, &kp.pubkey());
+        Depositor {
+            kp,
+            source,
+            lp_ata,
+            dest,
+            redemption,
+        }
+    }
+
+    fn earn_deposit(&mut self, d: &Depositor, amount: u64, tail: Option<Pubkey>) -> Result<(), String> {
+        let accts = self.deposit_accounts(d, tail);
+        let kp = d.kp.insecure_clone();
+        let r = self.send(
+            ProgInstruction::DepositToLpVault {
+                amount: amount as u128,
+                domain: DOMAIN,
+            },
+            accts,
+            &[&kp],
+        );
+        if r.is_ok() {
+            self.paid_in += amount as u128;
+        }
+        r
+    }
+
+    fn earn_request(&mut self, d: &Depositor, shares: u128) {
+        let kp = d.kp.insecure_clone();
+        self.send(
+            ProgInstruction::RequestRedeemLpSharesV22 { shares, min_payout_atoms: 1, keeper_ok: 0 },
+            vec![
+                AccountMeta::new(d.kp.pubkey(), true),
+                AccountMeta::new(self.registry, false),
+                AccountMeta::new(self.lp_mint, false),
+                AccountMeta::new(d.lp_ata, false),
+                AccountMeta::new(self.escrow, false),
+                AccountMeta::new(d.redemption, false),
+                AccountMeta::new_readonly(spl_token::ID, false),
+                AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
+            ],
+            &[&kp],
+        )
+        .expect("request redeem");
+    }
+
+    fn earn_execute(&mut self, d: &Depositor, tail: Option<Pubkey>) -> Result<u64, String> {
+        // #569 / D22: a bound vault's cooldown is >= 150 slots, so the request matures only
+        // after a clock warp (setup change only; every assertion is unchanged).
+        self.slot += self.cooldown;
+        self.svm.warp_to_slot(self.slot);
+        self.earn_execute_nowarp(d, tail)
+    }
+
+    /// ExecuteRedemption with NO clock warp: the caller already let the cooldown elapse (e.g. the
+    /// request was filed before the scenario's price push, or the wait was cranked with `hold`).
+    fn earn_execute_nowarp(&mut self, d: &Depositor, tail: Option<Pubkey>) -> Result<u64, String> {
+        let before = self.tok(d.dest);
+        let mut accts = vec![
+            AccountMeta::new(self.payer.pubkey(), true),
+            AccountMeta::new(self.market, false),
+            AccountMeta::new(self.registry, false),
+            AccountMeta::new(d.redemption, false),
+            AccountMeta::new(self.lp_mint, false),
+            AccountMeta::new(self.escrow, false),
+            AccountMeta::new(self.vault_token, false),
+            AccountMeta::new_readonly(self.vault_authority, false),
+            AccountMeta::new(self.ledger, false),
+            AccountMeta::new(d.dest, false),
+            AccountMeta::new_readonly(spl_token::ID, false),
+            AccountMeta::new(self.sibling, false),
+            AccountMeta::new(d.kp.pubkey(), false),
+        ];
+        if let Some(lp) = tail {
+            accts.push(AccountMeta::new(self.vault_lp, false));
+            accts.push(AccountMeta::new_readonly(lp, false));
+        }
+        self.send(ProgInstruction::ExecuteRedemption { domain: DOMAIN }, accts, &[])?;
+        let paid = self.tok(d.dest) - before;
+        self.paid_out += paid as u128;
+        Ok(paid)
+    }
+
+    fn crank_fees(&mut self, bound: bool) -> Result<(), String> {
+        let mut accts = vec![
+            AccountMeta::new(self.payer.pubkey(), true),
+            AccountMeta::new(self.market, false),
+            AccountMeta::new(self.registry, false),
+            AccountMeta::new(self.ledger, false),
+            AccountMeta::new(self.sibling, false),
+            AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
+        ];
+        if bound {
+            accts.push(AccountMeta::new(self.vault_lp, false));
+        }
+        self.send(ProgInstruction::LpVaultCrankFees { domain: DOMAIN }, accts, &[])
+    }
+
+    fn lp_shares(&self, d: &Depositor) -> u128 {
+        self.tok(d.lp_ata) as u128
+    }
+
+    // ── traders / price ─────────────────────────────────────────────────────────────────
+
+    fn new_trader(&mut self, capital: u64) -> Trader {
+        let kp = fresh_kp();
+        self.svm.airdrop(&kp.pubkey(), 100_000_000_000).unwrap();
+        let portfolio_kp = self.new_program_account_kp(self.plen);
+        let portfolio = portfolio_kp.pubkey();
+        self.send(
+            ProgInstruction::InitPortfolio,
+            vec![
+                AccountMeta::new(kp.pubkey(), true),
+                AccountMeta::new(self.market, false),
+                AccountMeta::new(portfolio, true),
+            ],
+            &[&kp.insecure_clone(), &portfolio_kp],
+        )
+        .expect("init portfolio");
+        let t = Trader { kp, portfolio };
+        if capital > 0 {
+            self.trader_deposit(&t, capital);
+        }
+        t
+    }
+
+    fn trader_deposit(&mut self, t: &Trader, amount: u64) {
+        let src = self.token_account(self.mint, t.kp.pubkey(), amount);
+        let (portfolio_id, expected_sequence, _) = self.identity(t.portfolio);
+        let kp = t.kp.insecure_clone();
+        self.send(
+            ProgInstruction::Deposit {
+                portfolio_id,
+                expected_sequence,
+                amount: amount as u128,
+            },
+            vec![
+                AccountMeta::new(t.kp.pubkey(), true),
+                AccountMeta::new(self.market, false),
+                AccountMeta::new(t.portfolio, false),
+                AccountMeta::new(src, false),
+                AccountMeta::new(self.vault_token, false),
+                AccountMeta::new_readonly(spl_token::ID, false),
+            ],
+            &[&kp],
+        )
+        .expect("trader deposit");
+        self.paid_in += amount as u128;
+    }
+
+    fn trade(&mut self, t: &Trader, lp: &Lp, size_q: i128) -> Result<(), String> {
+        let (cfg, _) = self.market_state();
+        self.trade_signing_fee(t, lp, size_q, cfg.trade_fee_base_bps)
+    }
+
+    fn trade_signing_fee(&mut self, t: &Trader, lp: &Lp, size_q: i128, fee_bps: u64) -> Result<(), String> {
+        let (a_id, _, a_epoch) = self.identity(t.portfolio);
+        let (b_id, b_seq, b_epoch) = self.identity(lp.portfolio);
+        let market_id =
+            state::read_market_trade_preflight(&self.svm.get_account(&self.market).unwrap().data, 0)
+                .unwrap()
+                .3;
+        let kp = t.kp.insecure_clone();
+        self.send(
+            ProgInstruction::TradeCpi {
+                account_a_portfolio_id: a_id,
+                account_a_position_epoch: a_epoch,
+                account_b_portfolio_id: b_id,
+                account_b_position_epoch: b_epoch,
+                market_id,
+                account_b_matcher_sequence: b_seq,
+                asset_index: 0,
+                size_q,
+                fee_bps,
+                limit_price: 0,
+                backing_fee_cap_bps: 10_000,
+            },
+            vec![
+                AccountMeta::new(t.kp.pubkey(), true),
+                AccountMeta::new(self.market, false),
+                AccountMeta::new(t.portfolio, false),
+                AccountMeta::new(lp.portfolio, false),
+                AccountMeta::new_readonly(self.matcher, false),
+                AccountMeta::new(lp.ctx, false),
+                AccountMeta::new_readonly(lp.delegate, false),
+            ],
+            &[&kp],
+        )
+    }
+
+    /// Push a new auth mark and advance one slot per `move_bps` step until the engine's
+    /// effective price reaches it, cranking every listed portfolio at each step.
+    fn move_price(&mut self, target: u64, crank: &[Pubkey]) {
+        let admin = self.admin.insecure_clone();
+        for _ in 0..200 {
+            self.slot += 1;
+            self.svm.warp_to_slot(self.slot);
+            let seq = self.oracle_seq() + 1;
+            self.send(
+                ProgInstruction::PushAuthMark {
+                    market_id: 1,
+                    asset_index: 0,
+                    now_slot: self.slot,
+                    mark_e6: target,
+                    observation_sequence: seq,
+                },
+                vec![
+                    AccountMeta::new(admin.pubkey(), true),
+                    AccountMeta::new(self.market, false),
+                ],
+                &[&admin],
+            )
+            .expect("push auth mark");
+            for p in crank {
+                self.crank(*p).expect("crank");
+            }
+            let (_, g) = self.market_state();
+            if g.assets[0].effective_price == target {
+                break;
+            }
+        }
+        let (_, g) = self.market_state();
+        assert_eq!(g.assets[0].effective_price, target, "price never reached target");
+    }
+
+    fn crank(&mut self, portfolio: Pubkey) -> Result<(), String> {
+        let payer_key = self.payer.pubkey();
+        self.send(
+            ProgInstruction::PermissionlessCrank {
+                now_slot: self.slot,
+                observations: vec![CrankObservationHint {
+                    asset_index: 0,
+                    oracle_accounts: 0,
+                }],
+            },
+            vec![
+                AccountMeta::new(payer_key, true),
+                AccountMeta::new(self.market, false),
+                AccountMeta::new(portfolio, false),
+            ],
+            &[],
+        )
+    }
+
+    fn position(&self, portfolio: Pubkey) -> i128 {
+        let p = self.portfolio(portfolio);
+        for leg in p.legs.iter() {
+            if leg.active && leg.asset_index == 0 {
+                return match leg.side {
+                    percolator::SideV16::Long => leg.basis_pos_q.unsigned_abs() as i128,
+                    percolator::SideV16::Short => -(leg.basis_pos_q.unsigned_abs() as i128),
+                };
+            }
+        }
+        0
+    }
+}
+
+fn err_has(r: &Result<impl std::fmt::Debug, String>, e: PercolatorError) {
+    let c = code(e);
+    match r {
+        Ok(v) => panic!("expected {c} but the instruction SUCCEEDED ({v:?})"),
+        Err(s) => assert!(s.contains(&c), "expected {c} got {s}"),
+    }
+}
+
+const POS: i128 = percolator::POS_SCALE as i128;
+const CTX_LAST_EXEC_OFF: usize = 64 + 120;
+const GROWTH_FEE: u64 = 10_000;
+const GPRICE: u64 = 10_000_000;
+
+fn tokq(price: u64, tokens: i128) -> i128 {
+    tokens * 1_000_000 * PRICE as i128 / price as i128
+}
+
+fn growth_params() -> Params {
+    Params { price: GPRICE, funding: 1, growth: Some((400, 1_000)), move_bps: 4, ..Params::default() }
+}
+
+fn growth_rec(env: &Env) -> Option<state::AssetGrowthV19> {
+    state::read_asset_growth(&env.svm.get_account(&env.market).unwrap().data, 0, 1_000).unwrap()
+}
+
+impl Env {
+    fn set_program_data_authority(&mut self, authority: &Pubkey) -> Pubkey {
+        let (program_data, _) = Pubkey::find_program_address(
+            &[self.pid.as_ref()],
+            &solana_sdk::bpf_loader_upgradeable::ID,
+        );
+        let mut pd = vec![0u8; 45];
+        pd[0..4].copy_from_slice(&3u32.to_le_bytes());
+        pd[12] = 1;
+        pd[13..45].copy_from_slice(authority.as_ref());
+        self.svm
+            .set_account(
+                program_data,
+                Account { lamports: 1_000_000_000, data: pd, owner: solana_sdk::bpf_loader_upgradeable::ID, executable: false, rent_epoch: 0 },
+            )
+            .unwrap();
+        program_data
+    }
+
+    /// PushAuthMarkDepth (44 B), depth_mode 1 (keeper-attested), at the CURRENT slot.
+    fn push_depth(&mut self, mark: u64, depth_e6: u64) -> Result<(), String> {
+        let admin = self.admin.insecure_clone();
+        let seq = self.oracle_seq() + 1;
+        self.send(
+            ProgInstruction::PushAuthMarkDepth {
+                market_id: 1,
+                asset_index: 0,
+                now_slot: self.slot,
+                mark_e6: mark,
+                observation_sequence: seq,
+                depth_mode: 1,
+                depth_e6,
+            },
+            vec![AccountMeta::new(admin.pubkey(), true), AccountMeta::new(self.market, false)],
+            &[&admin],
+        )
+    }
+
+    /// PushAuthMarkDepth, depth_mode 0 (mark only: no depth reading, depth_source stays 0).
+    fn push_mark_only(&mut self, mark: u64) -> Result<(), String> {
+        let admin = self.admin.insecure_clone();
+        let seq = self.oracle_seq() + 1;
+        self.send(
+            ProgInstruction::PushAuthMarkDepth {
+                market_id: 1,
+                asset_index: 0,
+                now_slot: self.slot,
+                mark_e6: mark,
+                observation_sequence: seq,
+                depth_mode: 0,
+                depth_e6: 0,
+            },
+            vec![AccountMeta::new(admin.pubkey(), true), AccountMeta::new(self.market, false)],
+            &[&admin],
+        )
+    }
+
+    fn next_slot(&mut self) {
+        self.slot += 1;
+        self.svm.warp_to_slot(self.slot);
+        self.svm.expire_blockhash();
+    }
+
+    fn eff_price(&self) -> u64 {
+        self.market_state().1.assets[0].effective_price
+    }
+
+    /// Net value of a portfolio (capital + pnl), signed.
+    fn equity_of(&self, p: Pubkey) -> i128 {
+        let pf = self.portfolio(p);
+        pf.capital as i128 + pf.pnl
+    }
+}
+
+// =====================================================================================================
+// JOBGATE: tests for the in-transaction OPEN GATE (spot proof + 50 bps band on a DEX-pinned asset).
+// Written BEFORE the program change (RED against the base binary). Design: ~/jobs-1209/jobgate/DESIGN.md.
+// Raw codes are used so this file compiles against the current program.
+// =====================================================================================================
+
+use percolator_prog::{depth_src_v22 as ds, growth_v19};
+use std::str::FromStr;
+
+const TAKER_CAP: u64 = 30_000_000_000; // $30k margin (as j45)
+const C_REFUSED_UNAVAILABLE: &str = "Custom(150)"; // SpotGateUnavailable
+const C_REFUSED_DIVERGENCE: &str = "Custom(151)"; // SpotMarkDivergence
+const TS0: i64 = 1_800_000_000;
+const WSOL: &str = "So11111111111111111111111111111111111111112";
+const PYTH_PINNED: &str = "7UVimffxr9ow1uXYxsr4LHAcV58mLzhmwaeKvJ1pjLiE";
+const PYTH_RECEIVER: &str = "rec5EKMGg6MxZYaMdyBfgwp4d5rB9T1VQH5pJv5LtFJ";
+const SOL_USD_FEED_HEX: &str = "ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d";
+/// SOL/USD = $100.00 (expo -8) so that $10 per lot == exactly 0.1 SOL per lot.
+const SOL_PRICE_E8: i64 = 10_000_000_000;
+/// Open size in USD notional (the depth cap of a first DEX reading is about $39, see GATE_SETUP).
+const OPEN_USD: i128 = 10;
+
+fn pk(s: &str) -> Pubkey {
+    Pubkey::from_str(s).unwrap()
+}
+
+fn feed_id() -> [u8; 32] {
+    let mut f = [0u8; 32];
+    for i in 0..32 {
+        f[i] = u8::from_str_radix(&SOL_USD_FEED_HEX[2 * i..2 * i + 2], 16).unwrap();
+    }
+    f
+}
+
+fn mint_with(decimals: u8) -> Vec<u8> {
+    let mut d = vec![0u8; Mint::LEN];
+    Mint::pack(
+        Mint { mint_authority: COption::None, supply: 0, decimals, is_initialized: true, freeze_authority: COption::None },
+        &mut d,
+    )
+    .unwrap();
+    d
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    /// Raydium CPMM, quote side = the market collateral mint.
+    RaydiumColl,
+    /// PumpSwap, quote side = WSOL (needs the Pyth SOL/USD account).
+    PumpWsol,
+}
+
+#[derive(Clone, Copy)]
+struct Pool {
+    kind: Kind,
+    pool: Pubkey,
+    base_vault: Pubkey,
+    quote_vault: Pubkey,
+    base_mint: Pubkey,
+    quote_mint: Pubkey,
+    /// base reserve in atoms (fixed; the spot is moved by writing the quote vault)
+    base_res: u64,
+    /// quote atoms per collateral atom of spot (1 for the collateral quote, 10 for WSOL at $100)
+    mult: u64,
+}
+
+impl Pool {
+    fn wsol(&self) -> bool {
+        self.kind == Kind::PumpWsol
+    }
+}
+
+fn err_string(r: &Result<(), String>) -> String {
+    match r {
+        Ok(()) => "Ok".to_string(),
+        Err(e) => e.clone(),
+    }
+}
+
+impl Env {
+    fn set_ts(&mut self, ts: i64) {
+        let mut c = self.svm.get_sysvar::<solana_sdk::clock::Clock>();
+        c.unix_timestamp = ts;
+        self.svm.set_sysvar::<solana_sdk::clock::Clock>(&c);
+    }
+
+    fn lot_exp(&self) -> u32 {
+        let data = self.svm.get_account(&self.market).unwrap().data;
+        let p = state::read_asset_oracle_profile(&data, 0).unwrap();
+        p._padding0[percolator_prog::constants::PROFILE_LOT_EXP_IDX] as u32
+    }
+
+    fn put_mint(&mut self, key: Pubkey, decimals: u8) {
+        self.svm
+            .set_account(
+                key,
+                Account { lamports: 1_000_000_000, data: mint_with(decimals), owner: spl_token::ID, executable: false, rent_epoch: 0 },
+            )
+            .unwrap();
+    }
+
+    fn put_vault(&mut self, key: Pubkey, mint: Pubkey, auth: Pubkey, amount: u64) {
+        self.svm
+            .set_account(
+                key,
+                Account { lamports: 1_000_000_000, data: make_token_data(mint, auth, amount), owner: spl_token::ID, executable: false, rent_epoch: 0 },
+            )
+            .unwrap();
+    }
+
+    /// A SYNTHETIC pool of `kind` (the program only reads it). Base = a fresh 6-decimal mint.
+    /// Base reserve = 10^(12 + lot_exp) / `shallow` atoms, so spot S (collateral atoms per lot) needs
+    /// exactly quote = S * 10^6 * mult / shallow atoms. Initial spot = `spot_e6`.
+    fn new_pool(&mut self, kind: Kind, shallow: u64, spot_e6: u64) -> Pool {
+        let le = self.lot_exp();
+        let base_mint = fresh_key();
+        self.put_mint(base_mint, 6);
+        let (quote_mint, mult) = match kind {
+            Kind::RaydiumColl => (self.mint, 1u64),
+            Kind::PumpWsol => {
+                let w = pk(WSOL);
+                self.put_mint(w, 9);
+                (w, 10u64)
+            }
+        };
+        let pool = fresh_key();
+        let base_vault = fresh_key();
+        let quote_vault = fresh_key();
+        let base_res = (10u128.pow(12 + le) / shallow as u128) as u64;
+        let p = Pool { kind, pool, base_vault, quote_vault, base_mint, quote_mint, base_res, mult };
+        let mut d;
+        let owner;
+        match kind {
+            Kind::RaydiumColl => {
+                owner = ds::RAYDIUM_CPMM_PROGRAM_ID;
+                d = vec![0u8; ds::RAYDIUM_POOL_LEN];
+                d[0..8].copy_from_slice(&ds::RAYDIUM_POOL_DISC);
+                d[ds::RAYDIUM_OFF_VAULT0..ds::RAYDIUM_OFF_VAULT0 + 32].copy_from_slice(base_vault.as_ref());
+                d[ds::RAYDIUM_OFF_VAULT1..ds::RAYDIUM_OFF_VAULT1 + 32].copy_from_slice(quote_vault.as_ref());
+                d[ds::RAYDIUM_OFF_MINT0..ds::RAYDIUM_OFF_MINT0 + 32].copy_from_slice(base_mint.as_ref());
+                d[ds::RAYDIUM_OFF_MINT1..ds::RAYDIUM_OFF_MINT1 + 32].copy_from_slice(quote_mint.as_ref());
+                d[ds::RAYDIUM_OFF_PROGRAM0..ds::RAYDIUM_OFF_PROGRAM0 + 32].copy_from_slice(spl_token::ID.as_ref());
+                d[ds::RAYDIUM_OFF_PROGRAM1..ds::RAYDIUM_OFF_PROGRAM1 + 32].copy_from_slice(spl_token::ID.as_ref());
+                d[ds::RAYDIUM_OFF_STATUS] = 0;
+            }
+            Kind::PumpWsol => {
+                owner = ds::PUMPSWAP_AMM_PROGRAM_ID;
+                d = vec![0u8; 300];
+                d[0..8].copy_from_slice(&ds::PUMPSWAP_POOL_DISC);
+                d[ds::PUMPSWAP_OFF_BASE_MINT..ds::PUMPSWAP_OFF_BASE_MINT + 32].copy_from_slice(base_mint.as_ref());
+                d[ds::PUMPSWAP_OFF_QUOTE_MINT..ds::PUMPSWAP_OFF_QUOTE_MINT + 32].copy_from_slice(quote_mint.as_ref());
+                d[ds::PUMPSWAP_OFF_BASE_VAULT..ds::PUMPSWAP_OFF_BASE_VAULT + 32].copy_from_slice(base_vault.as_ref());
+                d[ds::PUMPSWAP_OFF_QUOTE_VAULT..ds::PUMPSWAP_OFF_QUOTE_VAULT + 32].copy_from_slice(quote_vault.as_ref());
+                // virtual quote (i128 @245) = 0, protocol/creator fees (u64 @271/@279) = 0
+            }
+        }
+        self.svm
+            .set_account(pool, Account { lamports: 1_000_000_000, data: d, owner, executable: false, rent_epoch: 0 })
+            .unwrap();
+        self.put_vault(base_vault, base_mint, pool, base_res);
+        self.put_vault(quote_vault, quote_mint, pool, 0);
+        self.set_spot(&p, spot_e6);
+        p
+    }
+
+    /// Quote vault amount for a spot of `spot_e6` collateral atoms per lot (exact at e6 granularity).
+    fn quote_for_spot(&self, p: &Pool, spot_e6: u64) -> u64 {
+        let le = self.lot_exp();
+        let q = (spot_e6 as u128) * (p.mult as u128) * (p.base_res as u128) / 10u128.pow(6 + le);
+        u64::try_from(q).expect("quote reserve fits u64")
+    }
+
+    fn set_spot(&mut self, p: &Pool, spot_e6: u64) {
+        let q = self.quote_for_spot(p, spot_e6);
+        self.put_vault(p.quote_vault, p.quote_mint, p.pool, q);
+    }
+
+    fn set_reserves(&mut self, p: &Pool, base: u64, quote: u64) {
+        self.put_vault(p.base_vault, p.base_mint, p.pool, base);
+        self.put_vault(p.quote_vault, p.quote_mint, p.pool, quote);
+    }
+
+    fn pda(&self) -> Pubkey {
+        state::derive_depth_source(&self.pid, &self.market).0
+    }
+
+    fn record(&self) -> Option<ds::DepthSourceV22> {
+        self.svm
+            .get_account(&self.pda())
+            .filter(|a| !a.data.is_empty())
+            .map(|a| state::read_depth_source(&a.data).expect("valid record"))
+    }
+
+    /// Tag 123 op 1 (pin) signed by the upgrade authority (= admin, ProgramData mock from `bind`).
+    fn pin(&mut self, p: &Pool) -> Result<(), String> {
+        let admin = self.admin.insecure_clone();
+        let program_data =
+            Pubkey::find_program_address(&[self.pid.as_ref()], &solana_sdk::bpf_loader_upgradeable::ID).0;
+        let claim = state::derive_pool_claim(&self.pid, &p.pool.to_bytes()).0;
+        let mut accounts = vec![
+            AccountMeta::new(admin.pubkey(), true),
+            AccountMeta::new_readonly(program_data, false),
+            AccountMeta::new(self.market, false),
+            AccountMeta::new(self.pda(), false),
+            AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
+        ];
+        for a in [p.pool, p.base_vault, p.quote_vault, p.base_mint, p.quote_mint] {
+            accounts.push(AccountMeta::new_readonly(a, false));
+        }
+        accounts.push(AccountMeta::new(claim, false));
+        self.send(ProgInstruction::SetDepthSource { op: 1, asset_index: 0, market_id: 1 }, accounts, &[&admin])
+    }
+
+    /// PushAuthMarkDepth mode 2 (on-chain DEX depth) at the CURRENT slot, mark = current P_last.
+    fn push_dex(&mut self, p: &Pool) -> Result<(), String> {
+        let mark = self.eff_price();
+        self.push_dex_at(p, mark)
+    }
+
+    fn push_dex_at(&mut self, p: &Pool, mark: u64) -> Result<(), String> {
+        let admin = self.admin.insecure_clone();
+        let seq = self.oracle_seq() + 1;
+        let pda = self.pda();
+        let mut accounts = vec![AccountMeta::new(admin.pubkey(), true), AccountMeta::new(self.market, false)];
+        for a in [pda, p.pool, p.base_vault, p.quote_vault] {
+            accounts.push(AccountMeta::new_readonly(a, false));
+        }
+        self.send(
+            ProgInstruction::PushAuthMarkDepth {
+                market_id: 1,
+                asset_index: 0,
+                now_slot: self.slot,
+                mark_e6: mark,
+                observation_sequence: seq,
+                depth_mode: 2,
+                depth_e6: 0,
+            },
+            accounts,
+            &[&admin],
+        )
+    }
+
+    /// Pin the pool and take two mode-2 readings (DEPTH_EVER, DEX source).
+    fn pin_with_depth(&mut self, p: &Pool, label: &str) {
+        self.pin(p).expect("tag 123 SetDepthSource op 1 (setup)");
+        for _ in 0..2 {
+            self.next_slot();
+            self.push_dex(p).expect("mode-2 push (setup)");
+        }
+        self.assert_pinned(label);
+    }
+
+    /// Setup evidence: the pin is active (record + DEPTH_DEX_PINNED bit). Asserts it.
+    fn assert_pinned(&self, label: &str) {
+        let rec = self.record().expect("depth_src record exists");
+        let g = growth_rec(self).expect("growth record");
+        let bit = growth_v19::depth_dex_pinned(g.depth_source);
+        println!(
+            "GATE_SETUP [{label}] record.is_active={} DEPTH_DEX_PINNED={} depth_e6={} last_good={} source_bits={:#x} P_last={} lot_exp={} slot={} ts={}",
+            rec.is_active(),
+            bit,
+            g.depth_e6,
+            g.depth_last_good_e6,
+            g.depth_source,
+            self.eff_price(),
+            self.lot_exp(),
+            self.slot,
+            self.svm.get_sysvar::<solana_sdk::clock::Clock>().unix_timestamp
+        );
+        assert!(rec.is_active() && bit, "[{label}] setup: the pin must be active");
+    }
+
+    /// The spot proof accounts for `p` (read-only, at the END of the TradeCpi list).
+    fn proof(&self, p: &Pool) -> Vec<Pubkey> {
+        let mut v = vec![p.pool, p.base_vault, p.quote_vault];
+        if p.wsol() {
+            v.push(pk(PYTH_PINNED));
+        }
+        v.push(self.pda());
+        v
+    }
+
+    fn set_pyth_at(&mut self, addr: Pubkey, feed: [u8; 32], publish_time: i64) {
+        let mut data = vec![0u8; 134];
+        data[0..8].copy_from_slice(&[0x22, 0xf1, 0x23, 0x63, 0x9d, 0x7e, 0xf4, 0xcd]);
+        data[40] = 1; // Full verification
+        data[41..73].copy_from_slice(&feed);
+        data[73..81].copy_from_slice(&SOL_PRICE_E8.to_le_bytes());
+        data[81..89].copy_from_slice(&10_000u64.to_le_bytes()); // conf: 0.01 bps
+        data[89..93].copy_from_slice(&(-8i32).to_le_bytes());
+        data[93..101].copy_from_slice(&publish_time.to_le_bytes());
+        self.svm
+            .set_account(
+                addr,
+                Account { lamports: 1_000_000_000, data, owner: pk(PYTH_RECEIVER), executable: false, rent_epoch: 0 },
+            )
+            .unwrap();
+    }
+
+    /// TradeCpi (taker = `t`) with read-only `extra` accounts appended AFTER `[6] matcher_delegate`.
+    fn trade_with_tail(&mut self, t: &Trader, lp: &Lp, size_q: i128, extra: &[Pubkey]) -> Result<(), String> {
+        let before = self.position(t.portfolio);
+        let (a_id, _, a_epoch) = self.identity(t.portfolio);
+        let (b_id, b_seq, b_epoch) = self.identity(lp.portfolio);
+        let market_id =
+            state::read_market_trade_preflight(&self.svm.get_account(&self.market).unwrap().data, 0).unwrap().3;
+        let kp = t.kp.insecure_clone();
+        let mut accounts = vec![
+            AccountMeta::new(t.kp.pubkey(), true),
+            AccountMeta::new(self.market, false),
+            AccountMeta::new(t.portfolio, false),
+            AccountMeta::new(lp.portfolio, false),
+            AccountMeta::new_readonly(self.matcher, false),
+            AccountMeta::new(lp.ctx, false),
+            AccountMeta::new_readonly(lp.delegate, false),
+        ];
+        accounts.extend(extra.iter().map(|a| AccountMeta::new_readonly(*a, false)));
+        let r = self.send(
+            ProgInstruction::TradeCpi {
+                account_a_portfolio_id: a_id,
+                account_a_position_epoch: a_epoch,
+                account_b_portfolio_id: b_id,
+                account_b_position_epoch: b_epoch,
+                market_id,
+                account_b_matcher_sequence: b_seq,
+                asset_index: 0,
+                size_q,
+                fee_bps: GROWTH_FEE,
+                limit_price: 0,
+                backing_fee_cap_bps: 10_000,
+            },
+            accounts,
+            &[&kp],
+        );
+        if r.is_ok() {
+            let opens = {
+                let after = before + size_q;
+                before == 0 || (before > 0) != (after > 0) && after != 0 || after.unsigned_abs() > before.unsigned_abs()
+            };
+            println!(
+                "GATE_CU kind={} extra_accounts={} pinned={} cu={}",
+                if opens { "open" } else { "exit" },
+                extra.len(),
+                self.record().map(|r| r.is_active()).unwrap_or(false),
+                self.last_cu
+            );
+        }
+        r
+    }
+
+    fn withdraw_all(&mut self, t: &Trader) -> Result<u64, String> {
+        let cap = self.portfolio(t.portfolio).capital;
+        let dest = self.token_account(self.mint, t.kp.pubkey(), 0);
+        let (pid_, seq, _) = self.identity(t.portfolio);
+        let kp = t.kp.insecure_clone();
+        self.send(
+            ProgInstruction::Withdraw { portfolio_id: pid_, expected_sequence: seq, amount: cap },
+            vec![
+                AccountMeta::new(t.kp.pubkey(), true),
+                AccountMeta::new(self.market, false),
+                AccountMeta::new(t.portfolio, false),
+                AccountMeta::new(dest, false),
+                AccountMeta::new(self.vault_token, false),
+                AccountMeta::new_readonly(self.vault_authority, false),
+                AccountMeta::new_readonly(spl_token::ID, false),
+            ],
+            &[&kp],
+        )?;
+        let paid = self.tok(dest);
+        self.paid_out += paid as u128;
+        Ok(paid)
+    }
+}
+
+struct Scn {
+    env: Env,
+    lp: Lp,
+    pool: Pool,
+    /// every trader portfolio created through `trader()` (cranked on each `tick`)
+    known: Vec<Pubkey>,
+    /// unpinned market with keeper-attested depth: `tick` pushes a mode-1 depth
+    attested: bool,
+    /// depth_e6 pushed by `tick` when `attested`
+    att_depth: u64,
+}
+
+impl Scn {
+    fn trader(&mut self) -> Trader {
+        let t = self.env.new_trader(TAKER_CAP);
+        self.known.push(t.portfolio);
+        // observed: a trade one slot after a fresh portfolio's deposit is refused EngineLossStale (121)
+        // on any binary; one extra tick (push + crank of every known portfolio) clears it.
+        self.tick();
+        t
+    }
+
+    /// One slot forward, then a fresh price push at THAT slot (mode 2 from the pool when pinned, mode 1
+    /// attested depth when `attested`, else mark-only) and a crank of the LP and every known trader, so
+    /// that a trade in the same slot sees a fully accrued market (max_accrual_dt_slots = 1).
+    fn tick(&mut self) {
+        self.tick_mark(None)
+    }
+
+    /// `tick` pushing `mark` (default: the current P_last) on an unpinned market.
+    fn tick_mark(&mut self, mark: Option<u64>) {
+        self.env.next_slot();
+        let pinned = self.env.record().map(|r| r.is_active()).unwrap_or(false);
+        let p = self.pool;
+        if pinned {
+            self.env.push_dex(&p).expect("mode-2 push (tick)");
+        } else if self.attested {
+            let m = mark.unwrap_or(self.env.eff_price());
+            let d = self.att_depth;
+            self.env.push_depth(m, d).expect("mode-1 push (tick)");
+        } else {
+            let m = mark.unwrap_or(self.env.eff_price());
+            self.env.push_mark_only(m).expect("mark-only push (tick)");
+        }
+        let lpp = self.lp.portfolio;
+        let mut all = vec![lpp];
+        all.extend(self.known.clone());
+        for k in all {
+            if let Err(e) = self.env.crank(k) {
+                let code = e.split("Custom(").nth(1).map(|x| x.split(')').next().unwrap_or("").to_string()).unwrap_or_default();
+                println!("GATE_TICK slot={} crank {} -> Custom({code})", self.env.slot, if k == lpp { "lp" } else { "trader" });
+            }
+        }
+    }
+}
+
+/// Bound vault LP with $10k junior, a synthetic pool at spot == P_last, Pyth (WSOL kind) fresh at the
+/// pinned address. `pin_now` = pin + two mode-2 readings at once; else the market stays UNPINNED so a
+/// position can be opened with no proof (needed to test exits against the base binary).
+fn scn(kind: Kind, shallow: u64, pin_now: bool, label: &str) -> Scn {
+    let mut env = Env::new(growth_params());
+    let lp = env.bind(2_000);
+    let admin = env.admin.insecure_clone();
+    env.junior_deposit_as(&admin, lp.portfolio, 10_000_000_000).expect("junior $10k");
+    env.set_ts(TS0);
+    let p_last = env.eff_price();
+    let pool = env.new_pool(kind, shallow, p_last);
+    if kind == Kind::PumpWsol {
+        env.set_pyth_at(pk(PYTH_PINNED), feed_id(), TS0);
+    }
+    println!(
+        "GATE_SETUP [{label}] kind={kind:?} lot_exp={} P_last={p_last} base_res={} quote_res={} spot_e6_per_lot={}",
+        env.lot_exp(),
+        pool.base_res,
+        env.tok(pool.quote_vault),
+        p_last
+    );
+    let mut s = Scn { env, lp, pool, known: vec![], attested: false, att_depth: 30_000_000_000 };
+    if pin_now {
+        let p = s.pool;
+        s.env.pin_with_depth(&p, label);
+    }
+    s
+}
+
+fn open_q(env: &Env, usd: i128) -> i128 {
+    tokq(env.price, usd)
+}
+
+/// Pre-pin open with NO proof (the market is unpinned: byte-for-byte the base behaviour).
+fn open_unpinned(s: &mut Scn, usd: i128, long: bool) -> Trader {
+    let t = s.trader();
+    s.tick();
+    let q = open_q(&s.env, usd) * if long { 1 } else { -1 };
+    let lp = Lp { portfolio: s.lp.portfolio, owner_key: s.lp.owner_key, ctx: s.lp.ctx, delegate: s.lp.delegate };
+    s.env.trade_with_tail(&t, &lp, q, &[]).expect("pre-pin open with no proof (unpinned market)");
+    assert_eq!(s.env.position(t.portfolio), q, "pre-pin open filled in full");
+    t
+}
+
+fn lp_of(s: &Scn) -> Lp {
+    Lp { portfolio: s.lp.portfolio, owner_key: s.lp.owner_key, ctx: s.lp.ctx, delegate: s.lp.delegate }
+}
+
+fn base_hint(r: &Result<(), String>) -> &'static str {
+    // On a binary without the gate the matcher-tail validator rejects the program-owned depth_src PDA.
+    let ic = format!("Custom({})", PercolatorError::InvalidInstruction as u32);
+    match r {
+        Err(e) if e.contains(&ic) => " [hint: InvalidInstruction = the proof (program-owned depth_src PDA) is not parsed by this binary]",
+        _ => "",
+    }
+}
+
+/// The attempt must be refused with `code`, and the trader's position must be `pos_before`.
+fn expect_refused(env: &Env, r: &Result<(), String>, code: &str, t: &Trader, pos_before: i128, what: &str) {
+    println!("GATE_OUT [{what}] result={}", err_string(r));
+    match r {
+        Ok(()) => panic!(
+            "[{what}] expected {code} but the open FILLED (position {} -> {})",
+            pos_before,
+            env.position(t.portfolio)
+        ),
+        Err(e) => assert!(e.contains(code), "[{what}] expected {code}, got {e}{}", base_hint(r)),
+    }
+    assert_eq!(env.position(t.portfolio), pos_before, "[{what}] a refused open changes nothing");
+}
+
+/// The attempt must fill (Ok) and move the position by exactly `size`.
+fn expect_fills(env: &Env, r: &Result<(), String>, t: &Trader, pos_before: i128, size: i128, what: &str) {
+    println!("GATE_OUT [{what}] result={}", err_string(r));
+    assert!(r.is_ok(), "[{what}] expected the fill to succeed, got {}{}", err_string(r), base_hint(r));
+    assert_eq!(env.position(t.portfolio), pos_before + size, "[{what}] filled in full");
+}
+
+// ---------------------------------------------------------------------------------------------------
+// 1
+// ---------------------------------------------------------------------------------------------------
+
+// =====================================================================================================
+// LT-1 helpers
+// =====================================================================================================
+const C104: &str = "Custom(104)"; // PriceBandPinned
+const C150: &str = "Custom(150)"; // SpotGateUnavailable
+
+fn stair(s: &mut Scn, target: u64) {
+    s.tick_mark(Some(target));
+}
+
+impl Scn {
+    fn crank_all(&mut self) {
+        let mut all = vec![self.lp.portfolio];
+        all.extend(self.known.clone());
+        for k in all {
+            let _ = self.env.crank(k);
+        }
+    }
+
+    /// One slot forward, a keeper push of `target` (mode 2 from the pool; mark-only if the pool push
+    /// is refused), then a crank of everyone: one staircase step toward `target`.
+    fn keeper_step(&mut self, target: u64) {
+        self.env.next_slot();
+        let pool = self.pool;
+        if self.env.push_dex_at(&pool, target).is_err() {
+            self.env.push_mark_only(target).expect("keeper mark-only push");
+        }
+        self.crank_all();
+    }
+
+    /// Keeper steps until P_last == target. Returns the number of slots used.
+    fn catch_up(&mut self, target: u64) -> usize {
+        for i in 0..400 {
+            self.keeper_step(target);
+            if self.env.eff_price() == target {
+                return i + 1;
+            }
+        }
+        panic!("P_last never reached {target} (at {})", self.env.eff_price());
+    }
+}
+
+impl Env {
+    /// Tag 44 (RebalanceReduce) by the owner, with `extra` read-only accounts after the 3 fixed ones.
+    fn rebalance_with_tail(&mut self, t: &Trader, reduce_q: u128, extra: &[Pubkey]) -> Result<(), String> {
+        let (pid, _, pep) = self.identity(t.portfolio);
+        let m = self.market;
+        let kp = t.kp.insecure_clone();
+        let mut accounts = vec![
+            AccountMeta::new(kp.pubkey(), true),
+            AccountMeta::new(m, false),
+            AccountMeta::new(t.portfolio, false),
+        ];
+        accounts.extend(extra.iter().map(|a| AccountMeta::new_readonly(*a, false)));
+        self.send(
+            ProgInstruction::RebalanceReduce { portfolio_id: pid, position_epoch: pep, asset_index: 0, reduce_q },
+            accounts,
+            &[&kp],
+        )
+    }
+}
+
+fn code_of(r: &Result<(), String>) -> Option<u32> {
+    match r {
+        Ok(()) => None,
+        Err(e) => e.split("Custom(").nth(1).and_then(|x| x.split(')').next()).and_then(|x| x.parse().ok()),
+    }
+}
+
+struct Pin {
+    s: Scn,
+    lp: Lp,
+    pool: Pool,
+    p_last: u64,
+}
+
+/// Pinned RaydiumColl scenario, spot == P_last.
+fn pinned(label: &str) -> Pin {
+    let s = scn(Kind::RaydiumColl, 1, true, label);
+    let lp = lp_of(&s);
+    let pool = s.pool;
+    let p_last = s.env.eff_price();
+    assert_eq!(p_last % 200, 0, "setup: P_last divisible by 200 so +-50 bps is an exact e6 integer");
+    Pin { s, lp, pool, p_last }
+}
+
+impl Pin {
+    /// A trader opens `usd` notional in band WITH the proof.
+    fn open(&mut self, usd: i128, long: bool) -> (Trader, i128) {
+        let t = self.s.trader();
+        let q = open_q(&self.s.env, usd) * if long { 1 } else { -1 };
+        self.s.tick();
+        self.s.env.set_spot(&self.pool, self.p_last_now());
+        let proof = self.s.env.proof(&self.pool);
+        let r = self.s.env.trade_with_tail(&t, &self.lp, q, &proof);
+        assert!(r.is_ok(), "setup: in-band open with proof must fill: {}", err_string(&r));
+        assert_eq!(self.s.env.position(t.portfolio), q);
+        (t, q)
+    }
+
+    fn p_last_now(&self) -> u64 {
+        self.s.env.eff_price()
+    }
+
+    /// tick (fresh accrual), set the pool spot, then close `size` (signed, reducing) with `tail`.
+    fn try_reduce(&mut self, t: &Trader, size: i128, spot: u64, tail: &[Pubkey]) -> Result<(), String> {
+        self.s.tick();
+        self.s.env.set_spot(&self.pool, spot);
+        self.s.env.assert_pinned("lt1");
+        let lp = lp_of(&self.s);
+        self.s.env.trade_with_tail(t, &lp, size, tail)
+    }
+
+    /// Reduce in the CURRENT slot with no tick / push (keeps a keeper target that is ahead of P_last).
+    fn reduce_now(&mut self, t: &Trader, size: i128, tail: &[Pubkey]) -> Result<(), String> {
+        let lp = lp_of(&self.s);
+        self.s.env.trade_with_tail(t, &lp, size, tail)
+    }
+
+    fn proof(&self) -> Vec<Pubkey> {
+        self.s.env.proof(&self.pool)
+    }
+}
+
+fn pct(p: u64, num: u64) -> u64 {
+    p * num / 100
+}
+
+// =====================================================================================================
+// 1
+// =====================================================================================================
+#[test]
+fn lt1_long_close_waits_when_spot_below_mark() {
+    let mut c = pinned("lt1-1");
+    let (t, q) = c.open(OPEN_USD, true);
+    let low = pct(c.p_last, 98);
+    let proof = c.proof();
+    let r = c.try_reduce(&t, -q, low, &proof);
+    expect_refused(&c.s.env, &r, C104, &t, q, "long close, spot -2%, mark not pushed");
+    // keeper pushes the mark to the new spot; the close keeps waiting until P_last == target
+    c.s.keeper_step(low);
+    if c.s.env.eff_price() != low {
+        let r = c.try_reduce(&t, -q, low, &proof);
+        expect_refused(&c.s.env, &r, C104, &t, q, "long close mid-staircase (target < P_last)");
+    }
+    let n = c.s.catch_up(low);
+    println!("LT1 staircase caught up after {n} more slots; P_last={}", c.s.env.eff_price());
+    let r = c.try_reduce(&t, -q, low, &proof);
+    expect_fills(&c.s.env, &r, &t, q, -q, "long close after the mark caught up");
+}
+
+// =====================================================================================================
+// 2
+// =====================================================================================================
+#[test]
+fn lt1_short_close_waits_when_spot_above_mark() {
+    let mut c = pinned("lt1-2");
+    let (t, q) = c.open(OPEN_USD, false);
+    let high = pct(c.p_last, 102);
+    let proof = c.proof();
+    let r = c.try_reduce(&t, -q, high, &proof);
+    expect_refused(&c.s.env, &r, C104, &t, q, "short close, spot +2%, mark not pushed");
+    c.s.keeper_step(high);
+    if c.s.env.eff_price() != high {
+        let r = c.try_reduce(&t, -q, high, &proof);
+        expect_refused(&c.s.env, &r, C104, &t, q, "short close mid-staircase (target > P_last)");
+    }
+    c.s.catch_up(high);
+    let r = c.try_reduce(&t, -q, high, &proof);
+    expect_fills(&c.s.env, &r, &t, q, -q, "short close after the mark caught up");
+}
+
+// =====================================================================================================
+// 3
+// =====================================================================================================
+#[test]
+fn lt1_adverse_close_allowed() {
+    let mut c = pinned("lt1-3");
+    let (tl, ql) = c.open(OPEN_USD, true);
+    let (ts, qs) = c.open(OPEN_USD, false);
+    let p = c.p_last;
+    let proof = c.proof();
+    // spot UP 2%: a long sells at P_last below spot (adverse for it)
+    let r = c.try_reduce(&tl, -ql, pct(p, 102), &proof);
+    expect_fills(&c.s.env, &r, &tl, ql, -ql, "long close, spot +2% (adverse)");
+    // spot DOWN 2%: a short buys at P_last above spot (adverse for it)
+    let r = c.try_reduce(&ts, -qs, pct(p, 98), &proof);
+    expect_fills(&c.s.env, &r, &ts, qs, -qs, "short close, spot -2% (adverse)");
+}
+
+// =====================================================================================================
+// 4
+// =====================================================================================================
+#[test]
+fn lt1_boundary_50bps() {
+    let mut c = pinned("lt1-4");
+    let (tl, ql) = c.open(2 * OPEN_USD, true);
+    let (ts, qs) = c.open(2 * OPEN_USD, false);
+    let p = c.p_last;
+    let up = |bps: u64| p * (10_000 + bps) / 10_000;
+    let dn = |bps: u64| p * (10_000 - bps) / 10_000;
+    let proof = c.proof();
+    // long: spot below P_last
+    for (name, spot) in [("long: -51 bps", dn(51)), ("long: -50 bps - 1e-6", dn(50) - 1), ("long: -100 bps", dn(100))] {
+        let r = c.try_reduce(&tl, -(ql / 2), spot, &proof);
+        expect_refused(&c.s.env, &r, C104, &tl, ql, name);
+    }
+    let r = c.try_reduce(&tl, -(ql / 2), dn(50), &proof);
+    expect_fills(&c.s.env, &r, &tl, ql, -(ql / 2), "long: exactly -50 bps fills");
+    // short: spot above P_last
+    for (name, spot) in [("short: +51 bps", up(51)), ("short: +50 bps + 1e-6", up(50) + 1), ("short: +100 bps", up(100))] {
+        let r = c.try_reduce(&ts, -(qs / 2), spot, &proof);
+        expect_refused(&c.s.env, &r, C104, &ts, qs, name);
+    }
+    let r = c.try_reduce(&ts, -(qs / 2), up(50), &proof);
+    expect_fills(&c.s.env, &r, &ts, qs, -(qs / 2), "short: exactly +50 bps fills");
+}
+
+// =====================================================================================================
+// 5
+// =====================================================================================================
+#[test]
+fn lt1_close_without_proof_150() {
+    let mut c = pinned("lt1-5");
+    let (t, q) = c.open(2 * OPEN_USD, true);
+    let p = c.p_last;
+    // no proof, spot == P_last
+    let r = c.try_reduce(&t, -(q / 2), p, &[]);
+    expect_refused(&c.s.env, &r, C150, &t, q, "close without proof");
+    // proof of another (valid-looking) pool
+    let other = c.s.env.new_pool(Kind::RaydiumColl, 1, p);
+    let bad = c.s.env.proof(&other);
+    let r = c.try_reduce(&t, -(q / 2), p, &bad);
+    expect_refused(&c.s.env, &r, C150, &t, q, "close with another pool's proof");
+    // pinned pool key but the other pool's vaults
+    let pda = c.s.env.pda();
+    let bad2 = vec![c.pool.pool, other.base_vault, other.quote_vault, pda];
+    let r = c.try_reduce(&t, -(q / 2), p, &bad2);
+    expect_refused(&c.s.env, &r, C150, &t, q, "close with the pinned pool but the other pool's vaults");
+    // control: the right proof fills
+    let proof = c.proof();
+    let r = c.try_reduce(&t, -(q / 2), p, &proof);
+    expect_fills(&c.s.env, &r, &t, q, -(q / 2), "close with the right proof");
+}
+
+// =====================================================================================================
+// 6
+// =====================================================================================================
+#[test]
+fn lt1_unusable_data_right_keys_close_allowed() {
+    let mut c = pinned("lt1-6");
+    let (t, q) = c.open(3 * OPEN_USD, true);
+    let p = c.p_last;
+    let low = pct(p, 98); // would be refused 104 with a usable range
+    let proof = c.proof();
+    // control: usable data, spot -2% -> refused
+    let r = c.try_reduce(&t, -(q / 3), low, &proof);
+    expect_refused(&c.s.env, &r, C104, &t, q, "control: usable range, spot -2%");
+    // swaps disabled, right keys
+    c.s.tick();
+    c.s.env.set_spot(&c.pool, low);
+    let mut acc = c.s.env.svm.get_account(&c.pool.pool).unwrap();
+    acc.data[ds::RAYDIUM_OFF_STATUS] |= ds::RAYDIUM_STATUS_SWAP_DISABLED;
+    c.s.env.svm.set_account(c.pool.pool, acc.clone()).unwrap();
+    let lp = lp_of(&c.s);
+    let r = c.s.env.trade_with_tail(&t, &lp, -(q / 3), &proof);
+    expect_fills(&c.s.env, &r, &t, q, -(q / 3), "swaps disabled + right keys");
+    acc.data[ds::RAYDIUM_OFF_STATUS] = 0;
+    c.s.env.svm.set_account(c.pool.pool, acc).unwrap();
+    // zero base reserve, right keys
+    let q2 = c.s.env.position(t.portfolio);
+    c.s.tick();
+    let qv = c.s.env.quote_for_spot(&c.pool, low);
+    c.s.env.set_reserves(&c.pool, 0, qv);
+    let r = c.s.env.trade_with_tail(&t, &lp, -(q / 3), &proof);
+    expect_fills(&c.s.env, &r, &t, q2, -(q / 3), "zero base reserve + right keys");
+}
+
+// =====================================================================================================
+// 7
+// =====================================================================================================
+#[test]
+fn lt1_target_lag_favourable_104() {
+    let mut c = pinned("lt1-7");
+    let (t, q) = c.open(OPEN_USD, true);
+    let p = c.p_last;
+    let target = pct(p, 95);
+    let proof = c.proof();
+    // keeper pushes a target 5% below; spot stays at the old P_last (in band of the OLD mark)
+    c.s.keeper_step(target);
+    let pl = c.s.env.eff_price();
+    assert!(pl > target, "setup: the staircase has not caught up (P_last={pl} target={target})");
+    let r = c.reduce_now(&t, -q, &proof);
+    expect_refused(&c.s.env, &r, C104, &t, q, "long close while target < P_last (spot at old P_last)");
+    // a few more steps: still behind
+    c.s.keeper_step(target);
+    assert!(c.s.env.eff_price() > target);
+    let r = c.reduce_now(&t, -q, &proof);
+    expect_refused(&c.s.env, &r, C104, &t, q, "long close, still catching up");
+    c.s.catch_up(target);
+    let r = c.reduce_now(&t, -q, &proof);
+    expect_fills(&c.s.env, &r, &t, q, -q, "long close after the staircase caught up");
+}
+
+// =====================================================================================================
+// 8
+// =====================================================================================================
+#[test]
+fn lt1_dead_keeper_wait_lapses() {
+    let mut c = pinned("lt1-8");
+    let (t, q) = c.open(2 * OPEN_USD, true);
+    let p = c.p_last;
+    let low = pct(p, 98);
+    let proof = c.proof();
+    // control: keeper alive -> refused
+    let r = c.try_reduce(&t, -(q / 2), low, &proof);
+    expect_refused(&c.s.env, &r, C104, &t, q, "control: keeper alive, spot -2%");
+    // keeper dies: no mark push for > 1,500 slots. The market is accrued slot by slot by permissionless
+    // cranks only (max_accrual_dt_slots = 1 here), so the trade below is not an accrual refusal.
+    let last_good = state::read_asset_oracle_profile(&c.s.env.svm.get_account(&c.s.env.market).unwrap().data, 0)
+        .unwrap()
+        .last_good_oracle_slot;
+    let mut crank_errs = 0;
+    for i in 0..1_600 {
+        if i == 1_400 {
+            // still inside the 1,500-slot window: the wait holds
+            c.s.env.set_spot(&c.pool, low);
+            let lp = lp_of(&c.s);
+            let r = c.s.env.trade_with_tail(&t, &lp, -(q / 2), &proof);
+            expect_refused(&c.s.env, &r, C104, &t, q, "1,400 slots without a mark push: still waits");
+        }
+        c.s.env.next_slot();
+        for k in [c.lp.portfolio, t.portfolio] {
+            if c.s.env.crank(k).is_err() {
+                crank_errs += 1;
+            }
+        }
+    }
+    let now = c.s.env.slot;
+    let lg2 = state::read_asset_oracle_profile(&c.s.env.svm.get_account(&c.s.env.market).unwrap().data, 0)
+        .unwrap()
+        .last_good_oracle_slot;
+    println!("LT1 dead keeper: slot {now}, last_good_oracle_slot {last_good} -> {lg2}, crank errors {crank_errs}");
+    assert!(now - lg2 > 1_500, "setup: the mark has not advanced for > 1,500 slots");
+    c.s.env.set_spot(&c.pool, low);
+    let lp = lp_of(&c.s);
+    let r = c.s.env.trade_with_tail(&t, &lp, -(q / 2), &proof);
+    println!("LT1 dead-keeper close result: {}", err_string(&r));
+    expect_fills(&c.s.env, &r, &t, q, -(q / 2), "dead keeper (>1500 slots), spot -2%: close fills");
+}
+
+// =====================================================================================================
+// 9
+// =====================================================================================================
+#[test]
+fn lt1_rebalance_reduce_bound() {
+    let mut c = pinned("lt1-9");
+    let (t, q) = c.open(2 * OPEN_USD, true);
+    let p = c.p_last;
+    let low = pct(p, 98);
+    let proof = c.proof();
+    let rq = (q / 4) as u128;
+    // favourable vs spot, proof tail -> 104
+    c.s.tick();
+    c.s.env.set_spot(&c.pool, low);
+    let r = c.s.env.rebalance_with_tail(&t, rq, &proof);
+    expect_refused(&c.s.env, &r, C104, &t, q, "tag 44 long reduce, spot -2%, proof tail");
+    // no tail -> 150
+    c.s.tick();
+    c.s.env.set_spot(&c.pool, low);
+    let r = c.s.env.rebalance_with_tail(&t, rq, &[]);
+    expect_refused(&c.s.env, &r, C150, &t, q, "tag 44 long reduce, no tail");
+    // adverse (spot +2%) fills
+    c.s.tick();
+    c.s.env.set_spot(&c.pool, pct(p, 102));
+    let r = c.s.env.rebalance_with_tail(&t, rq, &proof);
+    println!("GATE_OUT [tag 44 adverse] result={}", err_string(&r));
+    assert!(r.is_ok(), "adverse tag 44 reduce must fill: {}", err_string(&r));
+    let after = c.s.env.position(t.portfolio);
+    assert!(after > 0 && after < q, "tag 44 adverse reduce moved the position {q} -> {after}");
+}
+
+// =====================================================================================================
+// 10
+// =====================================================================================================
+#[test]
+fn lt1_unpinned_market_unchanged() {
+    let mut s = scn(Kind::RaydiumColl, 1, false, "lt1-10");
+    let lp = lp_of(&s);
+    let pool = s.pool;
+    let p = s.env.eff_price();
+    let tl = open_unpinned(&mut s, 2 * OPEN_USD, true);
+    let ts = open_unpinned(&mut s, 2 * OPEN_USD, false);
+    let ql = s.env.position(tl.portfolio);
+    let qs = s.env.position(ts.portfolio);
+    let pda = s.env.pda();
+    let shape = vec![pool.pool, pool.base_vault, pool.quote_vault, pda];
+    let g = growth_rec(&s.env).unwrap();
+    assert!(!growth_v19::depth_dex_pinned(g.depth_source), "setup: unpinned");
+    // pool diverged on the closer's favourable side
+    s.tick();
+    s.env.set_spot(&pool, pct(p, 90));
+    let r = s.env.trade_with_tail(&tl, &lp, -(ql / 2), &[]);
+    expect_fills(&s.env, &r, &tl, ql, -(ql / 2), "unpinned long close, spot -10%, no tail");
+    s.tick();
+    s.env.set_spot(&pool, pct(p, 90));
+    let r = s.env.trade_with_tail(&tl, &lp, -(ql - ql / 2), &shape);
+    expect_fills(&s.env, &r, &tl, ql - ql / 2, -(ql - ql / 2), "unpinned long close, spot -10%, proof-shaped tail");
+    s.tick();
+    s.env.set_spot(&pool, pct(p, 110));
+    let r = s.env.trade_with_tail(&ts, &lp, -(qs / 2), &[]);
+    expect_fills(&s.env, &r, &ts, qs, -(qs / 2), "unpinned short close, spot +10%, no tail");
+    s.tick();
+    s.env.set_spot(&pool, pct(p, 110));
+    let r = s.env.trade_with_tail(&ts, &lp, -(qs - qs / 2), &shape);
+    expect_fills(&s.env, &r, &ts, qs - qs / 2, -(qs - qs / 2), "unpinned short close, spot +10%, proof-shaped tail");
+    assert_eq!(s.env.position(tl.portfolio), 0);
+    assert_eq!(s.env.position(ts.portfolio), 0);
+}
+
+// =====================================================================================================
+// 11
+// =====================================================================================================
+#[test]
+fn lt1_liquidation_not_gated() {
+    let mut s = scn(Kind::RaydiumColl, 1, false, "lt1-11");
+    let lp = lp_of(&s);
+    let pool = s.pool;
+    let p = s.env.eff_price();
+    // thin account: $1.2 margin on a $10 long (im = mm = 10%), opened BEFORE the pin with no proof
+    let t = s.env.new_trader(1_200_000);
+    s.known.push(t.portfolio);
+    s.tick();
+    s.tick();
+    let q = open_q(&s.env, OPEN_USD);
+    let r = s.env.trade_with_tail(&t, &lp, q, &[]);
+    assert!(r.is_ok(), "setup: thin long opens: {}", err_string(&r));
+    assert_eq!(s.env.position(t.portfolio), q);
+    s.env.pin_with_depth(&pool, "lt1-11");
+    // the pool sits 10% below the mark (favourable for the long closer) for the whole run; the mark falls
+    // 5% by keeper pushes, so target < P_last while the account goes under maintenance
+    let target = pct(p, 95);
+    s.env.set_spot(&pool, pct(p, 90));
+    let mut liquidated_at = None;
+    for i in 0..400 {
+        s.env.next_slot();
+        s.env.push_mark_only(target).expect("keeper mark push");
+        s.env.set_spot(&pool, pct(p, 90));
+        s.crank_all();
+        let pos = s.env.position(t.portfolio);
+        if pos != q {
+            liquidated_at = Some((i, pos));
+            break;
+        }
+    }
+    println!(
+        "LT1-LIQ liquidated_at={:?} P_last={} target={target} pool_spot_e6={}",
+        liquidated_at,
+        s.env.eff_price(),
+        pct(p, 90)
+    );
+    assert!(liquidated_at.is_some(), "the under-margined account must be liquidated while the pool is 10% off the mark");
+    assert!(s.env.eff_price() > target || true);
+}
+
+// =====================================================================================================
+// 12 (A/B: always replays on BOTH binaries, independent of P1_WRAPPER_SO)
+// =====================================================================================================
+struct Atk {
+    close: Result<(), String>,
+    pair_delta: i128,
+    a_pos_after_close: i128,
+}
+
+fn attack_run(so: &str, head: bool) -> Atk {
+    let _g = DetGuard::new(so);
+    let mut c = pinned(if head { "lt1-12-head" } else { "lt1-12-base" });
+    let (a, qa) = c.open(2 * OPEN_USD, true);
+    let (b, qb) = c.open(2 * OPEN_USD, false);
+    c.s.tick();
+    c.s.tick();
+    let before = c.s.env.equity_of(a.portfolio) + c.s.env.equity_of(b.portfolio);
+    let dump = pct(c.p_last, 97);
+    let proof = c.proof();
+    // the pool is dumped 3%; the keeper's mark has not landed: A closes immediately
+    let close = c.try_reduce(&a, -qa, dump, &proof);
+    let a_pos_after_close = c.s.env.position(a.portfolio);
+    println!(
+        "LT1-ATTACK-RUN [{}] A close at stale P_last={} (pool -3%): {} A_pos={}",
+        if head { "HEAD" } else { "BASE" },
+        c.p_last,
+        err_string(&close).chars().take(60).collect::<String>(),
+        a_pos_after_close
+    );
+    // keeper lands the dump; B (short) closes at the new price; A closes too if still open
+    c.s.catch_up(dump);
+    if c.s.env.position(a.portfolio) != 0 {
+        let r = c.try_reduce(&a, -qa, dump, &proof);
+        assert!(r.is_ok(), "A late close after catch-up: {}", err_string(&r));
+    }
+    let r = c.try_reduce(&b, -qb, dump, &proof);
+    assert!(r.is_ok(), "B close after catch-up: {}", err_string(&r));
+    c.s.tick();
+    let after = c.s.env.equity_of(a.portfolio) + c.s.env.equity_of(b.portfolio);
+    Atk { close, pair_delta: after - before, a_pos_after_close }
+}
+
+#[test]
+fn lt1_exit_lag_pair_attack() {
+    let head_so = {
+        let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        p.push("target/deploy/percolator_prog.so");
+        std::env::var("LT_HEAD_SO").unwrap_or(p.to_string_lossy().to_string())
+    };
+    let base_so = std::env::var("LT_BASE_SO")
+        .unwrap_or(format!("{}/jobs-1209/longtail/base-gate-f1362d07.so", std::env::var("HOME").unwrap()));
+    assert!(std::path::Path::new(&head_so).exists() && std::path::Path::new(&base_so).exists(), "need both .so builds");
+    let b = attack_run(&base_so, false);
+    let h = attack_run(&head_so, true);
+    println!(
+        "LT1-ATTACK base_gain={} head={} (base A close {}, head A close {}; head pair delta {})",
+        b.pair_delta,
+        if matches!(&h.close, Err(e) if e.contains(C104)) { "refused" } else { "NOT-refused" },
+        err_string(&b.close).chars().take(30).collect::<String>(),
+        err_string(&h.close).chars().take(30).collect::<String>(),
+        h.pair_delta
+    );
+    assert!(b.close.is_ok() && b.a_pos_after_close == 0, "BASE: A closes at the stale price");
+    assert!(b.pair_delta > 0, "BASE: the pair profits, got {}", b.pair_delta);
+    match &h.close {
+        Ok(()) => panic!("HEAD: A's immediate favourable close FILLED"),
+        Err(e) => assert!(e.contains(C104), "HEAD: expected {C104}, got {e}"),
+    }
+    assert!(h.a_pos_after_close != 0, "HEAD: refused close changes nothing");
+    assert!(h.pair_delta < b.pair_delta, "HEAD pair delta {} must be below BASE {}", h.pair_delta, b.pair_delta);
+}

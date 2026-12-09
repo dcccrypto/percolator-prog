@@ -18846,6 +18846,18 @@ pub mod processor {
                         roles.spot,
                     )?;
                 }
+                // longtail LT-1: no favourable-side close vs the pinned spot (same sides).
+                reject_spot_favourable_exit_view(&oracle_profile, &group, asset_index as usize, account_a_position, size_q, roles.spot)?;
+                if !roles.cpi {
+                    reject_spot_favourable_exit_view(
+                        &oracle_profile,
+                        &group,
+                        asset_index as usize,
+                        account_b_position,
+                        size_q.checked_neg().ok_or(PercolatorError::InvalidInstruction)?,
+                        roles.spot,
+                    )?;
+                }
             }
             // v2.2 band: account_b is the asset's BOUND vault LP. It is the one standing
             // counterparty the engine exempts from the band minimum-leg and position-cap rules
@@ -19480,6 +19492,18 @@ pub mod processor {
                         account_b_position_for_accrual,
                         leg.size_q.checked_neg().ok_or(PercolatorError::InvalidInstruction)?,
                         fee_basis_price,
+                        roles.spot,
+                    )?;
+                }
+                // longtail LT-1: no favourable-side close vs the pinned spot, per leg.
+                reject_spot_favourable_exit_view(&oracle_profile, &group, asset_index, account_a_position_for_accrual, leg.size_q, roles.spot)?;
+                if !roles.cpi {
+                    reject_spot_favourable_exit_view(
+                        &oracle_profile,
+                        &group,
+                        asset_index,
+                        account_b_position_for_accrual,
+                        leg.size_q.checked_neg().ok_or(PercolatorError::InvalidInstruction)?,
                         roles.spot,
                     )?;
                 }
@@ -27897,7 +27921,19 @@ pub mod processor {
             return Err(PercolatorError::InvalidInstruction.into());
         }
         let mut reduced: Option<(u128, bool, u64, u64)> = None;
-        with_one_portfolio_view(
+        // longtail LT-1: an owner-chosen reduce carries the same optional trailing spot proof as a
+        // trade (`[.., pool, base_vault, quote_vault, (Pyth), depth_src]` after the 3 fixed
+        // accounts); read before the market is borrowed below. Recognised only by its program-owned
+        // last account, so every transaction that succeeds today is unchanged.
+        let spot = {
+            let (_, proof) = spot_proof_split(accounts, program_id, 3);
+            match accounts.get(1) {
+                Some(market_ai) => read_spot_proof(program_id, market_ai, proof),
+                None => SpotProof::NONE,
+            }
+        };
+        let mut exit_refusal: Option<PercolatorError> = None;
+        let result = with_one_portfolio_view(
             program_id,
             accounts,
             true,
@@ -27942,6 +27978,24 @@ pub mod processor {
                     return Err(V16Error::BandPinned);
                 }
             }
+            // longtail LT-1: the spot-gated favourable-close rule binds this user-chosen close too
+            // (same verdict as the trade executors; fails closed if the leg cannot be read).
+            if group.header.config.band_bps.get() == 0 {
+                if let Some(pos) = position_before {
+                    let magnitude =
+                        i128::try_from(reduce_q.min(pos.unsigned_abs())).unwrap_or(i128::MAX);
+                    let delta = if pos > 0 { magnitude.saturating_neg() } else { magnitude };
+                    let profile = read_oracle_profile_from_view(group, cfg, asset_index as usize)
+                        .map_err(|_| V16Error::InvalidLeg)?;
+                    if let Some(e) =
+                        spot_exit_refusal_view(&profile, group, asset_index as usize, pos, delta, spot)
+                            .map_err(|_| V16Error::InvalidLeg)?
+                    {
+                        exit_refusal = Some(e);
+                        return Err(V16Error::BandPinned);
+                    }
+                }
+            }
             let outcome = group
                 .rebalance_reduce_position_not_atomic(
                     portfolio,
@@ -27960,7 +28014,11 @@ pub mod processor {
                 ));
             }
             Ok(())
-        })?;
+        });
+        if let Some(e) = exit_refusal {
+            return Err(e.into());
+        }
+        result?;
         // v2.2 reduce event (tag 44): the executed size the engine decided (min of the request,
         // the unilateral-close capacity and the position), emitted after the instruction's state
         // change is final.
@@ -51132,10 +51190,14 @@ pub mod processor {
         pub asset_index: u16,
         pub lo: u64,
         pub hi: u64,
+        /// longtail LT-1: the proof named exactly the pinned accounts (PDA, pool, vaults, Pyth
+        /// feed when WSOL-quoted), whether or not their DATA gave a range. A close on a
+        /// spot-gated asset needs this; an unusable range with the right keys lets it proceed.
+        pub keys_ok: bool,
     }
 
     impl SpotProof {
-        pub(crate) const NONE: Self = Self { asset_index: u16::MAX, lo: 0, hi: 0 };
+        pub(crate) const NONE: Self = Self { asset_index: u16::MAX, lo: 0, hi: 0, keys_ok: false };
     }
 
     /// The split-off spot proof: the depth-source PDA and the pool accounts before it.
@@ -51187,7 +51249,46 @@ pub mod processor {
         if proof.is_none() {
             return SpotProof::NONE;
         }
-        read_spot_proof_inner(program_id, market_ai, proof).unwrap_or(SpotProof::NONE)
+        if let Some(p) = read_spot_proof_inner(program_id, market_ai, proof) {
+            return p;
+        }
+        // longtail LT-1: no usable range. Record whether the proof at least named the pinned
+        // accounts: a close then proceeds (the pool / feed data is unusable, not withheld).
+        spot_proof_keys_only(program_id, market_ai, proof).unwrap_or(SpotProof::NONE)
+    }
+
+    /// longtail LT-1: the canonical, ACTIVE depth-source PDA of `market_ai` and, before it, exactly
+    /// the pinned pool / vault (/ Pyth feed) KEYS. `lo == hi == 0`: no range.
+    fn spot_proof_keys_only<'a>(
+        program_id: &Pubkey,
+        market_ai: &AccountInfo<'a>,
+        proof: SpotProofAccounts<'a>,
+    ) -> Option<SpotProof> {
+        use crate::depth_src_v22 as ds;
+        let (pda_ai, accs) = proof?;
+        if pda_ai.owner != program_id {
+            return None;
+        }
+        let pin = state::read_depth_source(&pda_ai.try_borrow_data().ok()?).ok()?;
+        let pda = Pubkey::create_program_address(
+            &[ds::DEPTH_SOURCE_SEED, market_ai.key.as_ref(), &[pin.bump]],
+            program_id,
+        )
+        .ok()?;
+        if *pda_ai.key != pda {
+            return None;
+        }
+        let mut keys = [[0u8; 32]; 4];
+        if accs.len() > keys.len() {
+            return None;
+        }
+        for (k, a) in keys.iter_mut().zip(accs.iter()) {
+            *k = a.key.to_bytes();
+        }
+        if !ds::spot_proof_keys_match(&pin, &keys[..accs.len()]) {
+            return None;
+        }
+        Some(SpotProof { asset_index: pin.asset_index, lo: 0, hi: 0, keys_ok: true })
     }
 
     /// The checks, all-or-nothing (`None` on the first failure):
@@ -51292,7 +51393,7 @@ pub mod processor {
             return None;
         };
         let (lo, hi) = ds::spot_range_e6(r[b], r[q], conv, exp10)?;
-        Some(SpotProof { asset_index, lo, hi })
+        Some(SpotProof { asset_index, lo, hi, keys_ok: true })
     }
 
     /// jobgate: how an OPEN on `asset_index` is spot-gated.
@@ -51366,6 +51467,86 @@ pub mod processor {
                 Err(PercolatorError::SpotMarkDivergence.into())
             }
             ds::SpotVerdict::Unavailable => Err(PercolatorError::SpotGateUnavailable.into()),
+        }
+    }
+
+    /// longtail LT-1 (exit-lag cover; the band rule `band_favourable_close_refused_view` brought to
+    /// spot-gated off-band assets and checked against the pinned pool's live spot). On an asset whose
+    /// gate is `Required` (DEX-pinned, had depth), a fill that REDUCES a position for a side that
+    /// chose it (same sides as `reject_spot_open_view`; never a forced close, liquidation, ADL, or
+    /// the passive LP) is refused while it would book at a price better for the closer than the
+    /// true price:
+    /// * the mark lags its target on the closer's favourable side (`target < P_last` for a long,
+    ///   `>` for a short): `PriceBandPinned` (104, "Price catching up"), as band markets;
+    /// * the proof does not name the pinned accounts (`keys_ok`), or prices another asset:
+    ///   `SpotGateUnavailable` (150); the client must pass the pin's public keys;
+    /// * the pinned pool's whole spot range is more than `SPOT_GATE_BPS` on the closer's favourable
+    ///   side of `P_last` (`depth_src_v22::spot_exit_favourable`): `PriceBandPinned` (104).
+    /// It never refuses: a non-reducing fill, an unpinned / `Off` / `Closed` asset, a proof with the
+    /// pinned keys whose data gives no range (pool disabled / migrated, Pyth stale), or a mark that
+    /// has not advanced for `EXIT_WAIT_MAX_ORACLE_AGE_SLOTS` (a dead keeper never traps an exit).
+    /// Returns the refusal instead of erroring so the RebalanceReduce closure can map it.
+    #[inline(never)]
+    fn spot_exit_refusal_view(
+        profile: &state::AssetOracleProfileV16,
+        group: &state::MarketViewMutV16<'_>,
+        asset_index: usize,
+        position_before: i128,
+        delta: i128,
+        spot: SpotProof,
+    ) -> Result<Option<PercolatorError>, ProgramError> {
+        use crate::depth_src_v22 as ds;
+        let after = position_before.saturating_add(delta);
+        let reduces = position_before != 0
+            && delta != 0
+            && (after == 0
+                || (after > 0) != (position_before > 0)
+                || after.unsigned_abs() < position_before.unsigned_abs());
+        if !reduces {
+            return Ok(None);
+        }
+        if asset_spot_gate_view(group, asset_index)? != SpotGate::Required {
+            return Ok(None);
+        }
+        let now_slot = authenticated_market_slot_or_fallback_view(group);
+        if now_slot.saturating_sub(profile.last_good_oracle_slot) > ds::EXIT_WAIT_MAX_ORACLE_AGE_SLOTS {
+            return Ok(None);
+        }
+        let asset = &group.markets[asset_index].engine.asset;
+        let p_last = asset.effective_price.get();
+        let target = asset.raw_oracle_target_price.get();
+        let closing_long = position_before > 0;
+        let lag_favourable = target != 0
+            && target != p_last
+            && if closing_long { target < p_last } else { target > p_last };
+        if lag_favourable {
+            return Ok(Some(PercolatorError::PriceBandPinned));
+        }
+        if !spot.keys_ok || spot.asset_index as usize != asset_index {
+            return Ok(Some(PercolatorError::SpotGateUnavailable));
+        }
+        if ds::spot_exit_favourable(p_last, spot.lo, spot.hi, ds::SPOT_GATE_BPS, closing_long) {
+            solana_program::log::sol_log(&alloc::format!(
+                "spot_exit_wait p={} lo={} hi={} g={} long={}",
+                p_last, spot.lo, spot.hi, ds::SPOT_GATE_BPS, closing_long
+            ));
+            return Ok(Some(PercolatorError::PriceBandPinned));
+        }
+        Ok(None)
+    }
+
+    /// `spot_exit_refusal_view` as a `ProgramResult` (the trade executors).
+    fn reject_spot_favourable_exit_view(
+        profile: &state::AssetOracleProfileV16,
+        group: &state::MarketViewMutV16<'_>,
+        asset_index: usize,
+        position_before: i128,
+        delta: i128,
+        spot: SpotProof,
+    ) -> ProgramResult {
+        match spot_exit_refusal_view(profile, group, asset_index, position_before, delta, spot)? {
+            Some(e) => Err(e.into()),
+            None => Ok(()),
         }
     }
 

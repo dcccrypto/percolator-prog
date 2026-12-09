@@ -644,6 +644,43 @@ pub const WSOL_MINT: [u8; 32] = solana_program::pubkey!("So111111111111111111111
 /// How many pool accounts precede the depth-source PDA in a spot proof: pool, base vault, quote
 /// vault, and for a WSOL-quoted pin the Pyth SOL/USD push feed. Decided by the STORED pin, never by
 /// the caller.
+/// longtail LT-1: a user-chosen close on a spot-gated asset that would book at `p_e6` (P_last)
+/// waits while the pinned pool's whole spot range `[lo, hi]` shows that price is BETTER for the
+/// closer than spot by more than `g_bps`: a long sells at `p_e6`, favourable iff
+/// `hi < p * (1 - g)`; a short buys at `p_e6`, favourable iff `lo > p * (1 + g)`. Exactly `g`
+/// is not favourable. An unusable range (`lo == 0`, `lo > hi`, `p == 0`, `g >= 1e4`) is never
+/// favourable: the close proceeds as today. No division (U128; inputs are u64).
+pub fn spot_exit_favourable(p_e6: u64, lo: u64, hi: u64, g_bps: u64, closing_long: bool) -> bool {
+    if p_e6 == 0 || lo == 0 || lo > hi || g_bps >= 10_000 {
+        return false;
+    }
+    let p = p_e6 as u128;
+    if closing_long {
+        (hi as u128) * 10_000 < p * (10_000 - g_bps as u128)
+    } else {
+        (lo as u128) * 10_000 > p * (10_000 + g_bps as u128)
+    }
+}
+
+/// longtail LT-1: the favourable-close wait lapses once the asset's mark has not advanced for
+/// this many slots (~10 min at 400 ms; > the keeper breaker's 300 s relocation): a dead keeper
+/// never traps an exit for longer than this.
+pub const EXIT_WAIT_MAX_ORACLE_AGE_SLOTS: u64 = 1_500;
+
+/// longtail LT-1: whether the spot-proof pool accounts are exactly the pinned keys
+/// (`[pool, base_vault, quote_vault, (Pyth SOL/USD push feed iff WSOL-quoted)]`). Keys only:
+/// the accounts' DATA is judged by the full proof reader.
+pub fn spot_proof_keys_match(pin: &DepthSourceV22, keys: &[[u8; 32]]) -> bool {
+    let n = spot_proof_pool_accounts(pin);
+    if keys.len() != n || !pin.is_active() {
+        return false;
+    }
+    keys[0] == pin.pool
+        && keys[1] == pin.base_vault
+        && keys[2] == pin.quote_vault
+        && (n == 3 || keys[3] == PYTH_SOL_USD_PUSH_FEED.to_bytes())
+}
+
 pub fn spot_proof_pool_accounts(pin: &DepthSourceV22) -> usize {
     if pin.quote_mint == WSOL_MINT {
         4
