@@ -34067,7 +34067,27 @@ pub mod processor {
             bound_tail.as_ref(),
             shares,
         )?;
-        Ok(Some(u64::try_from(atoms).unwrap_or(u64::MAX)))
+        // Never below the principal par tag 77's dip floor uses: a K/F-stale book can show a
+        // transient dip the exit path itself treats as provisional (118), and the cap must not
+        // lock it in. Real losses still flow: tag 77 pays min(live, cap).
+        let principal = |ai: &AccountInfo<'_>| -> Result<u128, ProgramError> {
+            let data = ai.try_borrow_data()?;
+            if data.is_empty() || !state::is_initialized(&data) {
+                return Ok(0);
+            }
+            Ok(state::read_backing_domain_ledger(&data)?.total_principal_atoms)
+        };
+        let total_principal = principal(ledger_ai)?
+            .checked_add(principal(sibling_ledger_ai)?)
+            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+        let par = crate::wave_a_v22::par_atoms(
+            shares,
+            total_principal,
+            registry.total_lp_shares_outstanding,
+        )
+        .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+        let cap = core::cmp::max(atoms, par);
+        Ok(Some(u64::try_from(cap).unwrap_or(u64::MAX)))
     }
 
     /// audit2/upstream exit cap, tag 77 side: a Live execute pays `min(live, cap)`; the excess is
