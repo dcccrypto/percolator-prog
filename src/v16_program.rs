@@ -21613,7 +21613,8 @@ pub mod processor {
         // matcher's process_init accounts: [lp_pda (signer), ctx_account (writable)]
         let metas = [
             AccountMeta::new_readonly(*matcher_delegate.key, true),
-            AccountMeta::new(*matcher_ctx.key, false),
+            // The matcher requires the context to sign its own init (match 2b47512); forward it.
+            AccountMeta::new(*matcher_ctx.key, matcher_ctx.is_signer),
         ];
         let ix = SolInstruction {
             program_id: *matcher_prog.key,
@@ -40098,7 +40099,8 @@ pub mod processor {
         cpi_data[70..78].copy_from_slice(&lp_account_id.to_le_bytes());
         let metas = [
             AccountMeta::new_readonly(*matcher_delegate.key, true),
-            AccountMeta::new(*matcher_ctx.key, false),
+            // The matcher requires the context to sign its own init (match 2b47512); forward it.
+            AccountMeta::new(*matcher_ctx.key, matcher_ctx.is_signer),
         ];
         let ix = SolInstruction {
             program_id: *matcher_prog.key,
