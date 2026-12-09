@@ -119,12 +119,12 @@ fn program_path() -> PathBuf {
         return p;
     }
     // Negative controls: run the same test against another wrapper binary.
-    // LT-3: LT3_SO picks the build under test (default: mainnet head).
+    // LT-3: LT3_SO picks the build under test (mainnet or devnet); P1_WRAPPER_SO as everywhere else.
     if let Some(p) = std::env::var_os("LT3_SO") {
         return PathBuf::from(p);
     }
-    if true {
-        return PathBuf::from("/tmp/lt-mainnet-tgt/deploy/percolator_prog.so");
+    if let Some(p) = std::env::var_os("P1_WRAPPER_SO") {
+        return PathBuf::from(p);
     }
     let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     p.push("target/deploy/percolator_prog.so");
@@ -2065,8 +2065,24 @@ fn lt3_open() -> (Result<(), String>, Env, Trader, i128) {
     (r, env, a, q)
 }
 
+/// The mainnet tests run only when LT3_SO is set.
+fn lt3_enabled() -> bool {
+    if std::env::var_os("LT3_SO").is_none() {
+        println!("SKIP: set LT3_SO=<mainnet .so>");
+        return false;
+    }
+    true
+}
+
 #[test]
 fn s10_mainnet_offband_growth_open_refused_97() {
+    if !lt3_enabled() {
+        return;
+    }
+    if !init_one_slot_offband_growth().1 {
+        println!("SKIP: LT3_SO is a devnet build (needs a mainnet .so)");
+        return;
+    }
     let (r, env, t, _q) = lt3_open();
     match &r {
         Err(e) => assert!(e.contains("Custom(97)"), "expected Custom(97) GrowthRequiresBoundVaultLp, got {e}"),
@@ -2081,6 +2097,11 @@ fn s10_devnet_unpinned_open_fills_residual() {
     // Run with LT3_SO=<devnet .so>. A REAL fill: the original (devnet-flavour) bound-vault-LP
     // market, 1 slot, no rent block (a mainnet .so cannot init this fixture: 106/105, and tag 94
     // fails closed 81 without mainnet-ids). The open on the unpinned AUTH_MARK asset must fill.
+    println!("LT3_SO program_path={}", program_path().display());
+    if init_one_slot_offband_growth().1 {
+        println!("SKIP: build flavor is mainnet (needs a devnet .so)");
+        return;
+    }
     let params = Params { rent: false, assets: 1, ..growth_params() };
     let mut s = scn_p(params, Kind::RaydiumColl, 1, false, "lt3-devnet");
     let t = s.trader();
@@ -2098,7 +2119,8 @@ fn s10_devnet_unpinned_open_fills_residual() {
 // accepts the same instruction (the residual the devnet tests above document).
 // Build under test: env LT3_SO (mainnet default). Only InitMarketV22 is sent (no vault, no trades).
 // ---------------------------------------------------------------------------------------------------
-fn init_one_slot_offband_growth() -> Result<(), String> {
+/// Result of the InitMarketV22 plus whether the program logged PERCOLATOR_BUILD_FLAVOR=mainnet.
+fn init_one_slot_offband_growth() -> (Result<(), String>, bool) {
     let p = Params { rent: true, assets: 1, ..growth_params() };
     let mut svm = LiteSVM::new();
     let pid = percolator_prog::id();
@@ -2178,16 +2200,27 @@ fn init_one_slot_offband_growth() -> Result<(), String> {
     let ixs = vec![ComputeBudgetInstruction::set_compute_unit_limit(1_400_000), ix];
     svm.expire_blockhash();
     let tx = Transaction::new_signed_with_payer(&ixs, Some(&payer.pubkey()), &[&payer, &admin, &market_kp], svm.latest_blockhash());
-    svm.send_transaction(tx).map(|_| ()).map_err(|e| format!("{e:?}"))
+    let (res, logs) = match svm.send_transaction(tx) {
+        Ok(m) => (Ok(()), m.logs),
+        Err(e) => {
+            let l = e.meta.logs.clone();
+            (Err(format!("{e:?}")), l)
+        }
+    };
+    let flavor = logs.iter().find(|l| l.contains("PERCOLATOR_BUILD_FLAVOR=")).cloned();
+    println!("LT3_FLAVOR log={flavor:?}");
+    (res, flavor.map(|l| l.contains("PERCOLATOR_BUILD_FLAVOR=mainnet")).unwrap_or(false))
 }
 
 #[test]
 fn s10_mainnet_offband_one_slot_growth_init_refused_105() {
+    if !lt3_enabled() {
+        return;
+    }
     println!("LT3_SO program_path={}", program_path().display());
-    let r = init_one_slot_offband_growth();
-    println!("LT3_OUT so={} init_result={}", program_path().display(), err_string(&r));
-    // Any build other than the default mainnet .so (LT3_SO=<devnet .so>) is a devnet run.
-    let devnet = program_path() != PathBuf::from("/tmp/lt-mainnet-tgt/deploy/percolator_prog.so");
+    let (r, mainnet) = init_one_slot_offband_growth();
+    println!("LT3_OUT so={} init_result={} mainnet_flavor={mainnet}", program_path().display(), err_string(&r));
+    let devnet = !mainnet;
     if devnet {
         assert!(r.is_ok(), "devnet build: the 1-slot off-band growth InitMarket must succeed, got {}", err_string(&r));
     } else {

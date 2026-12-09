@@ -642,28 +642,35 @@ pub const PYTH_SOL_USD_PUSH_FEED: Pubkey =
 pub const WSOL_MINT: [u8; 32] = solana_program::pubkey!("So11111111111111111111111111111111111111112").to_bytes();
 
 /// longtail LT-1: a user-chosen close on a spot-gated asset that would book at `p_e6` (P_last)
-/// waits while the pinned pool's spot range `[lo, hi]` shows that price is BETTER for the closer
-/// than spot by more than `g_bps`. A long sells at `p_e6`; a short buys at it.
-/// * Narrow range (`hi - lo <= g * p`): judged at the LP-protecting end: a long is favourable iff
-///   `lo < p * (1 - g)`, a short iff `hi > p * (1 + g)`. Never a trap: once the mark has caught up
-///   to any point `k` of the range, `lo >= k - g*k` so the close passes.
-/// * Wide range (`hi - lo > g * p`, e.g. PumpSwap unclaimed fees / virtual reserves): judged at the
-///   closer-friendly end (`hi < p(1-g)` / `lo > p(1+g)`), which also never traps; the residual
-///   (up to the width) is the price of not trapping. Opens on such a range are refused anyway.
-/// Exactly `g` is not favourable. An unusable range (`lo == 0`, `lo > hi`, `p == 0`,
-/// `g >= 1e4`) is never favourable: the close proceeds as today. No division (u128; u64 inputs).
+/// waits while the pinned pool's spot shows that price is BETTER for the closer than spot by more
+/// than `g_bps`. A long sells at `p_e6`; a short buys at it. The proven spot is a RANGE `[lo, hi]`
+/// (PumpSwap fee / virtual-reserve hull); it is judged at its MIDPOINT while it is no wider than
+/// `2g` (the widest range the open gate can admit): a long is favourable iff `mid < p(1 - g)`, a
+/// short iff `mid > p(1 + g)`. A wider range is judged at the closer-friendly end (`hi` for a
+/// long, `lo` for a short). Never a hold while the mark sits anywhere in the range: for width
+/// `<= 2g` the midpoint is within `g` of every point of it, and the wide rule passes at any point.
+/// The residual is a fail-open of at most half the width (<= g) inside `2g`, and up to the width
+/// beyond it. Exactly `g` is not favourable. An unusable range (`lo == 0`, `lo > hi`, `p == 0`,
+/// `g >= 1e4`) is never favourable: the close proceeds as today. No division (u128; u64 inputs;
+/// the midpoint is compared doubled, `lo + hi`, so it never rounds).
 pub fn spot_exit_favourable(p_e6: u64, lo: u64, hi: u64, g_bps: u64, closing_long: bool) -> bool {
     if p_e6 == 0 || lo == 0 || lo > hi || g_bps >= 10_000 {
         return false;
     }
     let p = p_e6 as u128;
-    let narrow = ((hi - lo) as u128) * 10_000 <= p * (g_bps as u128);
-    if closing_long {
-        let x = if narrow { lo } else { hi };
-        (x as u128) * 10_000 < p * (10_000 - g_bps as u128)
+    let g = g_bps as u128;
+    let within_2g = ((hi - lo) as u128) * 10_000 <= 2 * p * g;
+    if within_2g {
+        let mid2 = lo as u128 + hi as u128;
+        if closing_long {
+            mid2 * 10_000 < 2 * p * (10_000 - g)
+        } else {
+            mid2 * 10_000 > 2 * p * (10_000 + g)
+        }
+    } else if closing_long {
+        (hi as u128) * 10_000 < p * (10_000 - g)
     } else {
-        let x = if narrow { hi } else { lo };
-        (x as u128) * 10_000 > p * (10_000 + g_bps as u128)
+        (lo as u128) * 10_000 > p * (10_000 + g)
     }
 }
 

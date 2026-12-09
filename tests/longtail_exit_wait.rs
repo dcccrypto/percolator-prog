@@ -2507,32 +2507,38 @@ fn attack_run(so: &str, head: bool) -> Atk {
 
 #[test]
 fn lt1_exit_lag_pair_attack() {
-    let head_so = {
-        let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        p.push("target/deploy/percolator_prog.so");
-        std::env::var("LT_HEAD_SO").unwrap_or(p.to_string_lossy().to_string())
-    };
+    println!("LT1 .so under test: {}", program_path().display());
+    let head_so = program_path().to_string_lossy().to_string();
     let base_so = std::env::var("LT_BASE_SO")
-        .unwrap_or(format!("{}/jobs-1209/longtail/base-gate-f1362d07.so", std::env::var("HOME").unwrap()));
-    assert!(std::path::Path::new(&head_so).exists() && std::path::Path::new(&base_so).exists(), "need both .so builds");
-    let b = attack_run(&base_so, false);
+        .unwrap_or(format!("{}/jobs-1209/longtail/base-gate-f1362d07.so", std::env::var("HOME").unwrap_or_default()));
+    assert!(std::path::Path::new(&head_so).exists(), "head .so missing: {head_so}");
+    let have_base = std::path::Path::new(&base_so).exists();
+    let b = if have_base {
+        Some(attack_run(&base_so, false))
+    } else {
+        println!("SKIP base replay: no base .so");
+        None
+    };
     let h = attack_run(&head_so, true);
     println!(
-        "LT1-ATTACK base_gain={} head={} (base A close {}, head A close {}; head pair delta {})",
-        b.pair_delta,
+        "LT1-ATTACK base_gain={:?} head={} (head A close {}; head pair delta {})",
+        b.as_ref().map(|b| b.pair_delta),
         if matches!(&h.close, Err(e) if e.contains(C104)) { "refused" } else { "NOT-refused" },
-        err_string(&b.close).chars().take(30).collect::<String>(),
         err_string(&h.close).chars().take(30).collect::<String>(),
         h.pair_delta
     );
-    assert!(b.close.is_ok() && b.a_pos_after_close == 0, "BASE: A closes at the stale price");
-    assert!(b.pair_delta > 0, "BASE: the pair profits, got {}", b.pair_delta);
+    if let Some(b) = &b {
+        assert!(b.close.is_ok() && b.a_pos_after_close == 0, "BASE: A closes at the stale price");
+        assert!(b.pair_delta > 0, "BASE: the pair profits, got {}", b.pair_delta);
+    }
     match &h.close {
         Ok(()) => panic!("HEAD: A's immediate favourable close FILLED"),
         Err(e) => assert!(e.contains(C104), "HEAD: expected {C104}, got {e}"),
     }
     assert!(h.a_pos_after_close != 0, "HEAD: refused close changes nothing");
-    assert!(h.pair_delta < b.pair_delta, "HEAD pair delta {} must be below BASE {}", h.pair_delta, b.pair_delta);
+    if let Some(b) = &b {
+        assert!(h.pair_delta < b.pair_delta, "HEAD pair delta {} must be below BASE {}", h.pair_delta, b.pair_delta);
+    }
 }
 
 // =====================================================================================================
@@ -2628,33 +2634,137 @@ fn lt1_nocpi_b_leg_favourable_close_104() {
 }
 
 // c ---------------------------------------------------------------------------------------------
+/// Set a PumpSwap range ~[lo, hi]: vault spot = hi, unclaimed creator fees sized so vault - fees ~ lo.
+/// Returns the estimated lo.
+fn set_range(c: &mut Pin, lo: u64, hi: u64) -> u64 {
+    c.s.env.set_spot(&c.pool, hi);
+    let vault = c.s.env.tok(c.pool.quote_vault);
+    let fees = (vault as u128 * (hi - lo) as u128 / hi as u128) as u64;
+    c.s.env.set_pump_fees(&c.pool, 0, fees);
+    (hi as u128 * (vault - fees) as u128 / vault as u128) as u64
+}
+
 #[test]
-fn lt1_narrow_range_lp_end_104() {
+fn lt1_mid_range_favourable_104() {
     println!("LT1 .so under test: {}", program_path().display());
     let mut c = pinned_with(growth_params(), Kind::PumpWsol, "lt1-c");
     let (t, q) = c.open(2 * OPEN_USD, true);
     let p = c.p_last;
-    // PumpSwap quote side range = [vault - fees, vault]. Vault spot hi = 0.997 P (inside the 50 bps
-    // band), unclaimed creator fees 0.3% of the vault -> lo ~ 0.994 P (outside). Width ~ 30 bps <= g.
+    // range ~[0.988 P, 0.996 P]: width 80 bps, midpoint 0.992 P = 80 bps below P_last (> g = 50 bps)
     c.s.tick();
-    let hi = p * 997 / 1000;
-    c.s.env.set_spot(&c.pool, hi);
-    let vault = c.s.env.tok(c.pool.quote_vault);
-    let fees = vault * 3 / 1000;
-    c.s.env.set_pump_fees(&c.pool, 0, fees);
-    let lo_est = (hi as u128 * (vault - fees) as u128 / vault as u128) as u64;
-    println!("LT1-C range ~[{lo_est}, {hi}] P_last={p} band_lo={}", p * 995 / 1000);
-    assert!(lo_est < p * 995 / 1000 && hi >= p * 995 / 1000, "setup: lo outside, hi inside the 50 bps band");
-    assert!((hi - lo_est) * 10_000 <= p * 50, "setup: narrow range (width <= g * p)");
+    let lo_est = set_range(&mut c, p * 988 / 1000, p * 996 / 1000);
+    let hi = p * 996 / 1000;
+    println!("LT1-C range ~[{lo_est}, {hi}] mid={} P_last={p} band_lo={}", (lo_est + hi) / 2, p * 995 / 1000);
+    assert!((lo_est + hi) / 2 < p * 995 / 1000, "setup: midpoint more than g below P_last");
+    assert!((hi - lo_est) * 10_000 <= 2 * p * 50, "setup: width <= 2g");
     let proof = c.proof();
     let r = c.reduce_now(&t, -q, &[]);
-    expect_refused(&c.s.env, &r, C150, &t, q, "narrow range, long close, no proof");
+    expect_refused(&c.s.env, &r, C150, &t, q, "mid-range, long close, no proof");
     let r = c.reduce_now(&t, -q, &proof);
-    expect_refused(&c.s.env, &r, C104, &t, q, "narrow range, lo > g below P_last, long close with proof");
-    // control: fees claimed -> the point spot 0.997 P is inside the band -> the same close fills
+    expect_refused(&c.s.env, &r, C104, &t, q, "range [0.988P,0.996P], mid > g below P_last, long close with proof");
+    // control: fees claimed -> the point spot 0.996 P is inside the band -> the same close fills
     c.s.env.set_pump_fees(&c.pool, 0, 0);
     let r = c.reduce_now(&t, -q, &proof);
     expect_fills(&c.s.env, &r, &t, q, -q, "control: fees claimed (range == point inside band), long close");
+}
+
+#[test]
+fn lt1_no_hold_when_mark_inside_range() {
+    println!("LT1 .so under test: {}", program_path().display());
+    let mut c = pinned_with(growth_params(), Kind::PumpWsol, "lt1-nohold");
+    let (t, q) = c.open(2 * OPEN_USD, true);
+    let p = c.p_last;
+    // vault spot 0.999 P, unclaimed creator fees 0.45% of the vault: range ~[0.9945 P, 0.999 P]
+    let hi = p * 999 / 1000;
+    let lo_est = set_range(&mut c, p * 9945 / 10_000, hi);
+    println!("LT1-NOHOLD range ~[{lo_est}, {hi}] P_last={p} band_lo={}", p * 995 / 1000);
+    assert!(lo_est < p * 995 / 1000 && hi >= p * 995 / 1000, "setup: lo just outside, hi inside the band");
+    // keeper keeps pushing P every slot (mode 2), cranking everyone
+    for _ in 0..3 {
+        c.s.tick();
+        assert_eq!(c.s.env.eff_price(), p, "setup: the keeper mark stays at P");
+    }
+    let proof = c.proof();
+    let r = c.reduce_now(&t, -q, &proof);
+    expect_fills(&c.s.env, &r, &t, q, -q, "mark inside range [0.9945P,0.999P], long close, first attempt fills");
+}
+
+#[test]
+fn lt1_mid_width_open_then_exit_judged_at_mid() {
+    println!("LT1 .so under test: {}", program_path().display());
+    let mut c = pinned_with(growth_params(), Kind::PumpWsol, "lt1-midwidth");
+    let p = c.p_last;
+    let t = c.s.trader();
+    let q = open_q(&c.s.env, 2 * OPEN_USD);
+    // open on an 80 bps wide range around P: ~[0.996 P, 1.004 P]
+    c.s.tick();
+    let lo_est = set_range(&mut c, p * 996 / 1000, p * 1004 / 1000);
+    println!("LT1-MIDWIDTH open range ~[{lo_est}, {}] P_last={p}", p * 1004 / 1000);
+    let proof = c.proof();
+    let lp = lp_of(&c.s);
+    let r = c.s.env.trade_with_tail(&t, &lp, q, &proof);
+    assert!(r.is_ok(), "setup: the open on an 80 bps wide range must be admitted: {}", err_string(&r));
+    assert_eq!(c.s.env.position(t.portfolio), q);
+    // spot moves: range ~[0.988 P, 0.996 P], midpoint 0.992 P
+    c.s.tick();
+    c.s.env.set_pump_fees(&c.pool, 0, 0);
+    let hi = p * 996 / 1000;
+    let lo_est = set_range(&mut c, p * 988 / 1000, hi);
+    println!("LT1-MIDWIDTH exit range ~[{lo_est}, {hi}] mid={} P_last={p}", (lo_est + hi) / 2);
+    assert_eq!(c.s.env.eff_price(), p, "setup: P_last has not moved");
+    let r = c.reduce_now(&t, -q, &proof);
+    expect_refused(&c.s.env, &r, C104, &t, q, "long close, range [0.988P,0.996P] judged at its midpoint");
+}
+
+#[test]
+fn lt1_batch_leg_favourable_close_104() {
+    println!("LT1 .so under test: {}", program_path().display());
+    let mut c = pinned("lt1-batch");
+    let (t, q) = c.open(2 * OPEN_USD, true);
+    let p = c.p_last;
+    let proof = c.proof();
+    let lp = lp_of(&c.s);
+    c.s.tick();
+    c.s.env.set_spot(&c.pool, pct(p, 98));
+    assert_eq!(c.s.env.eff_price(), p, "setup: P_last has not moved");
+    let r = c.s.env.batch_with_tail(&t, &lp, -q, 0, &[]);
+    expect_refused(&c.s.env, &r, C150, &t, q, "batch leg closes a long, spot -2%, no proof");
+    let r = c.s.env.batch_with_tail(&t, &lp, -q, 0, &proof);
+    expect_refused(&c.s.env, &r, C104, &t, q, "batch leg closes a long, spot -2%, proof");
+}
+
+impl Env {
+    fn batch_with_tail(&mut self, t: &Trader, lp: &Lp, size_q: i128, fee_bps: u64, extra: &[Pubkey]) -> Result<(), String> {
+        let (a_id, _, a_epoch) = self.identity(t.portfolio);
+        let (b_id, b_seq, b_epoch) = self.identity(lp.portfolio);
+        let market_id =
+            state::read_market_trade_preflight(&self.svm.get_account(&self.market).unwrap().data, 0).unwrap().3;
+        let kp = t.kp.insecure_clone();
+        let mut accounts = vec![
+            AccountMeta::new(t.kp.pubkey(), true),
+            AccountMeta::new(self.market, false),
+            AccountMeta::new(t.portfolio, false),
+            AccountMeta::new(lp.portfolio, false),
+            AccountMeta::new_readonly(self.matcher, false),
+            AccountMeta::new(lp.ctx, false),
+            AccountMeta::new_readonly(lp.delegate, false),
+        ];
+        accounts.extend(extra.iter().map(|a| AccountMeta::new_readonly(*a, false)));
+        self.send(
+            ProgInstruction::BatchTradeCpi {
+                account_a_portfolio_id: a_id,
+                account_a_position_epoch: a_epoch,
+                account_b_portfolio_id: b_id,
+                account_b_position_epoch: b_epoch,
+                account_b_matcher_sequence: b_seq,
+                max_slippage_atoms: u128::MAX,
+                max_fee_atoms: u128::MAX,
+                legs: vec![percolator_prog::ix::BatchTradeCpiLeg { asset_index: 0, market_id, size_q, fee_bps, limit_price: 0 }],
+            },
+            accounts,
+            &[&kp],
+        )
+    }
 }
 
 // d ---------------------------------------------------------------------------------------------
