@@ -2296,7 +2296,10 @@ pub fn n_cap_g8_q_dials(
     pos_scale: u128,
 ) -> Option<u128> {
     if !clamp {
-        return n_cap_q(c_m, stored_lambda_bps, price_e6, pos_scale);
+        // j45: off-band, only the depth cap (Some once DEPTH_EVER, else MAX) tightens growth-1.
+        let n = n_cap_q(c_m, stored_lambda_bps, price_e6, pos_scale)?;
+        let d = depth_cap_q_kappa(kappa_bps, cap_depth_e6, price_e6, pos_scale);
+        return Some(if n < d { n } else { d });
     }
     let lam = if stored_lambda_bps < lambda_depth_bps { stored_lambda_bps } else { lambda_depth_bps };
     let n = n_cap_q(c_m, lam, price_e6, pos_scale)?;
@@ -2469,7 +2472,9 @@ pub fn growth_matcher_caps_g8_dials(
     pos_scale: u128,
     max_position_abs_q: u128,
 ) -> (u128, u128) {
-    if !clamp {
+    // j45: off-band with no cap depth: growth-1 exactly. Off-band WITH a cap depth: the clamp
+    // path below at lambda = stored (no lambda_depth tightening, no loosening).
+    if !clamp && cap_depth_e6.is_none() {
         return growth_matcher_caps(
             hlock_active,
             c_m,
@@ -2479,6 +2484,7 @@ pub fn growth_matcher_caps_g8_dials(
             max_position_abs_q,
         );
     }
+    let lambda_depth_bps = if clamp { lambda_depth_bps } else { stored_lambda_bps };
     let lam = if stored_lambda_bps < lambda_depth_bps { stored_lambda_bps } else { lambda_depth_bps };
     let nd = match cap_depth_e6.map(|d| (d as u128) * (kappa_bps as u128) / BPS) {
         None => {

@@ -47430,18 +47430,42 @@ pub mod processor {
         let band_bps = group.header.config.band_bps.get();
         let clamp = growth_v19::clamp_enforced_for(band_bps, g.r_gap_bps);
         if !clamp {
+            // j45 (tighten-only): an off-band market that has EVER had a depth reading still
+            // takes the G8 depth cap `kappa_eff * cap_depth / P` (the band path's `cap_depth_e6`:
+            // fresh / sticky / TW-min), at the S-3 interim kappa_eff. Never-had-depth (DLMM /
+            // SOL, DEPTH_EVER clear): None, byte-for-byte growth-1. Nothing else is loosened.
+            let (cap_depth_e6, kappa_bps) = if growth_v19::depth_ever(g.depth_source) {
+                let now = authenticated_market_slot_or_fallback_view(group);
+                let fresh =
+                    growth_v19::fresh_depth_e6(g.depth_e6, g.depth_prev_e6, g.depth_slot, g.depth_source, now);
+                let tw_min = g.depth_tw_min_e6();
+                let fresh = growth_v19::usable_depth_e6(fresh, g.depth_last_good_e6, tw_min);
+                (
+                    growth_v19::cap_depth_e6(
+                        g.depth_source,
+                        fresh,
+                        g.depth_last_good_e6,
+                        g.depth_last_good_slot,
+                        now,
+                        tw_min,
+                    ),
+                    growth_v19::kappa_eff_bps(growth_v19::KAPPA_TABLE_BPS[0] as u32, None),
+                )
+            } else {
+                (None, growth_v19::KAPPA_TABLE_BPS[0] as u32)
+            };
             return Ok(GrowthG8Ctx {
                 clamp: false,
                 graduation: false,
                 tier: 0,
                 venue_tier: 0,
-                cap_depth_e6: None,
+                cap_depth_e6,
                 stress: growth_v19::STRESS_NONE,
                 now: 0,
                 l_table: [0; 4],
                 dials: growth_v19::SmoothDials {
                     l_signal_x100: 0,
-                    kappa_bps: growth_v19::KAPPA_TABLE_BPS[0] as u32,
+                    kappa_bps: kappa_bps,
                     lambda_depth_bps: growth_v19::LAMBDA_DEPTH_TABLE_BPS[0] as u32,
                 },
                 venue_l_x100: 0,
@@ -48946,13 +48970,13 @@ pub mod processor {
         // §1.3 + R2.1: N_cap = min(n_cap_q(C_m, λ_eff), κ·cap_depth/P) on a clamp-enforced
         // market (the same `n_cap_g8_q` numbers as the clip / ext-v3 / rent readers); off it the
         // stored lambda and no depth cap (growth-1).
-        let (gate_lambda_bps, gate_depth_cap_q) = if ctx.clamp {
-            (
-                core::cmp::min(g.lambda_bps, ctx.dials.lambda_depth_bps),
-                growth_v19::depth_cap_q_kappa(ctx.dials.kappa_bps, ctx.cap_depth_e6, price, percolator::POS_SCALE),
-            )
+        let gate_depth_cap_q =
+            growth_v19::depth_cap_q_kappa(ctx.dials.kappa_bps, ctx.cap_depth_e6, price, percolator::POS_SCALE);
+        // j45: off-band, cap_depth_e6 is Some only once DEPTH_EVER (else u128::MAX as before).
+        let gate_lambda_bps = if ctx.clamp {
+            core::cmp::min(g.lambda_bps, ctx.dials.lambda_depth_bps)
         } else {
-            (g.lambda_bps, u128::MAX)
+            g.lambda_bps
         };
         let sides: [(bool, &percolator::PortfolioV16ViewMut<'_>, i128, i128, i128); 2] = [
             (a_is_taker, account_a, position_a_before, a_eff, a_eff),
@@ -51203,8 +51227,7 @@ pub mod processor {
             // for any open OI), since 0 here means "not measured" (rent 0). Band-pinned (D-1
             // no-move) accruals still charge no rent: the wrapper feeds rent 0 to a duration-
             // pinned accrual and the engine grows the rent index only on non-pinned steps.
-            let depth_cap_zero = ctx.clamp
-                && growth_v19::depth_cap_q_kappa(ctx.dials.kappa_bps, ctx.cap_depth_e6, price, percolator::POS_SCALE) == 0;
+            let depth_cap_zero = growth_v19::depth_cap_q_kappa(ctx.dials.kappa_bps, ctx.cap_depth_e6, price, percolator::POS_SCALE) == 0;
             let n_cap = growth_v19::rent_snapshot_n_cap_q(n_cap, depth_cap_zero);
             // Round 3 item 7 (GAP-10): the snapshot (rent on OPEN positions) falls at most 2x per
             // 900 slots toward the new N_cap; it rises at once. The gate keeps the instant N_cap.
