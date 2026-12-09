@@ -3832,3 +3832,30 @@ fn paused_cross_pot_exit_needs_no_rebalance_live() {
 fn paused_cross_pot_exit_needs_no_rebalance_resolved() {
     paused_cross_pot_exit_needs_no_rebalance(true);
 }
+
+/// audit2/upstream (percolator-lean f09ce3f6 PercolatorVault + 9f417372 InsuranceModule): a queued
+/// exit is capped at its value when it was requested. Upstream's rule: once shares are queued for
+/// withdrawal they stay exposed to losses but stop earning; the payout is
+/// `min(live value, value at request)`. Without the cap a matured request is a free standing option:
+/// it keeps earning indefinitely (no expiry) and can be executed with no delay at any later slot,
+/// which removes the brake the redemption cooldown exists for (#569).
+#[test]
+fn audit2_queued_exit_earns_nothing_after_the_request() {
+    const CD: u64 = 150;
+    let mut env = setup_vault(CD);
+    let d = new_depositor(&mut env, DEPOSIT);
+    request(&mut env, &d, MINTED).expect("76");
+    let req_slot = env.svm.get_sysvar::<solana_sdk::clock::Clock>().slot;
+    // Value at request: no earnings yet, the shares are worth 1:1.
+    let value_at_request = MINTED as u64;
+    // Fee revenue lands AFTER the request (and long after maturity the request is still live).
+    seed_earnings(&mut env, 400_000);
+    env.svm.warp_to_slot(req_slot + CD + 100_000);
+    env.svm.expire_blockhash();
+    execute(&mut env, &d).expect("77");
+    let paid = tok(&env.svm, d.dest);
+    assert!(
+        paid <= value_at_request,
+        "queued exit captured post-request yield: paid {paid} > value at request {value_at_request}"
+    );
+}
