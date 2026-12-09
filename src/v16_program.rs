@@ -7184,6 +7184,59 @@ pub mod state {
         Ok(())
     }
 
+    /// audit2/upstream exit cap (Toly percolator-lean f09ce3f6 `pvExitCapLimit`, 9f417372
+    /// `exitCapLimit`): a queued exit is paid `min(live value, value when requested)`. Queued
+    /// shares stay exposed to losses but earn nothing after the request, so a matured request is
+    /// no longer a free standing exit option (#569's cooldown brake). Created only for a Live
+    /// request on a vault with a non-zero redemption cooldown; it trails the v2.2 extension
+    /// (which is then present and all-zero on a legacy-wire request, i.e. legacy semantics).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+    pub struct LpRedemptionExtV23 {
+        /// The request's quoted payout in collateral atoms at the request slot.
+        pub exit_cap_atoms: u64, // 112..120
+        /// 1 = `exit_cap_atoms` is binding.
+        pub cap_set: u8, // 120
+        pub _reserved: [u8; 7], // 121..128
+    }
+    const _: () = assert!(core::mem::size_of::<LpRedemptionExtV23>() == 16);
+
+    pub const fn lp_redemption_v23_account_len() -> usize {
+        lp_redemption_v22_account_len() + core::mem::size_of::<LpRedemptionExtV23>()
+    }
+
+    /// The request's exit cap, or `None` for a request created without one.
+    pub fn read_lp_redemption_exit_cap(data: &[u8]) -> Result<Option<u64>, ProgramError> {
+        if data.len() < lp_redemption_v23_account_len() {
+            return Ok(None);
+        }
+        check_header(data, KIND_LP_REDEMPTION)?;
+        let bytes = data
+            .get(lp_redemption_v22_account_len()..lp_redemption_v23_account_len())
+            .ok_or(PercolatorError::InvalidAccountLen)?;
+        let ext: LpRedemptionExtV23 = bytemuck::pod_read_unaligned(bytes);
+        if ext.cap_set > 1 || ext._reserved != [0u8; 7] {
+            return Err(ProgramError::InvalidAccountData);
+        }
+        Ok(if ext.cap_set == 1 { Some(ext.exit_cap_atoms) } else { None })
+    }
+
+    pub fn write_lp_redemption_exit_cap(data: &mut [u8], cap: u64) -> Result<(), ProgramError> {
+        if data.len() < lp_redemption_v23_account_len() {
+            return Err(PercolatorError::InvalidAccountLen.into());
+        }
+        check_header(data, KIND_LP_REDEMPTION)?;
+        let ext = LpRedemptionExtV23 {
+            exit_cap_atoms: cap,
+            cap_set: 1,
+            _reserved: [0u8; 7],
+        };
+        data.get_mut(lp_redemption_v22_account_len()..lp_redemption_v23_account_len())
+            .ok_or(PercolatorError::InvalidAccountLen)?
+            .copy_from_slice(bytemuck::bytes_of(&ext));
+        Ok(())
+    }
+
     pub fn write_lp_redemption(
         data: &mut [u8],
         redemption: &LpRedemptionV16,
@@ -33877,9 +33930,22 @@ pub mod processor {
         if !redemption_ai.data_is_empty() {
             return Err(PercolatorError::AlreadyInitialized.into());
         }
+        // audit2/upstream exit cap: a Live request on a vault with a cooldown records its quoted
+        // payout; tag 77 pays at most that (queued shares earn nothing after the request).
+        let exit_cap = request_redemption_exit_cap_quote(
+            program_id,
+            accounts,
+            &registry,
+            &registry_pda,
+            &market_key,
+            shares,
+        )?;
         {
-            // v2.2: an extended request carries a 16-byte extension after the legacy body.
-            let rlen = if extended {
+            // v2.2: an extended request carries a 16-byte extension after the legacy body;
+            // a capped request also carries the v2.3 exit-cap extension after that.
+            let rlen = if exit_cap.is_some() {
+                state::lp_redemption_v23_account_len()
+            } else if extended {
                 state::lp_redemption_v22_account_len()
             } else {
                 state::lp_redemption_account_len()
@@ -33933,7 +33999,104 @@ pub mod processor {
                 },
             )?;
         }
+        if let Some(cap) = exit_cap {
+            state::write_lp_redemption_exit_cap(&mut redemption_ai.try_borrow_mut_data()?, cap)?;
+        }
         Ok(())
+    }
+
+    /// audit2/upstream exit cap (Toly percolator-lean f09ce3f6 `pvExitCapLimit` /
+    /// 9f417372 `exitCapLimit`). For a Live request on a vault with a non-zero redemption
+    /// cooldown, quote the payout tag 77 would make for `shares` right now (same pricing
+    /// function, read-only) and return it as the request's exit cap. With cooldown 0 there is no
+    /// queue to cap (request and execute can share a slot), and outside Live the terminal paths
+    /// keep their own pricing, so both return `None`.
+    ///
+    /// Extra tag 76 accounts when capped: [8] market (ro) · [9] own backing ledger (ro) ·
+    /// [10] sibling backing ledger (ro) · bound vault only: [11] vault_lp_state (ro) ·
+    /// [12] vault LP portfolio (ro). The quote skips tag 77's pre-pricing bookkeeping (senior
+    /// draw, cross-pot netting); it can only read high there, and a high cap does not bind.
+    #[inline(never)]
+    fn request_redemption_exit_cap_quote<'a>(
+        program_id: &Pubkey,
+        accounts: &'a [AccountInfo<'a>],
+        registry: &state::LpVaultRegistryV16,
+        registry_pda: &Pubkey,
+        market_key: &Pubkey,
+        shares: u128,
+    ) -> Result<Option<u64>, ProgramError> {
+        if registry.redemption_cooldown_slots == 0 {
+            return Ok(None);
+        }
+        let market_ai = account(accounts, 8)?;
+        let ledger_ai = account(accounts, 9)?;
+        let sibling_ledger_ai = account(accounts, 10)?;
+        expect_key(market_ai, market_key)?;
+        expect_owner(market_ai, program_id)?;
+        let (own_ledger, _) = state::derive_lp_backing_ledger(program_id, market_key, registry.domain);
+        expect_key(ledger_ai, &own_ledger)?;
+        let (sibling_ledger, _) =
+            state::derive_lp_backing_ledger(program_id, market_key, registry.domain ^ 1);
+        expect_key(sibling_ledger_ai, &sibling_ledger)?;
+        let mode = state::read_market_config_mode_and_capacity(&market_ai.try_borrow_data()?)?.1;
+        if mode != MarketModeV16::Live {
+            return Ok(None);
+        }
+        let bound_tail = if state::registry_vault_lp_bound(registry)? {
+            Some(load_bound_vault_lp_tail(
+                program_id,
+                accounts,
+                11,
+                market_key,
+                registry_pda,
+                true,
+                false,
+            )?)
+        } else {
+            None
+        };
+        let domain = registry.domain as usize;
+        let (atoms, _, _) = execute_redemption_price_atoms(
+            market_ai,
+            ledger_ai,
+            sibling_ledger_ai,
+            registry,
+            registry_pda,
+            domain,
+            domain / 2,
+            bound_tail.as_ref(),
+            shares,
+        )?;
+        Ok(Some(u64::try_from(atoms).unwrap_or(u64::MAX)))
+    }
+
+    /// audit2/upstream exit cap, tag 77 side: a Live execute pays `min(live, cap)`; the excess is
+    /// taken from the earnings slice first, then principal, so `principal + earnings == atoms`
+    /// still holds and the forfeited value stays in the vault for the remaining LPs.
+    #[inline(never)]
+    fn apply_redemption_exit_cap(
+        redemption_ai: &AccountInfo<'_>,
+        live: bool,
+        atoms: u128,
+        principal: u128,
+        earnings: u128,
+    ) -> Result<(u128, u128, u128), ProgramError> {
+        if !live {
+            return Ok((atoms, principal, earnings));
+        }
+        let cap = match state::read_lp_redemption_exit_cap(&redemption_ai.try_borrow_data()?)? {
+            Some(c) => c as u128,
+            None => return Ok((atoms, principal, earnings)),
+        };
+        if atoms <= cap {
+            return Ok((atoms, principal, earnings));
+        }
+        let excess = atoms - cap;
+        let from_earnings = core::cmp::min(excess, earnings);
+        let principal = principal
+            .checked_sub(excess - from_earnings)
+            .ok_or(PercolatorError::EngineCounterUnderflow)?;
+        Ok((cap, principal, earnings - from_earnings))
     }
 
     /// v2.2 Wave A item 8 (R3-M1), the exit-side touch-order fix. Runs after the 77 bindings
@@ -35144,6 +35307,13 @@ pub mod processor {
             asset_index,
             bound_tail.as_ref(),
             redemption.shares,
+        )?;
+        let (atoms, principal_portion, earnings_portion) = apply_redemption_exit_cap(
+            redemption_ai,
+            mode == MarketModeV16::Live,
+            atoms,
+            principal_portion,
+            earnings_portion,
         )?;
         // Dust-share redemption rounding to 0 atoms would burn shares for no
         // payout — reject.
