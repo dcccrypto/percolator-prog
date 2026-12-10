@@ -2860,6 +2860,8 @@ fn run_h_ops(ops: &[HOp]) -> (Option<HExitRecord>, u32) {
     let h = Keypair::new();
     let (h_ata, h_shares) = r.deposit_shares(&h, R3M1_DEPOSIT, 0).expect("H 75 at par");
     r.request_76(&h, h_ata, None).expect("H 76");
+    // U1 exit cap, lower pin: the stored cap is never below the value of the shares at the request.
+    let ref_at_request = r.reference_payout(h_shares as u128);
     let (a1k, a1) = r.new_trader(3_000_000_000);
     let (a2k, a2) = r.new_trader(3_000_000_000);
     let lp = r.lp;
@@ -2896,6 +2898,12 @@ fn run_h_ops(ops: &[HOp]) -> (Option<HExitRecord>, u32) {
                 .get_account(&red)
                 .and_then(|a| state::read_lp_redemption_exit_cap(&a.data).ok().flatten())
         };
+        if let Some(c) = exit_cap {
+            assert!(
+                c as u128 + 2 >= ref_at_request,
+                "U1: exit cap {c} below the request-time value {ref_at_request}"
+            );
+        }
         let reference = match exit_cap {
             Some(c) => reference.min(c as u128),
             None => reference,
