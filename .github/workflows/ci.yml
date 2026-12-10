@@ -230,7 +230,7 @@ jobs:
           set +e
           # shellcheck disable=SC2086
           cargo kani --lib --features devnet -Z stubbing -Z function-contracts -Z unstable-options \
-            --harness-timeout 15m -j 4 $ARGS 2>&1 | tee "$RUNNER_TEMP/kani840.log"
+            --harness-timeout 15m -j 4 --output-format terse $ARGS 2>&1 | tee "$RUNNER_TEMP/kani840.log"
           grep -E "Checking harness|Verification Time|cover properties|VERIFICATION:-|Complete -" "$RUNNER_TEMP/kani840.log"
           ok=$(grep -c 'VERIFICATION:- SUCCESSFUL' "$RUNNER_TEMP/kani840.log")
           if [ "$ok" != "$N" ] || grep -q 'VERIFICATION:- FAILED' "$RUNNER_TEMP/kani840.log"; then
