@@ -1120,6 +1120,35 @@ fn push_base_auth_mark(
     .unwrap();
 }
 
+/// INV-045 (upstream f6d0bc57): a changed target on an exposed asset more than one window
+/// (`max_accrual_dt_slots`) behind is refused. A keeper cranks asset 0 to within the window first
+/// (one crank accrues at most one window); `portfolio` is the account it cranks through.
+fn crank_asset0_to_within_window(
+    cranker: &mut TestAccount,
+    market: &mut TestAccount,
+    portfolio: &mut TestAccount,
+    now_slot: u64,
+) {
+    for _ in 0..100_000 {
+        let (_, group) = state::read_market(&market.data).unwrap();
+        let asset = group.assets[0];
+        if (asset.oi_eff_long_q == 0 && asset.oi_eff_short_q == 0)
+            || asset.slot_last.saturating_add(group.config.max_accrual_dt_slots) >= now_slot
+        {
+            return;
+        }
+        run_ix(
+            Instruction::PermissionlessCrank {
+                now_slot,
+                observations: vec![CrankObservationHint { asset_index: 0, oracle_accounts: 0 }],
+            },
+            &mut [cranker, market, portfolio],
+        )
+        .expect("catch-up crank");
+    }
+    panic!("catch-up did not converge");
+}
+
 fn default_init_market_ix() -> Instruction {
     Instruction::InitMarket {
         max_portfolio_assets: 1,
@@ -15207,6 +15236,9 @@ fn v16_wrapper_hybrid_after_hours_downward_mark_moves_effective_price() {
         cfg.mark_ewma_last_slot = 0;
         group.current_slot = 10;
         group.slot_last = 10;
+        // INV-045: the asset's own accrual clock moves with the market clock; left at 0 it would be
+        // more than one window behind, and the crank at slot 11 would hold the new reading back.
+        group.assets[0].slot_last = 10;
         state::write_market(&mut market.data, &cfg, &group).unwrap();
     }
 
@@ -17145,6 +17177,16 @@ fn v16_wrapper_permissionless_crank_can_liquidate_unhealthy_candidate() {
     // account is fully closed through the public crank path, not the exact call at which that
     // happens once price convergence gates it.
     push_base_ewma_mark(&mut admin, &mut market, 1, 999_999);
+    // INV-045: the asset is exposed and one window (1 slot) wide, so crank it to slot 1 (with the
+    // healthy long account, so the short side is not touched) before the second push at slot 2.
+    run_ix(
+        Instruction::PermissionlessCrank {
+            now_slot: 1,
+            observations: vec![CrankObservationHint { asset_index: 0, oracle_accounts: 0 }],
+        },
+        &mut [&mut admin, &mut market, &mut long_account],
+    )
+    .unwrap();
     push_base_ewma_mark(&mut admin, &mut market, 2, 999_999);
     let mut closed = false;
     for slot in 1..=20u64 {
@@ -23961,6 +24003,7 @@ fn v17_wrapper_lp_survives_zero_net_price_churn_end_to_end() {
     for cycle in 0..20 {
         for mark in [104u64, 100u64] {
             slot += 10;
+            crank_asset0_to_within_window(&mut owner_b, &mut market, &mut account_b, slot);
             push_base_auth_mark(&mut admin, &mut market, slot, mark);
             price_moves += 1;
             let crank = run_ix(
@@ -23981,6 +24024,7 @@ Instruction::PermissionlessCrank {
     // accrues, so one extra crank at the unchanged final mark realizes the last delta.
     for _ in 0..2 {
         slot += 10;
+        crank_asset0_to_within_window(&mut owner_b, &mut market, &mut account_b, slot);
         push_base_auth_mark(&mut admin, &mut market, slot, 100);
         let _ = run_ix(
 Instruction::PermissionlessCrank {
@@ -26936,6 +26980,10 @@ fn k1_book_after_shutdown(force_close_delay_slots: u64) -> (K1Book, u64) {
 
     // Asset 1 is shut down: Recovery, frozen at its fallen mark.
     b.slot += 1;
+    // INV-045: asset 0 is "cranked every slot" and exposed (window 1), so the keeper observes it
+    // at the shutdown slot too; otherwise it is two slots behind when its next mark is pushed.
+    b.crank(3, &[0])
+        .unwrap_or_else(|e| panic!("observe-crank asset 0 at {}: {e:?}", b.slot));
     update_asset_lifecycle(
         &mut b.admin,
         &mut b.market,
