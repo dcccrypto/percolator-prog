@@ -946,6 +946,34 @@ impl FeeEnv {
         send_ixs(&mut self.svm, &payer, vec![ix], &[&admin]).expect("UpdateFeeSplit");
     }
 
+    /// INV-046 finding 6 (upstream 5e286a61): a signed `fee_bps` is a ceiling, not the charge;
+    /// every route charges the market base (+ any mark fee). A test that expects its signed rate
+    /// charged installs it as the market's base fee with this (UpdateTradeFeePolicy, marketauth).
+    fn set_trade_fee_base_bps(&mut self, trade_fee_base_bps: u64) {
+        let admin = self.admin.insecure_clone();
+        let policy_sequence = {
+            let market_account = self.svm.get_account(&self.market).expect("market account");
+            state::read_asset_control_sequences(&market_account.data, 0)
+                .expect("read control sequences")
+                .trade_fee
+                + 1
+        };
+        let ix = Instruction {
+            program_id: PERCOLATOR_MAINNET,
+            accounts: vec![
+                AccountMeta::new(admin.pubkey(), true),
+                AccountMeta::new(self.market, false),
+            ],
+            data: ProgInstruction::UpdateTradeFeePolicy {
+                trade_fee_base_bps,
+                policy_sequence,
+            }
+            .encode(),
+        };
+        let payer = self.payer.insecure_clone();
+        send_ixs(&mut self.svm, &payer, vec![ix], &[&admin]).expect("UpdateTradeFeePolicy");
+    }
+
     fn create_portfolio(&mut self, owner: &Keypair) -> Pubkey {
         self.svm.airdrop(&owner.pubkey(), 1_000_000_000).unwrap();
         let portfolio_kp = Keypair::new(); // D26: InitPortfolio requires the portfolio account's signature
@@ -1028,9 +1056,9 @@ impl FeeEnv {
         send_ixs(&mut self.svm, &payer, vec![ix], &[owner]).expect("Deposit");
     }
 
-    /// Real `TradeNoCpi`. The effective fee is
-    /// `max(fee_bps, cfg.trade_fee_base_bps)`, so passing `fee_bps` directly is
-    /// enough to make a market with a zero base fee charge one.
+    /// Real `TradeNoCpi`. INV-046 finding 6 (upstream 5e286a61): the charge is the market base
+    /// (+ any mark fee), at most the signed `fee_bps`; a test that wants a fee charged installs
+    /// it as the base first (`set_trade_fee_base_bps`).
     fn trade(
         &mut self,
         owner_a: &Keypair,
@@ -1226,6 +1254,9 @@ fn tag87_end_to_end_from_a_real_trade_fee_with_no_seeding() {
     const SIZE_Q: i128 = POS_SCALE * 100_000;
     const PRICE: u64 = 100;
     const FEE_BPS: u64 = 500;
+    // INV-046 finding 6 (upstream 5e286a61): install the signed rate as the base fee so the
+    // trade charges it (the signed rate alone is only a ceiling now).
+    env.set_trade_fee_base_bps(FEE_BPS);
     env.trade(&taker, taker_pf, &maker, maker_pf, SIZE_Q, PRICE, FEE_BPS)
         .expect("a real trade must execute");
 

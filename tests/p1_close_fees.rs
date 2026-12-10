@@ -272,7 +272,10 @@ impl Env {
                 maintenance_margin_bps: 10_000,
                 initial_margin_bps: 10_000,
                 max_trading_fee_bps: 10_000,
-                trade_fee_base_bps: 0,
+                // INV-046 finding 6 (upstream 5e286a61): a signed `fee_bps` is a ceiling, not the
+                // charge. The trades here sign FEE_BPS and expect it charged, so it is installed
+                // as the market's base fee (as upstream did).
+                trade_fee_base_bps: FEE_BPS,
                 liquidation_fee_bps: 0,
                 liquidation_fee_cap: 0,
                 min_liquidation_abs: 0,

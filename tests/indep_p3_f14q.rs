@@ -2784,9 +2784,17 @@ fn timing_world_try(cooldown: u64) -> Result<TimingWorld, String> {
     w.junior_deposit(&admin, 300_000).unwrap();
     let (t, tp) = w.trader(2_000_000);
     let lp = w.lp;
+    // INV-046 finding 6 (upstream 5e286a61): a signed rate caps the base + mark fee. On the
+    // EWMA_MARK variant these opens owe a mark fee above 30 bps, so they sign the market maximum
+    // (what signing below it authorized before); the AuthMark world has no mark fee and keeps 30.
+    let open_fee_bps = if PENDING_EWMA.with(|c| c.get()) {
+        w.env.market_state().1.config.max_trading_fee_bps
+    } else {
+        30
+    };
     let s = w.slot() + 1; w.env.svm.warp_to_slot(s); w.push(PRICE); let _ = w.crank(lp);
     let mut want: i128 = 1_300_000;
-    for _ in 0..6 { if want <= 0 { break; } let b = w.pos(tp); let _ = w.trade_vs_lp_fee(&t, tp, want.min(500_000), 30); want -= w.pos(tp) - b; }
+    for _ in 0..6 { if want <= 0 { break; } let b = w.pos(tp); let _ = w.trade_vs_lp_fee(&t, tp, want.min(500_000), open_fee_bps); want -= w.pos(tp) - b; }
     MARK.with(|c| c.set(PRICE));
     Ok(TimingWorld { w, a, a_ata, v, v_ata, t, tp, lp })
 }

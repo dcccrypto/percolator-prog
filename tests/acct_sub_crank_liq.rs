@@ -75,7 +75,10 @@ fn liq_fixture() -> Liq {
             asset_index: 0,
             size_q: POS_SCALE as i128,
             exec_price: 100,
-            fee_bps: 0,
+            // INV-046 finding 6 (upstream 5e286a61): the signed rate caps the base + mark fee on
+            // this EWMA market, so the fixture signs the market maximum (what signing 0
+            // authorized before); the charge is unchanged.
+            fee_bps: state::read_market(&market.data).unwrap().1.config.max_trading_fee_bps,
             backing_fee_cap_bps: 10_000,
         },
         &mut [&mut long_owner, &mut short_owner, &mut market, &mut long_account, &mut short_account],
