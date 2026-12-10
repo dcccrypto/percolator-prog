@@ -73,8 +73,11 @@ da010842.
    of `2 x min(each side's fee above half the base)` over the two-sided notional, because both
    sides pay a fee there. Our maker pays 0 (taker-only, N1 fallback aside), so a literal port would
    freeze every trade-driven mark. Here the taker's fee above the base pays for the move, over
-   the same one-side notional `max(side OI, trade)` that the quote charged it on. Three smaller
-   differences come with it:
+   the same one-side notional `max(side OI, trade)` that the quote charged it on. So the
+   taker-only adaptation prices a bps of supported move at `max(side, T)/1e4` of collected fee,
+   half of upstream's two-sided price (c8cf4de8). Accepted follow-up: the forced-close
+   `base_only(0)` path (fee 0, `NO_MARK_CLAMP`) is an exception to the clamp and is left as is for
+   now. Three smaller differences come with it:
    - **Order.** Upstream computes the clamped post-trade mark inside the quote and charges the fee
      for that clamped move. Here the charge is `min(fixpoint quote, ceiling)` and the move is
      clamped after the trade. Under the ceiling, the charge is exactly what it was before the

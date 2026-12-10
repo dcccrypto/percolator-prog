@@ -31358,6 +31358,8 @@ enum Inv046MarkKind {
     AuthMark,
     /// EWMA mark: a print away from the mark moves it and owes a mark fee.
     Ewma,
+    /// Hybrid oracle, soft-stale-matured (after-hours): the trade-driven EWMA mark owes a mark fee.
+    Hybrid,
 }
 
 /// One BatchTradeCpi leg (asset 0, size 10 units) against the deployed matcher, on a fresh market
@@ -31402,6 +31404,20 @@ fn inv046_cpi_send_one(
     lp_cap_bps: u16,
     batch: bool,
 ) -> Inv046BatchCpiFill {
+    inv046_cpi_send_one_ex(kind, max_fee_bps, leg_fee_bps, lp_cap_bps, batch, None)
+}
+
+/// `growth_lp_deposit = Some(atoms)`: asset 0 is a growth asset bound to the LP (state poke, as
+/// `batch_trade_cpi_tail_fanout_budget_case`), and the LP holds only `atoms` of capital so a
+/// 10-unit open lands above the utilisation kink (N-2 util fee > 0).
+fn inv046_cpi_send_one_ex(
+    kind: Inv046MarkKind,
+    max_fee_bps: u64,
+    leg_fee_bps: u64,
+    lp_cap_bps: u16,
+    batch: bool,
+    growth_lp_deposit: Option<u64>,
+) -> Inv046BatchCpiFill {
     const PRICE: u64 = 1_000_000;
     const BASE_BPS: u64 = 10;
     let size_q = 10 * POS_SCALE;
@@ -31411,6 +31427,9 @@ fn inv046_cpi_send_one(
         trade_fee_base_bps: BASE_BPS,
         max_price_move_bps_per_slot: 81,
         max_accrual_dt_slots: 1,
+        // growth record tier (10x) must fit the engine IMR (10%)
+        initial_margin_bps: if growth_lp_deposit.is_some() { 1_000 } else { 10_000 },
+        maintenance_margin_bps: if growth_lp_deposit.is_some() { 1_000 } else { 10_000 },
         ..V16CuMarketParams::default()
     });
     env.svm.warp_to_slot(0);
@@ -31422,6 +31441,28 @@ fn inv046_cpi_send_one(
         Inv046MarkKind::Ewma => {
             env.configure_ewma_mark_with_cu(0, PRICE, 1, 0);
         }
+        Inv046MarkKind::Hybrid => {
+            // Configure at slot 1 with a 1-slot soft-stale window, then trade at slot 3: the
+            // oracle is soft-stale-matured, so the trade drives the mark (as the liquidation-
+            // reward hybrid test above).
+            set_test_clock(&mut env, 1, 100);
+            let feed = [0x46u8; 32];
+            let leg0 = env.set_pyth_price(&feed, PRICE as i64, -6, 100);
+            env.try_configure_hybrid_asset_with_cu(
+                0,
+                1,
+                0,
+                [feed, [0u8; 32], [0u8; 32]],
+                &[leg0],
+                1,
+                100,
+                0,
+                0,
+                1,
+            )
+            .expect("configure single-leg hybrid oracle");
+            set_test_clock(&mut env, 3, 100);
+        }
     }
     let matcher_program = Pubkey::new_unique();
     let matcher_bytes = std::fs::read(matcher_program_path()).expect("read matcher BPF");
@@ -31431,8 +31472,40 @@ fn inv046_cpi_send_one(
     let taker_account = env.create_portfolio(&taker);
     let lp_account = env.create_portfolio(&lp);
     env.deposit(&taker, taker_account, 1_000_000_000);
-    env.deposit(&lp, lp_account, 1_000_000_000);
+    env.deposit(&lp, lp_account, u128::from(growth_lp_deposit.unwrap_or(1_000_000_000)));
     let (ctx, delegate, _) = env.init_matcher_context(&lp, matcher_program, lp_account);
+    if growth_lp_deposit.is_some() {
+        let mut m = env.svm.get_account(&env.market).unwrap();
+        let r = state::asset_growth_range(&m.data, 0).unwrap();
+        let slot0 = r.start - percolator_prog::constants::ASSET_GROWTH_OFF;
+        let g = state::AssetGrowthV19 {
+            lambda_bps: 10_000,
+            l_launch_x100: 1_000,
+            l_tier_x100: 1_000,
+            ceil_x100: 1_000,
+            kink_bps: 5_000,
+            r_gap_bps: 400,
+            version: 1,
+            ..Default::default()
+        };
+        state::asset_growth_to_wrapper_bytes(
+            &mut m.data[slot0..slot0 + percolator_prog::constants::ASSET_ORACLE_WRAPPER_LEN],
+            &g,
+            1_000,
+        )
+        .unwrap();
+        let rec = state::AssetVaultLpV18 {
+            vault_lp_portfolio: lp_account.to_bytes(),
+            flags: state::ASSET_VAULT_LP_FLAG_BOUND,
+            ..Default::default()
+        };
+        state::asset_vault_lp_to_wrapper_bytes(
+            &mut m.data[slot0..slot0 + percolator_prog::constants::ASSET_ORACLE_WRAPPER_LEN],
+            &rec,
+        )
+        .unwrap();
+        env.svm.set_account(env.market, m).unwrap();
+    }
     if lp_cap_bps != 10_000 {
         env.svm.expire_blockhash();
         let (portfolio_id, expected_sequence, _) = env.portfolio_identity(lp_account);
@@ -31688,9 +31761,9 @@ fn v16_bpf_inv046_batchtradecpi_fills_exactly_at_the_quoted_ceiling() {
 /// maximum with an LP cap at or below it filled at the cap (the third case, which this test
 /// asserted as a fill in round 2 and now asserts refused, as upstream does).
 /// Here the market maximum is 1000 bps. Proof of life on each kind: the same leg signed at
-/// exactly the maximum fills, through the matcher. Hybrid is not in the kinds loop (the fixture
-/// has no Hybrid setup); the check reads only the signed rate, the base and the maximum, before
-/// any per-kind code, so it cannot differ by kind.
+/// exactly the maximum fills, through the matcher. The kinds loop covers Plain, AuthMark, EWMA and
+/// a soft-stale-matured Hybrid (council progInv046r3b r2#11); the check reads only the signed
+/// rate, the base and the maximum, before any per-kind code.
 #[test]
 fn v16_bpf_inv046_batchtradecpi_refuses_a_leg_signed_above_the_market_max_on_every_kind() {
     const MAX_BPS: u64 = 1_000;
@@ -31698,6 +31771,7 @@ fn v16_bpf_inv046_batchtradecpi_refuses_a_leg_signed_above_the_market_max_on_eve
         Inv046MarkKind::Plain,
         Inv046MarkKind::AuthMark,
         Inv046MarkKind::Ewma,
+        Inv046MarkKind::Hybrid,
     ] {
         let fill = inv046_batchtradecpi_send_one_leg(kind, MAX_BPS, MAX_BPS + 1, 10_000);
         let e = fill.result.expect_err(&format!(
@@ -31860,6 +31934,59 @@ fn v16_bpf_inv046_tradecpi_fills_exactly_at_the_quoted_ceiling() {
             inv046_assert_clamped_cpi_fill(&label, &fill, ceiling);
         }
     }
+}
+
+/// Council progInv046r3b r2#6: the N-2 utilisation fee inside the signed rate, on the deployed
+/// bytecode. Asset 0 is a growth asset bound to the LP (state poke) and the LP is small enough
+/// that a 10-unit open lands above the 50% kink, so `util_fee_bps > 0`. Plain mark and the
+/// deployed matcher requests no P2 fee, so the quote is base + util. Signing exactly base + util
+/// fills and charges exactly that rate; one bps less is refused (GrowthUtilisationFeeNotCovered,
+/// checked after the matcher answers, so nothing persists and nothing is charged).
+#[test]
+fn v16_bpf_inv046_tradecpi_growth_util_fee_is_inside_the_signed_rate() {
+    const BASE_BPS: u64 = 10;
+    const LP_DEPOSIT: u64 = 15_000_000; // N_cap = 15 units at $1, lambda 1x
+    let size_q = 10 * POS_SCALE;
+    let n_cap = percolator_prog::growth_v19::n_cap_q(LP_DEPOSIT as u128, 10_000, 1_000_000, POS_SCALE)
+        .unwrap();
+    let util_bps = u64::from(
+        percolator_prog::growth_v19::utilisation_fee_bps(
+            size_q,
+            n_cap,
+            5_000,
+            percolator_prog::growth_v19::util_fee_max_effective_bps(0),
+        )
+        .unwrap(),
+    );
+    assert!(util_bps > 0, "fixture must open above the kink: util {util_bps} bps (n_cap {n_cap})");
+    let quote = BASE_BPS + util_bps;
+
+    let fill = inv046_cpi_send_one_ex(Inv046MarkKind::Plain, 10_000, quote, 10_000, false, Some(LP_DEPOSIT));
+    fill.result
+        .unwrap_or_else(|e| panic!("signed exactly base + util = {quote} bps must fill: {e}"));
+    let fee = fill.capital_before - fill.capital_after;
+    assert_eq!(
+        fee,
+        (fill.notional * quote as u128).div_ceil(10_000),
+        "fills at the ceiling: pays exactly base {BASE_BPS} + util {util_bps} bps"
+    );
+    assert!(fill.matcher_invoked);
+    assert_ne!(fill.market_after, fill.market_before, "the fill persisted");
+
+    let fill = inv046_cpi_send_one_ex(Inv046MarkKind::Plain, 10_000, quote - 1, 10_000, false, Some(LP_DEPOSIT));
+    let e = fill
+        .result
+        .expect_err("signed one bps under base + util must be refused");
+    eprintln!("INV046 growth util: signed {} (quote {quote}): refused: {e}", quote - 1);
+    assert!(
+        e.contains(&format!(
+            "Custom({})",
+            percolator_prog::error::PercolatorError::GrowthUtilisationFeeNotCovered as u32
+        )),
+        "GrowthUtilisationFeeNotCovered: {e}"
+    );
+    assert_eq!(fill.market_after, fill.market_before, "nothing persisted");
+    assert_eq!(fill.capital_before, fill.capital_after, "nothing charged");
 }
 
 /// Council progInv046 note 1 / progInv046r2 note 7: adapted port of upstream 5e286a61's
