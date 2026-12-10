@@ -1322,7 +1322,8 @@ impl Env {
                 market_id,
                 size_q,
                 exec_price,
-                fee_bps: 0,
+                // INV-046: sign the market max (fixture max_trading_fee_bps); fee 0 pays for a zero mark move.
+                fee_bps: 10_000,
                 backing_fee_cap_bps: 10_000,
             },
             vec![
