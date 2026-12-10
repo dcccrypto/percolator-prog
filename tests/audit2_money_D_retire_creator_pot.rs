@@ -441,7 +441,7 @@ fn seed_carol_pot(market: &mut TestAccount, carol: Pubkey, admin: [u8; 32]) {
 /// audit3 D1. Carol is asset 1's `asset_admin` and her asset earned 100 atoms of creator fees,
 /// still in unbudgeted insurance. RETIRE would rewrite the slot's profile (pot 0) and a retired
 /// slot is re-activatable with a new admin, so the pot cannot ride through RETIRE. Required:
-/// RETIRE is refused (Custom(140)) while a claimable pot exists, nothing moves, the owed legs are
+/// RETIRE is refused (Custom(160)) while a claimable pot exists, nothing moves, the owed legs are
 /// unchanged; Carol then claims via tag 90 and receives exactly 100; the owed legs drop to 0 in
 /// step with insurance (conservation); and only then RETIRE succeeds.
 #[test]
@@ -461,7 +461,7 @@ fn retire_nonzero_asset_keeps_creator_fee_pot_owed() {
     let snapshot = market.data.clone();
     assert_eq!(
         run_ix(retire_ix(&market, 1, 2), &mut [&mut alice, &mut market]),
-        Err(ProgramError::Custom(140)),
+        Err(ProgramError::Custom(160)),
         "RETIRE must refuse while the asset's creator pot is claimable"
     );
     assert_eq!(

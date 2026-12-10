@@ -2092,11 +2092,12 @@ VaultLpMultiAssetMarket,
         /// still carries an unclaimed creator-fee pot (`creator_fee_claimable_atoms != 0`) that a
         /// live admin, or a recorded payee, can still claim through tag 90. Claim it first (tag 90),
         /// then retire. A burned admin with no payee is NOT refused: its pot is re-booked to the
-        /// protocol fee leg (as CloseSlab does). Custom(140); 139 stays reserved (see 138).
-        CreatorFeePotOutstanding = 140,
+        /// protocol fee leg (as CloseSlab does). Custom(160): 139-153 are claimed by open PRs
+        /// (#820, #831, #832, #840); see ops ledger v22-allocations.md 2026-12-10.
+        CreatorFeePotOutstanding = 160,
     }
     const _: () = assert!(PercolatorError::CloseSlabAuxRentOpen as u32 == 137);
-    const _: () = assert!(PercolatorError::CreatorFeePotOutstanding as u32 == 140);
+    const _: () = assert!(PercolatorError::CreatorFeePotOutstanding as u32 == 160);
     const _: () = assert!(PercolatorError::InsuranceAuthorityFrozen as u32 == 138);
     const _: () = assert!(PercolatorError::CreatorFeePayeeInvalid as u32 == 136);
     const _: () = assert!(PercolatorError::DepthInputInvalid as u32 == 128);
