@@ -299,6 +299,8 @@ struct Env {
     program_data: Pubkey,
     /// The engine IMR this market was created with (`MKT`).
     engine_imr: u64,
+    /// Portfolios created through `portfolio` (INV-045 catch-up cranks try them in turn).
+    portfolios: Vec<Pubkey>,
 }
 
 impl Env {
@@ -354,6 +356,7 @@ impl Env {
                 .unwrap(),
             next_key: 0x40,
             slot: start_slot,
+            portfolios: Vec::new(),
             engine_imr: MKT.with(|m| m.get().0),
             upgrade_authority: seeded_keypair(3),
             program_data: Pubkey::find_program_address(
@@ -425,7 +428,59 @@ impl Env {
         state::read_asset_control_sequences(&data, 0).unwrap().oracle_observation
     }
 
+    /// INV-045 (upstream f6d0bc57): a changed target on an exposed asset more than one window
+    /// (`max_accrual_dt_slots`) behind is refused, so a keeper cranks the asset to within the
+    /// window first (one crank accrues at most one window). If the crank needs a fresh reading,
+    /// the unchanged target is re-published first (an unchanged push is not refused).
+    fn catch_up_before_push(&mut self) {
+        for _ in 0..4_096 {
+            let a = self.engine_asset();
+            let window = {
+                let data = self.svm.get_account(&self.market).unwrap().data;
+                let (_, g) = state::read_market(&data).unwrap();
+                g.config.max_accrual_dt_slots
+            };
+            if (a.oi_eff_long_q == 0 && a.oi_eff_short_q == 0) || a.slot_last.saturating_add(window) >= self.slot {
+                return;
+            }
+            let mut advanced = false;
+            for portfolio in self.portfolios.clone() {
+                self.svm.expire_blockhash();
+                let mut r = self.crank(portfolio);
+                if r.is_err() && a.raw_oracle_target_price != 0 {
+                    self.svm.expire_blockhash();
+                    let admin = self.admin.insecure_clone();
+                    let seq = self.oracle_seq() + 1;
+                    let (m, slot) = (self.market, self.slot);
+                    let _ = self.send(
+                        ProgInstruction::PushAuthMark {
+                            market_id: 1,
+                            asset_index: 0,
+                            now_slot: slot,
+                            mark_e6: a.raw_oracle_target_price,
+                            observation_sequence: seq,
+                        },
+                        vec![AccountMeta::new(admin.pubkey(), true), AccountMeta::new(m, false)],
+                        &[&admin],
+                    );
+                    self.svm.expire_blockhash();
+                    r = self.crank(portfolio);
+                }
+                if r.is_ok() && self.engine_asset().slot_last != a.slot_last {
+                    advanced = true;
+                    // a fresh blockhash so the caller's next (possibly identical) tx is not a replay
+                    self.svm.expire_blockhash();
+                    break;
+                }
+            }
+            if !advanced {
+                return;
+            }
+        }
+    }
+
     fn push(&mut self, mark_e6: u64) {
+        self.catch_up_before_push();
         let admin = self.admin.insecure_clone();
         let seq = self.oracle_seq() + 1;
         let (m, slot) = (self.market, self.slot);
@@ -524,6 +579,7 @@ impl Env {
             &[owner, &portfolio_kp],
         )
         .expect("init portfolio");
+        self.portfolios.push(portfolio);
         if deposit > 0 {
             let source = self.key();
             let mint = self.mint;
