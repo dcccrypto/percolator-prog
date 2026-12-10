@@ -24775,9 +24775,19 @@ pub mod processor {
             }
             // #396: record this withdrawal against the market-wide cooldown clock (shared with
             // the terminal path), applied to a single cfg binding then persisted once below.
-            let cooldown_dirty = cfg.insurance_withdraw_cooldown_slots > 0;
+            let mut cooldown_dirty = cfg.insurance_withdraw_cooldown_slots > 0;
             if cooldown_dirty {
                 cfg.last_insurance_withdraw_slot = now_slot;
+            }
+            // audit3 F2-1 r2 (council a3-wrap-r2 attacker): asset-0 deposits (tag 9 and asset-0
+            // TopUpInsuranceDomain) raise the deposits-only ceiling, so an asset-0 Live withdraw
+            // must lower it, or deposit/withdraw cycles inflate the terminal ceiling with no net
+            // deposit. Saturating: the Live withdraw is bounded by the domain budget, not by the
+            // ceiling, and a lower ceiling only ever restricts the terminal path.
+            if asset_index == 0 && cfg.insurance_withdraw_deposits_only != 0 {
+                cfg.insurance_withdraw_deposit_remaining =
+                    cfg.insurance_withdraw_deposit_remaining.saturating_sub(amount);
+                cooldown_dirty = true;
             }
             (cfg, cooldown_dirty)
         };

@@ -549,3 +549,33 @@ fn retire_orphaned_creator_pot_rebooks_to_protocol_leg() {
         "owed legs unchanged: nothing erased"
     );
 }
+
+/// council a3-wrap-r2 (prover seat's killer for mutant M1, src :29741 payee flag -> false): a burned
+/// admin WITH a recorded payee.
+/// The payee can still claim via tag 90 (grace not over in Live), so RETIRE must refuse (160)
+/// rather than re-book the payee's pot to the protocol leg.
+#[test]
+fn retire_burned_admin_with_payee_is_refused() {
+    let mut alice = signer();
+    let mut market = market_account();
+    init_two_asset_market(&mut alice, &mut market);
+    seed_carol_pot(&mut market, Pubkey::new_unique(), [0u8; 32]);
+    let mut p1 = state::read_asset_oracle_profile(&market.data, 1).unwrap();
+    p1._padding0[percolator_prog::constants::PROFILE_P4_FLAGS_IDX] |=
+        percolator_prog::constants::P4_FLAG_CREATOR_FEE_PAYEE;
+    state::write_asset_oracle_profile(&mut market.data, 1, &p1).unwrap();
+    assert!(state::profile_has_creator_fee_payee(
+        &state::read_asset_oracle_profile(&market.data, 1).unwrap()
+    ));
+    let (cfg0, _) = state::read_market(&market.data).unwrap();
+    assert_eq!(
+        run_ix(retire_ix(&market, 1, 2), &mut [&mut alice, &mut market]),
+        Err(ProgramError::Custom(160)),
+        "payee-backed pot must block RETIRE"
+    );
+    let (cfg1, _) = state::read_market(&market.data).unwrap();
+    assert_eq!(
+        cfg1.protocol_fee_accrued_atoms,
+        cfg0.protocol_fee_accrued_atoms
+    );
+}

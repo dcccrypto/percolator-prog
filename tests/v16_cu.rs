@@ -31485,3 +31485,37 @@ fn audit3_f2_1_non_asset0_domain_topup_does_not_raise_ceiling() {
         "asset-0 domain deposit raises it by exactly the amount"
     );
 }
+
+/// audit3 F2-1 r2 (council a3-wrap-r2 attacker PoC, made a regression): deposits raise the
+/// deposits-only ceiling and an asset-0 Live WithdrawInsuranceAsset must lower it, so
+/// deposit/withdraw cycles with zero net deposit leave the ceiling where it started. On the
+/// pre-fix head the ceiling went 0 -> 3000 with the vault back at its start, for both deposit
+/// paths (tag 9 and asset-0 TopUpInsuranceDomain).
+#[test]
+fn audit3_f2_1_topup_withdraw_cycle_does_not_inflate_ceiling() {
+    for use_domain in [true, false] {
+        let mut env = V16CuEnv::new();
+        env.svm.warp_to_slot(100);
+        f2_set_deposits_only(&mut env);
+        let admin = env.admin.insecure_clone();
+        let r0 = f2_remaining(&env);
+        let vault0 = env.token_amount(env.vault);
+        for i in 0..3u64 {
+            if use_domain {
+                env.top_up_insurance_domain_with_authority(&admin, 0, 1_000);
+            } else {
+                env.top_up_insurance(1_000);
+            }
+            // panics ("withdraw insurance") if the Live withdraw is refused
+            let (dest, _cu) = env.withdraw_insurance_with_cu(1_000);
+            assert_eq!(env.token_amount(dest), 1_000, "the withdraw paid out");
+            env.svm.warp_to_slot(200 + i * 10);
+        }
+        assert_eq!(env.token_amount(env.vault), vault0, "net deposit is zero");
+        assert_eq!(
+            f2_remaining(&env),
+            r0,
+            "ceiling inflated with zero net deposits (domain_path={use_domain})"
+        );
+    }
+}
