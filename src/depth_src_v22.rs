@@ -897,11 +897,14 @@ mod kani_proofs {
     /// Kani models of `U256::checked_div` / `U256::checked_mul`, used ONLY by
     /// `kani_spot_range_rounds_outward`. CBMC does not finish the real U256 code at this width
     /// (the shift-subtract division loop, `div_rem_u256`, and the 128x128 widening multiply; round
-    /// 1 timed out, CBMC status 15). The models are plain u32 arithmetic and ASSERT (never assume)
-    /// that the operands and the product fit u32, so an input outside their domain FAILS the
-    /// harness instead of being dropped. On that domain they equal the production U256 (non-Kani
-    /// limb version): proptests `u256_div_matches_u128_div` and `u256_mul_matches_u128_mul` in
-    /// tests/jobgate_spot_math.rs (they cover all u128 operands, a superset).
+    /// 1 timed out, CBMC status 15), nor a u32 `/` (round 2: timed out at 15 min with u8 inputs).
+    /// Both models ASSERT (never assume) that the operands and the product fit u32, so an input
+    /// outside their domain FAILS the harness instead of being dropped. The division model returns
+    /// the quotient by its DEFINITION: a nondet `q` with `q * y <= x < (q + 1) * y` (the only
+    /// `kani::assume` this harness reaches; it has exactly one solution, so it drops no input). On that
+    /// domain both equal the production U256 (non-Kani limb version): proptests
+    /// `u256_div_matches_u128_div` and `u256_mul_matches_u128_mul` in tests/jobgate_spot_math.rs
+    /// (they cover all u128 operands, a superset).
     fn u32_of(x: percolator::wide_math::U256) -> u32 {
         let v = x.try_into_u128();
         assert!(v.is_some() && v.unwrap() <= u32::MAX as u128, "U256 model domain: operand fits u32");
@@ -909,11 +912,14 @@ mod kani_proofs {
     }
 
     fn u256_checked_div_model(a: percolator::wide_math::U256, b: percolator::wide_math::U256) -> Option<percolator::wide_math::U256> {
-        let (x, y) = (u32_of(a), u32_of(b));
+        let (x, y) = (u32_of(a) as u128, u32_of(b) as u128);
         if y == 0 {
             return None;
         }
-        Some(percolator::wide_math::U256::from_u128((x / y) as u128))
+        let q: u32 = kani::any();
+        let q = q as u128;
+        kani::assume(q * y <= x && x < (q + 1) * y);
+        Some(percolator::wide_math::U256::from_u128(q as u128))
     }
 
     fn u256_checked_mul_model(a: percolator::wide_math::U256, b: percolator::wide_math::U256) -> Option<percolator::wide_math::U256> {
@@ -928,8 +934,9 @@ mod kani_proofs {
     /// so the band test on it is never looser than on the exact rationals, and the conversion range
     /// (`c.lo <= c.hi`, the Pyth conf widening) only widens it. BOUNDED: reserves and conversion are
     /// u8, `|exp10| <= 3` (u16 did not finish in 15 min: the floor / ceil claims are nonlinear);
-    /// U256 `checked_div` / `checked_mul` are the asserted u32 models above (every operand here is
-    /// < 2^27). No `kani::assume`. The full-width claim is the proptest `range_outward_and_tight`.
+    /// U256 `checked_div` / `checked_mul` are the u32 models above (every operand here is < 2^27;
+    /// the only assume is the division model's definition of the quotient). The full-width claim
+    /// is the proptest `range_outward_and_tight`.
     /// Mutants killed: floor for `hi`; ceil for `lo`; `base.hi` / `base.lo` swapped; `conv.hi` on the
     /// low end; `conv.lo` on the high end.
     #[kani::proof]
