@@ -789,7 +789,8 @@ impl CrosscutEnv {
         maker_owner: &Keypair,
     ) -> (Pubkey, Pubkey) {
         let maker_owner_key = maker_owner.pubkey();
-        let ctx = Pubkey::new_unique();
+        let ctx_kp = Keypair::new();
+        let ctx = ctx_kp.pubkey();
         let delegate = matcher_delegate_key(
             &self.program_id,
             &self.market,
@@ -877,7 +878,7 @@ impl CrosscutEnv {
                     AccountMeta::new(maker_owner_key, true),
                     AccountMeta::new_readonly(self.market, false),
                     AccountMeta::new(maker_account, false),
-                    AccountMeta::new(ctx, false),
+                    AccountMeta::new(ctx, true),
                     AccountMeta::new_readonly(self.matcher_program, false),
                     AccountMeta::new_readonly(delegate, false),
                 ],
@@ -895,7 +896,7 @@ impl CrosscutEnv {
                 }
                 .encode(),
             }],
-            &[maker_owner],
+            &[maker_owner, &ctx_kp],
         )
         .expect("init matcher context via wrapper InitMatcherCtx");
         (ctx, delegate)

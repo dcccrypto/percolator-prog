@@ -34012,9 +34012,8 @@ pub mod processor {
     /// queue to cap (request and execute can share a slot), and outside Live the terminal paths
     /// keep their own pricing, so both return `None`.
     ///
-    /// Extra tag 76 accounts when capped: [8] market (ro) · [9] own backing ledger (ro) ·
-    /// [10] sibling backing ledger (ro) · bound vault only: [11] vault_lp_state (ro) ·
-    /// [12] vault LP portfolio (ro). The quote skips tag 77's pre-pricing bookkeeping (senior
+    /// Extra tag 76 accounts when capped (non-bound vaults only): [8] market (ro) ·
+    /// [9] own backing ledger (ro) · [10] sibling backing ledger (ro). The quote skips tag 77's pre-pricing bookkeeping (senior
     /// draw, cross-pot netting); it can only read high there, and a high cap does not bind.
     #[inline(never)]
     fn request_redemption_exit_cap_quote<'a>(
@@ -34042,19 +34041,15 @@ pub mod processor {
         if mode != MarketModeV16::Live {
             return Ok(None);
         }
-        let bound_tail = if state::registry_vault_lp_bound(registry)? {
-            Some(load_bound_vault_lp_tail(
-                program_id,
-                accounts,
-                11,
-                market_key,
-                registry_pda,
-                true,
-                false,
-            )?)
-        } else {
-            None
-        };
+        // Bound vaults are out of scope: seniors redeem at par (c_eff) behind the junior cushion,
+        // so there is no floating NAV upside to cap, and their pricing depends on draw / harvest /
+        // lag bookkeeping (84/85 refusals, ledger principal ~0) that a read-only request-time
+        // quote cannot reproduce. Capping them paid an honest senior 0 in
+        // indep_p3_f14q::roundtrip_lock_winner_and_seniors_exit_in_full.
+        if state::registry_vault_lp_bound(registry)? {
+            return Ok(None);
+        }
+        let bound_tail: Option<(&AccountInfo<'a>, Option<&AccountInfo<'a>>, state::VaultLpStateV18)> = None;
         let domain = registry.domain as usize;
         let (atoms, _, _) = execute_redemption_price_atoms(
             market_ai,

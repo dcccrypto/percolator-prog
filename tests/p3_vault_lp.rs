@@ -592,7 +592,7 @@ impl Env {
         // #684: the LP portfolio signs tag 94 (D26).
         let lp_kp = self.new_program_account_kp(self.plen);
         let lp = lp_kp.pubkey();
-        let (accts, ctx, delegate) = self.init_vault_lp_accounts(signer, lp, matcher_prog, extra);
+        let (accts, ctx, delegate, ctx_kp) = self.init_vault_lp_accounts(signer, lp, matcher_prog, extra);
         self.svm.expire_blockhash();
         let ix = match (l_launch_x100, tiers) {
             (None, _) => ProgInstruction::InitVaultLp {
@@ -608,7 +608,7 @@ impl Env {
                 tiers,
             },
         };
-        self.send(ix, accts, &[signer, &lp_kp])
+        self.send(ix, accts, &[signer, &lp_kp, &ctx_kp])
         .map(|_| Lp {
             portfolio: lp,
             owner_key: self.registry,
@@ -625,8 +625,9 @@ impl Env {
         lp: Pubkey,
         matcher_prog: Pubkey,
         extra: &[AccountMeta],
-    ) -> (Vec<AccountMeta>, Pubkey, Pubkey) {
-        let ctx = Pubkey::new_unique();
+    ) -> (Vec<AccountMeta>, Pubkey, Pubkey, Keypair) {
+        let ctx_kp = Keypair::new();
+        let ctx = ctx_kp.pubkey();
         self.svm
             .set_account(
                 ctx,
@@ -661,11 +662,11 @@ impl Env {
             AccountMeta::new_readonly(self.ledger, false),
             AccountMeta::new_readonly(self.sibling, false),
             AccountMeta::new_readonly(matcher_prog, false),
-            AccountMeta::new(ctx, false),
+            AccountMeta::new(ctx, true),
             AccountMeta::new_readonly(delegate, false),
         ];
         accts.extend_from_slice(extra);
-        (accts, ctx, delegate)
+        (accts, ctx, delegate, ctx_kp)
     }
 
     /// Client path for the LP portfolio: a REAL top-level system `createAccount` of exactly
@@ -680,7 +681,7 @@ impl Env {
         let lp_kp = Keypair::new();
         let lp = lp_kp.pubkey();
         let matcher = self.matcher;
-        let (accts, _, _) = self.init_vault_lp_accounts(signer, lp, matcher, &[]);
+        let (accts, _, _, ctx_kp) = self.init_vault_lp_accounts(signer, lp, matcher, &[]);
         let instructions = vec![
             ComputeBudgetInstruction::request_heap_frame(128 * 1024),
             ComputeBudgetInstruction::set_compute_unit_limit(1_400_000),
@@ -701,7 +702,7 @@ impl Env {
         let tx = Transaction::new_signed_with_payer(
             &instructions,
             Some(&self.payer.pubkey()),
-            &[&self.payer, signer, &lp_kp],
+            &[&self.payer, signer, &lp_kp, &ctx_kp],
             self.svm.latest_blockhash(),
         );
         self.svm
@@ -728,7 +729,8 @@ impl Env {
         lp: Pubkey,
         base_spread_bps: u32,
     ) -> Result<Lp, String> {
-        let ctx = Pubkey::new_unique();
+        let ctx_kp = Keypair::new();
+        let ctx = ctx_kp.pubkey();
         let delegate = Pubkey::find_program_address(
             &[
                 b"matcher",
@@ -802,10 +804,10 @@ impl Env {
                 AccountMeta::new_readonly(self.vault_lp, false),
                 AccountMeta::new(lp, false),
                 AccountMeta::new_readonly(self.matcher, false),
-                AccountMeta::new(ctx, false),
+                AccountMeta::new(ctx, true),
                 AccountMeta::new_readonly(delegate, false),
             ],
-            &[signer],
+            &[signer, &ctx_kp],
         )
         .map(|_| Lp {
             portfolio: lp,
@@ -1358,10 +1360,10 @@ fn issue_684_vault_lp_init_requires_the_lp_portfolio_to_sign() {
     let lp_before = env.svm.get_account(&lp).unwrap().data;
 
     // Unsigned [4]: refused with ExpectedSigner (Custom 6), nothing written.
-    let (mut accts, _, _) = env.init_vault_lp_accounts(&admin, lp, matcher, &[]);
+    let (mut accts, _, _, ctx_kp) = env.init_vault_lp_accounts(&admin, lp, matcher, &[]);
     assert!(accts[4].pubkey == lp && accts[4].is_signer && accts[4].is_writable);
     accts[4].is_signer = false;
-    let r = env.send(ProgInstruction::InitVaultLp { junior_floor_bps: 1_000 }, accts, &[&admin]);
+    let r = env.send(ProgInstruction::InitVaultLp { junior_floor_bps: 1_000 }, accts, &[&admin, &ctx_kp]);
     err_has(&r, PercolatorError::ExpectedSigner);
     assert_eq!(env.market_state().1.materialized_portfolio_count, count_before);
     assert_eq!(env.registry_state()._reserved[0], 0, "registry must stay unbound");
@@ -1369,18 +1371,18 @@ fn issue_684_vault_lp_init_requires_the_lp_portfolio_to_sign() {
     assert_eq!(env.svm.get_account(&lp).unwrap().data, lp_before, "LP portfolio untouched");
 
     // The V19 trailer variant shares the handler: refused the same way.
-    let (mut accts, _, _) = env.init_vault_lp_accounts(&admin, lp, matcher, &[]);
+    let (mut accts, _, _, ctx_kp) = env.init_vault_lp_accounts(&admin, lp, matcher, &[]);
     accts[4].is_signer = false;
     let r = env.send(
         ProgInstruction::InitVaultLpV19 { junior_floor_bps: 1_000, l_launch_x100: 500 },
         accts,
-        &[&admin],
+        &[&admin, &ctx_kp],
     );
     err_has(&r, PercolatorError::ExpectedSigner);
 
     // Same account, signed: binds.
-    let (accts, _, _) = env.init_vault_lp_accounts(&admin, lp, matcher, &[]);
-    env.send(ProgInstruction::InitVaultLp { junior_floor_bps: 1_000 }, accts, &[&admin, &lp_kp])
+    let (accts, _, _, ctx_kp) = env.init_vault_lp_accounts(&admin, lp, matcher, &[]);
+    env.send(ProgInstruction::InitVaultLp { junior_floor_bps: 1_000 }, accts, &[&admin, &lp_kp, &ctx_kp])
         .expect("a signed LP portfolio binds");
     assert_eq!(env.market_state().1.materialized_portfolio_count, count_before + 1);
     assert_eq!(env.asset_rec().vault_lp_portfolio, lp.to_bytes());

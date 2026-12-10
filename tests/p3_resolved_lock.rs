@@ -3242,13 +3242,14 @@ impl World {
         ];
         // 07a1d0eb auto-pin tail: [8] canonical matcher, [9] ctx (w, zeroed, matcher-owned),
         // [10] delegate ["matcher", market, lp, registry, matcher, ctx].
-        let pin_ctx = Pubkey::new_unique();
+        let pin_ctx_kp = Keypair::new();
+        let pin_ctx = pin_ctx_kp.pubkey();
         self.env.svm.set_account(pin_ctx, Account { lamports: 1_000_000_000, data: vec![0; 320], owner: self.matcher_prog, executable: false, rent_epoch: 0 }).unwrap();
         let pin_del = Pubkey::find_program_address(&[b"matcher", m.as_ref(), lp.as_ref(), reg.as_ref(), self.matcher_prog.as_ref(), pin_ctx.as_ref()], &pid).0;
         self.env.svm.set_account(pin_del, Account { lamports: 1_000_000_000, data: vec![], owner: Pubkey::default(), executable: false, rent_epoch: 0 }).unwrap();
         let pin_tail = vec![
             AccountMeta::new_readonly(self.matcher_prog, false),
-            AccountMeta::new(pin_ctx, false),
+            AccountMeta::new(pin_ctx, true),
             AccountMeta::new_readonly(pin_del, false),
         ];
         let up = upgrade.insecure_clone();
@@ -3265,7 +3266,7 @@ impl World {
             if !p3_legacy_bind() {
                 ma.extend(pin_tail.clone());
             }
-            self.p3_send_raw(p3_raw(94, &1_000u16.to_le_bytes()), ma, &[&admin, &lp_kp]).unwrap_or_else(|e| panic!("94 InitVaultLp path A: {}", &e[..e.len().min(500)]));
+            self.p3_send_raw(p3_raw(94, &1_000u16.to_le_bytes()), ma, &[&admin, &lp_kp, &pin_ctx_kp][..if p3_legacy_bind() { 2 } else { 3 }]).unwrap_or_else(|e| panic!("94 InitVaultLp path A: {}", &e[..e.len().min(500)]));
             admin
         };
         // 99 SetVaultLpRisk: skew on (slope/max 1_000 e9), lev step-down off, 1x cap, approve matcher.
@@ -3282,7 +3283,8 @@ impl World {
         // 95 VaultLpSetMatcher (passive kind 0, finite caps) — LEGACY flow only; 07a1d0eb
         // auto-pins the canonical vAMM at 94 and the market trades right away.
         let (ctx, delegate) = if !p3_legacy_bind() { (pin_ctx, pin_del) } else {
-        let ctx = Pubkey::new_unique();
+        let ctx_kp = Keypair::new();
+        let ctx = ctx_kp.pubkey();
         self.env.svm.set_account(ctx, Account { lamports: 1_000_000_000, data: vec![0; 320], owner: self.matcher_prog, executable: false, rent_epoch: 0 }).unwrap();
         let delegate = Pubkey::find_program_address(&[b"matcher", m.as_ref(), lp.as_ref(), reg.as_ref(), self.matcher_prog.as_ref(), ctx.as_ref()], &pid).0;
         self.env.svm.set_account(delegate, Account { lamports: 1_000_000_000, data: vec![], owner: Pubkey::default(), executable: false, rent_epoch: 0 }).unwrap();
@@ -3311,10 +3313,10 @@ impl World {
             AccountMeta::new_readonly(state_pda, false),
             AccountMeta::new(lp, false),
             AccountMeta::new_readonly(mp, false),
-            AccountMeta::new(ctx, false),
+            AccountMeta::new(ctx, true),
             AccountMeta::new_readonly(delegate, false),
         ];
-        self.p3_send_raw(p3_raw(95, &b), metas, &[&up]).unwrap_or_else(|e| panic!("95 VaultLpSetMatcher: {}", &e[..e.len().min(400)]));
+        self.p3_send_raw(p3_raw(95, &b), metas, &[&up, &ctx_kp]).unwrap_or_else(|e| panic!("95 VaultLpSetMatcher: {}", &e[..e.len().min(400)]));
         (ctx, delegate) };
         self.p3 = Some(P3Ctx {
             lp, state_pda, junior, upgrade, program_data, ctx, delegate,

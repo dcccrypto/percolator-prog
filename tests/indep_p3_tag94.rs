@@ -119,15 +119,15 @@ impl T {
 
     fn send(&mut self, metas: Vec<AccountMeta>, signers: &[&Keypair]) -> Result<u64, String> {
         self.env.svm.expire_blockhash();
-        let lp_kp = self
+        // [4] = the LP portfolio, [9] = the auto-pin matcher ctx; both co-sign when we hold the key.
+        let extra: Vec<Keypair> = self
             .lp_kps
             .iter()
-            .find(|k| metas.get(4).map_or(false, |m| m.pubkey == k.pubkey()))
-            .map(|k| k.insecure_clone());
+            .filter(|k| [4usize, 9].iter().any(|&i| metas.get(i).map_or(false, |m| m.pubkey == k.pubkey())))
+            .map(|k| k.insecure_clone())
+            .collect();
         let mut all: Vec<&Keypair> = signers.to_vec();
-        if let Some(k) = lp_kp.as_ref() {
-            all.push(k);
-        }
+        all.extend(extra.iter());
         let ix = Instruction { program_id: self.env.program_id, accounts: metas, data: vec![94, 0xe8, 0x03] }; // floor 1000 bps
         send_raw_tx(&mut self.env.svm, &self.env.payer.insecure_clone(), ix, &all)
     }
@@ -144,11 +144,13 @@ impl T {
 
     /// 07a1d0eb tag 94 tail: [8] canonical matcher, [9] ctx (w, zeroed), [10] delegate.
     fn autopin_tail(&mut self, lp: Pubkey) -> Vec<AccountMeta> {
-        let ctx = Pubkey::new_unique();
+        let ctx_kp = Keypair::new();
+        let ctx = ctx_kp.pubkey();
+        self.lp_kps.push(ctx_kp);
         self.env.svm.set_account(ctx, Account { lamports: 1_000_000_000, data: vec![0; 320], owner: self.matcher, executable: false, rent_epoch: 0 }).unwrap();
         let del = Pubkey::find_program_address(&[b"matcher", self.env.market.as_ref(), lp.as_ref(), self.registry.as_ref(), self.matcher.as_ref(), ctx.as_ref()], &self.env.program_id).0;
         self.env.svm.set_account(del, Account { lamports: 1_000_000_000, data: vec![], owner: Pubkey::default(), executable: false, rent_epoch: 0 }).unwrap();
-        vec![AccountMeta::new_readonly(self.matcher, false), AccountMeta::new(ctx, false), AccountMeta::new_readonly(del, false)]
+        vec![AccountMeta::new_readonly(self.matcher, false), AccountMeta::new(ctx, true), AccountMeta::new_readonly(del, false)]
     }
 
     /// Path B. `junior_signs` false puts [9] in as a non-signer (the tx is still signed by the

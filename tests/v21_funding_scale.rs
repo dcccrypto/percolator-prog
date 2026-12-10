@@ -181,7 +181,8 @@ impl W {
         let pid = self.env.program_id;
         self.env.svm.set_account(lp, Account { lamports: 1_000_000_000, data: vec![0; len], owner: pid, executable: false, rent_epoch: 0 }).unwrap();
         self.lp = lp;
-        let ctx = Pubkey::new_unique();
+        let ctx_kp = Keypair::new();
+        let ctx = ctx_kp.pubkey();
         self.env.svm.set_account(ctx, Account { lamports: 1_000_000_000, data: vec![0; 320], owner: self.matcher, executable: false, rent_epoch: 0 }).unwrap();
         let delegate = Pubkey::find_program_address(
             &[b"matcher", self.env.market.as_ref(), lp.as_ref(), self.registry.as_ref(), self.matcher.as_ref(), ctx.as_ref()],
@@ -201,10 +202,10 @@ impl W {
             AccountMeta::new(self.ledger0, false),
             AccountMeta::new(self.ledger1, false),
             AccountMeta::new_readonly(self.matcher, false),
-            AccountMeta::new(ctx, false),
+            AccountMeta::new(ctx, true),
             AccountMeta::new_readonly(delegate, false),
         ];
-        self.send_raw(raw(94, &2_000u16.to_le_bytes()), metas, &[&signer, &lp_kp]).expect("94 InitVaultLp");
+        self.send_raw(raw(94, &2_000u16.to_le_bytes()), metas, &[&signer, &lp_kp, &ctx_kp]).expect("94 InitVaultLp");
     }
 
     /// 99 SetVaultLpRisk with skew funding ON (slope, max <= max_abs_funding).

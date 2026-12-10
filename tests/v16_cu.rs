@@ -1914,7 +1914,8 @@ impl V16CuEnv {
         maker_account: Pubkey,
         init_data: Vec<u8>,
     ) -> (Pubkey, Pubkey, u64) {
-        let ctx = Pubkey::new_unique();
+        let ctx_kp = Keypair::new();
+        let ctx = ctx_kp.pubkey();
         let delegate = matcher_delegate_key(
             &self.program_id,
             &self.market,
@@ -2023,11 +2024,11 @@ impl V16CuEnv {
                 AccountMeta::new(maker_owner.pubkey(), true),
                 AccountMeta::new_readonly(self.market, false),
                 AccountMeta::new(maker_account, false),
-                AccountMeta::new(ctx, false),
+                AccountMeta::new(ctx, true),
                 AccountMeta::new_readonly(matcher_program, false),
                 AccountMeta::new_readonly(delegate, false),
             ],
-            &[maker_owner],
+            &[maker_owner, &ctx_kp],
         )
         .expect("init matcher context via wrapper InitMatcherCtx");
         (ctx, delegate, cu)
@@ -26825,7 +26826,8 @@ mod p3_vault_lp_skew {
             .unwrap();
         let (vault_lp_state, _) = state::derive_vault_lp_state(&program_id, &market);
         // Tag 94 auto-pins the canonical matcher (tail [8] program, [9] ctx, [10] delegate).
-        let pin_ctx = Pubkey::new_unique();
+        let pin_ctx_kp = Keypair::new();
+        let pin_ctx = pin_ctx_kp.pubkey();
         env.svm
             .set_account(
                 pin_ctx,
@@ -26854,10 +26856,10 @@ mod p3_vault_lp_skew {
                 AccountMeta::new_readonly(own_ledger, false),
                 AccountMeta::new_readonly(sibling_ledger, false),
                 AccountMeta::new_readonly(matcher_program, false),
-                AccountMeta::new(pin_ctx, false),
+                AccountMeta::new(pin_ctx, true),
                 AccountMeta::new_readonly(pin_delegate, false),
             ],
-            &[&admin, &lp_kp],
+            &[&admin, &lp_kp, &pin_ctx_kp],
         )
         .expect("init vault lp (+ auto-pin)");
         // Harness-only state write (no instruction creates a ProgramData account): the mocked
@@ -26902,7 +26904,8 @@ mod p3_vault_lp_skew {
             &[&admin],
         )
         .expect("approve matcher (tag 99)");
-        let ctx = Pubkey::new_unique();
+        let ctx_kp = Keypair::new();
+        let ctx = ctx_kp.pubkey();
         let delegate =
             matcher_delegate_key(&program_id, &market, &lp, &registry, &matcher_program, &ctx);
         env.svm
@@ -26944,10 +26947,10 @@ mod p3_vault_lp_skew {
                 AccountMeta::new_readonly(vault_lp_state, false),
                 AccountMeta::new(lp, false),
                 AccountMeta::new_readonly(matcher_program, false),
-                AccountMeta::new(ctx, false),
+                AccountMeta::new(ctx, true),
                 AccountMeta::new_readonly(delegate, false),
             ],
-            &[&admin],
+            &[&admin, &ctx_kp],
         )
         .expect("vault lp set matcher");
         let junior_src = env.token_account(admin.pubkey(), junior);

@@ -733,7 +733,8 @@ impl Env {
         // #684: the LP portfolio signs tag 94 (D26).
         let lp_kp = self.new_program_account_kp(self.plen);
         let lp = lp_kp.pubkey();
-        let ctx = Pubkey::new_unique();
+        let ctx_kp = Keypair::new();
+        let ctx = ctx_kp.pubkey();
         self.svm
             .set_account(
                 ctx,
@@ -768,7 +769,7 @@ impl Env {
             AccountMeta::new_readonly(self.ledger, false),
             AccountMeta::new_readonly(self.sibling, false),
             AccountMeta::new_readonly(matcher_prog, false),
-            AccountMeta::new(ctx, false),
+            AccountMeta::new(ctx, true),
             AccountMeta::new_readonly(delegate, false),
         ];
         accts.extend_from_slice(extra);
@@ -782,7 +783,7 @@ impl Env {
                 l_launch_x100: l,
             },
         };
-        self.send(ix, accts, &[signer, &lp_kp])
+        self.send(ix, accts, &[signer, &lp_kp, &ctx_kp])
         .map(|_| Lp {
             portfolio: lp,
             owner_key: self.registry,
@@ -806,7 +807,8 @@ impl Env {
         lp: Pubkey,
         base_spread_bps: u32,
     ) -> Result<Lp, String> {
-        let ctx = Pubkey::new_unique();
+        let ctx_kp = Keypair::new();
+        let ctx = ctx_kp.pubkey();
         let delegate = Pubkey::find_program_address(
             &[
                 b"matcher",
@@ -880,10 +882,10 @@ impl Env {
                 AccountMeta::new_readonly(self.vault_lp, false),
                 AccountMeta::new(lp, false),
                 AccountMeta::new_readonly(self.matcher, false),
-                AccountMeta::new(ctx, false),
+                AccountMeta::new(ctx, true),
                 AccountMeta::new_readonly(delegate, false),
             ],
-            &[signer],
+            &[signer, &ctx_kp],
         )
         .map(|_| Lp {
             portfolio: lp,
@@ -3261,7 +3263,7 @@ fn sec2_n2_atomic_launch_bundle_cannot_be_front_run() {
             AccountMeta::new_readonly(env.ledger, false),
             AccountMeta::new_readonly(env.sibling, false),
             AccountMeta::new_readonly(env.matcher, false),
-            AccountMeta::new(ctx, false),
+            AccountMeta::new(ctx, true),
             AccountMeta::new_readonly(delegate, false),
         ]),
         ix(env.pid, ProgInstruction::InitBondTranche { coupon_bps: 800, util_bonus_bps: 0, cooldown_slots: COOLDOWN, cap_bps: 5_000 }, vec![

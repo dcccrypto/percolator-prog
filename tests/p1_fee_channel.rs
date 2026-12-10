@@ -551,7 +551,8 @@ impl Env {
     fn lp(&mut self, deposit: u128, m: MatcherParams) -> Lp {
         let owner = Keypair::new();
         let account = self.portfolio(&owner, deposit);
-        let ctx = Pubkey::new_unique();
+        let ctx_kp = Keypair::new();
+        let ctx = ctx_kp.pubkey();
         let delegate = matcher_delegate_key(
             &self.program_id,
             &self.market,
@@ -627,11 +628,11 @@ impl Env {
                 AccountMeta::new(owner.pubkey(), true),
                 AccountMeta::new_readonly(market, false),
                 AccountMeta::new(account, false),
-                AccountMeta::new(ctx, false),
+                AccountMeta::new(ctx, true),
                 AccountMeta::new_readonly(mp, false),
                 AccountMeta::new_readonly(delegate, false),
             ],
-            &[&owner],
+            &[&owner, &ctx_kp],
         )
         .expect("init matcher ctx");
         Lp {
