@@ -5,7 +5,9 @@
 //!
 //! Economic assertions are kept as upstream states them: the mark moves by at most one window
 //! (`max_accrual_dt_slots`) of capped steps in the push / reading slot, by at most one step in each
-//! later slot, and the short loses at most `(window + 2) * step`. Upstream's mechanism assertions
+//! later slot (ours: one step of the CURRENT mark, because off the canonical path our v2.2 wrapper
+//! re-anchors the cap at the mark; upstream keeps a fixed anchor), and the short loses at most one
+//! window plus the later steps. Upstream's mechanism assertions
 //! (push refused with EngineStale while more than one window behind; staged-target intermediate
 //! state) are SOFT here: they are printed, not asserted, because this fork may bound the move by
 //! a different mechanism.
@@ -167,6 +169,7 @@ fn v16_attack_authority_target_after_idle_slots_catches_up_at_most_one_window() 
         push_slot.effective_price
     );
     let mut mark = push_slot.effective_price;
+    let mut later_bound: u64 = 0;
     for next in slot + 1..=slot + 2 {
         env.svm.warp_to_slot(next);
         crank_to(&mut env, long, next);
@@ -174,8 +177,13 @@ fn v16_attack_authority_target_after_idle_slots_catches_up_at_most_one_window() 
         let moved = after.effective_price as i128 - mark as i128;
         println!("LATER SLOT {next}: mark {mark} -> {} moved={moved} step={step}", after.effective_price);
         assert!(moved > 0, "the mark keeps moving toward the pushed target");
+        // Ours (v2.2 band wrapper, v16_program.rs crank_accrue_asset_view): off the canonical
+        // path the cap anchor is the current mark, so a later slot moves at most cap x mark
+        // (upstream keeps the anchor fixed for the target's lifetime). Not part of f6d0bc57.
+        let mark_step = mark * cap_bps / 10_000 + 1;
+        later_bound += mark_step;
         assert!(
-            moved as u64 <= step,
+            moved as u64 <= mark_step,
             "a later slot moves the mark by at most one capped step: {mark} -> {}",
             after.effective_price
         );
@@ -185,10 +193,10 @@ fn v16_attack_authority_target_after_idle_slots_catches_up_at_most_one_window() 
     println!(
         "SHORT VALUE: before={value_before} after={value_after} loss={} bound={}",
         value_before - value_after,
-        (window + 2) * step
+        window * step + later_bound
     );
     assert!(
-        value_after > 0 && value_before - value_after <= ((window + 2) * step) as i128,
+        value_after > 0 && value_before - value_after <= (window * step + later_bound) as i128,
         "the short loses at most one window and two steps: {value_before} -> {value_after}"
     );
 }
@@ -303,8 +311,10 @@ fn v16_attack_fresh_reading_after_idle_slots_catches_up_at_most_one_window() {
         let moved = after.effective_price as i128 - mark as i128;
         println!("LATER SLOT {next}: mark {mark} -> {} moved={moved} step={step}", after.effective_price);
         assert!(moved > 0, "the mark keeps moving toward the reading");
+        // Ours: later-slot cap is relative to the current mark (see the authority test).
+        let mark_step = mark * config.max_price_move_bps_per_slot / 10_000 + 1;
         assert!(
-            moved as u64 <= step,
+            moved as u64 <= mark_step,
             "a later slot moves the mark by at most one capped step: {mark} -> {}",
             after.effective_price
         );
