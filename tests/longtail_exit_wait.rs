@@ -1469,7 +1469,7 @@ impl Env {
 }
 
 // =====================================================================================================
-// JOBGATE: tests for the in-transaction OPEN GATE (spot proof + 50 bps band on a DEX-pinned asset).
+// JOBGATE: tests for the in-transaction OPEN GATE (spot proof + `ds::SPOT_GATE_BPS` band (30 bps, D7) on a DEX-pinned asset).
 // Written BEFORE the program change (RED against the base binary). Design: ~/jobs-1209/jobgate/DESIGN.md.
 // Raw codes are used so this file compiles against the current program.
 // =====================================================================================================
@@ -1478,8 +1478,8 @@ use percolator_prog::{depth_src_v22 as ds, growth_v19};
 use std::str::FromStr;
 
 const TAKER_CAP: u64 = 30_000_000_000; // $30k margin (as j45)
-const C_REFUSED_UNAVAILABLE: &str = "Custom(150)"; // SpotGateUnavailable
-const C_REFUSED_DIVERGENCE: &str = "Custom(151)"; // SpotMarkDivergence
+const C_REFUSED_UNAVAILABLE: &str = "Custom(162)"; // SpotGateUnavailable
+const C_REFUSED_DIVERGENCE: &str = "Custom(163)"; // SpotMarkDivergence
 const TS0: i64 = 1_800_000_000;
 const WSOL: &str = "So11111111111111111111111111111111111111112";
 const PYTH_PINNED: &str = "7UVimffxr9ow1uXYxsr4LHAcV58mLzhmwaeKvJ1pjLiE";
@@ -1988,7 +1988,7 @@ fn expect_fills(env: &Env, r: &Result<(), String>, t: &Trader, pos_before: i128,
 // LT-1 helpers
 // =====================================================================================================
 const C104: &str = "Custom(104)"; // PriceBandPinned
-const C150: &str = "Custom(150)"; // SpotGateUnavailable
+const C150: &str = "Custom(162)"; // SpotGateUnavailable (was 150 before the #840 renumber)
 
 fn stair(s: &mut Scn, target: u64) {
     s.tick_mark(Some(target));
@@ -2066,7 +2066,7 @@ fn pinned(label: &str) -> Pin {
     let lp = lp_of(&s);
     let pool = s.pool;
     let p_last = s.env.eff_price();
-    assert_eq!(p_last % 200, 0, "setup: P_last divisible by 200 so +-50 bps is an exact e6 integer");
+    assert_eq!(p_last % 1000, 0, "setup: P_last divisible by 1000 so +-30 bps is an exact e6 integer");
     Pin { s, lp, pool, p_last }
 }
 
@@ -2178,7 +2178,8 @@ fn lt1_adverse_close_allowed() {
 // 4
 // =====================================================================================================
 #[test]
-fn lt1_boundary_50bps() {
+fn lt1_boundary_gate_bps() {
+    let g = percolator_prog::depth_src_v22::SPOT_GATE_BPS as u64;
     let mut c = pinned("lt1-4");
     let (tl, ql) = c.open(2 * OPEN_USD, true);
     let (ts, qs) = c.open(2 * OPEN_USD, false);
@@ -2187,26 +2188,26 @@ fn lt1_boundary_50bps() {
     let dn = |bps: u64| p * (10_000 - bps) / 10_000;
     let proof = c.proof();
     // long: spot below P_last
-    for (name, spot) in [("long: -51 bps", dn(51)), ("long: -50 bps - 1e-6", dn(50) - 1), ("long: -100 bps", dn(100))] {
+    for (name, spot) in [("long: -(g+1) bps", dn(g + 1)), ("long: -g bps - 1e-6", dn(g) - 1), ("long: -2g bps", dn(2 * g))] {
         let r = c.try_reduce(&tl, -(ql / 2), spot, &proof);
         expect_refused(&c.s.env, &r, C104, &tl, ql, name);
     }
-    let r = c.try_reduce(&tl, -(ql / 2), dn(50), &proof);
-    expect_fills(&c.s.env, &r, &tl, ql, -(ql / 2), "long: exactly -50 bps fills");
+    let r = c.try_reduce(&tl, -(ql / 2), dn(g), &proof);
+    expect_fills(&c.s.env, &r, &tl, ql, -(ql / 2), "long: exactly -g bps fills");
     // short: spot above P_last
-    for (name, spot) in [("short: +51 bps", up(51)), ("short: +50 bps + 1e-6", up(50) + 1), ("short: +100 bps", up(100))] {
+    for (name, spot) in [("short: +(g+1) bps", up(g + 1)), ("short: +g bps + 1e-6", up(g) + 1), ("short: +2g bps", up(2 * g))] {
         let r = c.try_reduce(&ts, -(qs / 2), spot, &proof);
         expect_refused(&c.s.env, &r, C104, &ts, qs, name);
     }
-    let r = c.try_reduce(&ts, -(qs / 2), up(50), &proof);
-    expect_fills(&c.s.env, &r, &ts, qs, -(qs / 2), "short: exactly +50 bps fills");
+    let r = c.try_reduce(&ts, -(qs / 2), up(g), &proof);
+    expect_fills(&c.s.env, &r, &ts, qs, -(qs / 2), "short: exactly +g bps fills");
 }
 
 // =====================================================================================================
 // 5
 // =====================================================================================================
 #[test]
-fn lt1_close_without_proof_150() {
+fn lt1_close_without_proof_162() {
     let mut c = pinned("lt1-5");
     let (t, q) = c.open(2 * OPEN_USD, true);
     let p = c.p_last;
@@ -2650,19 +2651,19 @@ fn lt1_mid_range_favourable_104() {
     let mut c = pinned_with(growth_params(), Kind::PumpWsol, "lt1-c");
     let (t, q) = c.open(2 * OPEN_USD, true);
     let p = c.p_last;
-    // range ~[0.988 P, 0.996 P]: width 80 bps, midpoint 0.992 P = 80 bps below P_last (> g = 50 bps)
+    // range ~[0.992 P, 0.9975 P]: width 55 bps, midpoint 0.99475 P = 52.5 bps below P_last (> g = 30 bps)
     c.s.tick();
-    let lo_est = set_range(&mut c, p * 988 / 1000, p * 996 / 1000);
-    let hi = p * 996 / 1000;
-    println!("LT1-C range ~[{lo_est}, {hi}] mid={} P_last={p} band_lo={}", (lo_est + hi) / 2, p * 995 / 1000);
-    assert!((lo_est + hi) / 2 < p * 995 / 1000, "setup: midpoint more than g below P_last");
-    assert!((hi - lo_est) * 10_000 <= 2 * p * 50, "setup: width <= 2g");
+    let lo_est = set_range(&mut c, p * 992 / 1000, p * 9975 / 10000);
+    let hi = p * 9975 / 10000;
+    println!("LT1-C range ~[{lo_est}, {hi}] mid={} P_last={p} band_lo={}", (lo_est + hi) / 2, p * 997 / 1000);
+    assert!((lo_est + hi) / 2 < p * 997 / 1000, "setup: midpoint more than g below P_last");
+    assert!((hi - lo_est) * 10_000 <= 2 * p * 30, "setup: width <= 2g");
     let proof = c.proof();
     let r = c.reduce_now(&t, -q, &[]);
     expect_refused(&c.s.env, &r, C150, &t, q, "mid-range, long close, no proof");
     let r = c.reduce_now(&t, -q, &proof);
-    expect_refused(&c.s.env, &r, C104, &t, q, "range [0.988P,0.996P], mid > g below P_last, long close with proof");
-    // control: fees claimed -> the point spot 0.996 P is inside the band -> the same close fills
+    expect_refused(&c.s.env, &r, C104, &t, q, "range [0.992P,0.9975P], mid > g below P_last, long close with proof");
+    // control: fees claimed -> the point spot 0.9975 P is inside the band -> the same close fills
     c.s.env.set_pump_fees(&c.pool, 0, 0);
     let r = c.reduce_now(&t, -q, &proof);
     expect_fills(&c.s.env, &r, &t, q, -q, "control: fees claimed (range == point inside band), long close");
@@ -2677,8 +2678,8 @@ fn lt1_no_hold_when_mark_inside_range() {
     // vault spot 0.999 P, unclaimed creator fees 0.45% of the vault: range ~[0.9945 P, 0.999 P]
     let hi = p * 999 / 1000;
     let lo_est = set_range(&mut c, p * 9945 / 10_000, hi);
-    println!("LT1-NOHOLD range ~[{lo_est}, {hi}] P_last={p} band_lo={}", p * 995 / 1000);
-    assert!(lo_est < p * 995 / 1000 && hi >= p * 995 / 1000, "setup: lo just outside, hi inside the band");
+    println!("LT1-NOHOLD range ~[{lo_est}, {hi}] P_last={p} band_lo={}", p * 997 / 1000);
+    assert!(lo_est < p * 997 / 1000 && hi >= p * 997 / 1000, "setup: lo just outside, hi inside the band");
     // keeper keeps pushing P every slot (mode 2), cranking everyone
     for _ in 0..3 {
         c.s.tick();
@@ -2708,7 +2709,7 @@ fn lt1_mid_width_open_then_exit_judged_at_mid() {
     // spot moves: range ~[0.988 P, 0.996 P], midpoint 0.992 P
     c.s.tick();
     c.s.env.set_pump_fees(&c.pool, 0, 0);
-    let hi = p * 996 / 1000;
+    let hi = p * 9975 / 10000;
     let lo_est = set_range(&mut c, p * 988 / 1000, hi);
     println!("LT1-MIDWIDTH exit range ~[{lo_est}, {hi}] mid={} P_last={p}", (lo_est + hi) / 2);
     assert_eq!(c.s.env.eff_price(), p, "setup: P_last has not moved");
@@ -2786,8 +2787,8 @@ fn lt1_wide_range_fallback_documented() {
     let r = c.reduce_now(&opener, qo, &proof);
     println!("LT1-D open on the wide range: {}", code_of(&r).map(|x| format!("Custom({x})")).unwrap_or_else(|| err_string(&r)));
     assert!(
-        matches!(code_of(&r), Some(150) | Some(151)),
-        "open on a wide (300 bps) range must be refused 151/150, got {}",
+        matches!(code_of(&r), Some(162) | Some(163)),
+        "open on a wide (300 bps) range must be refused 163/162, got {}",
         err_string(&r)
     );
     assert_eq!(c.s.env.position(opener.portfolio), 0, "a refused open changes nothing");

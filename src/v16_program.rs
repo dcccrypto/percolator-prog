@@ -51667,7 +51667,7 @@ pub mod processor {
     /// * the mark lags its target on the closer's favourable side (`target < P_last` for a long,
     ///   `>` for a short): `PriceBandPinned` (104, "Price catching up"), as band markets;
     /// * the proof does not name the pinned accounts (`keys_ok`), or prices another asset:
-    ///   `SpotGateUnavailable` (150); the client must pass the pin's public keys;
+    ///   `SpotGateUnavailable` (162); the client must pass the pin's public keys;
     /// * the pinned pool's whole spot range is more than `SPOT_GATE_BPS` on the closer's favourable
     ///   side of `P_last` (`depth_src_v22::spot_exit_favourable`): `PriceBandPinned` (104).
     /// It never refuses: a non-reducing fill, an unpinned / `Off` / `Closed` asset, a proof with the

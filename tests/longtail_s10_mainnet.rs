@@ -1506,8 +1506,8 @@ use percolator_prog::{depth_src_v22 as ds, growth_v19};
 use std::str::FromStr;
 
 const TAKER_CAP: u64 = 30_000_000_000; // $30k margin (as j45)
-const C_REFUSED_UNAVAILABLE: &str = "Custom(150)"; // SpotGateUnavailable
-const C_REFUSED_DIVERGENCE: &str = "Custom(151)"; // SpotMarkDivergence
+const C_REFUSED_UNAVAILABLE: &str = "Custom(162)"; // SpotGateUnavailable
+const C_REFUSED_DIVERGENCE: &str = "Custom(163)"; // SpotMarkDivergence
 const TS0: i64 = 1_800_000_000;
 const WSOL: &str = "So11111111111111111111111111111111111111112";
 const PYTH_PINNED: &str = "7UVimffxr9ow1uXYxsr4LHAcV58mLzhmwaeKvJ1pjLiE";
