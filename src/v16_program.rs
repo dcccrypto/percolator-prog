@@ -2147,20 +2147,6 @@ VaultLpMultiAssetMarket,
         /// CPI fill, nor for a forced close. Custom(140); 139 is #820's
         /// `MaxFrontBpsInvalid`. SDK agent: `OracleStaleOpen = 140`.
         OracleStaleOpen = 140,
-        /// jobgate (in-transaction OPEN gate): a fill that OPENS risk for a side that chose it
-        /// (`fill_opens_position`, the #831 sides) on an asset whose depth is DEX-pinned (tag 123)
-        /// did not carry a usable spot proof: none, a depth-source / pool / vault / Pyth account
-        /// that does not match the pin, an unusable pool (zero reserve, swaps disabled), a
-        /// WSOL-quoted pin whose Pyth SOL/USD push feed is older than 60 s, or an arithmetic
-        /// overflow. Also a pinned asset before its first depth reading (no κ·depth cap yet), and
-        /// on a mainnet build any asset that ever had depth but has no DEX pin.
-        /// Never returned for a reduce, close, withdraw, liquidation or forced close.
-        /// Custom(150); 141-144 are #832's beta-gate codes. SDK: `SpotGateUnavailable = 150`.
-        SpotGateUnavailable = 150,
-        /// jobgate: the pinned pool's live spot is more than `depth_src_v22::SPOT_GATE_BPS` away
-        /// from the price the opening fill books at (`effective_price`). Exits are never refused.
-        /// Custom(151). SDK: `SpotMarkDivergence = 151`.
-        SpotMarkDivergence = 151,
         /// audit3 D1: RETIRE (tag 65 ASSET_ACTION_RETIRE) of an asset k>0 refused because the asset
         /// still carries an unclaimed creator-fee pot (`creator_fee_claimable_atoms != 0`) that a
         /// live admin, or a recorded payee, can still claim through tag 90. Claim it first (tag 90),
@@ -2174,9 +2160,24 @@ VaultLpMultiAssetMarket,
         /// #840) and 160 is prog#842's `CreatorFeePotOutstanding`; see ops ledger
         /// v22-allocations.md 2026-12-10. SDK agent: `LpVaultRedemptionStale = 161`.
         LpVaultRedemptionStale = 161,
+        /// jobgate (in-transaction OPEN gate): a fill that OPENS risk for a side that chose it
+        /// (`fill_opens_position`, the #831 sides) on an asset whose depth is DEX-pinned (tag 123)
+        /// did not carry a usable spot proof: none, a depth-source / pool / vault / Pyth account
+        /// that does not match the pin, an unusable pool (zero reserve, swaps disabled), a
+        /// WSOL-quoted pin whose Pyth SOL/USD push feed is older than 60 s, or an arithmetic
+        /// overflow. Also a pinned asset before its first depth reading (no κ·depth cap yet), and
+        /// on a mainnet build any asset that ever had depth but has no DEX pin.
+        /// Never returned for a reduce, close, withdraw, liquidation or forced close.
+        /// Custom(162): 141-153 are #832's beta-gate codes, 160/161 are #842/#843 (ops ledger
+        /// v22-allocations.md 2026-12-10). SDK: `SpotGateUnavailable = 162`.
+        SpotGateUnavailable = 162,
+        /// jobgate: the pinned pool's live spot is more than `depth_src_v22::SPOT_GATE_BPS` away
+        /// from the price the opening fill books at (`effective_price`). Exits are never refused.
+        /// Custom(163). SDK: `SpotMarkDivergence = 163`.
+        SpotMarkDivergence = 163,
     }
-    const _: () = assert!(PercolatorError::SpotGateUnavailable as u32 == 150);
-    const _: () = assert!(PercolatorError::SpotMarkDivergence as u32 == 151);
+    const _: () = assert!(PercolatorError::SpotGateUnavailable as u32 == 162);
+    const _: () = assert!(PercolatorError::SpotMarkDivergence as u32 == 163);
     const _: () = assert!(PercolatorError::LpVaultRedemptionStale as u32 == 161);
     const _: () = assert!(PercolatorError::CloseSlabAuxRentOpen as u32 == 137);
     const _: () = assert!(PercolatorError::CreatorFeePotOutstanding as u32 == 160);

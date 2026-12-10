@@ -1484,8 +1484,8 @@ use percolator_prog::{depth_src_v22 as ds, growth_v19};
 use std::str::FromStr;
 
 const TAKER_CAP: u64 = 30_000_000_000; // $30k margin (as j45)
-const C_REFUSED_UNAVAILABLE: &str = "Custom(150)"; // SpotGateUnavailable
-const C_REFUSED_DIVERGENCE: &str = "Custom(151)"; // SpotMarkDivergence
+const C_REFUSED_UNAVAILABLE: &str = "Custom(162)"; // SpotGateUnavailable
+const C_REFUSED_DIVERGENCE: &str = "Custom(163)"; // SpotMarkDivergence
 const TS0: i64 = 1_800_000_000;
 const WSOL: &str = "So11111111111111111111111111111111111111112";
 const PYTH_PINNED: &str = "7UVimffxr9ow1uXYxsr4LHAcV58mLzhmwaeKvJ1pjLiE";
@@ -1997,7 +1997,7 @@ fn gate_open_refused_spot_above_and_below() {
         s.tick();
         s.env.set_spot(&pool, spot);
         s.env.assert_pinned(name);
-        // clean RED line on a binary without the gate: the same open with NO proof is refused 150.
+        // clean RED line on a binary without the gate: the same open with NO proof is refused 162.
         let r0 = s.env.trade_with_tail(&t, &lp, q, &[]);
         expect_refused(&s.env, &r0, C_REFUSED_UNAVAILABLE, &t, 0, &format!("{name} long open, no proof"));
         let proof = s.env.proof(&pool);
@@ -2091,7 +2091,7 @@ fn gate_boundary_50bps() {
     let r = s.env.trade_with_tail(&t, &lp, q, &[]);
     expect_refused(&s.env, &r, C_REFUSED_UNAVAILABLE, &t, 0, "boundary: exactly P_last, no proof");
 
-    // (label, spot_e6, fills?)  Exactly 50 bps passes; one e6 step past it (spot +-1) is 151.
+    // (label, spot_e6, fills?)  Exactly 50 bps passes; one e6 step past it (spot +-1) is 163.
     let cases: Vec<(&str, u64, bool)> = vec![
         ("+50 bps exactly", up(50), true),
         ("-50 bps exactly", dn(50), true),
@@ -2218,7 +2218,7 @@ fn gate_depth_cap_refuses_over_cap_open_and_allows_exit() {
     let t0 = s.trader();
     s.tick();
     // control that is live on every binary: the same over-cap open with NO proof. A binary without the
-    // gate clips it by kappa*depth; a gated one refuses it (150). Either way the position is <= cap.
+    // gate clips it by kappa*depth; a gated one refuses it (162). Either way the position is <= cap.
     let r0 = s.env.trade_with_tail(&t0, &lp, big, &[]);
     let pos0 = s.env.position(t0.portfolio);
     println!("GATE_OUT [t5 over-cap open $200, no proof] result={} position={pos0} cap={capq}", err_string(&r0).chars().take(60).collect::<String>());
@@ -2284,19 +2284,19 @@ fn gate_wsol_pyth_fresh_ok_stale_refused() {
     let r = s.env.trade_with_tail(&t, &lp, q, &s.env.proof(&pool));
     expect_fills(&s.env, &r, &t, 0, q, "Pyth age 60 s");
     let pos = q;
-    // age 61 s: refused 150
+    // age 61 s: refused 162
     s.tick();
     s.env.set_pyth_at(pinned_addr, feed_id(), TS0 - 61);
     let r = s.env.trade_with_tail(&t, &lp, q, &s.env.proof(&pool));
     expect_refused(&s.env, &r, C_REFUSED_UNAVAILABLE, &t, pos, "Pyth age 61 s");
-    // fresh data at a DIFFERENT address in the pyth slot: refused 150
+    // fresh data at a DIFFERENT address in the pyth slot: refused 162
     s.tick();
     s.env.set_pyth_at(pinned_addr, feed_id(), TS0);
     let elsewhere = fresh_key();
     s.env.set_pyth_at(elsewhere, feed_id(), TS0);
     let r = s.env.trade_with_tail(&t, &lp, q, &tail_with(elsewhere));
     expect_refused(&s.env, &r, C_REFUSED_UNAVAILABLE, &t, pos, "fresh Pyth at the wrong address");
-    // wrong feed id at the pinned address: refused 150
+    // wrong feed id at the pinned address: refused 162
     s.tick();
     let mut wrong = feed_id();
     wrong[31] ^= 1;
@@ -2826,13 +2826,13 @@ fn gate_batch_trade_cpi_open_gated_exit_allowed() {
         let r = s.env.batch_with_tail(&t, &lp, q, fee, &proof);
         println!("GATE_BATCH fee={fee} open proof spot+3% -> {}", err_string(&r).chars().take(90).collect::<String>());
         expect_refused(&s.env, &r, C_REFUSED_DIVERGENCE, &t, pos0, &format!("batch open, proof, spot +3% (fee {fee})"));
-        // (c) proof, spot == P_last: may be refused by a pre-existing growth rule, never 150/151
+        // (c) proof, spot == P_last: may be refused by a pre-existing growth rule, never 162/163
         s.tick();
         s.env.set_spot(&pool, p_last);
         let r = s.env.batch_with_tail(&t, &lp, q, fee, &proof);
         let c = code_of(&r);
         println!("GATE_BATCH fee={fee} open proof spot==P_last -> {} (code {:?}, position {})", err_string(&r).chars().take(90).collect::<String>(), c, s.env.position(t.portfolio));
-        assert!(c != Some(150) && c != Some(151), "in-band open with proof must not be gate-refused: {}", err_string(&r));
+        assert!(c != Some(162) && c != Some(163), "in-band open with proof must not be gate-refused: {}", err_string(&r));
     }
     // (d) reduce-only leg of a pre-pin position, no proof, spot +10%
     s.tick();
@@ -2915,7 +2915,7 @@ fn gate_pinned_before_first_depth_reading_refuses_opens() {
     assert!(!growth_v19::depth_ever(g.depth_source), "setup: still no depth reading");
     assert_eq!(s.env.eff_price(), s.env.eff_price());
     let proof = s.env.proof(&pool);
-    // valid proof, spot == P_last: still refused 150, long and short
+    // valid proof, spot == P_last: still refused 162, long and short
     let r = s.env.trade_with_tail(&t_new, &lp, q, &proof);
     expect_refused(&s.env, &r, C_REFUSED_UNAVAILABLE, &t_new, 0, "no depth yet: long open with valid in-band proof");
     let r = s.env.trade_with_tail(&t_new, &lp, -q, &proof);
@@ -3036,10 +3036,10 @@ fn gate_ab_toxic_attack_old_vs_new() {
     assert!(b.open.is_ok() && b.open_pos > 0, "BASE: the stale-price open must fill: {}", err_string(&b.open));
     assert!(b.caught_up && matches!(b.close, Some(Ok(()))), "BASE: attacker closes after catch-up");
     assert!(b.att_delta > 0, "BASE: attacker gain must be > 0, got {}", b.att_delta);
-    // HEAD: refused 151, nothing moves for the attacker, exits work
+    // HEAD: refused 163, nothing moves for the attacker, exits work
     match &h.open {
         Ok(()) => panic!("HEAD: stale-price open FILLED"),
-        Err(e) => assert!(e.contains(C_REFUSED_DIVERGENCE), "HEAD: expected 151, got {e}"),
+        Err(e) => assert!(e.contains(C_REFUSED_DIVERGENCE), "HEAD: expected 163, got {e}"),
     }
     assert_eq!(h.open_pos, 0, "HEAD: refused open changes nothing");
     assert!(h.bystander_close.is_ok(), "HEAD: a pre-existing position still closes during the divergence: {}", err_string(&h.bystander_close));
