@@ -32381,6 +32381,16 @@ pub mod processor {
             // after that collection so the reward calculation below sees liquidation proceeds,
             // never the old maintenance obligation.
             let insurance_before = group.header.insurance.get();
+            // A1-04 r2 (council port74d r1 HIGH 1): the account's money scalars before a Liquidate
+            // plan, so an S1(a)-refused liquidation committed below (accrual case) is checked to
+            // have moved nothing of the account.
+            let liq_scalars_before = liq_legs_before.as_ref().map(|_| {
+                (
+                    portfolio.header.capital.get(),
+                    portfolio.header.pnl.get(),
+                    portfolio.header.fee_credits.get(),
+                )
+            });
             // v2.2: rent charged inside this action is the vault LP's claim, not a fee.
             let rent_unrouted_before = group.rent_unrouted_total().map_err(map_v16_error)?;
             // bigtest-2026-11-05 finding 2: a liquidation is matched against the market's bound
@@ -32450,7 +32460,26 @@ pub mod processor {
                     }
                 }
                 Ok(result) => Some(result),
-                Err(V16Error::NonProgress) if market_accrual_performed => None,
+                Err(V16Error::NonProgress) if market_accrual_performed => {
+                    // A1-04 r2 (council port74d r1 HIGH 1, Lean: a refused step moves nothing): the
+                    // crank's own accrual is committed, so a Liquidate plan the engine refused (S1(a):
+                    // solvent, no counterparty took it) must have left the account and insurance as
+                    // they were. The engine decides S1(a) before any mutation; if anything moved
+                    // anyway, revert the whole instruction instead of committing it.
+                    if let (Some(legs), Some((capital, pnl, fee_credits))) =
+                        (liq_legs_before.as_ref(), liq_scalars_before)
+                    {
+                        if group.header.insurance.get() != insurance_before
+                            || portfolio.header.capital.get() != capital
+                            || portfolio.header.pnl.get() != pnl
+                            || portfolio.header.fee_credits.get() != fee_credits
+                            || *legs != snapshot_effective_legs_view(&group, &portfolio)
+                        {
+                            return Err(PercolatorError::EngineNonProgress.into());
+                        }
+                    }
+                    None
+                }
                 Err(V16Error::NonProgress)
                     if maintenance_collected
                         && group.header.insurance.get() == insurance_before
