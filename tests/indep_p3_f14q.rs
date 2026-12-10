@@ -3392,7 +3392,10 @@ fn s15_build() -> (P3, (Keypair, Pubkey), (Keypair, Pubkey)) {
     for _ in 0..9 {
         m = m * 10_450 / 10_000;
         MARK.with(|c| c.set(m));
-        let s = w.slot() + 520; w.env.svm.warp_to_slot(s); w.push(m); let _ = w.crank(tp);
+        // INV-045: push first (asset current), then the 520 slots pass in two in-window halves,
+        // accrued through the still-flat U (as in `c7_world`).
+        w.push(m);
+        for _ in 0..2 { let s = w.slot() + 260; w.env.svm.warp_to_slot(s); w.push(m); let _ = w.crank(upf); }
     }
     for _ in 0..3 { let s = w.slot() + 1; w.env.svm.warp_to_slot(s); let _ = w.crank(lp); }
     s15_dump(&w, "after T's win");
