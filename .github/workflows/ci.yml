@@ -173,6 +173,61 @@ jobs:
         working-directory: percolator-prog
         run: ./scripts/vol-profile-off-bytecheck.sh
 
+  # =========================================================================================
+  # #831 Kani harnesses on every PR (council prog831-r5 note 1). kani-nightly.yml is
+  # manual-dispatch only, so before this job nothing ran these proofs on a PR. Cheap: only the
+  # #831 exit-classification / open-staleness harnesses (kani_v22_831_*) and the 2 ported upstream
+  # composite-epoch harnesses; the long proofs stay nightly. Fails on any VERIFICATION FAILED.
+  # Local: cargo kani --tests --features devnet --harness kani_v22_831_ ...
+  # =========================================================================================
+  kani-831:
+    name: Kani #831 open-staleness harnesses
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      KANI_VERSION: "0.67.0"
+    steps:
+      - name: checkout percolator-prog
+        uses: actions/checkout@v4
+        with: { path: percolator-prog }
+      - name: load canonical deployed refs
+        id: refs
+        run: grep -E '^[A-Z_]+=' percolator-prog/ci/deployed-refs.env >> "$GITHUB_OUTPUT"
+      - name: checkout engine (path dependency, pinned to ENGINE_CI_SIBLING)
+        uses: actions/checkout@v4
+        with: { repository: dcccrypto/percolator, path: percolator, ref: '${{ steps.refs.outputs.ENGINE_CI_SIBLING }}', token: '${{ secrets.GITHUB_TOKEN }}' }
+      - uses: dtolnay/rust-toolchain@stable
+      - name: cache kani
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+            ~/.kani
+          key: kani-${{ env.KANI_VERSION }}-${{ runner.os }}-v1
+      - name: install kani ${{ env.KANI_VERSION }}
+        run: |
+          if ! cargo kani --version 2>/dev/null | grep -q "$KANI_VERSION"; then
+            cargo install --locked kani-verifier --version "$KANI_VERSION"
+          fi
+          cargo kani setup
+          cargo kani --version
+      - name: run the #831 harnesses
+        working-directory: percolator-prog
+        run: |
+          echo "prog HEAD: $(git rev-parse HEAD)"
+          echo "engine HEAD: $(git -C ../percolator rev-parse HEAD)"
+          set -o pipefail
+          cargo kani --tests --features devnet \
+            --harness kani_v22_831_ \
+            --harness kani_v16_composite_oracle_epochs_are_exactly_coherent \
+            --harness kani_v16_empty_composite_epoch_is_invalid 2>&1 | tee "$RUNNER_TEMP/kani831.log"
+          if grep -q "VERIFICATION FAILED" "$RUNNER_TEMP/kani831.log"; then
+            echo "::error::a #831 Kani harness reported VERIFICATION FAILED"
+            exit 1
+          fi
+          grep -q "VERIFICATION:- SUCCESSFUL" "$RUNNER_TEMP/kani831.log"
+
   test:
     name: build + test
     runs-on: ubuntu-latest
