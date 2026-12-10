@@ -728,6 +728,62 @@ fn p2b_tag104_refuses_a_lagging_or_stale_mark() {
     assert!(f.leg(&target).is_none(), "fresh, unmoved mark: closed at the mark");
 }
 
+/// J1 / D6: during a keeper HOLD (no push) the ADL wind-down force-close pauses once the mark is more than
+/// 150 slots old (OracleStale, 27): by design, no forced close at a stale mark. At exactly 150 it still runs, and a
+/// push (a new clamp band edge, or the K-3 snap) resumes it. Liquidation, close, reduce and withdraw are not
+/// affected (tests/job1_held_mark_open.rs).
+#[test]
+fn job1_tag104_pauses_in_a_hold_past_150_slots_and_resumes_on_a_push() {
+    // The bound is the #831 open bound's twin: literal 150 here so a drifted constant fails this test.
+    assert_eq!(state::ADL_WIND_DOWN_MAX_MARK_AGE_SLOTS, 150, "tag 104 mark-age bound");
+    let mut f = fork();
+    let target = f.side_legs(SideV16::Short)[0];
+    f.wind_down_settled(&target).expect("arm");
+    f.warp(state::ADL_WIND_DOWN_DEFAULT_MAX_EPISODE_SLOTS as u64);
+    f.push_same_mark();
+    for _ in 0..256 {
+        if f.group().assets[0].slot_last >= f.clock.slot {
+            break;
+        }
+        let _ = f.crank(&target);
+        f.push_same_mark();
+    }
+    assert_eq!(f.group().assets[0].slot_last, f.clock.slot, "asset caught up to the clock");
+    let leg0 = f.leg(&target);
+    assert!(leg0.is_some());
+
+    // (a) HOLD, exactly 150 slots since the last push: the age bound is `> 150`, so it still closes.
+    let mut edge = fork_clone_state(&f);
+    edge.warp(150);
+    edge.wind_down_settled(&target).expect("age exactly 150 is not stale");
+    assert!(edge.leg(&target).is_none(), "closed at age 150");
+
+    // (b) HOLD, 151 slots: refused with OracleStale, nothing moves.
+    let mut hold = fork_clone_state(&f);
+    hold.warp(151);
+    let r = hold.wind_down_settled(&target);
+    assert_eq!(custom(&r), Some(E_ORACLE_STALE), "hold past 150 slots: wind-down paused: {r:?}");
+    assert_eq!(hold.leg(&target), leg0, "nothing moved");
+    // A longer hold stays refused.
+    hold.warp(1_000);
+    let r = hold.wind_down_settled(&target);
+    assert_eq!(custom(&r), Some(E_ORACLE_STALE), "a longer hold stays paused: {r:?}");
+    assert_eq!(hold.leg(&target), leg0);
+
+    // (c) The keeper pushes again (a NEW clamp edge or the snap; the same mark keeps the price unmoved so the
+    // only change is the push): the wind-down resumes.
+    hold.push_same_mark();
+    for _ in 0..256 {
+        if hold.group().assets[0].slot_last >= hold.clock.slot {
+            break;
+        }
+        let _ = hold.crank(&target);
+        hold.push_same_mark();
+    }
+    hold.wind_down_settled(&target).expect("resumes after a push");
+    assert!(hold.leg(&target).is_none(), "closed after the push re-armed the mark");
+}
+
 /// A second fork carrying the CURRENT state of `f` (accounts, clock, obs sequence).
 fn fork_clone_state(f: &Fork) -> Fork {
     let mut g = fork();

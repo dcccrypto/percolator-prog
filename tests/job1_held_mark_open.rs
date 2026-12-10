@@ -1720,3 +1720,139 @@ fn job1_replay_trace_files() {
     }
     assert!(failed.is_empty(), "trace replays failed: {failed:?}");
 }
+
+// ─────────────────────────────────────────────────────────────────────────────────────────
+// D6 (2026-12-10): what stays open during a hold, and what a pushed clamp edge re-arms
+// ─────────────────────────────────────────────────────────────────────────────────────────
+//
+// D6 changes the keeper policy: a NEW clamp band edge is pushed once (so the mark steps toward the
+// source), an unchanged edge / held value is withheld, and a frozen source is withheld. These cases
+// pin the on-chain consequences against the merged #831 bound:
+//   * liquidation is an exit: it keeps working during a hold, past the 150-slot open bound;
+//   * the ADL wind-down force-close (tag 104) pauses once the mark is more than 150 slots old: that
+//     case needs the live-market fork harness and lives in tests/p2b_adl_wind_down.rs
+//     (`job1_tag104_pauses_in_a_hold_past_150_slots_and_resumes_on_a_push`);
+//   * a pushed clamp edge re-arms opens for at most 150 slots (the recorded residual).
+
+/// Keeper trace of a rug under D6: pushes at 100 until t = 60 s, then the breaker's FIRST band edge
+/// (70) is pushed once at 61.5 s, every later cycle is a withheld hold, and a NEW edge (49) is pushed
+/// once at 300 s, then withheld again.
+fn clamp_edge_trace() -> Trace {
+    let mut events = vec![];
+    let mut t = 0u64;
+    while t <= 540_000 {
+        let (push, price, reason) = if t <= 60_000 {
+            (true, 100_000_000, None)
+        } else if t == 61_500 {
+            (true, 70_000_000, Some("clamp".to_string()))
+        } else if t == 300_000 {
+            (true, 49_000_000, Some("clamp".to_string()))
+        } else if t < 300_000 {
+            (false, 70_000_000, Some("hold".to_string()))
+        } else {
+            (false, 49_000_000, Some("hold".to_string()))
+        };
+        events.push(Ev { t_ms: t, push, price_e6: price, reason });
+        t += 1_500;
+    }
+    Trace { name: "d6-clamp-edge".to_string(), policy: Policy::Head, events }
+}
+
+/// Liquidation is not an open: during a hold (no push for far more than 150 slots) the permissionless
+/// crank still liquidates an unhealthy account, while an open on the same stale mark is refused (140).
+#[test]
+fn job1_d6_liquidation_during_a_hold_is_allowed() {
+    let mut w = world(0);
+    assert_eq!(w.env.pos(w.b_short), -10 * Q, "fixture: B is short 10");
+    assert_eq!(w.env.pos(w.a), 5 * Q, "fixture: A is long 5");
+    // The keeper pushes the pump's first band edge ONCE (D6), then withholds. maintenance_margin_bps is
+    // 100%, so B (short 10, deposit 1e9) is unhealthy once the mark passes ~50.5x.
+    let s = w.env.slot() + 20;
+    w.env.warp(s);
+    w.env.push_auth_mark(60 * PRICE).expect("the pushed clamp edge");
+    let last = w.env.last_good_oracle_slot();
+    // The hold: no push for 400 slots, well past the 150-slot open bound.
+    w.env.warp(last + 400);
+    assert!(w.env.slot() - w.env.last_good_oracle_slot() > OPEN_BOUND_SLOTS);
+    let r = w.open_b_cpi();
+    expect_refused(&r, "hold: a fresh open on the stale mark");
+    // NEGATIVE CONTROL: the healthy long (A) is cranked the same way and is NOT liquidated.
+    let (a, b) = (w.a, w.b_short);
+    let mut cranks = 0u32;
+    let mut refused_140 = false;
+    // The crank liquidates B step by step until B is healthy again at the mark; the engine then answers
+    // EngineNonProgress (Custom(22)): nothing left to do. That is the end of the liquidation, not a refusal.
+    while w.env.asset_slot_last() < w.env.slot() || w.env.pos(b) != 0 {
+        cranks += 1;
+        assert!(cranks < 3_000, "liquidation did not finish: pos(B) = {}", w.env.pos(b));
+        match w.env.crank_hybrid_portfolio(b, None) {
+            Ok(_) => {}
+            Err(e) => {
+                refused_140 |= e.contains(ERR_STALE_OPEN);
+                if !e.contains("Custom(22)") {
+                    panic!("crank of the unhealthy short during a hold failed: {e}");
+                }
+                break;
+            }
+        }
+    }
+    println!("liquidation during a hold: {cranks} cranks, pos(B) = {}", w.env.pos(b));
+    assert!(!refused_140, "liquidation must never answer OracleStaleOpen (140)");
+    assert!(
+        w.env.pos(b) > -10 * Q && w.env.pos(b) <= 0,
+        "B (short 10) was liquidated down during the hold, on a mark {} slots old: pos(B) = {}",
+        w.env.slot() - w.env.last_good_oracle_slot(),
+        w.env.pos(b)
+    );
+    assert!(w.env.slot() - w.env.last_good_oracle_slot() > OPEN_BOUND_SLOTS, "still a hold");
+    assert_eq!(w.env.pos(a), 5 * Q, "NEGATIVE CONTROL: the healthy long is untouched");
+    let r = w.open_b_cpi();
+    expect_refused(&r, "after the liquidation the mark is still stale: opens stay refused");
+    assert_eq!(w.env.pos(w.fb), 0, "the refused open left the flat account flat");
+}
+
+/// The recorded residual: a pushed clamp edge is a push, so it re-arms opens for up to 150 slots at
+/// the edge price (and again after each NEW edge); between edges the withheld hold refuses opens.
+#[test]
+fn job1_d6_clamp_edge_push_rearms_opens_for_at_most_150_slots() {
+    let tr = clamp_edge_trace();
+    let (edge1, edge2) = (61_500u64, 300_000u64);
+
+    // (a) Right after the first edge push the open FILLS, at the edge mark (the residual), and still
+    // fills at exactly 150 slots; at 151 it is refused.
+    let mut w = world(0);
+    w.replay_to(&tr, edge1);
+    let last = w.env.last_good_oracle_slot();
+    assert_eq!(last, w.slot_at(edge1), "the edge push refreshed the open bound");
+    assert_eq!(w.env.mark_ewma().0, tr.mark(70_000_000), "the mark stepped to the band edge");
+    let r = w.open_b_cpi();
+    r.unwrap_or_else(|e| panic!("open right after a pushed clamp edge must fill (residual): {e}"));
+    assert_eq!(w.env.pos(w.fb), Q);
+    w.env.warp(last + OPEN_BOUND_SLOTS);
+    let r = w.open_b_cpi();
+    r.unwrap_or_else(|e| panic!("open at age exactly 150 must fill: {e}"));
+    assert_eq!(w.env.pos(w.fb), 2 * Q);
+    assert_eq!(w.env.last_good_oracle_slot(), last, "fills do not refresh the bound");
+    w.env.warp(last + OPEN_BOUND_SLOTS + 1);
+    let r = w.open_b_cpi();
+    expect_refused(&r, "age 151 after the clamp edge push");
+    assert_eq!(w.env.pos(w.fb), 2 * Q);
+
+    // (b) The unchanged held value is withheld, so between the two edges opens are refused for the
+    // whole hold; the NEW edge push at t = 300 s re-arms them for another <= 150 slots.
+    let mut w = world(0);
+    w.replay_to(&tr, edge1);
+    w.env.warp(w.slot_at(edge2) - 1);
+    assert!(w.env.slot() - w.env.last_good_oracle_slot() > OPEN_BOUND_SLOTS);
+    let r = w.open_b_cpi();
+    expect_refused(&r, "hold between the two edges");
+    w.env.warp(w.slot_at(edge2));
+    w.env.push_auth_mark(tr.mark(49_000_000)).expect("the second, NEW edge");
+    assert_eq!(w.env.last_good_oracle_slot(), w.slot_at(edge2));
+    let r = w.open_b_cpi();
+    r.unwrap_or_else(|e| panic!("open right after the second clamp edge must fill: {e}"));
+    assert_eq!(w.env.pos(w.fb), Q);
+    w.env.warp(w.env.last_good_oracle_slot() + OPEN_BOUND_SLOTS + 1);
+    let r = w.open_b_cpi();
+    expect_refused(&r, "age 151 after the second edge");
+}
