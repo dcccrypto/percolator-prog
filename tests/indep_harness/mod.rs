@@ -2616,6 +2616,20 @@ impl V16CuEnv {
         self.svm.expire_blockhash();
     }
 
+    /// STATE POKE for an idle gap too long to crank across (`max_accrual_dt_slots` slots per crank
+    /// call, so a 216,000-slot idle epoch with a 1-slot window is 216,000 transactions): sets the
+    /// asset's accrual clock to the current Clock slot, as if the idle interval had been accrued.
+    /// Only sound where the idle interval is a constant-price, zero-funding no-op for the asset.
+    pub fn poke_asset_accrued_to_clock(&mut self, asset_index: u16) {
+        let slot = self.svm.get_sysvar::<Clock>().slot;
+        let mut acct = self.svm.get_account(&self.market).expect("market");
+        {
+            let (_, g) = state::market_view_mut(&mut acct.data).expect("market view");
+            g.markets[asset_index as usize].engine.asset.slot_last = percolator::V16PodU64::new(slot);
+        }
+        self.svm.set_account(self.market, acct).unwrap();
+    }
+
     pub fn push_ewma_mark_with_cu(&mut self, now_slot: u64, mark_e6: u64) -> u64 {
         self.crank_asset_before_push(0, now_slot);
         let observation_sequence = self.control_sequences(0).oracle_observation + 1;

@@ -3185,6 +3185,9 @@ fn sec2_g9_dust_seniors_epochs() {
         assert!(b <= drawn(&w), "R-1 (2): outstanding {b} <= senior drawn {}", drawn(&w));
         assert!(b <= 150_000, "dust seniors unlock only dust: {b}");
         g9_wait(&mut w, &[tp], G9_EPOCH_SLOTS);
+        // INV-045: a push may reach back at most one window; the idle epoch is 216,000 slots with a
+        // 1-slot window, so fixture the asset's accrual clock to the Clock slot (constant price).
+        w.env.poke_asset_accrued_to_clock(0);
         for _ in 0..4 {
             let m = MARK.with(|c| c.get()) * 124 / 100;
             MARK.with(|c| c.set(m));
