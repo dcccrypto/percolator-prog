@@ -34052,66 +34052,35 @@ pub mod processor {
         if state::registry_vault_lp_bound(registry)? {
             return Ok(None);
         }
-        let bound_tail: Option<(&AccountInfo<'a>, Option<&AccountInfo<'a>>, state::VaultLpStateV18)> = None;
-        let domain = registry.domain as usize;
-        let (atoms, _, _) = execute_redemption_price_atoms(
-            market_ai,
-            ledger_ai,
-            sibling_ledger_ai,
-            registry,
-            registry_pda,
-            domain,
-            domain / 2,
-            bound_tail.as_ref(),
-            shares,
-        )?;
-        // Never below the principal par tag 77's dip floor uses: a K/F-stale book can show a
-        // transient dip the exit path itself treats as provisional (118), and the cap must not
-        // lock it in. Real losses still flow: tag 77 pays min(live, cap).
-        let principal = |ai: &AccountInfo<'_>| -> Result<u128, ProgramError> {
-            let data = ai.try_borrow_data()?;
-            if data.is_empty() || !state::is_initialized(&data) {
-                return Ok(0);
-            }
-            Ok(state::read_backing_domain_ledger(&data)?.total_principal_atoms)
-        };
-        let total_principal = principal(ledger_ai)?
-            .checked_add(principal(sibling_ledger_ai)?)
-            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
-        let par = crate::wave_a_v22::par_atoms(
-            shares,
-            total_principal,
-            registry.total_lp_shares_outstanding,
-        )
-        .ok_or(PercolatorError::EngineArithmeticOverflow)?;
-        // A3 cross-pot netting, read-only: tag 77 relabels `m` of ledger principal so the vault's
-        // NAV reads `E3 + m = min(ΣP, Σphys)`; the payout is floor(shares * (nav + m) / total),
-        // at most `atoms + floor(shares * m / total) + 1`.
-        let m = {
+        // The cap is the request-time ENTRY value of the shares: per pot the ledger principal
+        // (par) plus the LP earnings share, exactly what tag 75 charges for new shares
+        // (lp_vault_combined_entry_nav_atoms). It is never below what tag 77 would pay at the
+        // request (77's exit reading is min(P, phys) per pot, min(ΣP, Σphys) after A3 netting,
+        // with the same earnings term), so with no value change the cap never binds, and no
+        // transient dip (an un-settled winner claim, a K/F-stale book, an unbalanced pot) is
+        // locked in. Gains after the request are capped; losses still flow (77 pays
+        // min(live, cap)). council audit2-upstream r2 finding 1.
+        let entry_nav = {
             let mut market_data = market_ai.try_borrow_mut_data()?;
             let (_, group) = state::market_view_mut(&mut market_data)?;
-            rescue_cross_pot_netting_ro(
+            lp_vault_combined_entry_nav_atoms(
                 &group,
                 market_key.to_bytes(),
                 registry_pda.to_bytes(),
                 registry.domain,
+                registry.fee_share_bps,
                 &ledger_ai.try_borrow_data()?,
                 &sibling_ledger_ai.try_borrow_data()?,
             )?
         };
-        let atoms = if m == 0 {
-            atoms
-        } else {
-            atoms
-                .checked_add(percolator::wide_math::wide_mul_div_floor_u128(
-                    shares,
-                    m,
-                    registry.total_lp_shares_outstanding,
-                ))
-                .and_then(|a| a.checked_add(1))
-                .ok_or(PercolatorError::EngineArithmeticOverflow)?
-        };
-        let cap = core::cmp::max(atoms, par);
+        if registry.total_lp_shares_outstanding == 0 {
+            return Err(PercolatorError::EngineArithmeticOverflow.into());
+        }
+        let cap = percolator::wide_math::wide_mul_div_floor_u128(
+            shares,
+            entry_nav,
+            registry.total_lp_shares_outstanding,
+        );
         Ok(Some(u64::try_from(cap).unwrap_or(u64::MAX)))
     }
 
