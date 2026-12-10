@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 6a0828961af027068f56907c90e235bb5886cec0fbaa199853ea32d9c73e37d4 # shrinks to ops = [Touch(Open), Touch(Walk { up: false, bps: 300, touch_a1: true, touch_a2: true }), Bust { up: true }, HExit { inline: false, min_bps: 1986 }, HExit { inline: false, min_bps: 7224 }, Touch(Deposit { pot: 1, units: 1484 }), Touch(Redeem), Touch(Walk { up: false, bps: 886, touch_a1: true, touch_a2: true }), HExit { inline: true, min_bps: 4042 }, Touch(Deposit { pot: 0, units: 291 }), HExit { inline: false, min_bps: 5636 }, HExit { inline: true, min_bps: 6513 }, HExit { inline: false, min_bps: 9214 }, HExit { inline: true, min_bps: 2888 }]
