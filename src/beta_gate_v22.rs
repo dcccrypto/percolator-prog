@@ -32,13 +32,24 @@
 //!   EVICT (permissionless): a LIVE market with no position and no user money that is at least
 //!   its birth idle horizon old (`idle_evict_slots`, devnet default ~7 days, admin may only
 //!   shorten) is resolved, its slot freed and its bond FORFEITED (`evict_decision`). A slot can
-//!   no longer be held for free, and no one's funds are ever touched.
+//!   no longer be held for free, and no one's funds are ever touched. Round 5 (RC5-1):
+//!   insurance in any form (tag 9 / 56 donations, the tag-40 activation fee) is not user money,
+//!   so a 1-atom top-up cannot hold the slot; it stays in the resolved market.
 //! * **Fee ceiling (round 4).** A gated InitMarket's `max_trading_fee_bps` is at most
 //!   `BUILD_MAX_TRADING_FEE_BPS` (10%) (147).
 //! * **Fees only go down once traded (round 3, finding 2).** `UpdateTradeFeePolicy`,
 //!   `UpdateBackingFeePolicy` and `UpdateMaintenanceFeePerSlot` may not RAISE their fee on a
 //!   market that has traded (open interest, a position, a pending leg, or any accrued trade fee)
 //!   (150 `BetaFeeRaise`); lowering is always allowed, so an exit signed at the old rate clears.
+//!   Round 5 (RC5-7): the maintenance fee per slot is capped at
+//!   `BUILD_MAX_MAINTENANCE_FEE_PER_SLOT` at launch and at every later change (147).
+//! * **LP economics (round 5, council finding 4, lead call RC5-4).** Once a market holds user
+//!   money or a position, tag 86 `UpdateFeeSplit` (creator share never up, LP share never
+//!   down), `UpdateFeeRedirectPolicy` (lower only) and tag 99 `SetVaultLpRisk` (both forms;
+//!   `vault_lp_risk_ok`: risk only down, fail closed) are refused (150) unless they move in the
+//!   LPs' / traders' favour.
+//! * **Every tag classified (round 5, finding 3, RC5-3).** `processor::beta_class` is an
+//!   exhaustive match: a new or upstream-synced instruction does not compile until classified.
 //! * **Oracle rule (at the first OPEN, where it becomes effective).** InitMarket births every
 //!   asset in the Manual placeholder mode, so the oracle a creator later configures is judged
 //!   when someone opens a position on it: the mode must be on the allowed list (never Manual),
@@ -58,15 +69,20 @@
 //!   Earn / LP deposit (75), junior (96) or bond (108) deposit, the market's vault token balance
 //!   must be at most `market_tvl_cap_atoms` (143). It is measured on the REAL vault balance, so it
 //!   cannot be filled without parking real money. Round 3: a backing top-up (tag 24) buys a
-//!   withdrawable claim too, so it is allowlisted and market-capped the same way. A margin top-up
-//!   into a portfolio that holds a position is exempt (margin defence is never refused: round 4,
-//!   not by the wallet cap, full slots, a delisting, a missing entry or a missing suffix either);
+//!   withdrawable claim too, so it is allowlisted and market-capped the same way.
 //!   RescueDeposit (112), insurance top-ups and CureAndCancelClose are exempt by decision
-//!   (they add safety). Round 3 (finding 3, claim corrected): because positioned top-ups are
-//!   exempt, a market vault CAN exceed its cap — by positioned top-ups only, each still counted
-//!   against its wallet's cap — so the deployment-wide bound on new-claim money is
-//!   `max_markets_total × market_tvl_cap_atoms`, plus at most the allowlisted wallets' caps in
-//!   margin top-ups.
+//!   (they add safety).
+//! * **Margin rescue (round 5, council rc-prog832-fresh finding 2, lead call RC5-2).** Only the
+//!   part of a Deposit that brings a POSITIONED portfolio up to its initial margin
+//!   (`im_shortfall` of `im_requirement_hi`, an upper bound on the engine's requirement) is a
+//!   rescue: never refused — not by the wallet or market cap, a delisting, full slots or a
+//!   missing suffix — and counted in the wallet's entry whenever the suffix is present. Anything
+//!   beyond it is new money, judged like any deposit (141 / 142 / 143 / 145). So the money in a
+//!   market is at most `market_tvl_cap_atoms` of non-rescue money plus rescue money that only
+//!   ever lifts positioned accounts to their IM requirement (bounded by the side OI cap × price
+//!   × IM, plus the settled losses and fee debt it covers). Residual: a loss not yet settled into
+//!   the account (no crank touched it since the move) is not seen; that trader can crank first,
+//!   or reduce / close (never refused).
 //! * **Protocol reduce-only switch.** Gate flag `FLAG_REDUCE_ONLY`: every opening fill is
 //!   refused (144). The `admin` sets and clears it; the `guardian` can only SET it.
 //! * **Per-side OI cap (no admin step).** An opening fill may not grow an asset side's open
@@ -917,6 +933,12 @@ impl AssetLegs {
 }
 
 /// Round 4: the market header's money, for op 7 EVICT's "no user money" test.
+/// Round 5 (council rc-prog832-fresh finding 1, lead call RC5-1): insurance in every form —
+/// plain, budgeted to a domain (tag 56, the tag-40 activation fee) or reserved for a backing
+/// source — is a DONATION to the market, as in Toly, and is not user money: a 1-atom tag 9 /
+/// tag 56 top-up held the round-4 EVICT off forever. EVICT resolves the market; its insurance
+/// then follows the existing resolved-insurance path (tag 41 / 57 for the insurance
+/// authority), so no money moves and no new money path exists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct MarketMoney {
     /// Trader / LP capital (`c_tot`).
@@ -928,28 +950,24 @@ pub struct MarketMoney {
     pub fresh_backing_num: u128,
     /// Backing providers' earned fees (`backing_provider_earnings_total`).
     pub provider_earnings: u128,
-    /// Insurance budgeted to domains / unit holders (`insurance_domain_budget_remaining_total`).
-    pub insurance_budget: u128,
-    /// Insurance credit reserved for backing sources (`source_insurance_credit_reserved_total_atoms`).
-    pub insurance_reserved: u128,
     /// The engine's accounted vault (`vault`).
     pub vault: u128,
-    /// The market's plain insurance (`insurance`).
+    /// The market's insurance (`insurance`, which includes every domain budget and every
+    /// reserved insurance credit).
     pub insurance: u128,
 }
 
 impl MarketMoney {
     /// Does anyone other than the market itself hold a claim on its vault? Everything in the
-    /// accounted vault beyond the market's own (unbudgeted) insurance is some user's money. Plain
-    /// insurance is not: anyone may donate to it (tags 9 / 56), so it must not be able to block an
-    /// eviction, and it stays in the market (resolution moves no money).
+    /// accounted vault beyond its insurance is some user's money (capital, PnL, backing,
+    /// provider earnings, fee accruals). Insurance is not: anyone may donate to it (tags 9 /
+    /// 56, the tag-40 activation fee), so no part of it — budgeted, reserved or plain — can
+    /// block an eviction, and it stays in the market (resolution moves no money).
     pub fn holds_user_money(&self) -> bool {
         self.c_tot != 0
             || self.pnl_pos_tot != 0
             || self.fresh_backing_num != 0
             || self.provider_earnings != 0
-            || self.insurance_budget != 0
-            || self.insurance_reserved != 0
             || self.vault > self.insurance
     }
 }
@@ -1006,6 +1024,16 @@ pub fn evict_decision(
         return Err(Refusal::NotEvictable);
     }
     Ok(())
+}
+
+/// Round 5 (lead call RC5-6, devnet RC default; final bond economics are Khubair's): is a
+/// resolved market ABANDONED for RELEASE (bond forfeited)? Its oracle had been dead for at least
+/// the market's permissionless-resolve horizon (`stale_horizon != 0`) when it resolved — but a
+/// market whose oracle is PUSHED BY THE PROTOCOL KEEPER (an AUTH_MARK / EWMA_MARK asset whose
+/// oracle authority is the gate's `mark_pusher`) never forfeits because the keeper stopped
+/// pushing: that outage is the protocol's, not the creator's.
+pub fn abandoned_forfeits(stale_horizon: u64, oracle_dead_slots: u64, keeper_pushed: bool) -> bool {
+    stale_horizon != 0 && oracle_dead_slots >= stale_horizon && !keeper_pushed
 }
 
 /// The gate / creator LIVE counts after a release (saturating: a count never underflows).
@@ -1065,30 +1093,97 @@ pub fn sync_slot(entry: &mut AllowEntry, i: usize, capital: u128) -> u128 {
     released
 }
 
+/// Round 5 (council rc-prog832-fresh finding 2, lead call RC5-2): one active leg of a
+/// positioned portfolio, as the IM top-up headroom sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct TopUpLeg {
+    /// |basis position| in q units (`POS_SCALE` per base unit).
+    pub abs_q: u128,
+    /// The asset's `effective_price`, and the higher of its engine `raw_oracle_target_price`
+    /// and the latest keeper-pushed target in the wrapper's oracle profile.
+    pub effective_price: u64,
+    pub target_price: u64,
+}
+
+/// The engine's position scale (`percolator::POS_SCALE`; pinned equal by a unit test).
+pub const POS_SCALE: u128 = 1_000_000;
+
+/// `ceil(abs_q * price / POS_SCALE)`, saturating.
+fn notional_ceil_sat(abs_q: u128, price: u64) -> u128 {
+    match abs_q.checked_mul(price as u128) {
+        Some(p) => p / POS_SCALE + u128::from(p % POS_SCALE != 0),
+        None => u128::MAX,
+    }
+}
+
+/// An UPPER bound on a portfolio's initial-margin requirement (round 5): per leg, the engine's
+/// `margin_requirement(notional, initial_margin_bps, min_nonzero_im_req)` taken at the HIGHER
+/// of the effective and target prices, plus the full |effective - target| lag notional (the
+/// engine adds only the adverse half). Saturating. Over-stating the requirement can only make
+/// a margin top-up MORE often exempt, never refuse a real rescue.
+pub fn im_requirement_hi(legs: &[TopUpLeg], initial_margin_bps: u64, min_nonzero_im_req: u128) -> u128 {
+    let mut req: u128 = 0;
+    for l in legs {
+        if l.abs_q == 0 {
+            continue;
+        }
+        let price = core::cmp::max(l.effective_price, l.target_price);
+        let notional = notional_ceil_sat(l.abs_q, price);
+        let base = if notional == 0 {
+            0
+        } else {
+            let raw = match notional.checked_mul(initial_margin_bps as u128) {
+                Some(p) => p / 10_000 + u128::from(p % 10_000 != 0),
+                None => u128::MAX,
+            };
+            core::cmp::max(raw, min_nonzero_im_req)
+        };
+        let lag = notional_ceil_sat(l.abs_q, l.effective_price.abs_diff(l.target_price));
+        req = req.saturating_add(base).saturating_add(lag);
+    }
+    req
+}
+
+/// The initial-margin SHORTFALL of a portfolio (round 5): how much capital brings its IM-lane
+/// equity `capital + min(pnl, 0) - |fee_credits|` (the engine's `account_equity_init_raw`) up
+/// to `im_req`; 0 when it is already there. Saturating.
+pub fn im_shortfall(im_req: u128, capital: u128, pnl: i128, fee_credits: i128) -> u128 {
+    let loss = if pnl < 0 { pnl.unsigned_abs() } else { 0 };
+    im_req
+        .saturating_add(loss)
+        .saturating_add(fee_credits.unsigned_abs())
+        .saturating_sub(capital)
+}
+
 /// Admission of a trader Deposit of `amount` into `portfolio`, whose capital BEFORE the deposit
 /// is `capital_before`. Syncs that portfolio's slot first (so money that already left cannot
 /// hold the cap), then counts the deposit. Order: allowlist (141), wallet cap / free slot (142).
-/// `positioned` = the portfolio holds a position: a MARGIN TOP-UP. Round 4 (council prog832r3
-/// LOW, orchestrator call "never refuse a margin top-up of a positioned account"): a margin
-/// top-up is NEVER refused by the gate — not for a delisted wallet (`allowed = 0`), not by the
-/// wallet cap (142), not when every slot is in use. It is still COUNTED when it can be (a slot
-/// exists or is free), so the wallet's later deposits into flat portfolios see it. Returns the
-/// entry.
+///
+/// `exempt` (round 5, lead call RC5-2) is the part of the deposit that only brings a POSITIONED
+/// portfolio up to its initial-margin requirement (`im_shortfall`; 0 for a flat portfolio). A
+/// deposit with `amount <= exempt` is a margin rescue and is NEVER refused — not for a delisted
+/// wallet, not by the wallet cap, not when every slot is in use (exits and rescues are never
+/// refused). Any amount beyond `exempt` is new money and is judged like any deposit: the wallet
+/// needs `allowed = 1` (141) and a slot, and its counted total less the exempt part must stay
+/// within the cap (142). A deposit is COUNTED whenever the entry has (or frees) a slot for the
+/// portfolio, rescue or not. Returns the entry to write back (`None`: no entry to count in).
 pub fn admit_deposit(
     gate: &BetaGate,
     entry: Option<&AllowEntry>,
     portfolio: &[u8; 32],
     capital_before: u128,
     amount: u128,
-    positioned: bool,
-) -> Result<AllowEntry, Refusal> {
-    let mut e = match entry {
-        Some(e) if e.allowed || positioned => *e,
-        _ => return Err(Refusal::NotAllowlisted),
-    };
+    exempt: u128,
+) -> Result<Option<AllowEntry>, Refusal> {
+    let rescue = amount <= exempt;
     if *portfolio == [0u8; 32] {
         return Err(Refusal::GateInvalid);
     }
+    let mut e = match entry {
+        Some(e) if e.allowed || rescue => *e,
+        None if rescue => return Ok(None),
+        _ => return Err(Refusal::NotAllowlisted),
+    };
     let i = match e.slot_of(portfolio) {
         Some(i) => {
             sync_slot(&mut e, i, capital_before);
@@ -1096,16 +1191,17 @@ pub fn admit_deposit(
         }
         None => match e.slots.iter().position(|s| s.portfolio == [0u8; 32]) {
             Some(i) => i,
-            None if positioned => return Ok(e),
+            None if rescue => return Ok(Some(e)),
             None => return Err(Refusal::WalletDepositCap),
         },
     };
     let wallet_after = match e.deposited_atoms.checked_add(amount) {
         Some(w) => w,
-        None if positioned => return Ok(e),
+        None if rescue => return Ok(Some(e)),
         None => return Err(Refusal::WalletDepositCap),
     };
-    if wallet_after > gate.wallet_cap(&e) && !positioned {
+    // `wallet_after - exempt` = what was counted before + the new-money part of this deposit.
+    if !rescue && wallet_after - exempt > gate.wallet_cap(&e) {
         return Err(Refusal::WalletDepositCap);
     }
     if amount != 0 {
@@ -1113,18 +1209,76 @@ pub fn admit_deposit(
         e.slots[i].counted += amount; // <= wallet_after: no overflow
         e.deposited_atoms = wallet_after;
     }
-    Ok(e)
+    Ok(Some(e))
 }
 
-/// The per-market TVL cap, checked AFTER a money-in: the vault may hold at most
-/// `market_tvl_cap_atoms`. `exempt` = a margin top-up into a positioned portfolio.
-pub fn admit_market_tvl(gate: &BetaGate, vault_after: u128, exempt: bool) -> Result<(), Refusal> {
-    if exempt || vault_after <= gate.market_tvl_cap_atoms {
+/// The per-market TVL cap, checked AFTER a money-in that is NOT a pure margin rescue (the
+/// processor never runs it for a Deposit with `amount <= exempt`): the vault less the rescue
+/// part `exempt` of this deposit (round 5: `admit_deposit`'s `exempt`; 0 for every other
+/// money-in) may hold at most `market_tvl_cap_atoms`.
+pub fn admit_market_tvl(gate: &BetaGate, vault_after: u128, exempt: u128) -> Result<(), Refusal> {
+    if vault_after.saturating_sub(exempt) <= gate.market_tvl_cap_atoms {
         Ok(())
     } else {
         Err(Refusal::MarketTvlCap)
     }
 }
+
+/// Round 5 (lead call RC5-4): the fee split (tag 86) of a market that holds user money (LP or
+/// trader capital, backing, or a position) may only move in the LPs' favour: the creator's
+/// share never rises and the LP share never falls (the handler keeps the sum at 100%).
+/// `(creator, lp, insurance)` bps. Before any user money any split the handler accepts is
+/// allowed. Refused with 150.
+pub fn fee_split_ok(cur: (u16, u16, u16), new: (u16, u16, u16), in_use: bool) -> bool {
+    !in_use || (new.0 <= cur.0 && new.1 >= cur.1)
+}
+
+/// Round 5 (RC5-4): a vault-LP risk change (tag 99, both forms) on a market that holds user
+/// money may only LOWER risk. Fail closed: every field must stay as it is except
+/// `vault_lp_max_lev_bps`, which may fall to a smaller NONZERO value, the allocation alpha,
+/// which may fall, and the allocation buffer, which may rise. The approved matcher program,
+/// the skew curve, the leverage cap and IMR, and the cushion stay fixed. A dial change while
+/// the market's dials were never set (`cur_dials == None`) is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct VaultLpRisk {
+    pub skew_slope_e9: u64,
+    pub skew_max_e9: u64,
+    pub lev_cap_q: u128,
+    pub lev_max_imr_bps: u16,
+    pub vault_lp_max_lev_bps: u32,
+    pub approved_matcher_program: [u8; 32],
+}
+
+pub fn vault_lp_risk_ok(
+    cur: &VaultLpRisk,
+    new: &VaultLpRisk,
+    cur_dials: Option<[u16; 4]>,
+    new_dials: Option<[u16; 4]>,
+    in_use: bool,
+) -> bool {
+    if !in_use {
+        return true;
+    }
+    let core_ok = new.skew_slope_e9 == cur.skew_slope_e9
+        && new.skew_max_e9 == cur.skew_max_e9
+        && new.lev_cap_q == cur.lev_cap_q
+        && new.lev_max_imr_bps == cur.lev_max_imr_bps
+        && new.approved_matcher_program == cur.approved_matcher_program
+        && (new.vault_lp_max_lev_bps == cur.vault_lp_max_lev_bps
+            || (new.vault_lp_max_lev_bps != 0 && new.vault_lp_max_lev_bps < cur.vault_lp_max_lev_bps));
+    let dials_ok = match (new_dials, cur_dials) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some([a, b, t, s]), Some([ca, cb, ct, cs])) => a <= ca && b >= cb && t == ct && s == cs,
+    };
+    core_ok && dials_ok
+}
+
+/// Round 5 (RC5-7): the launch ceiling of the absolute maintenance fee a gated InitMarket may
+/// set (`maintenance_fee_per_slot`, atoms per account per slot; ~2.16 whole units of a
+/// 6-decimal collateral per account per day at 400 ms slots), and the ceiling every later
+/// tag-55 change stays under on the beta (147). Same family as `BUILD_MAX_TRADING_FEE_BPS`.
+pub const BUILD_MAX_MAINTENANCE_FEE_PER_SLOT: u128 = 10;
 
 /// The InitMarket parameters the launch rules judge. `max_front_bps` is the insurance-fronting
 /// cap (prog#820's InitMarket trailer); a tree whose InitMarket wire cannot carry it passes 0.
@@ -1137,6 +1291,9 @@ pub struct LaunchParams {
     pub collateral_decimals: u8,
     /// Round 4: the market's `max_trading_fee_bps` (at most `BUILD_MAX_TRADING_FEE_BPS`).
     pub max_trading_fee_bps: u64,
+    /// Round 5: the market's initial `maintenance_fee_per_slot` (at most
+    /// `BUILD_MAX_MAINTENANCE_FEE_PER_SLOT`).
+    pub maintenance_fee_per_slot: u128,
 }
 
 /// The launch rules of every InitMarket form (147).
@@ -1148,6 +1305,7 @@ pub fn check_launch(gate: &BetaGate, p: &LaunchParams) -> Result<(), Refusal> {
         || !r.mint_allowed(&p.collateral_mint)
         || p.collateral_decimals != r.collateral_decimals
         || p.max_trading_fee_bps > BUILD_MAX_TRADING_FEE_BPS
+        || p.maintenance_fee_per_slot > BUILD_MAX_MAINTENANCE_FEE_PER_SLOT
     {
         return Err(Refusal::LaunchRule);
     }
@@ -1375,29 +1533,31 @@ mod tests {
         assert_eq!(CreatorRecord::decode_body(&bad), None, "version 1 (all-time count)");
     }
 
+    /// `admit_deposit` for a flat portfolio (no rescue part), unwrapped to the entry.
+    fn flat(g: &BetaGate, e: Option<&AllowEntry>, p: &[u8; 32], cap: u128, amt: u128) -> Result<AllowEntry, Refusal> {
+        admit_deposit(g, e, p, cap, amt, 0).map(|r| r.expect("a flat deposit is always counted"))
+    }
+
     #[test]
     fn deposit_admission_order_slots_and_exact_boundaries() {
         let g = gate();
-        assert_eq!(admit_deposit(&g, None, &P1, 0, 1, false), Err(Refusal::NotAllowlisted));
-        assert_eq!(
-            admit_deposit(&g, Some(&entry(false)), &P1, 0, 1, false),
-            Err(Refusal::NotAllowlisted)
-        );
-        let e = admit_deposit(&g, Some(&entry(true)), &P1, 0, 100, false).expect("cap exactly");
+        assert_eq!(admit_deposit(&g, None, &P1, 0, 1, 0), Err(Refusal::NotAllowlisted));
+        assert_eq!(flat(&g, Some(&entry(false)), &P1, 0, 1), Err(Refusal::NotAllowlisted));
+        let e = flat(&g, Some(&entry(true)), &P1, 0, 100).expect("cap exactly");
         assert_eq!((e.deposited_atoms, e.slots[0]), (100, EntrySlot { portfolio: P1, counted: 100 }));
         assert_eq!(
-            admit_deposit(&g, Some(&entry(true)), &P1, 0, 101, false),
+            flat(&g, Some(&entry(true)), &P1, 0, 101),
             Err(Refusal::WalletDepositCap),
             "one atom over the wallet cap"
         );
         // The same portfolio, still holding its 100: a further atom is over the cap.
-        assert_eq!(admit_deposit(&g, Some(&e), &P1, 100, 1, false), Err(Refusal::WalletDepositCap));
+        assert_eq!(flat(&g, Some(&e), &P1, 100, 1), Err(Refusal::WalletDepositCap));
         // The money LEFT the portfolio (withdrawn without the gate suffix, or lost): the deposit
         // syncs the slot down to the capital first, so the cap is free again.
-        let e2 = admit_deposit(&g, Some(&e), &P1, 0, 100, false).expect("synced, then counted");
+        let e2 = flat(&g, Some(&e), &P1, 0, 100).expect("synced, then counted");
         assert_eq!(e2.deposited_atoms, 100);
         // A second portfolio takes a second slot.
-        let e3 = admit_deposit(&g, Some(&admit_deposit(&g, Some(&entry(true)), &P1, 0, 60, false).unwrap()), &P2, 0, 40, false)
+        let e3 = flat(&g, Some(&flat(&g, Some(&entry(true)), &P1, 0, 60).unwrap()), &P2, 0, 40)
             .expect("second slot");
         assert_eq!((e3.deposited_atoms, e3.slots[1].portfolio), (100, P2));
         // All slots busy: a new portfolio is refused (142).
@@ -1407,38 +1567,130 @@ mod tests {
             full.slots[i] = EntrySlot { portfolio: [100 + i as u8; 32], counted: 1 };
         }
         full.deposited_atoms = ENTRY_SLOTS as u128;
-        assert_eq!(admit_deposit(&g, Some(&full), &P1, 0, 1, false), Err(Refusal::WalletDepositCap));
+        assert_eq!(flat(&g, Some(&full), &P1, 0, 1), Err(Refusal::WalletDepositCap));
         let mut huge = entry(true);
         huge.cap_atoms = u128::MAX;
         huge.slots[0] = EntrySlot { portfolio: P2, counted: u128::MAX };
         huge.deposited_atoms = u128::MAX;
-        assert_eq!(admit_deposit(&g, Some(&huge), &P1, 0, 1, false), Err(Refusal::WalletDepositCap));
-        // A delisted wallet (allowed = 0) may still top up a POSITIONED portfolio (margin
-        // defence), counted; a flat one is refused; no entry at all is refused here (the
-        // processor admits a positioned top-up with no entry before calling this).
+        assert_eq!(flat(&g, Some(&huge), &P1, 0, 1), Err(Refusal::WalletDepositCap));
+        // Round 5 (RC5-2): a MARGIN RESCUE (amount <= the IM shortfall `exempt`) is never
+        // refused — delisted, no entry, past the cap, no free slot, counter overflow — and is
+        // counted whenever a slot exists.
         let delisted = entry(false);
         assert_eq!(
-            admit_deposit(&g, Some(&delisted), &P1, 0, 10, true).map(|e| e.deposited_atoms),
-            Ok(10)
+            admit_deposit(&g, Some(&delisted), &P1, 0, 101, 101).map(|e| e.map(|e| e.deposited_atoms)),
+            Ok(Some(101)),
+            "delisted rescue past the wallet cap: admitted and counted"
         );
-        assert_eq!(admit_deposit(&g, None, &P1, 0, 1, true), Err(Refusal::NotAllowlisted));
-        // Round 4 (council prog832r3 LOW): a margin top-up is NEVER refused by the wallet cap,
-        // by full slots or by counter overflow — it is counted when it can be.
-        assert_eq!(
-            admit_deposit(&g, Some(&delisted), &P1, 0, 101, true).map(|e| e.deposited_atoms),
-            Ok(101),
-            "positioned top-up past the wallet cap: admitted and counted"
-        );
-        let over = admit_deposit(&g, Some(&e), &P1, 100, 1, true).expect("cap full, positioned");
+        assert_eq!(admit_deposit(&g, None, &P1, 0, 1, 1), Ok(None), "no entry: admitted, uncounted");
+        let over = admit_deposit(&g, Some(&e), &P1, 100, 1, 1).unwrap().expect("counted");
         assert_eq!(over.deposited_atoms, 101);
         assert_eq!(
-            admit_deposit(&g, Some(&over), &P2, 0, 1, false),
+            flat(&g, Some(&over), &P2, 0, 1),
             Err(Refusal::WalletDepositCap),
-            "the counted top-up still holds the cap for a FLAT portfolio"
+            "the counted rescue still holds the cap for new money"
         );
-        assert_eq!(admit_deposit(&g, Some(&full), &P1, 0, 1, true), Ok(full), "no slot: admitted, uncounted");
-        assert_eq!(admit_deposit(&g, Some(&huge), &P1, 0, 1, true), Ok(huge), "overflow: admitted, uncounted");
-        assert_eq!(admit_deposit(&g, Some(&huge), &P2, u128::MAX, 1, true), Ok(huge));
+        assert_eq!(admit_deposit(&g, Some(&full), &P1, 0, 1, 1), Ok(Some(full)), "no slot: uncounted");
+        assert_eq!(admit_deposit(&g, Some(&huge), &P1, 0, 1, 1), Ok(Some(huge)), "overflow: uncounted");
+        assert_eq!(admit_deposit(&g, Some(&huge), &P2, u128::MAX, 1, 5), Ok(Some(huge)));
+        // ...but the part BEYOND the shortfall is new money (council finding 2: one dust position
+        // no longer opens unlimited deposits): allowlist, slot and wallet cap apply to it.
+        assert_eq!(admit_deposit(&g, Some(&delisted), &P1, 0, 11, 10), Err(Refusal::NotAllowlisted));
+        assert_eq!(admit_deposit(&g, None, &P1, 0, 11, 10), Err(Refusal::NotAllowlisted));
+        assert_eq!(admit_deposit(&g, Some(&full), &P1, 0, 2, 1), Err(Refusal::WalletDepositCap));
+        // Cap 100, nothing counted: 150 with 50 of rescue = 100 of new money: exactly the cap.
+        let at = admit_deposit(&g, Some(&entry(true)), &P1, 0, 150, 50).unwrap().unwrap();
+        assert_eq!(at.deposited_atoms, 150, "the whole deposit is counted");
+        assert_eq!(
+            admit_deposit(&g, Some(&entry(true)), &P1, 0, 151, 50),
+            Err(Refusal::WalletDepositCap),
+            "one atom of new money over the cap"
+        );
+        // A full cap: a dust position's top-up beyond its (zero) shortfall is refused.
+        assert_eq!(admit_deposit(&g, Some(&e), &P1, 100, 1, 0), Err(Refusal::WalletDepositCap));
+    }
+
+    #[test]
+    fn im_headroom_bounds_the_engine_requirement() {
+        assert_eq!(POS_SCALE, percolator::POS_SCALE as u128, "pinned to the engine");
+        // 5 base units at 1.0 (1e6), IM 10%: notional 5e6, requirement 5e5.
+        let l = TopUpLeg { abs_q: 5 * POS_SCALE, effective_price: 1_000_000, target_price: 1_000_000 };
+        assert_eq!(im_requirement_hi(&[l], 1_000, 0), 500_000);
+        assert_eq!(im_requirement_hi(&[l], 1_000, 600_000), 600_000, "min_nonzero_im_req floor");
+        assert_eq!(im_requirement_hi(&[TopUpLeg { abs_q: 0, ..l }], 1_000, 600_000), 0, "flat leg");
+        // Target above effective: the higher price plus the full lag notional.
+        let up = TopUpLeg { target_price: 2_000_000, ..l };
+        assert_eq!(im_requirement_hi(&[up], 1_000, 0), 1_000_000 + 5_000_000);
+        assert_eq!(im_requirement_hi(&[l, up], 1_000, 0), 500_000 + 6_000_000, "legs add");
+        // Ceil, never floor.
+        assert_eq!(im_requirement_hi(&[TopUpLeg { abs_q: 1, effective_price: 1, target_price: 1 }], 1, 0), 1);
+        // Saturates instead of wrapping.
+        let big = TopUpLeg { abs_q: u128::MAX, effective_price: u64::MAX, target_price: 0 };
+        assert_eq!(im_requirement_hi(&[big, big], 10_000, 0), u128::MAX);
+        // Shortfall: capital + min(pnl, 0) - |fee_credits| up to the requirement.
+        assert_eq!(im_shortfall(500, 1_000, 0, 0), 0, "above IM");
+        assert_eq!(im_shortfall(500, 1_000, 200, 0), 0);
+        assert_eq!(im_shortfall(500, 400, 0, 0), 100);
+        assert_eq!(im_shortfall(500, 400, 10_000, 0), 100, "positive PnL is not IM equity");
+        assert_eq!(im_shortfall(500, 400, -50, 0), 150, "a settled loss widens it");
+        assert_eq!(im_shortfall(500, 400, 0, -25), 125, "fee debt widens it");
+        assert_eq!(im_shortfall(u128::MAX, 0, i128::MIN, i128::MIN), u128::MAX);
+    }
+
+    #[test]
+    fn lp_economics_move_only_in_the_lps_favour_once_in_use() {
+        let cur = (2_000, 5_000, 3_000);
+        assert!(fee_split_ok(cur, (9_000, 0, 1_000), false), "before any user money: anything");
+        assert!(fee_split_ok(cur, cur, true));
+        assert!(fee_split_ok(cur, (1_000, 6_000, 3_000), true), "creator down, LP up");
+        assert!(fee_split_ok(cur, (1_000, 5_000, 4_000), true), "creator down to insurance");
+        assert!(!fee_split_ok(cur, (2_001, 4_999, 3_000), true), "creator up");
+        assert!(!fee_split_ok(cur, (2_000, 0, 8_000), true), "council: LP share zeroed");
+        let r = VaultLpRisk {
+            skew_slope_e9: 5,
+            skew_max_e9: 9,
+            lev_cap_q: 100,
+            lev_max_imr_bps: 2_000,
+            vault_lp_max_lev_bps: 30_000,
+            approved_matcher_program: [4; 32],
+        };
+        let d = Some([5_000u16, 3_000, 0, 0]);
+        assert!(vault_lp_risk_ok(&r, &VaultLpRisk::default(), None, Some([1; 4]), false));
+        assert!(vault_lp_risk_ok(&r, &r, d, None, true), "unchanged");
+        assert!(vault_lp_risk_ok(&r, &r, d, d, true), "unchanged dials");
+        assert!(vault_lp_risk_ok(&r, &VaultLpRisk { vault_lp_max_lev_bps: 10_000, ..r }, d, None, true));
+        assert!(vault_lp_risk_ok(&r, &r, d, Some([4_000, 5_000, 0, 0]), true), "alpha down, buffer up");
+        let worse: [VaultLpRisk; 7] = [
+            VaultLpRisk { vault_lp_max_lev_bps: 30_001, ..r },
+            VaultLpRisk { vault_lp_max_lev_bps: 0, ..r },
+            VaultLpRisk { approved_matcher_program: [5; 32], ..r },
+            VaultLpRisk { lev_cap_q: 0, ..r },
+            VaultLpRisk { lev_max_imr_bps: 1_000, ..r },
+            VaultLpRisk { skew_slope_e9: 0, skew_max_e9: 0, ..r },
+            VaultLpRisk { skew_max_e9: 10, ..r },
+        ];
+        for (i, w) in worse.iter().enumerate() {
+            assert!(!vault_lp_risk_ok(&r, w, d, None, true), "risk change {i} refused once in use");
+        }
+        for nd in [[5_001u16, 3_000, 0, 0], [5_000, 2_999, 0, 0], [5_000, 3_000, 1, 1]] {
+            assert!(!vault_lp_risk_ok(&r, &r, d, Some(nd), true), "{nd:?}");
+        }
+        assert!(!vault_lp_risk_ok(&r, &r, None, Some([0, 10_000, 0, 0]), true), "dials never set");
+    }
+
+    #[test]
+    fn keeper_outage_never_forfeits() {
+        assert!(abandoned_forfeits(100, 100, false), "creator's own dead oracle: forfeits");
+        assert!(!abandoned_forfeits(100, 99, false), "inside the horizon");
+        assert!(!abandoned_forfeits(0, u64::MAX, false), "no stale horizon configured");
+        assert!(!abandoned_forfeits(100, u64::MAX, true), "RC5-6: the keeper's outage never forfeits");
+    }
+
+    #[test]
+    fn fee_ceilings_are_pinned() {
+        // Round 5 (RC5-7, council clerk LOW): the literal launch ceilings.
+        assert_eq!(BUILD_MAX_TRADING_FEE_BPS, 1_000, "10% trading-fee ceiling");
+        assert_eq!(BUILD_MAX_MAINTENANCE_FEE_PER_SLOT, 10, "maintenance fee ceiling (atoms/slot)");
     }
 
     #[test]
@@ -1460,9 +1712,12 @@ mod tests {
     #[test]
     fn market_tvl_cap_and_exemption() {
         let g = gate();
-        assert_eq!(admit_market_tvl(&g, 1_000, false), Ok(()));
-        assert_eq!(admit_market_tvl(&g, 1_001, false), Err(Refusal::MarketTvlCap));
-        assert_eq!(admit_market_tvl(&g, 1_001, true), Ok(()), "positioned top-up");
+        assert_eq!(admit_market_tvl(&g, 1_000, 0), Ok(()));
+        assert_eq!(admit_market_tvl(&g, 1_001, 0), Err(Refusal::MarketTvlCap), "no rescue part (LP, backing)");
+        // Round 5 (RC5-2): a deposit beyond its rescue part is judged on the vault less that part
+        // (a pure rescue never reaches this check: the processor skips it).
+        assert_eq!(admit_market_tvl(&g, 1_010, 10), Ok(()), "1_000 of non-rescue money: at the cap");
+        assert_eq!(admit_market_tvl(&g, 1_011, 10), Err(Refusal::MarketTvlCap));
     }
 
     #[test]
@@ -1475,6 +1730,7 @@ mod tests {
             collateral_mint: [7; 32],
             collateral_decimals: 6,
             max_trading_fee_bps: 100,
+            maintenance_fee_per_slot: 0,
         };
         assert_eq!(check_launch(&g, &ok), Ok(()));
         let cases = [
@@ -1484,6 +1740,10 @@ mod tests {
             (LaunchParams { collateral_mint: [8; 32], ..ok }, "mint not allowed"),
             (LaunchParams { collateral_decimals: 9, ..ok }, "decimals differ"),
             (LaunchParams { max_trading_fee_bps: BUILD_MAX_TRADING_FEE_BPS + 1, ..ok }, "fee ceiling"),
+            (
+                LaunchParams { maintenance_fee_per_slot: BUILD_MAX_MAINTENANCE_FEE_PER_SLOT + 1, ..ok },
+                "maintenance fee ceiling",
+            ),
         ];
         for (p, what) in cases {
             assert_eq!(check_launch(&g, &p), Err(Refusal::LaunchRule), "{what}");
@@ -1649,17 +1909,20 @@ mod tests {
     }
 
     #[test]
-    fn user_money_is_every_claim_but_plain_insurance() {
+    fn user_money_is_every_claim_but_insurance() {
         assert!(!MarketMoney::default().holds_user_money(), "empty");
+        // Round 5 (RC5-1): the real tag 9 / tag 56 handlers raise `vault` and `insurance` by
+        // the same amount (tag 56 also budgets it to a domain, which is part of `insurance`):
+        // that donation is nobody's claim, so it can never hold an eviction off.
         let ins_only = MarketMoney { vault: 7, insurance: 7, ..MarketMoney::default() };
-        assert!(!ins_only.holds_user_money(), "a donated insurance top-up is nobody's claim");
-        let fields: [fn(&mut MarketMoney); 7] = [
+        assert!(!ins_only.holds_user_money(), "a donated (plain or domain) insurance top-up");
+        let one_atom = MarketMoney { vault: 1, insurance: 1, ..MarketMoney::default() };
+        assert!(!one_atom.holds_user_money(), "the council PoC's 1-atom squat");
+        let fields: [fn(&mut MarketMoney); 5] = [
             |m| m.c_tot = 1,
             |m| m.pnl_pos_tot = 1,
             |m| m.fresh_backing_num = 1,
             |m| m.provider_earnings = 1,
-            |m| m.insurance_budget = 1,
-            |m| m.insurance_reserved = 1,
             |m| m.vault = 8,
         ];
         for (i, set) in fields.iter().enumerate() {
@@ -1719,6 +1982,7 @@ mod tests {
             collateral_mint: [7; 32],
             collateral_decimals: 6,
             max_trading_fee_bps: BUILD_MAX_TRADING_FEE_BPS,
+            maintenance_fee_per_slot: BUILD_MAX_MAINTENANCE_FEE_PER_SLOT,
         };
         assert_eq!(check_launch(&g, &ok), Ok(()), "fee ceiling exactly");
         let over = LaunchParams { max_trading_fee_bps: BUILD_MAX_TRADING_FEE_BPS + 1, ..ok };
@@ -1762,7 +2026,7 @@ mod tests {
         let mut e = entry(true);
         for _ in 0..10 {
             // deposit 100 into P1 (capital before = 0: the previous 100 was withdrawn)
-            e = admit_deposit(&g, Some(&e), &P1, 0, 100, false).expect("never stuck");
+            e = flat(&g, Some(&e), &P1, 0, 100).expect("never stuck");
             assert_eq!(e.deposited_atoms, 100);
         }
         let i = e.slot_of(&P1).unwrap();
@@ -1805,31 +2069,173 @@ mod kani_proofs {
         kani::cover!(released > 0 && e.slots[i].counted > 0);
     }
 
-    /// An admitted deposit keeps the wallet within its cap, counts exactly `amount` more than
-    /// the synced counter, and keeps `deposited == sum(slots)`.
+    fn any_entry_full() -> AllowEntry {
+        // Every slot in use (round 5, council prog832-fresh prover LOW: the full-slot branch).
+        let mut e = AllowEntry::new([9; 32], 1, kani::any(), kani::any());
+        let mut sum: u128 = 0;
+        let mut i = 0;
+        while i < ENTRY_SLOTS {
+            let c: u64 = kani::any();
+            kani::assume(c > 0);
+            e.slots[i] = EntrySlot { portfolio: [i as u8 + 1; 32], counted: c as u128 };
+            sum += c as u128;
+            i += 1;
+        }
+        e.deposited_atoms = sum;
+        e
+    }
+
+    /// Round 5 (RC5-2 / RC5-7): an admitted deposit (a) never refuses a margin rescue
+    /// (`amount <= exempt`), (b) keeps the wallet's NEW money within its cap (upper bound),
+    /// (c) counts EXACTLY `amount` more than the synced counter whenever it is counted (lower
+    /// bound: never under-counts), and (d) keeps `deposited == sum(slots)`; over two live slots
+    /// plus free ones AND over an entry whose every slot is in use.
     #[kani::proof]
     fn kani_admit_deposit_bounded_and_exact() {
-        let e = any_entry_2();
+        let full: bool = kani::any();
+        let e = if full { any_entry_full() } else { any_entry_2() };
         let g = BetaGate {
             default_wallet_cap_atoms: kani::any(),
             ..BetaGate::default()
         };
         let which: u8 = kani::any();
-        kani::assume(which < 3);
+        kani::assume(which < 10);
         let portfolio = [which + 1; 32];
         let capital: u128 = kani::any();
         let amount: u128 = kani::any();
-        let positioned: bool = kani::any();
-        if let Ok(after) = admit_deposit(&g, Some(&e), &portfolio, capital, amount, positioned) {
-            // Round 4: only a FLAT deposit is bounded by the cap (a margin top-up never refused).
-            assert!(positioned || after.deposited_atoms <= g.wallet_cap(&after));
-            assert!(after.slot_sum() == Some(after.deposited_atoms));
-            assert!(e
-                .deposited_atoms
-                .checked_add(amount)
-                .map_or(true, |m| after.deposited_atoms <= m));
-            kani::cover!(amount > 0 && after.deposited_atoms > e.deposited_atoms);
+        let exempt: u128 = kani::any();
+        // The counter as `admit_deposit` sees it after syncing this portfolio's slot.
+        let mut synced = e;
+        if let Some(i) = synced.slot_of(&portfolio) {
+            sync_slot(&mut synced, i, capital);
         }
+        let r = admit_deposit(&g, Some(&e), &portfolio, capital, amount, exempt);
+        if amount <= exempt {
+            assert!(r.is_ok(), "a margin rescue is never refused");
+        }
+        match r {
+            Ok(Some(after)) => {
+                assert!(after.slot_sum() == Some(after.deposited_atoms));
+                let counted = amount != 0 && after.slot_of(&portfolio).is_some() && after != synced;
+                if counted {
+                    // Lower AND upper: exactly `amount` more than the synced counter.
+                    assert!(after.deposited_atoms == synced.deposited_atoms + amount);
+                    if amount > exempt {
+                        assert!(after.deposited_atoms - exempt <= g.wallet_cap(&after));
+                    }
+                } else {
+                    // Not counted: only a rescue, or a zero deposit, may pass uncounted.
+                    assert!(amount <= exempt || amount == 0);
+                    assert!(after.deposited_atoms <= e.deposited_atoms);
+                }
+                kani::cover!(full && counted && amount > exempt);
+                kani::cover!(full && !counted && amount > 0 && amount <= exempt);
+                kani::cover!(!full && counted && amount > exempt && exempt > 0);
+            }
+            Ok(None) => unreachable!(),
+            Err(_) => {
+                assert!(amount > exempt);
+                kani::cover!(full && which >= 8);
+            }
+        }
+    }
+
+    /// Round 5 (RC5-2): the market cap admits exactly the deposits that leave at most the cap
+    /// of NON-rescue money in the vault (both directions), and with no rescue part (every LP /
+    /// junior / bond / backing deposit) it is the plain cap.
+    #[kani::proof]
+    fn kani_market_tvl_rescue_exempt_and_bounded() {
+        let g = BetaGate { market_tvl_cap_atoms: kani::any(), ..BetaGate::default() };
+        let (vault, exempt): (u128, u128) = (kani::any(), kani::any());
+        let r = admit_market_tvl(&g, vault, exempt);
+        assert!(r.is_ok() == (vault.saturating_sub(exempt) <= g.market_tvl_cap_atoms));
+        assert!(admit_market_tvl(&g, vault, 0).is_ok() == (vault <= g.market_tvl_cap_atoms));
+        kani::cover!(r.is_err());
+        kani::cover!(r.is_ok() && exempt > 0 && vault > g.market_tvl_cap_atoms);
+    }
+
+    /// Round 5 (RC5-2): the IM shortfall is exactly what brings the IM-lane equity up to the
+    /// requirement (when nothing saturates).
+    #[kani::proof]
+    fn kani_im_shortfall_exact() {
+        let (req, capital): (u128, u128) = (kani::any(), kani::any());
+        let (pnl, fee): (i128, i128) = (kani::any(), kani::any());
+        kani::assume(req <= u64::MAX as u128 && capital <= u64::MAX as u128);
+        kani::assume(pnl > -(u64::MAX as i128) && fee > -(u64::MAX as i128) && fee < u64::MAX as i128);
+        let s = im_shortfall(req, capital, pnl, fee);
+        let need = req + (if pnl < 0 { pnl.unsigned_abs() } else { 0 }) + fee.unsigned_abs();
+        if s > 0 {
+            assert!(capital + s == need);
+        } else {
+            assert!(capital >= need);
+        }
+        kani::cover!(s > 0 && pnl > 0);
+        kani::cover!(s == 0 && req > 0);
+    }
+
+    /// Round 5 (RC5-1): insurance in any amount is never user money; anything else in the
+    /// accounted vault is.
+    #[kani::proof]
+    fn kani_insurance_never_blocks_evict() {
+        let m = MarketMoney {
+            c_tot: kani::any(),
+            pnl_pos_tot: kani::any(),
+            fresh_backing_num: kani::any(),
+            provider_earnings: kani::any(),
+            vault: kani::any(),
+            insurance: kani::any(),
+        };
+        let claims = m.c_tot != 0 || m.pnl_pos_tot != 0 || m.fresh_backing_num != 0 || m.provider_earnings != 0;
+        assert!(m.holds_user_money() == (claims || m.vault > m.insurance));
+        kani::cover!(!m.holds_user_money() && m.insurance > 0 && m.vault == m.insurance);
+    }
+
+    /// Round 5 (RC5-6): a keeper-pushed market is never abandoned-forfeited.
+    #[kani::proof]
+    fn kani_keeper_outage_never_forfeits() {
+        let (h, d, k): (u64, u64, bool) = (kani::any(), kani::any(), kani::any());
+        if abandoned_forfeits(h, d, k) {
+            assert!(!k && h != 0 && d >= h);
+        }
+        kani::cover!(abandoned_forfeits(h, d, k));
+        kani::cover!(k && h != 0 && d >= h && !abandoned_forfeits(h, d, k));
+    }
+
+    /// Round 5 (RC5-4): once a market holds user money, the creator's fee share never rises,
+    /// the LP share never falls, and a vault-LP risk change never raises risk.
+    #[kani::proof]
+    fn kani_lp_economics_only_in_lp_favour() {
+        let cur: (u16, u16, u16) = (kani::any(), kani::any(), kani::any());
+        let new: (u16, u16, u16) = (kani::any(), kani::any(), kani::any());
+        if fee_split_ok(cur, new, true) {
+            assert!(new.0 <= cur.0 && new.1 >= cur.1);
+        }
+        let rc = VaultLpRisk {
+            skew_slope_e9: kani::any(),
+            skew_max_e9: kani::any(),
+            lev_cap_q: kani::any(),
+            lev_max_imr_bps: kani::any(),
+            vault_lp_max_lev_bps: kani::any(),
+            approved_matcher_program: [kani::any(); 32],
+        };
+        let rn = VaultLpRisk {
+            vault_lp_max_lev_bps: kani::any(),
+            approved_matcher_program: [kani::any(); 32],
+            ..rc
+        };
+        let cd: Option<[u16; 4]> = if kani::any() { Some([kani::any(); 4]) } else { None };
+        let nd: Option<[u16; 4]> = if kani::any() { Some([kani::any(); 4]) } else { None };
+        if vault_lp_risk_ok(&rc, &rn, cd, nd, true) {
+            assert!(rn.approved_matcher_program == rc.approved_matcher_program);
+            assert!(rn.vault_lp_max_lev_bps <= rc.vault_lp_max_lev_bps);
+            assert!(rn.vault_lp_max_lev_bps != 0 || rc.vault_lp_max_lev_bps == 0);
+            if let Some([a, b, t, s]) = nd {
+                let [ca, cb, ct, cs] = cd.unwrap();
+                assert!(a <= ca && b >= cb && t == ct && s == cs);
+            }
+            kani::cover!(rn.vault_lp_max_lev_bps < rc.vault_lp_max_lev_bps);
+        }
+        kani::cover!(fee_split_ok(cur, new, true) && new.0 < cur.0);
     }
 
     /// The staleness bound and every launch bound only tighten the build bound.
@@ -1874,10 +2280,12 @@ mod kani_proofs {
             collateral_mint: if kani::any() { [7; 32] } else { [8; 32] },
             collateral_decimals: 0,
             max_trading_fee_bps: kani::any(),
+            maintenance_fee_per_slot: kani::any(),
         };
         if check_launch(&g, &p).is_ok() {
             assert!(p.max_front_bps == 0);
             assert!(p.max_trading_fee_bps <= BUILD_MAX_TRADING_FEE_BPS);
+            assert!(p.maintenance_fee_per_slot <= BUILD_MAX_MAINTENANCE_FEE_PER_SLOT);
             assert!(p.initial_margin_bps >= BUILD_MIN_INITIAL_MARGIN_BPS);
             assert!(p.maintenance_margin_bps >= BUILD_MIN_MAINTENANCE_MARGIN_BPS);
             assert!(p.collateral_mint == [7; 32]);

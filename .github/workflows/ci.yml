@@ -82,7 +82,7 @@ jobs:
 
   # =========================================================================================
   # fix832 round 4 (councils prog832 / r2 / r3, prover + operator: "CI runs no Kani proof of the
-  # beta gate"): PROVE the pure beta-gate kernels on every PR — the 11 harnesses in
+  # beta gate"): PROVE the pure beta-gate kernels on every PR — every harness in
   # src/beta_gate_v22.rs `kani_proofs` (each verifies in about a second; the build dominates).
   # Same Kani version and cache as kani-nightly.yml. Local: the r4-frame-kani script in the PR.
   # =========================================================================================
@@ -128,6 +128,16 @@ jobs:
           echo "beta-gate Kani: $n_ok / $n_harness SUCCESSFUL"
           if grep -q 'VERIFICATION:- FAILED' /tmp/beta-kani.log || [ "$n_ok" != "$n_harness" ]; then
             echo "::error::beta-gate Kani: $n_ok / $n_harness proved"; exit 1
+          fi
+          # fix832 round 5 (council rc-prog832-fresh prover LOW, lead call RC5-7): a harness whose
+          # cover is unsatisfiable proves nothing (a vacuous pass). Every harness must report
+          # its covers, and every cover must be SATISFIED.
+          grep -E '\*\* [0-9]+ of [0-9]+ cover properties satisfied' /tmp/beta-kani.log | sort | uniq -c
+          n_cov=$(grep -cE '\*\* [0-9]+ of [0-9]+ cover properties satisfied' /tmp/beta-kani.log || true)
+          n_bad=$(grep -E '\*\* [0-9]+ of [0-9]+ cover properties satisfied' /tmp/beta-kani.log | awk '$2 != $4' | wc -l | tr -d ' ')
+          echo "beta-gate Kani covers: $n_cov harness reports, $n_bad with an unsatisfied cover"
+          if [ "$n_cov" != "$n_harness" ] || [ "$n_bad" != "0" ]; then
+            echo "::error::beta-gate Kani: vacuous harness ($n_cov / $n_harness cover reports, $n_bad unsatisfied)"; exit 1
           fi
 
   # =========================================================================================

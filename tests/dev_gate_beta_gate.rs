@@ -60,6 +60,12 @@ const E_BOND_UNSETTLED: &str = "Custom(152)";
 const E_NOT_EVICTABLE: &str = "Custom(153)";
 /// Round 3 default creation bond (1 SOL).
 const BOND: u64 = bg::BUILD_DEFAULT_CREATION_BOND_LAMPORTS;
+thread_local! {
+    /// Round 5: the asset capacity of the NEXT market `init_market_raw` creates (the council
+    /// attacker PoC's 2-slot market) and its initial `maintenance_fee_per_slot`.
+    static NEXT_CAPACITY: std::cell::Cell<usize> = const { std::cell::Cell::new(1) };
+    static NEXT_MAINT_FEE: std::cell::Cell<u128> = const { std::cell::Cell::new(0) };
+}
 /// Placeholder in a custom InitMarket suffix: replaced by the market's `["beta_market", market]`
 /// record once the market key exists.
 const MARKET_REC_PLACEHOLDER: Pubkey = Pubkey::new_from_array([0xEE; 32]);
@@ -692,7 +698,7 @@ impl Env {
             max_account_b_settlement_chunks: 1,
             max_bankrupt_close_chunks: 1,
             max_bankrupt_close_lifetime_slots: 100,
-            maintenance_fee_per_slot: 0,
+            maintenance_fee_per_slot: NEXT_MAINT_FEE.with(|c| c.get()),
         };
         let (r_gap, l_launch) = (400u16, 1_000u16);
         match spec.form {
@@ -760,7 +766,11 @@ impl Env {
             .set_account(
                 market,
                 acct(
-                    vec![0u8; state::market_account_len_for_capacity(1).unwrap()],
+                    vec![
+                        0u8;
+                        state::market_account_len_for_capacity(NEXT_CAPACITY.with(|c| c.get()))
+                            .unwrap()
+                    ],
                     program_id,
                 ),
             )
@@ -886,6 +896,18 @@ impl Env {
             &[&creator, &keeper],
         )
         .expect("creator hands the oracle authority to the keeper");
+    }
+
+    /// Round 5: the keeper pushes `mark_e6`.
+    fn push_auth_mark_at(&mut self, mark_e6: u64) -> Result<u64, String> {
+        let (now_slot, observation_sequence, market_id) =
+            (self.slot(), self.seqs().oracle_observation + 1, self.market_id());
+        let (k, m) = (self.keeper.insecure_clone(), self.market);
+        self.send(
+            ProgInstruction::PushAuthMark { asset_index: 0, market_id, now_slot, mark_e6, observation_sequence },
+            vec![AccountMeta::new(k.pubkey(), true), AccountMeta::new(m, false)],
+            &[&k],
+        )
     }
 
     /// The keeper pushes the auth mark.
@@ -2012,12 +2034,10 @@ fn beta_cap_counters_cannot_be_filled_for_free() {
     assert_err(&env.deposit(&fresh, fp, 1), E_WALLET_CAP, "wallet cap (2 * DEPOSIT)");
     let other = env.trader_without_deposit();
     assert_err(&env.deposit(&other.kp, other.portfolio, 1), E_MARKET_CAP, "market full (real money)");
-    // The positioned victim still tops up its margin: exempt from the market cap.
-    let cu = env.deposit(&victim.kp, victim.portfolio, 1).expect("margin top-up into a positioned portfolio");
-    println!("CU gated margin top-up: {cu}");
-    // ...even after being delisted (margin defence never depends on the allowlister).
-    env.allow(&victim.kp.pubkey(), 0, 0);
-    env.deposit(&victim.kp, victim.portfolio, 1).expect("delisted, positioned: top-up admitted");
+    // Round 5 (RC5-2): the positioned victim is well above its initial margin, so a top-up is
+    // new money and the full market refuses it like any other deposit (a margin RESCUE below
+    // IM is never refused: `beta_r5_margin_rescue_within_im_is_never_refused`).
+    assert_err(&env.deposit(&victim.kp, victim.portfolio, 1), E_MARKET_CAP, "above IM: new money");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────
@@ -2158,8 +2178,8 @@ fn world(s: GateState) -> (Env, Lp, Trader, Trader) {
         GateState::WalletCapFull => {
             env.allow(&a.kp.pubkey(), 1, DEPOSIT);
             env.allow(&b.kp.pubkey(), 1, DEPOSIT);
-            // The cap is full for NEW money (a flat portfolio of A's); round 4: a margin
-            // top-up of A's positioned portfolio is still admitted (see the exits test).
+            // The cap is full for NEW money (a flat portfolio of A's); round 5: a margin
+            // rescue of A's positioned portfolio below IM is still admitted.
             let flat = env.new_portfolio(&a.kp);
             assert_err(&env.deposit(&a.kp, flat, 1), E_WALLET_CAP, "A's cap is full");
         }
@@ -2227,14 +2247,9 @@ fn world(s: GateState) -> (Env, Lp, Trader, Trader) {
 #[test]
 fn beta_exits_succeed_in_every_gate_state() {
     for s in ALL_STATES {
-        // 0. margin top-up into a positioned portfolio: NEVER refused by any gate state (round
-        //    4, council prog832r3 LOW: not even at a FULL wallet cap), with the gate suffix,
-        //    without it, and for a delisted wallet.
-        let (mut env, _lp, a, _b) = world(s);
-        env.deposit(&a.kp, a.portfolio, 1)
-            .unwrap_or_else(|e| panic!("{s:?}: margin top-up: {e}"));
-        env.deposit_with(&a.kp, a.portfolio, 1, vec![])
-            .unwrap_or_else(|e| panic!("{s:?}: margin top-up without the gate suffix: {e}"));
+        // 0. Round 5 (RC5-2): a margin RESCUE (up to the initial margin) is never refused in
+        //    any gate state: `beta_r5_margin_rescue_within_im_is_never_refused` (every cap shut,
+        //    delisted, reduce-only, no suffix). A top-up ABOVE IM is new money and is capped.
         // 1. reduce, 2. close, 3. withdraw (TradeCpi / Withdraw with NO gate accounts).
         let (mut env, lp, a, b) = world(s);
         env.trade_bare(&a, &lp, -2 * Q)
@@ -3203,18 +3218,6 @@ fn beta_r4_gate_fee_ceiling_holds_on_every_form() {
 }
 
 #[test]
-fn beta_r4_margin_top_up_is_never_refused_at_a_full_wallet_cap() {
-    let (mut env, _lp, a, _b) = world(GateState::WalletCapFull);
-    let before = env.entry(&a.kp.pubkey()).unwrap().deposited_atoms;
-    env.deposit(&a.kp, a.portfolio, DEPOSIT).expect("positioned top-up past the full cap");
-    assert_eq!(env.entry(&a.kp.pubkey()).unwrap().deposited_atoms, before + DEPOSIT, "counted");
-    let flat = env.new_portfolio(&a.kp);
-    assert_err(&env.deposit(&a.kp, flat, 1), E_WALLET_CAP, "new money into a FLAT portfolio");
-    assert_err(&env.deposit_with(&a.kp, flat, 1, vec![]), E_GATE_INVALID, "flat, no suffix");
-    env.deposit_with(&a.kp, a.portfolio, 7, vec![]).expect("positioned top-up without the suffix");
-}
-
-#[test]
 fn beta_r4_stale_or_pending_leg_counts_as_a_position() {
     // Council prog832r3 mutant MX3: the "holds a position" predicate (fee rule, RELEASE phase B,
     // EVICT) must count a STALE account or a PENDING obligation on either side even with zero
@@ -3261,4 +3264,340 @@ fn beta_r4_stale_or_pending_leg_counts_as_a_position() {
         env.release(m, c).unwrap_or_else(|e| panic!("{what}: phase B: {e}"));
         assert!(env.lamports(&c) - c0 >= BOND, "{what}: clean refund once settled");
     }
+}
+
+
+// ─────────────────────────────────────────────────────────────────────────────────────────
+// Round 5 (council 2026-12-10-rc-prog832-fresh; lead calls RC5 1-4 and 7).
+// ─────────────────────────────────────────────────────────────────────────────────────────
+
+/// The current market's (vault token balance, accounted insurance).
+fn vault_and_insurance(env: &Env, m: &Pubkey) -> (u64, u128) {
+    let mut d = env.svm.get_account(m).unwrap().data;
+    let (_, g) = state::market_view_mut(&mut d).unwrap();
+    let ins = g.header.insurance.get();
+    (env.token(&env.vault.clone()), ins)
+}
+
+/// RC5-1, council Risk PoC `risk_poc_one_atom_insurance_makes_a_squat_unevictable` turned
+/// around: the creator seeds 1 atom of insurance (tag 9, ungated: a donation) and a stranger
+/// STILL evicts the idle market after its horizon; the bond goes to the treasury and the
+/// insurance stays in the (now resolved) market. Red on 934ce0e2 (153 forever).
+#[test]
+fn beta_r5_creator_seeded_insurance_does_not_block_evict() {
+    let mut env = gated_bare();
+    let sam = stranger(&mut env);
+    env.init_market_as(&sam, true).expect("sam launches");
+    let m = env.market;
+    env.select_market(m);
+    let born = env.market_record(&m).unwrap().created_slot;
+    let src = env.new_token(&sam.pubkey(), 1);
+    let (mid, ae, v) = (env.market_id(), env.seqs().authority_epoch, env.vault);
+    env.send(
+        ProgInstruction::TopUpInsurance { market_id: mid, intent_id: 1, authority_epoch: ae, amount: 1 },
+        vec![
+            AccountMeta::new(sam.pubkey(), true),
+            AccountMeta::new(m, false),
+            AccountMeta::new(src, false),
+            AccountMeta::new(v, false),
+            AccountMeta::new_readonly(spl_token::ID, false),
+        ],
+        &[&sam],
+    )
+    .expect("creator seeds 1 atom of insurance (tag 9 is never gated)");
+    let (vault0, ins0) = vault_and_insurance(&env, &m);
+    assert_eq!((vault0, ins0), (1, 1), "the donation is the market's insurance");
+    env.warp(born + bg::BUILD_IDLE_EVICT_SLOTS - 1);
+    assert_err(&env.evict(m, sam.pubkey()), E_NOT_EVICTABLE, "one slot before the horizon");
+    env.warp(born + bg::BUILD_IDLE_EVICT_SLOTS);
+    let (s0, t0, live0) = (env.lamports(&sam.pubkey()), env.lamports(&env.treasury), env.gate().markets_live);
+    let rent = record_rent(&env, &m);
+    env.evict(m, sam.pubkey()).expect("RC5-1: a 1-atom insurance donation does not hold the slot");
+    assert_eq!(env.lamports(&env.treasury) - t0, BOND, "bond FORFEITED to the treasury");
+    assert_eq!(env.lamports(&sam.pubkey()) - s0, rent, "the squatter gets only the record's rent");
+    assert_eq!(env.gate().markets_live, live0 - 1, "deployment slot freed");
+    assert_eq!(env.market_mode(&m), 1, "resolved");
+    assert_eq!(vault_and_insurance(&env, &m), (vault0, ins0), "no money moved: insurance stays");
+}
+
+/// RC5-1, council Attacker PoC `attacker_poc_squatter_blocks_eviction_with_one_atom_of_domain_
+/// insurance` turned around: a NON-allowlisted creator activates asset 1 of a 2-slot market,
+/// names itself insurance authority and budgets 1 atom to domain 2 (tag 56). A stranger still
+/// evicts the market after its horizon. Red on 934ce0e2 (153 at 10x the horizon).
+#[test]
+fn beta_r5_domain_insurance_top_up_does_not_block_evict() {
+    use percolator_prog::processor::ASSET_ACTION_ACTIVATE;
+    let mut env = gated_bare();
+    let sam = stranger(&mut env);
+    assert!(env.entry(&sam.pubkey()).is_none(), "sam has no allowlist entry");
+    NEXT_CAPACITY.with(|c| c.set(2));
+    let born = env.slot();
+    let r = env.init_market_as(&sam, true);
+    NEXT_CAPACITY.with(|c| c.set(1));
+    r.expect("sam launches a 2-slot market");
+    let m = env.market;
+    let (_cur, next) = state::read_asset_lifecycle_generation_preflight(
+        &env.svm.get_account(&m).unwrap().data,
+        1,
+        true,
+    )
+    .unwrap();
+    let now_slot = env.slot() + 1;
+    env.warp(now_slot);
+    let ep0 = env.seqs().authority_epoch;
+    let a = sam.pubkey().to_bytes();
+    env.send(
+        ProgInstruction::UpdateAssetLifecycle {
+            action: ASSET_ACTION_ACTIVATE,
+            asset_index: 1,
+            market_id: next,
+            authority_epoch: ep0,
+            now_slot,
+            initial_price: PRICE,
+            max_init_fee: u128::MAX,
+            insurance_authority: a,
+            insurance_operator: a,
+            backing_bucket_authority: a,
+            oracle_authority: a,
+        },
+        vec![AccountMeta::new(sam.pubkey(), true), AccountMeta::new(m, false)],
+        &[&sam],
+    )
+    .expect("sam activates asset 1 (tag 40, exempt by classification)");
+    let src = env.new_token(&sam.pubkey(), 1);
+    let (mid1, ep1) = {
+        let d = env.svm.get_account(&m).unwrap().data;
+        (
+            state::read_market_trade_preflight(&d, 1).unwrap().3,
+            state::read_asset_control_sequences(&d, 1).unwrap().authority_epoch,
+        )
+    };
+    let vault = env.vault;
+    env.send(
+        ProgInstruction::TopUpInsuranceDomain { domain: 2, market_id: mid1, intent_id: 1, authority_epoch: ep1, amount: 1 },
+        vec![
+            AccountMeta::new(sam.pubkey(), true),
+            AccountMeta::new(m, false),
+            AccountMeta::new(src, false),
+            AccountMeta::new(vault, false),
+            AccountMeta::new_readonly(spl_token::ID, false),
+        ],
+        &[&sam],
+    )
+    .expect("tag 56: 1 atom budgeted to domain 2 (a donation)");
+    let (vault0, ins0) = vault_and_insurance(&env, &m);
+    assert_eq!((vault0, ins0), (1, 1));
+    env.warp(born + bg::BUILD_IDLE_EVICT_SLOTS);
+    let t0 = env.lamports(&env.treasury);
+    env.evict(m, sam.pubkey()).expect("RC5-1: a 1-atom domain budget does not hold the slot");
+    assert_eq!(env.lamports(&env.treasury) - t0, BOND, "bond FORFEITED to the treasury");
+    assert_eq!(env.market_mode(&m), 1, "resolved");
+    assert_eq!(vault_and_insurance(&env, &m), (vault0, ins0), "the budget stays in the market");
+}
+
+/// A positioned, WELL-margined trader (DEPOSIT of capital for 5 units at 1.0, IM 10%).
+fn well_margined() -> (Env, Lp, Trader) {
+    let mut env = Env::gated();
+    let lp = env.lp();
+    let a = env.trader();
+    env.push_auth_mark();
+    env.open(&a, &lp, 5 * Q).expect("A long 5");
+    (env, lp, a)
+}
+
+/// RC5-2 (council finding 2): a positioned portfolio's top-up BEYOND its initial-margin
+/// shortfall is new money, judged like any deposit: allowlist (141), wallet cap (142), market
+/// cap (143), the gate suffix (145). One dust position no longer opens unlimited deposits.
+/// Red on 934ce0e2 (every positioned top-up was exempt).
+#[test]
+fn beta_r5_positioned_top_up_beyond_im_is_capped_like_any_deposit() {
+    // Wallet cap full: the old round-4 "never refused at a full wallet cap" no longer holds for
+    // a well-margined account (its IM shortfall is 0, so the whole top-up is new money).
+    let (mut env, _lp, a) = well_margined();
+    env.allow(&a.kp.pubkey(), 1, DEPOSIT);
+    assert_err(&env.deposit(&a.kp, a.portfolio, 1), E_WALLET_CAP, "positioned, above IM, cap full");
+    assert_err(&env.deposit_with(&a.kp, a.portfolio, 7, vec![]), E_GATE_INVALID, "no suffix, above IM");
+    // Delisted: refused (141).
+    env.allow(&a.kp.pubkey(), 0, 0);
+    assert_err(&env.deposit(&a.kp, a.portfolio, 1), E_NOT_ALLOWLISTED, "delisted, above IM");
+    // Market cap full: refused (143), even with wallet room.
+    env.allow(&a.kp.pubkey(), 1, 100 * DEPOSIT);
+    let mut l = env.current_limits();
+    l.market_cap = env.token(&env.vault.clone()) as u128;
+    env.set_limits(l);
+    assert_err(&env.deposit(&a.kp, a.portfolio, 1), E_MARKET_CAP, "positioned, above IM, market full");
+    // With room it is an ordinary deposit, counted.
+    l.market_cap += 10;
+    env.set_limits(l);
+    let before = env.entry(&a.kp.pubkey()).unwrap().deposited_atoms;
+    env.deposit(&a.kp, a.portfolio, 10).expect("within both caps");
+    assert_eq!(env.entry(&a.kp.pubkey()).unwrap().deposited_atoms, before + 10, "counted");
+}
+
+/// The gate's IM shortfall of `portfolio` on the current market, recomputed from chain state
+/// with the same pure kernel the program uses.
+fn im_shortfall_of(env: &Env, portfolio: &Pubkey) -> u128 {
+    let mut md = env.svm.get_account(&env.market).unwrap().data;
+    let pushed = |i: usize| state::read_asset_oracle_profile(&md, i).map_or(0, |p| p.oracle_target_price_e6);
+    let pushed: Vec<u64> = (0..4).map(pushed).collect();
+    let (_, g) = state::market_view_mut(&mut md).unwrap();
+    let cfg = g.header.config.try_to_runtime_shape().unwrap();
+    let p = state::read_portfolio(&env.svm.get_account(portfolio).unwrap().data).unwrap();
+    let legs: Vec<bg::TopUpLeg> = p
+        .legs
+        .iter()
+        .filter(|l| l.active)
+        .map(|l| {
+            let a = &g.markets[l.asset_index as usize].engine.asset;
+            bg::TopUpLeg {
+                abs_q: l.basis_pos_q.unsigned_abs(),
+                effective_price: a.effective_price.get(),
+                target_price: a.raw_oracle_target_price.get().max(pushed[l.asset_index as usize]),
+            }
+        })
+        .collect();
+    let req = bg::im_requirement_hi(&legs, cfg.initial_margin_bps, cfg.min_nonzero_im_req);
+    bg::im_shortfall(req, p.capital, p.pnl, p.fee_credits)
+}
+
+/// RC5-2: a top-up that only brings a positioned account up to its initial margin is NEVER
+/// refused — wallet cap full, market cap full, delisted, reduce-only, no gate suffix — and is
+/// counted in the wallet's entry when the suffix is present; one atom beyond the shortfall is
+/// judged like any deposit.
+#[test]
+fn beta_r5_margin_rescue_within_im_is_never_refused() {
+    let mut env = Env::gated();
+    let lp = env.lp();
+    let a = env.trader_without_deposit();
+    env.deposit(&a.kp, a.portfolio, 6_000_000).expect("A funds 6.0");
+    env.push_auth_mark();
+    env.open(&a, &lp, 50 * Q).expect("A long 50 at 1.0 (IM 5.0)");
+    assert_eq!(im_shortfall_of(&env, &a.portfolio), 0, "A is above IM");
+    // The mark doubles: A's IM requirement (and the gate's upper bound on it) passes its capital.
+    env.push_auth_mark_at(2 * PRICE).expect("keeper pushes 2.0");
+    let short = im_shortfall_of(&env, &a.portfolio);
+    println!("R5 IM shortfall after the push = {short}");
+    assert!(short > 1_000, "A is below IM: {short}");
+    // Every cap shut and A delisted, reduce-only on.
+    let vault_now = env.token(&env.vault.clone()) as u128;
+    let mut l = env.current_limits();
+    l.market_cap = vault_now;
+    env.set_limits(l);
+    env.allow(&a.kp.pubkey(), 0, 6_000_000);
+    let g = env.guardian.insecure_clone();
+    env.reduce_only_on_as(&g).unwrap();
+    // One atom past the shortfall: new money, refused (delisted).
+    assert_err(&env.deposit(&a.kp, a.portfolio, short + 1), E_NOT_ALLOWLISTED, "beyond the shortfall");
+    assert_err(&env.deposit_with(&a.kp, a.portfolio, short + 1, vec![]), E_GATE_INVALID, "beyond, no suffix");
+    // A rescue without the gate suffix: admitted (uncounted: no entry passed).
+    let before = env.entry(&a.kp.pubkey()).unwrap().deposited_atoms;
+    env.deposit_with(&a.kp, a.portfolio, 1_000, vec![]).expect("rescue without the suffix");
+    assert_eq!(env.entry(&a.kp.pubkey()).unwrap().deposited_atoms, before);
+    // The rest of the shortfall with the suffix: admitted AND counted.
+    let rest = im_shortfall_of(&env, &a.portfolio);
+    assert_eq!(rest, short - 1_000, "the rescue lowered the shortfall 1:1");
+    let cu = env.deposit(&a.kp, a.portfolio, rest).expect("rescue up to IM exactly, every gate shut");
+    println!("R5 CU gated margin rescue = {cu}");
+    assert_eq!(env.entry(&a.kp.pubkey()).unwrap().deposited_atoms, before + rest, "counted");
+    // At IM now: any further atom is new money.
+    assert_eq!(im_shortfall_of(&env, &a.portfolio), 0);
+    assert_err(&env.deposit(&a.kp, a.portfolio, 1), E_NOT_ALLOWLISTED, "at IM: new money");
+    env.allow(&a.kp.pubkey(), 1, 1_000 * DEPOSIT);
+    assert_err(&env.deposit(&a.kp, a.portfolio, 1), E_MARKET_CAP, "at IM, market full");
+}
+
+fn fee_split_ix(env: &Env, creator: u16, lp: u16, ins: u16) -> (ProgInstruction, Vec<AccountMeta>) {
+    (
+        ProgInstruction::UpdateFeeSplit {
+            creator_share_bps: creator,
+            lp_share_bps: lp,
+            insurance_share_bps: ins,
+            authority_epoch: env.seqs().authority_epoch,
+        },
+        vec![AccountMeta::new(env.creator.pubkey(), true), AccountMeta::new(env.market, false)],
+    )
+}
+
+fn set_fee_split(env: &mut Env, creator: u16, lp: u16, ins: u16) -> Result<u64, String> {
+    let (ix, accts) = fee_split_ix(env, creator, lp, ins);
+    let c = env.creator.insecure_clone();
+    env.send(ix, accts, &[&c])
+}
+
+fn set_redirect(env: &mut Env, bps: u16) -> Result<u64, String> {
+    let seq = env.seqs().fee_redirect + 1;
+    let c = env.creator.insecure_clone();
+    let m = env.market;
+    env.send(
+        ProgInstruction::UpdateFeeRedirectPolicy { redirect_bps: bps, policy_sequence: seq },
+        vec![AccountMeta::new(c.pubkey(), true), AccountMeta::new(m, false)],
+        &[&c],
+    )
+}
+
+/// RC5-4 (council finding 4): once the market holds user money, tag 86 and the fee redirect
+/// may only move in the LPs' favour (150); before any money the creator sets them freely.
+/// Red on 934ce0e2 (the creator could zero the LP's take after deposits).
+#[test]
+fn beta_r5_lp_economics_only_in_the_lps_favour_once_money_is_in() {
+    let mut env = Env::gated();
+    // Defaults 1600 / 4800 / 1600. Before any user money: the creator may raise its share.
+    set_fee_split(&mut env, 2_000, 4_400, 1_600).expect("pre-money: creator share up");
+    set_redirect(&mut env, 500).expect("pre-money: redirect up");
+    let _lp = env.lp(); // LP capital is now in the market.
+    assert_err(&set_fee_split(&mut env, 2_100, 4_300, 1_600), E_FEE_RAISE, "creator share up");
+    assert_err(&set_fee_split(&mut env, 2_000, 3_200, 2_800), E_FEE_RAISE, "LP share down");
+    assert_err(&set_redirect(&mut env, 501), E_FEE_RAISE, "redirect up");
+    set_fee_split(&mut env, 1_500, 4_900, 1_600).expect("creator down, LP up");
+    set_fee_split(&mut env, 1_400, 4_900, 1_700).expect("creator down to insurance");
+    set_redirect(&mut env, 100).expect("redirect down");
+    let cfg = state::read_market_config_mode_and_capacity(&env.svm.get_account(&env.market).unwrap().data)
+        .unwrap()
+        .0;
+    assert_eq!((cfg.creator_share_bps, cfg.lp_share_bps, cfg.fee_redirect_to_market_0_bps), (1_400, 4_900, 100));
+}
+
+/// RC5-7: the 1,000 bps trading-fee ceiling (pinned literally) and the launch ceiling on the
+/// initial maintenance fee per slot, which also bounds every later tag-55 change on the beta.
+#[test]
+fn beta_r5_fee_ceilings_are_pinned_and_the_maintenance_fee_is_capped() {
+    assert_eq!(bg::BUILD_MAX_TRADING_FEE_BPS, 1_000, "the literal 10% ceiling");
+    let mut env = gated_bare();
+    let dora = stranger(&mut env);
+    let over = bg::BUILD_MAX_MAINTENANCE_FEE_PER_SLOT + 1;
+    NEXT_MAINT_FEE.with(|c| c.set(over));
+    let r = env.init_market_as(&dora, true);
+    NEXT_MAINT_FEE.with(|c| c.set(bg::BUILD_MAX_MAINTENANCE_FEE_PER_SLOT));
+    let ok = env.init_market_as(&dora, true);
+    NEXT_MAINT_FEE.with(|c| c.set(0));
+    assert_err(&r, E_LAUNCH_RULE, "initial maintenance fee above the ceiling");
+    ok.expect("at the ceiling exactly");
+    env.select_market(env.market);
+    assert_err(&env.set_maintenance_fee(over), E_LAUNCH_RULE, "tag 55 above the ceiling");
+    env.set_maintenance_fee(1).expect("lower");
+}
+
+/// RC5-6 (devnet RC default; final bond economics are Khubair's): a market whose oracle is
+/// pushed by the PROTOCOL KEEPER (AUTH_MARK, authority handed to the gate's `mark_pusher`) never
+/// forfeits its bond because the keeper stopped pushing: stale-resolved past the horizon, the
+/// RELEASE is clean. A creator-pushed oracle that dies still forfeits
+/// (`beta_r3_bond_refunded_on_clean_close_only_and_never_twice`). Red on 934ce0e2 (forfeited).
+#[test]
+fn beta_r5_keeper_outage_never_forfeits_the_bond() {
+    let mut env = gated_bare();
+    let ivy = stranger(&mut env);
+    env.init_market_as(&ivy, true).unwrap();
+    let m = env.market;
+    env.configure_auth_mark().expect("ivy configures AUTH_MARK");
+    env.hand_oracle_to_keeper();
+    env.push_auth_mark();
+    env.configure_stale_resolve(9_000, 5);
+    let held = env.lamports(&market_pda(&m));
+    let s = env.last_good_oracle_slot() + 10_000;
+    env.warp(s);
+    env.resolve_stale().expect("the keeper went dark: permissionless stale resolve");
+    let (i0, t0) = (env.lamports(&ivy.pubkey()), env.lamports(&env.treasury));
+    env.release(m, ivy.pubkey()).expect("release");
+    assert_eq!(env.lamports(&env.treasury), t0, "RC5-6: nothing forfeited for the keeper's outage");
+    assert_eq!(env.lamports(&ivy.pubkey()) - i0, held, "bond + rent refunded");
 }

@@ -2,8 +2,9 @@
 
 Scope: the `--features devnet,beta-gate` image of this program (`PERCOLATOR_BUILD_FLAVOR=devbeta.`).
 Mainnet is out of scope. Module: `src/beta_gate_v22.rs` (pure rules) and the `beta_*` handlers in
-`src/v16_program.rs`. ABI for clients: `v22launch-1208/devnet/out/dev-gate-abi.md` (CHANGELOG at
-the top). Written by seat fix832 round 4 (council prog832r3 finding 4).
+`src/v16_program.rs`. ABI for clients: `docs/beta-gate-abi.md` in this repo (CHANGELOG at the
+top; round 5 moved it in from the out-of-repo `dev-gate-abi.md`). Written by seat fix832 round 4
+(council prog832r3 finding 4); round 5 (council rc-prog832-fresh, lead calls RC5 1-7).
 
 ## 0. What the gated build does
 
@@ -11,18 +12,24 @@ the top). Written by seat fix832 round 4 (council prog832r3 finding 4).
   `gate (w), ["beta_creator", creator] (w), ["beta_market", market] (w), system program`, and the
   creator pays a refundable creation bond (default 1 SOL) into the market record.
 - Launch rules (147): no fronting, max 10x (IM >= 1,000 bps), MM >= 500 bps, allowed collateral
-  mint and decimals, `max_trading_fee_bps <= 1,000`. Limits (148): 3 LIVE markets per creator,
-  50 per deployment.
+  mint and decimals, `max_trading_fee_bps <= 1,000`, `maintenance_fee_per_slot <= 10` (round 5;
+  also every later tag-55 change). Limits (148): 3 LIVE markets per creator, 50 per deployment.
 - Traders need an allowlist entry (tag 128). Caps: per-wallet (142), per-market vault (143),
   side OI (149), protocol reduce-only switch (144).
-- Fees only go down once a market has traded (150).
+- Fees only go down once a market has traded (150). Once a market holds user money or a
+  position, the fee split (tag 86), the fee redirect and the vault-LP risk dials (tag 99) only
+  move in the LPs' / traders' favour (150).
 - A market gives its slot back when it is Resolved (tag 127 op 6 RELEASE, anyone) or evicted
   (op 7 EVICT, anyone: a LIVE market with no position and no user money that is at least its
   idle horizon old, default 1,512,000 slots, about 7 days). RELEASE refunds the bond on a clean
-  close and forfeits it otherwise; EVICT always forfeits it.
+  close and forfeits it otherwise; EVICT always forfeits it. Insurance (tag 9 / 56 donations, the
+  activation fee) never blocks EVICT; it stays in the resolved market for its insurance authority
+  (tag 41 / 57). A market whose oracle the protocol keeper pushes never forfeits because the
+  keeper stopped (round 5 devnet default).
 - Exits (reduce, close, withdraw, resolved claims, force closes, LP / Earn / junior / bond exits)
-  never need a gate account and are never refused by the gate. A margin top-up of a positioned
-  portfolio is never refused either.
+  never need a gate account and are never refused by the gate. A margin RESCUE (a top-up that only
+  brings a positioned account up to its initial margin) is never refused either; any amount
+  beyond that is new money and needs the suffix, the allowlist and room under both caps.
 
 ## 1. Bootstrap (fresh program ID)
 
@@ -52,7 +59,7 @@ After step 3 no admin transaction is needed to create or trade a market.
 |---|---|---|
 | Free a resolved market's slot; settle its bond | anyone | tag 127 op 6 RELEASE (accounts: gate, market, record, creator record, creator, bond treasury) |
 | Close a market's slab (rent back) | creator (marketauth) | `[op 6 RELEASE, CloseSlab]` in ONE transaction. CloseSlab carries the market record LAST and is refused 152 while the record holds the bond |
-| Evict an idle empty market | anyone | tag 127 op 7 EVICT (same accounts as RELEASE); 153 if not evictable |
+| Evict an idle empty market | anyone | tag 127 op 7 EVICT (same accounts as RELEASE, but the MARKET account must be WRITABLE: EVICT resolves it); 153 if not evictable, 145 if the market is passed read-only |
 | Lower a wallet's counted deposits to its real capital | anyone | tag 127 op 5 SYNC |
 | Stop all new opens | guardian or admin | tag 127 op 3 REDUCE_ONLY_ON (only the admin can clear it, op 1) |
 | Recover a market TVL cap filled by a token donation | admin | op 1 SET_LIMITS (raise `market_tvl_cap_atoms`) |
@@ -72,18 +79,27 @@ What breaks on a plain image (council prog832r3 operator PoCs):
 - CloseSlab on the plain image does not check the record: a market closed there with its bond
   unsettled forfeits that bond on the next gated RELEASE (`closed` = no evidence).
 
+**Rule (round 5, lead call RC5-5): before ANY rollback to a plain build, drain every bond.**
+RELEASE every resolved market (and again after its claims, until its record is empty) and
+EVICT every idle empty one, so no market record holds a bond when the plain image goes live.
+EVICT needs the market account WRITABLE (it resolves the market), unlike RELEASE.
+Check: `getProgramAccounts` (owner = program, data size 112, kind byte 23) returns no record
+with lamports above rent. Only then upgrade.
+
 Order:
 1. **Reduce-only first.** Guardian or admin sends op 3. No new opens from here on.
 2. **Clients stop appending the gate suffix to exits** (TradeCpi / batch reduce and close,
    Withdraw). Exits never need it on the gated image either, so this client release is safe to
    ship before the program change. Deposits into flat portfolios still need it until step 4.
 3. **Drain.** Creators resolve their markets; anyone sends op 6 RELEASE for every resolved market
-   (repeat after the claims to settle the bonds) and op 7 EVICT for every idle empty one. List
-   them with `getProgramAccounts` (owner = program, data size 112, kind byte 23). Do NOT
-   CloseSlab a gated market whose record is still funded.
-4. **Upgrade to the plain image.** Any bond still held (live markets that were not drained) stays
-   in its record. It is not lost: redeploying the gated image (section 3a) makes op 6 / op 7 work
-   again on the same records.
+   (repeat after the claims to settle the bonds) and op 7 EVICT (market account WRITABLE) for
+   every idle empty one. List them with `getProgramAccounts` (owner = program, data size 112,
+   kind byte 23). Do NOT CloseSlab a gated market whose record is still funded. Live markets
+   with positions or money cannot be evicted: wait for their creators to resolve them, or do not
+   roll back.
+4. **Upgrade to the plain image only when the drain check above is clean.** A bond still held
+   stays in its record and is stranded until the gated image is back (section 3a); a market
+   closed on the plain image with its bond unsettled forfeits that bond on roll-forward.
 
 3a. Roll-forward: redeploy the gated image built from the SAME layout version (gate v3, creator
 record v2, market record v2). The gate PDA, the allowlist entries and the market records are
@@ -105,17 +121,20 @@ See the CHANGELOG at the top of `dev-gate-abi.md`. In short:
 - op 4 SET_LAUNCH wire is 123 + 32 x mints bytes (`idle_evict_slots` after `bond_treasury`).
 - New op 6 RELEASE and op 7 EVICT builders; CloseSlab appends the market record and should be
   sent as `[RELEASE, CloseSlab]`.
-- Errors 147-153 (146 retired); 152 = settle the bond first; 153 = not evictable.
+- Errors 147-153 (146 retired); 152 = settle the bond first; 153 = not evictable; 150 also for
+  a fee-split / redirect / vault-LP-risk change against the LPs once money is in (round 5).
+- Round 5: a Deposit into a positioned portfolio sends the gate suffix like any deposit; only
+  the IM-shortfall part is exempt (the app can show "top up to margin" = the shortfall).
 - Exits must not append the gate suffix (rollback safety).
 - A keeper / bot sweep that sends RELEASE for resolved markets and EVICT for idle ones is
   recommended (anyone may send them).
 
 ## 6. Open owner questions (NEEDS KHUBAIR)
 
-- Keeper-outage forfeiture: an AUTH_MARK / EWMA_MARK market whose oracle (pushed by the protocol
-  keeper, the gate's `mark_pusher`) goes dark for the market's permissionless-resolve horizon is
-  "abandoned" and its creator's bond is forfeited, even though the protocol's keeper failed, not
-  the creator.
+- Keeper-outage forfeiture: DEVNET RC DEFAULT (lead call RC5-6, safe side): a market whose oracle
+  is pushed by the protocol keeper (AUTH_MARK / EWMA_MARK with the gate's `mark_pusher` as
+  oracle authority) is never "abandoned" for a keeper outage, so its bond is not forfeited. A
+  creator-pushed oracle that dies still forfeits. Final bond economics are Khubair's call.
 - Forfeit destination: the bond treasury (protocol), not the traders / LPs of the market.
 - Bond range 0.1-100 SOL: the admin could price creation out of faucet reach on devnet.
 - "Clean" includes a creator-initiated resolve while positions are open, if winners are paid at par.
