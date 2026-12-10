@@ -921,8 +921,9 @@ impl Env {
     }
 }
 
-#[test]
-fn r2_wrapper_tag130_stale_gain_on_other_asset_covers_dead_leg_shortfall() {
+/// `owner_forfeit`: the owner's tag 43 instead of a stranger's tag 130 (council percolator421 HIGH:
+/// the forfeit must also settle the other leg first; RED on engine 16529944).
+fn stale_gain_covers_dead_leg_shortfall(owner_forfeit: bool) {
     // IM = MM = 10%, 5%/slot move cap (the engine envelope needs MM >= one slot's move).
     let mut env = Env::new(1_000, 500);
     let (lo, s0o, s1o) = (Keypair::new(), Keypair::new(), Keypair::new());
@@ -956,10 +957,17 @@ fn r2_wrapper_tag130_stale_gain_on_other_asset_covers_dead_leg_shortfall() {
     }
 
     let before = env.asset1_charge();
-    let r = env.tag130_on(l, RA);
-    eprintln!("[r2w] tag130 L asset 1 -> {}", code(&r));
+    let r = if owner_forfeit {
+        env.forfeit(&lo, l, 1_000_000_000_000)
+    } else {
+        env.tag130_on(l, RA)
+    };
+    eprintln!(
+        "[r2w] owner_forfeit={owner_forfeit} L asset 1 -> {}",
+        code(&r)
+    );
     // #34 class: one call, three accounts, no refresh of L's asset-0 leg.
-    r.expect("tag 130 clears the dead leg next to an open, unrefreshed leg");
+    r.expect("the exit clears the dead leg next to an open, unrefreshed leg");
     assert!(!env.has_leg_on(l, RA), "L's asset-1 leg closed");
     assert!(env.has_leg_on(l, 0), "L's asset-0 leg stays open");
     let after = env.asset1_charge();
@@ -972,4 +980,14 @@ fn r2_wrapper_tag130_stale_gain_on_other_asset_covers_dead_leg_shortfall() {
     let p = state::read_portfolio(&env.svm.get_account(&l).unwrap().data).unwrap();
     eprintln!("[r2w] L after: capital {} pnl {}", p.capital, p.pnl);
     assert!(p.pnl >= 0, "no deficit left on L: pnl {}", p.pnl);
+}
+
+#[test]
+fn r2_wrapper_tag130_stale_gain_on_other_asset_covers_dead_leg_shortfall() {
+    stale_gain_covers_dead_leg_shortfall(false);
+}
+
+#[test]
+fn r2_wrapper_tag43_stale_gain_on_other_asset_covers_dead_leg_shortfall() {
+    stale_gain_covers_dead_leg_shortfall(true);
 }
