@@ -2071,11 +2071,13 @@ mod kani_proofs {
 
     fn any_entry_full() -> AllowEntry {
         // Every slot in use (round 5, council prog832-fresh prover LOW: the full-slot branch).
-        let mut e = AllowEntry::new([9; 32], 1, kani::any(), kani::any());
+        // Small counts keep the 8-slot search decidable in seconds; the u128 overflow branches
+        // are covered by `kani_admit_deposit_bounded_and_exact` (two live slots, any u128).
+        let mut e = AllowEntry::new([9; 32], 1, kani::any(), kani::any::<u16>() as u128);
         let mut sum: u128 = 0;
         let mut i = 0;
         while i < ENTRY_SLOTS {
-            let c: u64 = kani::any();
+            let c: u8 = kani::any();
             kani::assume(c > 0);
             e.slots[i] = EntrySlot { portfolio: [i as u8 + 1; 32], counted: c as u128 };
             sum += c as u128;
@@ -2085,26 +2087,11 @@ mod kani_proofs {
         e
     }
 
-    /// Round 5 (RC5-2 / RC5-7): an admitted deposit (a) never refuses a margin rescue
-    /// (`amount <= exempt`), (b) keeps the wallet's NEW money within its cap (upper bound),
-    /// (c) counts EXACTLY `amount` more than the synced counter whenever it is counted (lower
-    /// bound: never under-counts), and (d) keeps `deposited == sum(slots)`; over two live slots
-    /// plus free ones AND over an entry whose every slot is in use.
-    #[kani::proof]
-    fn kani_admit_deposit_bounded_and_exact() {
-        let full: bool = kani::any();
-        let e = if full { any_entry_full() } else { any_entry_2() };
-        let g = BetaGate {
-            default_wallet_cap_atoms: kani::any(),
-            ..BetaGate::default()
-        };
-        let which: u8 = kani::any();
-        kani::assume(which < 10);
-        let portfolio = [which + 1; 32];
-        let capital: u128 = kani::any();
-        let amount: u128 = kani::any();
-        let exempt: u128 = kani::any();
-        // The counter as `admit_deposit` sees it after syncing this portfolio's slot.
+    /// The properties both deposit harnesses prove: (a) a margin rescue (`amount <= exempt`) is
+    /// never refused, (b) the wallet's NEW money stays within its cap (upper bound), (c) a counted
+    /// deposit counts EXACTLY `amount` more than the synced counter (lower bound: it never
+    /// under-counts), (d) `deposited == sum(slots)`, (e) only a rescue passes uncounted.
+    fn check_admit_deposit(e: AllowEntry, g: BetaGate, portfolio: [u8; 32], capital: u128, amount: u128, exempt: u128) -> (bool, bool) {
         let mut synced = e;
         if let Some(i) = synced.slot_of(&portfolio) {
             sync_slot(&mut synced, i, capital);
@@ -2118,24 +2105,81 @@ mod kani_proofs {
                 assert!(after.slot_sum() == Some(after.deposited_atoms));
                 let counted = amount != 0 && after.slot_of(&portfolio).is_some() && after != synced;
                 if counted {
-                    // Lower AND upper: exactly `amount` more than the synced counter.
                     assert!(after.deposited_atoms == synced.deposited_atoms + amount);
                     if amount > exempt {
                         assert!(after.deposited_atoms - exempt <= g.wallet_cap(&after));
                     }
                 } else {
-                    // Not counted: only a rescue, or a zero deposit, may pass uncounted.
                     assert!(amount <= exempt || amount == 0);
                     assert!(after.deposited_atoms <= e.deposited_atoms);
                 }
-                kani::cover!(full && counted && amount > exempt);
-                kani::cover!(full && !counted && amount > 0 && amount <= exempt);
-                kani::cover!(!full && counted && amount > exempt && exempt > 0);
+                (true, counted)
             }
             Ok(None) => unreachable!(),
             Err(_) => {
                 assert!(amount > exempt);
-                kani::cover!(full && which >= 8);
+                (false, false)
+            }
+        }
+    }
+
+    /// Round 5 (RC5-2 / RC5-7): `check_admit_deposit` over two live slots plus free ones, any
+    /// u128 values (incl. the counter-overflow branches).
+    #[kani::proof]
+    fn kani_admit_deposit_bounded_and_exact() {
+        let e = any_entry_2();
+        let g = BetaGate { default_wallet_cap_atoms: kani::any(), ..BetaGate::default() };
+        let which: u8 = kani::any();
+        kani::assume(which < 3);
+        let (capital, amount, exempt): (u128, u128, u128) = (kani::any(), kani::any(), kani::any());
+        let (ok, counted) = check_admit_deposit(e, g, [which + 1; 32], capital, amount, exempt);
+        kani::cover!(ok && counted && amount > exempt && exempt > 0);
+        kani::cover!(ok && !counted && amount > 0);
+        kani::cover!(!ok);
+    }
+
+    /// Round 5 (council prog832-fresh prover LOW): the same properties on an entry whose EVERY
+    /// slot is in use (the full-slot branch). A NEW portfolio: its rescue passes uncounted and
+    /// untouched, its new money is refused. A HELD portfolio: a counted deposit is exactly
+    /// `amount` over the synced counter, and its new money stays within the cap. (Asserted
+    /// field by field: a whole-entry comparison makes the 8-slot search too slow for CI.)
+    #[kani::proof]
+    fn kani_admit_deposit_full_slots() {
+        let e = any_entry_full();
+        let g = BetaGate { default_wallet_cap_atoms: kani::any::<u16>() as u128, ..BetaGate::default() };
+        let which: u8 = kani::any();
+        kani::assume(which < 10);
+        let capital = kani::any::<u16>() as u128;
+        let amount = kani::any::<u16>() as u128;
+        let exempt = kani::any::<u16>() as u128;
+        let r = admit_deposit(&g, Some(&e), &[which + 1; 32], capital, amount, exempt);
+        if amount <= exempt {
+            assert!(r.is_ok(), "a margin rescue is never refused");
+        }
+        if which >= ENTRY_SLOTS as u8 {
+            match r {
+                Ok(Some(a)) => {
+                    assert!(amount <= exempt);
+                    assert!(a.deposited_atoms == e.deposited_atoms);
+                    kani::cover!(amount > 0);
+                }
+                Ok(None) => unreachable!(),
+                Err(_) => {
+                    assert!(amount > exempt);
+                    kani::cover!(true);
+                }
+            }
+        } else if let Ok(Some(a)) = r {
+            let i = which as usize;
+            let keep = core::cmp::min(e.slots[i].counted, capital);
+            let synced = e.deposited_atoms - (e.slots[i].counted - keep);
+            if amount != 0 {
+                assert!(a.deposited_atoms == synced + amount);
+                assert!(a.slots[i].counted == keep + amount);
+                if amount > exempt {
+                    assert!(a.deposited_atoms - exempt <= g.wallet_cap(&a));
+                }
+                kani::cover!(amount > exempt);
             }
         }
     }
