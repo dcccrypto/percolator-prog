@@ -51654,6 +51654,11 @@ pub mod processor {
         // force (each call accrues at most one window, `asset_segment_dt_view`); the reading is not
         // consumed (a hybrid re-reads the same price; auth/EWMA marks keep `mark_ewma_e6`), so a
         // later crank at most one window behind applies it to that last window only.
+        // PORT upstream 5e286a61 (INV-046 second read, finding 7): a hybrid past its soft-stale
+        // window is the exception. Its target is its trade average for every writer (rule A),
+        // which no outside party chose at this moment, and a trade stages it at once; holding it
+        // back here would walk the mark toward the retired feed price over the idle slots, so the
+        // outcome would depend on whether a trade or a crank reached the asset first.
         let staged_target = group.markets[asset_index]
             .engine
             .asset
@@ -51661,6 +51666,7 @@ pub mod processor {
             .get();
         if staged_target != 0
             && target != staged_target
+            && !oracle_v16::profile_hybrid_soft_stale_matured(profile, now_slot)
             && asset_has_effective_open_interest_view(group, asset_index)
             && !asset_accrual_within_one_window_view(group, asset_index, now_slot)
         {
