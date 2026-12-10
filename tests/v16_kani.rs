@@ -3649,3 +3649,37 @@ fn kani_v22_831_oracle_stale_for_open_rules() {
         }
     }
 }
+
+/// #831 r5 note 2: the 60 s / 61 s boundary, stated as literal ages (independent of the restated
+/// `min(max_staleness_secs, 60)` formula in the harnesses above). A Hybrid asset with one
+/// observed leg (publish time > 0) and `max_staleness_secs >= 60` (the creator value can only
+/// tighten the bound, so >= 60 is the case where 60 is the effective bound) opens at a publish
+/// age of exactly 60 s and is refused at exactly 61 s. No assumes: the conditions are `if`s, and
+/// the covers prove both boundary cases are reached.
+#[kani::proof]
+#[kani::unwind(2)]
+#[kani::solver(cadical)]
+fn kani_v22_831_hybrid_open_boundary_60_open_61_refused() {
+    use percolator_prog::processor::oracle_stale_for_open;
+    use percolator_prog::state::AssetOracleProfileV16;
+    let t: i64 = kani::any();
+    let now: i64 = kani::any();
+    let mut profile = AssetOracleProfileV16::default();
+    profile.oracle_mode = 1;
+    profile.oracle_leg_count = 1;
+    profile.max_staleness_secs = kani::any();
+    profile.oracle_leg_publish_times = [t, kani::any(), kani::any()];
+    let now_slot: u64 = kani::any();
+    let stale = oracle_stale_for_open(&profile, now_slot, now);
+    let age = (now as i128) - (t as i128);
+    if profile.max_staleness_secs >= 60 && t > 0 {
+        kani::cover!(age == 60 && !stale, "age 60 opens");
+        kani::cover!(age == 61 && stale, "age 61 refused");
+        if age == 60 {
+            assert!(!stale);
+        }
+        if age == 61 {
+            assert!(stale);
+        }
+    }
+}

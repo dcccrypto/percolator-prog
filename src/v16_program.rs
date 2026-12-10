@@ -2139,7 +2139,7 @@ VaultLpMultiAssetMarket,
         /// the clock (#831 round 4). Manual assets are not bound. Never
         /// returned for a fill that only reduces or closes, nor for the passive matcher LP of a
         /// CPI fill, nor for a forced close. Custom(140); 139 is #820's
-        /// `MaxFrontBpsInvalid`. SDK agent: `OracleStaleOpen = 140`.
+        /// `MaxFrontBpsInvalid`. SDK agent: `OracleStaleOpen = 140`. 140 checks the AGE of the oracle observation (slots since `last_good_oracle_slot`, or Hybrid leg publish seconds), NOT whether the engine's effective/mark price has converged to it.
         OracleStaleOpen = 140,
         /// audit3 D1: RETIRE (tag 65 ASSET_ACTION_RETIRE) of an asset k>0 refused because the asset
         /// still carries an unclaimed creator-fee pot (`creator_fee_claimable_atoms != 0`) that a
