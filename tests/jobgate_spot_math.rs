@@ -88,8 +88,8 @@ proptest! {
         }
     }
 
-    /// The Kani harness `kani_spot_range_rounds_outward` stubs `U256::checked_div` with u128
-    /// division (CBMC cannot finish the shift-subtract loop). This pins that model to the
+    /// The Kani harnesses `kani_spot_range_rounds_outward_*` stub `U256::checked_div` with a
+    /// floor-division model (CBMC cannot finish the shift-subtract loop). This pins floor division to the
     /// production (non-Kani, limb) `U256::checked_div` on every u128 operand pair.
     #[test]
     fn u256_div_matches_u128_div(a in any::<u128>(), b in any::<u128>(), sa in 0u32..128, sb in 0u32..128) {
@@ -100,6 +100,15 @@ proptest! {
             } else {
                 prop_assert_eq!(got, Some(u(x / y)));
             }
+        }
+    }
+
+    /// Same for the `U256::checked_mul` model: equals u128 multiplication whenever the product
+    /// fits u128 (the model's domain is the smaller u64 one).
+    #[test]
+    fn u256_mul_matches_u128_mul(a in any::<u64>(), b in any::<u64>(), sa in 0u32..64, sb in 0u32..64) {
+        for (x, y) in [(a as u128, b as u128), ((a >> sa) as u128, (b >> sb) as u128), (u64::MAX as u128, b as u128)] {
+            prop_assert_eq!(u(x).checked_mul(u(y)), Some(u(x * y)));
         }
     }
 

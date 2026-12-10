@@ -868,56 +868,26 @@ mod kani_proofs {
         assert!((x + 1) * (x + 1) > n);
     }
 
-    /// jobgate (round 2): the band test at the SHIPPED band `SPOT_GATE_BPS`, over the FULL u64
-    /// domain of price and range (the band is a constant, so every product is by a constant).
+    /// jobgate (round 2): the band test at the SHIPPED band `SPOT_GATE_BPS`. BOUNDED: price, range
+    /// and spot are u16 (u64 and u32 did not finish in 15 min: CBMC must show `|s - p| * 1e4 <= g p`
+    /// equals the two one-sided products, a multiplier-equivalence query). The full-width claim is
+    /// the proptest `band_sound_tight` in tests/jobgate_spot_math.rs. No `kani::assume`.
     /// SOUND: no spot in a `Within` range lies outside the band. COMPLETE / TIGHT: a range whose two
     /// ends are inside the band (edges included) is `Within`. Degenerate inputs are exactly
-    /// `Unavailable`. Widening a `Diverged` range never makes it `Within`. No `kani::assume`.
+    /// `Unavailable`.
     /// Mutants killed: `<` for `<=` on either edge; test only `hi`; test only `lo`; `1e4 + g` on
     /// both edges; drop the `lo > hi` check.
     #[kani::proof]
     fn kani_spot_band_sound_and_tight() {
         let g = SPOT_GATE_BPS;
-        let p: u64 = kani::any();
-        let lo: u64 = kani::any();
-        let hi: u64 = kani::any();
-        let v = spot_band_verdict(p, lo, hi, g);
-        let degenerate = p == 0 || lo == 0 || lo > hi;
-        assert_eq!(v == SpotVerdict::Unavailable, degenerate);
-        let within = |s: u64| (s as u128).abs_diff(p as u128) * 10_000 <= (g as u128) * (p as u128);
-        let s: u64 = kani::any();
-        if v == SpotVerdict::Within && lo <= s && s <= hi {
-            assert!(within(s), "a passing range has no spot outside the band");
-        }
-        if !degenerate {
-            assert_eq!(v == SpotVerdict::Within, within(lo) && within(hi), "Within iff both ends in band");
-        }
-        let lo2: u64 = kani::any();
-        let hi2: u64 = kani::any();
-        if v == SpotVerdict::Diverged && 0 < lo2 && lo2 <= lo && hi <= hi2 {
-            assert_eq!(spot_band_verdict(p, lo2, hi2, g), SpotVerdict::Diverged, "widening never passes");
-        }
-        let up = (lo as u128) * 10_000 == (p as u128) * (10_000 + g as u128);
-        let dn = (lo as u128) * 10_000 == (p as u128) * (10_000 - g as u128);
-        kani::cover!(v == SpotVerdict::Within && lo == hi && up, "exactly +g passes");
-        kani::cover!(v == SpotVerdict::Within && lo == hi && dn, "exactly -g passes");
-        kani::cover!(v == SpotVerdict::Diverged && lo == hi && (lo as u128) * 10_000 == (p as u128) * (10_000 + g as u128) + 1, "one unit past +g refuses");
-        kani::cover!(v == SpotVerdict::Within && lo < hi, "a non-trivial range passes");
-    }
-
-    /// jobgate (round 2): the same claims for ANY band `g` (u16, incl. `g >= 1e4`), on a BOUNDED
-    /// domain: price and range are u16 (CBMC does not finish symbolic `g * p` at u64 width; the
-    /// full-width claim for any `g` is the proptest `band_sound_tight` in tests/jobgate_spot_math.rs).
-    #[kani::proof]
-    fn kani_spot_band_any_g_u16() {
-        let g: u64 = kani::any::<u16>() as u64;
         let p: u64 = kani::any::<u16>() as u64;
         let lo: u64 = kani::any::<u16>() as u64;
         let hi: u64 = kani::any::<u16>() as u64;
         let v = spot_band_verdict(p, lo, hi, g);
-        let degenerate = p == 0 || lo == 0 || lo > hi || g >= 10_000;
+        let degenerate = p == 0 || lo == 0 || lo > hi;
         assert_eq!(v == SpotVerdict::Unavailable, degenerate);
-        let within = |s: u64| (s as u128).abs_diff(p as u128) * 10_000 <= (g as u128) * (p as u128);
+        // exact in u64: u16 * 1e4 < 2^30
+        let within = |s: u64| s.abs_diff(p) * 10_000 <= g * p;
         let s: u64 = kani::any::<u16>() as u64;
         if v == SpotVerdict::Within && lo <= s && s <= hi {
             assert!(within(s), "a passing range has no spot outside the band");
@@ -925,63 +895,189 @@ mod kani_proofs {
         if !degenerate {
             assert_eq!(v == SpotVerdict::Within, within(lo) && within(hi), "Within iff both ends in band");
         }
-        kani::cover!(v == SpotVerdict::Within && lo == hi && g > 0 && (lo as u128) * 10_000 == (p as u128) * (10_000 + g as u128), "exactly +g passes");
-        kani::cover!(v == SpotVerdict::Diverged, "divergence refuses");
+        kani::cover!(v == SpotVerdict::Within && lo == hi && lo * 10_000 == p * (10_000 + g), "exactly +g passes");
+        kani::cover!(v == SpotVerdict::Within && lo == hi && lo * 10_000 == p * (10_000 - g), "exactly -g passes");
+        kani::cover!(
+            v == SpotVerdict::Diverged && lo == hi && lo * 10_000 > p * (10_000 + g) && (lo - 1) * 10_000 <= p * (10_000 + g),
+            "the first unit past +g refuses"
+        );
+        kani::cover!(v == SpotVerdict::Within && lo < hi, "a non-trivial range passes");
     }
 
-    /// Kani model of `U256::checked_div` used ONLY by `kani_spot_range_rounds_outward`. CBMC does not
-    /// finish the real shift-subtract loop (`div_rem_u256`, one iteration per bit; round 1 timed
-    /// out, CBMC status 15). The model is plain u128 division and ASSERTS (never assumes) that both
-    /// operands fit u128, so an input outside its domain FAILS the harness instead of being dropped.
-    /// It equals the production `U256::checked_div` on u128 operands: proptest
-    /// `u256_div_matches_u128_div` in tests/jobgate_spot_math.rs (runs the non-Kani limb U256).
+    /// jobgate (round 2): widening a `Diverged` range never makes it `Within` (a wider spot range,
+    /// e.g. from the Pyth conf, can only refuse). Shipped band, u16 inputs (u32 did not finish in
+    /// 15 min; full width: proptest `band_sound_tight`), no `kani::assume`.
+    #[kani::proof]
+    fn kani_spot_band_widening_never_passes() {
+        let g = SPOT_GATE_BPS;
+        let p: u64 = kani::any::<u16>() as u64;
+        let (lo, hi) = (kani::any::<u16>() as u64, kani::any::<u16>() as u64);
+        let (lo2, hi2) = (kani::any::<u16>() as u64, kani::any::<u16>() as u64);
+        let v = spot_band_verdict(p, lo, hi, g);
+        if v == SpotVerdict::Diverged && 0 < lo2 && lo2 <= lo && hi <= hi2 {
+            assert_eq!(spot_band_verdict(p, lo2, hi2, g), SpotVerdict::Diverged, "widening never passes");
+        }
+        kani::cover!(v == SpotVerdict::Diverged && lo2 < lo && hi < hi2, "a strictly wider range of a diverged one");
+    }
+
+    /// jobgate (round 2): the same claims for ANY band `g` (u16, incl. `g >= 1e4`), on a BOUNDED
+    /// domain: price, range and spot are u8 (u16 did not finish in 15 min: `g * p` is a symbolic
+    /// product). The full-width claim for any `g` is the proptest `band_sound_tight`.
+    #[kani::proof]
+    fn kani_spot_band_any_g_u16() {
+        let g: u64 = kani::any::<u16>() as u64;
+        let p: u64 = kani::any::<u8>() as u64;
+        let lo: u64 = kani::any::<u8>() as u64;
+        let hi: u64 = kani::any::<u8>() as u64;
+        let v = spot_band_verdict(p, lo, hi, g);
+        let degenerate = p == 0 || lo == 0 || lo > hi || g >= 10_000;
+        assert_eq!(v == SpotVerdict::Unavailable, degenerate);
+        // exact in u64: u16 * u8 < 2^24
+        let within = |s: u64| s.abs_diff(p) * 10_000 <= g * p;
+        let s: u64 = kani::any::<u8>() as u64;
+        if v == SpotVerdict::Within && lo <= s && s <= hi {
+            assert!(within(s), "a passing range has no spot outside the band");
+        }
+        if !degenerate {
+            assert_eq!(v == SpotVerdict::Within, within(lo) && within(hi), "Within iff both ends in band");
+        }
+        kani::cover!(v == SpotVerdict::Within && lo == hi && g > 0 && lo * 10_000 == p * (10_000 + g), "exactly +g passes");
+        kani::cover!(v == SpotVerdict::Diverged, "divergence refuses");
+        kani::cover!(v == SpotVerdict::Unavailable && p > 0 && lo > 0 && lo <= hi, "g >= 1e4 refuses");
+    }
+
+    /// Kani models of `U256::checked_div` / `U256::checked_mul`, used ONLY by
+    /// `kani_spot_range_rounds_outward_*`. CBMC does not finish the real U256 code at this width
+    /// (the shift-subtract division loop, `div_rem_u256`, and the 128x128 widening multiply; round
+    /// 1 timed out, CBMC status 15), nor a u32 `/` (round 2: timed out at 15 min with u8 inputs).
+    /// Both models ASSERT (never assume) that the operands and the product fit u32, so an input
+    /// outside their domain FAILS the harness instead of being dropped. The division model returns
+    /// the quotient by its DEFINITION: a nondet `q` with `q * y <= x < (q + 1) * y` (the only
+    /// `kani::assume` this harness reaches; it has exactly one solution, so it drops no input). On that
+    /// domain both equal the production U256 (non-Kani limb version): proptests
+    /// `u256_div_matches_u128_div` and `u256_mul_matches_u128_mul` in tests/jobgate_spot_math.rs
+    /// (they cover all u128 operands, a superset).
+    fn u32_of(x: percolator::wide_math::U256) -> u32 {
+        let v = x.try_into_u128();
+        assert!(v.is_some() && v.unwrap() <= u32::MAX as u128, "U256 model domain: operand fits u32");
+        v.unwrap() as u32
+    }
+
     fn u256_checked_div_model(a: percolator::wide_math::U256, b: percolator::wide_math::U256) -> Option<percolator::wide_math::U256> {
-        if b.is_zero() {
+        let (x, y) = (u32_of(a) as u128, u32_of(b) as u128);
+        if y == 0 {
             return None;
         }
-        let (x, y) = (a.try_into_u128(), b.try_into_u128());
-        assert!(x.is_some() && y.is_some(), "u128 division model: operands fit u128");
-        Some(percolator::wide_math::U256::from_u128(x.unwrap() / y.unwrap()))
+        let q: u32 = kani::any();
+        let q = q as u128;
+        kani::assume(q * y <= x && x < (q + 1) * y);
+        Some(percolator::wide_math::U256::from_u128(q as u128))
+    }
+
+    fn u256_checked_mul_model(a: percolator::wide_math::U256, b: percolator::wide_math::U256) -> Option<percolator::wide_math::U256> {
+        let (x, y) = (u32_of(a), u32_of(b));
+        let p = x.checked_mul(y);
+        assert!(p.is_some(), "U256 model domain: product fits u32");
+        Some(percolator::wide_math::U256::from_u128(p.unwrap() as u128))
     }
 
     /// jobgate (round 2): the spot range is rounded OUTWARD and is the TIGHTEST such integer range:
     /// `lo = floor(q.lo * c.lo * 10^e / b.hi)` and `hi = ceil(q.hi * c.hi * 10^e / b.lo)` exactly,
     /// so the band test on it is never looser than on the exact rationals, and the conversion range
-    /// (`c.lo <= c.hi`, the Pyth conf widening) only widens it. Bounded: reserves and conversion are
-    /// u16, `|exp10| <= 3`; U256 division is the asserted u128 model above. No `kani::assume`.
-    /// The full-width claim is the proptest `range_outward_and_tight`.
+    /// (`c.lo <= c.hi`, the Pyth conf widening) only widens it. BOUNDED: reserves and conversion are
+    /// u8, `|exp10| <= 3` (u16 did not finish in 15 min: the floor / ceil claims are nonlinear);
+    /// U256 `checked_div` / `checked_mul` are the u32 models above (every operand here is < 2^27;
+    /// the only assume is the division model's definition of the quotient). The full-width claim
+    /// is the proptest `range_outward_and_tight`.
     /// Mutants killed: floor for `hi`; ceil for `lo`; `base.hi` / `base.lo` swapped; `conv.hi` on the
     /// low end; `conv.lo` on the high end.
-    #[kani::proof]
-    #[kani::unwind(34)] // `U256 ==` is a 32-byte memcmp loop; `u128::pow` needs <= 3
-    #[kani::stub(percolator::wide_math::U256::checked_div, u256_checked_div_model)]
-    fn kani_spot_range_rounds_outward() {
-        let b = (kani::any::<u16>() as u64, kani::any::<u16>() as u64);
-        let q = (kani::any::<u16>() as u64, kani::any::<u16>() as u64);
-        let c = (kani::any::<u16>() as u64, kani::any::<u16>() as u64);
-        let e: i8 = kani::any();
-        let e = (e % 4) as i32; // -3..=3, every value reachable
+    /// One exponent per harness (`kani_spot_range_rounds_outward_{m3..p3}`; with `exp10` symbolic
+    /// CBMC did not finish in 15 min). VERDICTS (CI runner, 15 min cap): `_m3` SUCCESSFUL; `_m2`,
+    /// `_m1`, `_0`, `_p1`, `_p2`, `_p3` NO VERDICT (timeout), so they are NOT proofs: they are rows
+    /// of ci/kani-nightly-harnesses.tsv. The claim for every exponent rests on the proptest
+    /// `range_outward_and_tight`.
+    fn spot_range_rounds_outward_at(e: i32) {
+        let b = (kani::any::<u8>() as u64, kani::any::<u8>() as u64);
+        let q = (kani::any::<u8>() as u64, kani::any::<u8>() as u64);
+        let c = (kani::any::<u8>() as u64, kani::any::<u8>() as u64);
         let r = spot_range_e6(b, q, c, e);
         let bad = b.0 == 0 || q.0 == 0 || c.0 == 0 || b.0 > b.1 || q.0 > q.1 || c.0 > c.1;
         if bad {
             assert!(r.is_none(), "zero / inverted input refuses");
         }
-        let pow = 10u128.pow(e.unsigned_abs());
-        let (m, den) = if e >= 0 { (pow, 1u128) } else { (1u128, pow) };
+        let pow = 10u64.pow(e.unsigned_abs());
+        let (m, den) = if e >= 0 { (pow, 1u64) } else { (1u64, pow) };
         if let Some((lo, hi)) = r {
             assert!(!bad);
             assert!(0 < lo && lo <= hi);
-            let lo_n = q.0 as u128 * c.0 as u128 * m; // exact low spot = lo_n / lo_d
-            let lo_d = b.1 as u128 * den;
-            let hi_n = q.1 as u128 * c.1 as u128 * m; // exact high spot = hi_n / hi_d
-            let hi_d = b.0 as u128 * den;
-            assert!(lo as u128 * lo_d <= lo_n && lo_n < (lo as u128 + 1) * lo_d, "lo = floor(exact low)");
-            assert!(hi as u128 * hi_d >= hi_n && hi_n > (hi as u128 - 1) * hi_d, "hi = ceil(exact high)");
+            // every product below is < 2^44 (u8 * u8 * 10^3 * u8 * 10^3), checked by Kani's
+            // overflow checks
+            let lo_n = q.0 * (c.0 * m); // exact low spot = lo_n / lo_d
+            let lo_d = b.1 * den;
+            let hi_n = q.1 * (c.1 * m); // exact high spot = hi_n / hi_d
+            let hi_d = b.0 * den;
+            assert!(lo * lo_d <= lo_n && lo_n < (lo + 1) * lo_d, "lo = floor(exact low)");
+            assert!(hi * hi_d >= hi_n && hi_n > (hi - 1) * hi_d, "hi = ceil(exact high)");
         }
-        kani::cover!(r.is_some() && e < 0, "negative exponent priced");
-        kani::cover!(r.is_some() && e > 0, "positive exponent priced");
+        kani::cover!(r.is_some(), "priced");
         kani::cover!(matches!(r, Some((lo, hi)) if lo < hi) && c.0 < c.1, "conf widening gives a proper range");
         kani::cover!(!bad && r.is_none(), "lo floors to 0 refuses");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)] // `U256 ==` is a 32-byte memcmp loop; `u128::pow` needs <= 3
+    #[kani::stub(percolator::wide_math::U256::checked_div, u256_checked_div_model)]
+    #[kani::stub(percolator::wide_math::U256::checked_mul, u256_checked_mul_model)]
+    fn kani_spot_range_rounds_outward_m3() {
+        spot_range_rounds_outward_at(-3);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)] // `U256 ==` is a 32-byte memcmp loop; `u128::pow` needs <= 3
+    #[kani::stub(percolator::wide_math::U256::checked_div, u256_checked_div_model)]
+    #[kani::stub(percolator::wide_math::U256::checked_mul, u256_checked_mul_model)]
+    fn kani_spot_range_rounds_outward_m2() {
+        spot_range_rounds_outward_at(-2);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)] // `U256 ==` is a 32-byte memcmp loop; `u128::pow` needs <= 3
+    #[kani::stub(percolator::wide_math::U256::checked_div, u256_checked_div_model)]
+    #[kani::stub(percolator::wide_math::U256::checked_mul, u256_checked_mul_model)]
+    fn kani_spot_range_rounds_outward_m1() {
+        spot_range_rounds_outward_at(-1);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)] // `U256 ==` is a 32-byte memcmp loop; `u128::pow` needs <= 3
+    #[kani::stub(percolator::wide_math::U256::checked_div, u256_checked_div_model)]
+    #[kani::stub(percolator::wide_math::U256::checked_mul, u256_checked_mul_model)]
+    fn kani_spot_range_rounds_outward_0() {
+        spot_range_rounds_outward_at(0);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)] // `U256 ==` is a 32-byte memcmp loop; `u128::pow` needs <= 3
+    #[kani::stub(percolator::wide_math::U256::checked_div, u256_checked_div_model)]
+    #[kani::stub(percolator::wide_math::U256::checked_mul, u256_checked_mul_model)]
+    fn kani_spot_range_rounds_outward_p1() {
+        spot_range_rounds_outward_at(1);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)] // `U256 ==` is a 32-byte memcmp loop; `u128::pow` needs <= 3
+    #[kani::stub(percolator::wide_math::U256::checked_div, u256_checked_div_model)]
+    #[kani::stub(percolator::wide_math::U256::checked_mul, u256_checked_mul_model)]
+    fn kani_spot_range_rounds_outward_p2() {
+        spot_range_rounds_outward_at(2);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)] // `U256 ==` is a 32-byte memcmp loop; `u128::pow` needs <= 3
+    #[kani::stub(percolator::wide_math::U256::checked_div, u256_checked_div_model)]
+    #[kani::stub(percolator::wide_math::U256::checked_mul, u256_checked_mul_model)]
+    fn kani_spot_range_rounds_outward_p3() {
+        spot_range_rounds_outward_at(3);
     }
 
     fn any_key() -> [u8; 32] {

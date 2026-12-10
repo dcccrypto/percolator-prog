@@ -11,6 +11,12 @@
 lib	depth_src_v22::kani_proofs::kani_dex_valuation_floor
 lib	depth_src_v22::kani_proofs::kani_dex_isqrt_exact_u64
 lib	depth_src_v22::kani_proofs::kani_dex_depth_floor_exact
+lib	depth_src_v22::kani_proofs::kani_spot_range_rounds_outward_m2
+lib	depth_src_v22::kani_proofs::kani_spot_range_rounds_outward_m1
+lib	depth_src_v22::kani_proofs::kani_spot_range_rounds_outward_0
+lib	depth_src_v22::kani_proofs::kani_spot_range_rounds_outward_p1
+lib	depth_src_v22::kani_proofs::kani_spot_range_rounds_outward_p2
+lib	depth_src_v22::kani_proofs::kani_spot_range_rounds_outward_p3
 lib	f1_refresh_liq_v22::f1_kani_proofs::kani_f1_always_when_below_and_eligible
 lib	lev_guard_v22::proofs::kani_lev_nav_pure_flow_any_state
 lib	r3_kani_proofs::kani_r3_gap8_alpha_cap
