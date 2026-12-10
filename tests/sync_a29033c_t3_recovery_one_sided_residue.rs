@@ -473,6 +473,11 @@ impl Env {
 
     /// The oracle authority's push (the "keeper"). Not part of any user's exit path.
     fn push(&mut self, asset: u16) -> Result<u64, String> {
+        self.push_mark(asset, PRICE)
+    }
+
+    /// `push` at a chosen mark (R6 / issue #31 fixture).
+    fn push_mark(&mut self, asset: u16, mark_e6: u64) -> Result<u64, String> {
         let (now_slot, observation_sequence, market_id) = (
             self.slot(),
             self.oracle_seq(asset) + 1,
@@ -484,7 +489,7 @@ impl Env {
                 asset_index: asset,
                 market_id,
                 now_slot,
-                mark_e6: PRICE,
+                mark_e6,
                 observation_sequence,
             },
             vec![
@@ -505,6 +510,11 @@ impl Env {
     }
 
     fn portfolio(&mut self, owner: &Keypair) -> Pubkey {
+        self.portfolio_with(owner, DEPOSIT)
+    }
+
+    /// `portfolio` with a chosen deposit (R6 / issue #31 fixture).
+    fn portfolio_with(&mut self, owner: &Keypair, deposit: u128) -> Pubkey {
         let kp = Keypair::new();
         let portfolio = kp.pubkey();
         self.svm.airdrop(&owner.pubkey(), 1_000_000_000).unwrap();
@@ -537,7 +547,7 @@ impl Env {
                 source,
                 Account {
                     lamports: 1_000_000_000,
-                    data: make_token_data(self.mint, owner.pubkey(), DEPOSIT as u64),
+                    data: make_token_data(self.mint, owner.pubkey(), deposit as u64),
                     owner: spl_token::ID,
                     executable: false,
                     rent_epoch: 0,
@@ -550,7 +560,7 @@ impl Env {
             ProgInstruction::Deposit {
                 portfolio_id,
                 expected_sequence,
-                amount: DEPOSIT,
+                amount: deposit,
             },
             vec![
                 AccountMeta::new(owner.pubkey(), true),
@@ -572,6 +582,17 @@ impl Env {
         sb: (&Keypair, Pubkey),
         size_q: i128,
     ) -> Result<u64, String> {
+        self.trade_at(la, sb, size_q, PRICE)
+    }
+
+    /// `trade` at a chosen execution price (R6 / issue #31 fixture).
+    fn trade_at(
+        &mut self,
+        la: (&Keypair, Pubkey),
+        sb: (&Keypair, Pubkey),
+        size_q: i128,
+        exec_price: u64,
+    ) -> Result<u64, String> {
         let (a_id, _, a_ep) = self.identity(la.1);
         let (b_id, _, b_ep) = self.identity(sb.1);
         let market_id = self.market_id(RA);
@@ -585,7 +606,7 @@ impl Env {
                 market_id,
                 asset_index: RA,
                 size_q,
-                exec_price: PRICE,
+                exec_price,
                 fee_bps: 0,
                 backing_fee_cap_bps: 10_000,
             },
@@ -1130,7 +1151,11 @@ fn recovery_one_sided_residue_exits_without_owner() {
                 eprintln!("[t3 want] tag130 CU {cu}");
                 closed_at.get_or_insert(env.slot());
             } else {
-                assert!(code(&r).contains("Custom(21)"), "only the delay refuses: {}", code(&r));
+                assert!(
+                    code(&r).contains("Custom(21)"),
+                    "only the delay refuses: {}",
+                    code(&r)
+                );
             }
         }
         // S's leg is a zero-basis obligation: tag 130 refuses it (InvalidLeg), the crank clears it.
@@ -1162,7 +1187,11 @@ fn recovery_one_sided_residue_exits_without_owner() {
     );
     assert!(!env.leg(l).active, "L holds no leg on asset 1");
     assert!(!env.leg(s).active, "S holds no leg on asset 1");
-    assert_eq!(env.mode(), MarketModeV16::Live, "market stays Live (asset-level exit)");
+    assert_eq!(
+        env.mode(),
+        MarketModeV16::Live,
+        "market stays Live (asset-level exit)"
+    );
     assert_eq!(
         a.lifecycle,
         AssetLifecycleV16::Recovery,
@@ -1377,4 +1406,145 @@ fn t3_facts_owner_tag43_and_admin_resolve_are_the_exits() {
     );
     assert_eq!(env.token_amount(l_dest) as u128, DEPOSIT);
     assert_eq!(env.token_amount(s_dest) as u128, DEPOSIT);
+}
+
+// -------------------------------------------------------------------------------------------
+// R6 (v22 launch rebase onto Toly percolator-lean 08abab6): the two-trader stale-oracle wind-down
+// payout fixture that public issue percolator-lean #31 asks for, on our wrapper, with exact
+// destination token-account deltas.
+//
+// Alice goes long 1 unit at $30 (counterparty C1); Bob goes short 1 unit at $20 (counterparty C2).
+// Separate fills, separate counterparties. Each of the four starts with 100 USDC and holds nothing
+// else. The last accepted mark is $35, then the oracle goes stale. No fees, funding, ADL, bad debt or
+// haircut: Alice +5, Bob -15, C1 -5, C2 +15, so the four owner-signed exits pay exactly
+// 105 / 85 / 95 / 115 USDC (total 400) and the vault ends empty.
+//
+// Path (every step a real instruction on the LiteSVM-loaded wrapper .so):
+//   InitPortfolio + Deposit x4 -> PushAuthMark walk to $30 -> TradeNoCpi (Alice/C1) -> walk to $20
+//   -> TradeNoCpi (C2/Bob) -> walk to $35 -> no pushes for STALE_SLOTS -> ResolveStalePermissionless
+//   (tag 39, unsigned) -> CloseResolved (tag 30) signed by each owner, paying the owner's own token
+//   account, with permissionless cranks between attempts where a close is ProgressOnly.
+// Execution assumptions: valid accounts, every transaction included, the mark walk bounded by the
+// market's per-slot move cap (100% here).
+// -------------------------------------------------------------------------------------------
+
+const USDC: u128 = 1_000_000;
+
+impl Env {
+    /// Asset `RA`'s engine mark (`effective_price`).
+    fn mark(&self) -> u64 {
+        state::read_market(&self.mdata()).unwrap().1.assets[RA as usize].effective_price
+    }
+
+    /// Walk asset `RA`'s mark to `target`: each slot, push the oracle target (at most x2 up or /2
+    /// down, inside the 100%/slot move cap) and crank every portfolio in `ps` (the keeper's job: the
+    /// asset accrues and no loss is left unsettled); asset 0 is kept fresh at PRICE.
+    fn walk_mark(&mut self, target: u64, ps: &[Pubkey]) {
+        for _ in 0..64 {
+            let mark = self.mark();
+            if mark == target {
+                return;
+            }
+            let next = if target > mark {
+                target.min(mark.saturating_mul(2))
+            } else {
+                target.max(mark / 2)
+            };
+            self.warp(1);
+            self.push(0).expect("push asset 0");
+            self.push_mark(RA, next)
+                .unwrap_or_else(|e| panic!("push asset 1 to {next}: {e}"));
+            for p in ps {
+                let r = self.crank(*p, RA);
+                assert!(r.is_ok(), "crank after push {next}: {}", code(&r));
+            }
+            eprintln!("[r6] push {next}: mark {}", self.mark());
+        }
+        panic!("mark did not reach {target} (at {})", self.mark());
+    }
+}
+
+#[test]
+fn r6_issue31_two_trader_stale_winddown_exact_payouts() {
+    let mut env = Env::new(true);
+    let (alice, c1, bob, c2) = (
+        Keypair::new(),
+        Keypair::new(),
+        Keypair::new(),
+        Keypair::new(),
+    );
+    let deposit = 100 * USDC;
+    let a = env.portfolio_with(&alice, deposit);
+    let k1 = env.portfolio_with(&c1, deposit);
+    let b = env.portfolio_with(&bob, deposit);
+    let k2 = env.portfolio_with(&c2, deposit);
+    let vault0 = env.token_amount(env.vault);
+    assert_eq!(vault0 as u128, 4 * deposit, "vault holds the four deposits");
+
+    env.walk_mark(30 * PRICE, &[a, k1, b, k2]);
+    env.trade_at((&alice, a), (&c1, k1), Q, 30 * PRICE)
+        .expect("Alice long 1 @ $30 vs C1");
+    env.walk_mark(20 * PRICE, &[a, k1, b, k2]);
+    env.trade_at((&c2, k2), (&bob, b), Q, 20 * PRICE)
+        .expect("C2 long 1 @ $20 vs Bob short");
+    env.walk_mark(35 * PRICE, &[a, k1, b, k2]);
+    let last_mark = state::read_market(&env.mdata()).unwrap().1.assets[RA as usize].effective_price;
+    assert_eq!(last_mark, 35 * PRICE, "last accepted mark $35");
+
+    // The oracle goes stale: no more pushes on any asset.
+    env.warp(STALE_SLOTS + 1);
+    let r = env.stale_resolve();
+    eprintln!("[r6] stale resolve -> {}", code(&r));
+    r.expect("permissionless stale resolve after maturity");
+    assert_eq!(env.mode(), MarketModeV16::Resolved);
+
+    // Owner-signed exits, losers first (their losses fund the winners), each to its own token
+    // account. A ProgressOnly close is retried after permissionless cranks.
+    let parties: [(&str, &Keypair, Pubkey, Pubkey, u128); 4] = [
+        ("Bob", &bob, b, k2, 85 * USDC),
+        ("C1", &c1, k1, a, 95 * USDC),
+        ("Alice", &alice, a, k1, 105 * USDC),
+        ("C2", &c2, k2, b, 115 * USDC),
+    ];
+    let dests: Vec<Pubkey> = parties
+        .iter()
+        .map(|(_, owner, ..)| env.token_account(owner.pubkey()))
+        .collect();
+    for _round in 0..3 {
+        for (i, (name, owner, p, other, _)) in parties.iter().enumerate() {
+            if env.token_amount(dests[i]) != 0 {
+                continue;
+            }
+            let r = env.close_until_paid(
+                &format!("r6 {name}"),
+                owner.pubkey(),
+                Some(owner),
+                *p,
+                *other,
+                dests[i],
+            );
+            eprintln!(
+                "[r6] {name} close -> {} paid {}",
+                code(&r),
+                env.token_amount(dests[i])
+            );
+        }
+    }
+    let mut total = 0u128;
+    for (i, (name, _, p, _, want)) in parties.iter().enumerate() {
+        let got = env.token_amount(dests[i]) as u128;
+        eprintln!(
+            "[r6] {name}: paid {got} (want {want}) leg {:?}",
+            env.leg(*p)
+        );
+        assert_eq!(got, *want, "{name}: exact destination token delta");
+        assert!(!env.leg(*p).active, "{name}: account closed");
+        total += got;
+    }
+    assert_eq!(
+        total,
+        4 * deposit,
+        "the four exits sum to the four deposits"
+    );
+    assert_eq!(env.token_amount(env.vault), 0, "vault fully paid out");
 }
