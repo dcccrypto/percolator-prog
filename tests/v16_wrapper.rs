@@ -7574,11 +7574,13 @@ fn v16_wrapper_raw_wrapper_config_invalid_values_fail_closed() {
         "non-deposit-only live insurance policy must not persist a zero cooldown",
     );
 
+    // PORT upstream 4760ce35 (#386): `_padding0` is now the one-bit maintenance-fee split carry, so
+    // 0 and 1 are valid and anything above 1 fails closed.
     let mut bad_padding = cfg;
-    bad_padding._padding0 = 1;
+    bad_padding._padding0 = 2;
     assert_bad_cfg(
         bad_padding,
-        "wrapper config padding must stay canonical zero bytes",
+        "the maintenance-fee split carry must be 0 or 1",
     );
 }
 
