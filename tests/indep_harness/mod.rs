@@ -2524,9 +2524,49 @@ impl V16CuEnv {
                     ],
                     &[],
                 );
-                if r.is_ok()
-                    && self.market_state().1.assets[asset_index as usize].slot_last
-                        != asset.slot_last
+                // A crank toward an authority mark needs a fresh reading. If the mark in force is
+                // too old for the crank, re-publish the SAME target (unchanged, so INV-045 lets it
+                // through) at the current slot, then crank again.
+                if r.is_err() && asset.raw_oracle_target_price != 0 {
+                    self.svm.expire_blockhash();
+                    let seq = self.control_sequences(asset_index).oracle_observation + 1;
+                    let market_id = state::read_market_trade_preflight(
+                        &self.svm.get_account(&self.market).unwrap().data,
+                        asset_index as usize,
+                    )
+                    .unwrap()
+                    .3;
+                    let _ = send_tx(
+                        &mut self.svm,
+                        self.program_id,
+                        &self.payer,
+                        ProgInstruction::PushAuthMark {
+                            market_id,
+                            asset_index,
+                            now_slot,
+                            mark_e6: asset.raw_oracle_target_price,
+                            observation_sequence: seq,
+                        },
+                        vec![
+                            AccountMeta::new(self.admin.pubkey(), true),
+                            AccountMeta::new(self.market, false),
+                        ],
+                        &[&self.admin],
+                    );
+                    self.svm.expire_blockhash();
+                    let hint = vec![CrankObservationHint { asset_index, oracle_accounts: 0 }];
+                    let _ = self.send(
+                        ProgInstruction::PermissionlessCrank { now_slot, observations: hint },
+                        vec![
+                            AccountMeta::new(self.payer.pubkey(), true),
+                            AccountMeta::new(self.market, false),
+                            AccountMeta::new(portfolio, false),
+                        ],
+                        &[],
+                    );
+                }
+                if self.market_state().1.assets[asset_index as usize].slot_last
+                    != asset.slot_last
                 {
                     advanced = true;
                     break;
