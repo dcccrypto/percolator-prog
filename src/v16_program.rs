@@ -1211,6 +1211,26 @@ pub mod constants {
     /// (`vault_lp_equity_lag_bounds_ro`); the cooldown bounds the gap between a move seen
     /// off-chain and its push landing.
     pub const MIN_BOUND_VAULT_REDEMPTION_COOLDOWN_SLOTS: u64 = 150;
+    /// M-U1b: a bound vault's matured redemption request executes only in
+    /// `[request_slot + cooldown, request_slot + cooldown + WINDOW]`; past it the request is stale
+    /// (`LpVaultRedemptionStale`) and the holder cancels (tag 81) and re-requests (tag 76).
+    ///
+    /// Why: bound tag 77 is priced at execution, and without an upper bound the HOLDER chooses
+    /// the exit slot. A senior who filed 76 long ago keeps a free standing exit and runs it when
+    /// an adverse move is visible off-chain but the keeper's push has not landed, so the price is
+    /// set at the holder's decision rather than ~cooldown after it, which defeats the #569 policy
+    /// above. With the window the price is set at most WINDOW slots after a decision taken
+    /// cooldown earlier. Bound 77 is permissionless, so a keeper (or any stayer) can execute a
+    /// matured request at maturity; the window only bounds what a holder gains if nobody does.
+    ///
+    /// Residual, stated honestly: a request that matures within WINDOW slots of an unpushed move
+    /// is still paid pre-push (the #569 band). With rolling requests that is about
+    /// (lag + WINDOW) / (cooldown + WINDOW) of a holder's shares, versus all of them before. The
+    /// window removes the standing option; it does not make pre-push pricing post-push. WINDOW is
+    /// 32 slots (~13 s) so a wallet approval or a 5 s keeper cadence still lands inside it.
+    /// Applies to a BOUND registry in Live mode only (Resolved prices on physical backing;
+    /// non-bound exits need the redeemer's signature).
+    pub const BOUND_REDEMPTION_EXECUTE_WINDOW_SLOTS: u64 = 32;
     /// Upper bound for `insurance_withdraw_cooldown_slots` (#427). Same magnitude and
     /// same reason as `MAX_LP_REDEMPTION_COOLDOWN_SLOTS`: ~1 year at 2.5 slots/s.
     ///
@@ -2125,8 +2145,21 @@ VaultLpMultiAssetMarket,
         /// the clock (#831 round 4). Manual assets are not bound. Never
         /// returned for a fill that only reduces or closes, nor for the passive matcher LP of a
         /// CPI fill, nor for a forced close. Custom(140); 139 is #820's
-        /// `MaxFrontBpsInvalid`. SDK agent: `OracleStaleOpen = 140`.
+        /// `MaxFrontBpsInvalid`. SDK agent: `OracleStaleOpen = 140`. 140 checks the AGE of the oracle observation (slots since `last_good_oracle_slot`, or Hybrid leg publish seconds), NOT whether the engine's effective/mark price has converged to it.
         OracleStaleOpen = 140,
+        /// audit3 D1: RETIRE (tag 65 ASSET_ACTION_RETIRE) of an asset k>0 refused because the asset
+        /// still carries an unclaimed creator-fee pot (`creator_fee_claimable_atoms != 0`) that a
+        /// live admin, or a recorded payee, can still claim through tag 90. Claim it first (tag 90),
+        /// then retire. A burned admin with no payee is NOT refused: its pot is re-booked to the
+        /// protocol fee leg (as CloseSlab does). Custom(160): 139-153 are claimed by open PRs
+        /// (#820, #831, #832, #840); see ops ledger v22-allocations.md 2026-12-10.
+        CreatorFeePotOutstanding = 160,
+        /// M-U1b: tag 77 on a BOUND vault in Live mode, after the execute window
+        /// (`BOUND_REDEMPTION_EXECUTE_WINDOW_SLOTS`) that follows the cooldown. Cancel (tag 81) and
+        /// re-request (tag 76). Custom(161): 139-153 are claimed by open PRs (#820, #831, #832,
+        /// #840) and 160 is prog#842's `CreatorFeePotOutstanding`; see ops ledger
+        /// v22-allocations.md 2026-12-10. SDK agent: `LpVaultRedemptionStale = 161`.
+        LpVaultRedemptionStale = 161,
         /// jobgate (in-transaction OPEN gate): a fill that OPENS risk for a side that chose it
         /// (`fill_opens_position`, the #831 sides) on an asset whose depth is DEX-pinned (tag 123)
         /// did not carry a usable spot proof: none, a depth-source / pool / vault / Pyth account
@@ -2135,16 +2168,19 @@ VaultLpMultiAssetMarket,
         /// overflow. Also a pinned asset before its first depth reading (no κ·depth cap yet), and
         /// on a mainnet build any asset that ever had depth but has no DEX pin.
         /// Never returned for a reduce, close, withdraw, liquidation or forced close.
-        /// Custom(150); 141-144 are #832's beta-gate codes. SDK: `SpotGateUnavailable = 150`.
-        SpotGateUnavailable = 150,
+        /// Custom(162): 141-153 are #832's beta-gate codes, 160/161 are #842/#843 (ops ledger
+        /// v22-allocations.md 2026-12-10). SDK: `SpotGateUnavailable = 162`.
+        SpotGateUnavailable = 162,
         /// jobgate: the pinned pool's live spot is more than `depth_src_v22::SPOT_GATE_BPS` away
         /// from the price the opening fill books at (`effective_price`). Exits are never refused.
-        /// Custom(151). SDK: `SpotMarkDivergence = 151`.
-        SpotMarkDivergence = 151,
+        /// Custom(163). SDK: `SpotMarkDivergence = 163`.
+        SpotMarkDivergence = 163,
     }
-    const _: () = assert!(PercolatorError::SpotGateUnavailable as u32 == 150);
-    const _: () = assert!(PercolatorError::SpotMarkDivergence as u32 == 151);
+    const _: () = assert!(PercolatorError::SpotGateUnavailable as u32 == 162);
+    const _: () = assert!(PercolatorError::SpotMarkDivergence as u32 == 163);
+    const _: () = assert!(PercolatorError::LpVaultRedemptionStale as u32 == 161);
     const _: () = assert!(PercolatorError::CloseSlabAuxRentOpen as u32 == 137);
+    const _: () = assert!(PercolatorError::CreatorFeePotOutstanding as u32 == 160);
     const _: () = assert!(PercolatorError::InsuranceAuthorityFrozen as u32 == 138);
     const _: () = assert!(PercolatorError::OracleStaleOpen as u32 == 140);
     const _: () = assert!(PercolatorError::CreatorFeePayeeInvalid as u32 == 136);
@@ -12862,6 +12898,50 @@ pub mod oracle_v16 {
         Ok(e6 as u64)
     }
 
+    /// jobgate (round 2): the Pyth price as an e6 RANGE `[floor((price - conf) e6), ceil((price + conf) e6)]`,
+    /// with every check of `read_pyth_price_e12` (owner, discriminator, FULL verification, feed id,
+    /// staleness, `conf_bps` filter, exponent). Used by the spot gate's WSOL conversion so the Pyth
+    /// confidence WIDENS the spot range outward (the gate needs the whole range in band, so a wider
+    /// range can only refuse). `Err` when the low end is not positive.
+    pub fn read_pyth_price_conf_range_e6(
+        price_ai: &AccountInfo,
+        expected_feed_id: &[u8; 32],
+        now_unix_ts: i64,
+        max_staleness_secs: u64,
+        conf_bps: u16,
+    ) -> Result<(u64, u64), ProgramError> {
+        let (price_e12, _) =
+            read_pyth_price_e12(price_ai, expected_feed_id, now_unix_ts, max_staleness_secs, conf_bps)?;
+        let data = price_ai.try_borrow_data()?;
+        let msg = <PriceFeedMessage as BorshDeserialize>::deserialize(
+            &mut &data[OFF_PRICE_FEED_MESSAGE..],
+        )
+        .map_err(|_| PercolatorError::OracleInvalid)?;
+        // conf at e12, rounded UP (the exponent was range-checked by read_pyth_price_e12).
+        let scale = msg.exponent + 12;
+        let conf = msg.conf as u128;
+        let conf_e12 = if scale >= 0 {
+            conf.checked_mul(10u128.pow(scale as u32))
+                .ok_or(PercolatorError::EngineArithmeticOverflow)?
+        } else {
+            let d = 10u128.pow((-scale) as u32);
+            conf / d + u128::from(conf % d != 0)
+        };
+        let lo_e12 = price_e12.checked_sub(conf_e12).ok_or(PercolatorError::OracleInvalid)?;
+        // + 1 e12 unit when the price itself was floored (negative scale): the high end stays >= the
+        // exact `price + conf`.
+        let hi_e12 = price_e12
+            .checked_add(conf_e12)
+            .and_then(|x| x.checked_add(u128::from(scale < 0)))
+            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+        let lo = lo_e12 / LEG_E12_PER_E6;
+        let hi = hi_e12 / LEG_E12_PER_E6 + u128::from(hi_e12 % LEG_E12_PER_E6 != 0);
+        if lo == 0 || hi > u64::MAX as u128 {
+            return Err(PercolatorError::OracleInvalid.into());
+        }
+        Ok((lo as u64, hi as u64))
+    }
+
     pub fn read_pyth_price_e6(
         price_ai: &AccountInfo,
         expected_feed_id: &[u8; 32],
@@ -22867,8 +22947,40 @@ pub mod processor {
                 write_or_init_insurance_ledger(data, ledger, *initialized)?;
             }
         }
+        // audit3 F2-1: an asset-0 domain top-up lands in the same asset-0 insurance that tag 9
+        // (handle_top_up_insurance, `deposit_market_zero_insurance_view`) deposits to and that
+        // tag 41 (WithdrawInsurance, `debit_terminal_insurance_budgets_for_authority_view`) pays
+        // out of for this signer (the domain's insurance authority, checked above). Tag 41
+        // enforces the deposits-only ceiling `insurance_withdraw_deposit_remaining`, so the
+        // deposit must raise it under exactly tag 9's condition (policy armed), or the
+        // authority's own principal is refused at terminal until marketauth disarms the policy.
+        // Domains of assets k>0 are deliberately NOT counted: the ceiling is one market-wide
+        // scalar and tag 9 never counted them either. Separate #[inline(never)] helper: a second
+        // `WrapperConfigV16` copy in this frame overflows the BPF stack.
+        if domain / 2 == 0 {
+            raise_insurance_deposit_ceiling(market_ai, amount)?;
+        }
         transfer_tokens(token_program, source_token, vault_token, signer, amount_u64)?;
         Ok(())
+    }
+
+    /// audit3 F2-1: tag 9's deposits-only ceiling raise (same condition, checked add) for an
+    /// asset-0 `TopUpInsuranceDomain`. No-op when the policy is not armed.
+    #[inline(never)]
+    fn raise_insurance_deposit_ceiling(market_ai: &AccountInfo, amount: u128) -> ProgramResult {
+        let mut data = market_ai.try_borrow_mut_data()?;
+        let mut cfg = {
+            let (cfg, _group) = state::market_view_mut(&mut data)?;
+            cfg
+        };
+        if cfg.insurance_withdraw_deposits_only == 0 {
+            return Ok(());
+        }
+        cfg.insurance_withdraw_deposit_remaining = cfg
+            .insurance_withdraw_deposit_remaining
+            .checked_add(amount)
+            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+        state::write_wrapper_config(&mut data, &cfg)
     }
 
     fn backing_domain_parts_view(
@@ -24944,9 +25056,20 @@ pub mod processor {
             }
             // #396: record this withdrawal against the market-wide cooldown clock (shared with
             // the terminal path), applied to a single cfg binding then persisted once below.
-            let cooldown_dirty = cfg.insurance_withdraw_cooldown_slots > 0;
+            let mut cooldown_dirty = cfg.insurance_withdraw_cooldown_slots > 0;
             if cooldown_dirty {
                 cfg.last_insurance_withdraw_slot = now_slot;
+            }
+            // audit3 F2-1 r2 (council a3-wrap-r2 attacker): asset-0 deposits (tag 9 and asset-0
+            // TopUpInsuranceDomain) raise the deposits-only ceiling, so an asset-0 Live withdraw
+            // must lower it, or deposit/withdraw cycles inflate the terminal ceiling with no net
+            // deposit. Saturating: the Live withdraw is bounded by the domain budget, not by the
+            // ceiling, and a lower ceiling only ever restricts the terminal path.
+            if asset_index == 0 && cfg.insurance_withdraw_deposits_only != 0 {
+                cfg.insurance_withdraw_deposit_remaining = cfg
+                    .insurance_withdraw_deposit_remaining
+                    .saturating_sub(amount);
+                cooldown_dirty = true;
             }
             (cfg, cooldown_dirty)
         };
@@ -29901,6 +30024,31 @@ pub mod processor {
                     }
                     if authenticated_slot < group.header.current_slot.get() {
                         return Err(PercolatorError::EngineStale.into());
+                    }
+                    // audit3 D1: RETIRE rewrites this slot's profile to a fresh one (pot 0), and a
+                    // retired slot is re-activatable by anyone (the activate path writes another
+                    // fresh profile with a NEW asset_admin), so a pot cannot be carried across
+                    // RETIRE: it would be erased on reuse or handed to the next creator, and tag 90
+                    // is Refused once the zeroed admin is gone. Erasing it here would leave the atoms
+                    // in unbudgeted insurance with no owed leg (CloseSlab burns them). So a
+                    // claimable pot must be claimed first (refuse); an orphaned one (burned admin,
+                    // no payee: `creator_pot_orphaned`, the rule CloseSlab's rebook uses) is moved to
+                    // the protocol fee leg so the owed-legs sum is kept.
+                    let pot = existing_profile.creator_fee_claimable_atoms;
+                    if pot != 0 {
+                        if crate::creator_fee_payee_v22::creator_pot_orphaned(
+                            &existing_profile.asset_admin,
+                            state::profile_has_creator_fee_payee(&existing_profile),
+                            pot,
+                            false,
+                        ) {
+                            cfg.protocol_fee_accrued_atoms = cfg
+                                .protocol_fee_accrued_atoms
+                                .checked_add(pot as u128)
+                                .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+                        } else {
+                            return Err(PercolatorError::CreatorFeePotOutstanding.into());
+                        }
                     }
                     let lifecycle = group.markets[asset_index].engine.asset.lifecycle;
                     let retired_policy_count =
@@ -35136,6 +35284,40 @@ pub mod processor {
         Ok((atoms_out, principal_out, earnings_out))
     }
 
+    /// M-U1b: pure window test. True while `now` is in
+    /// `[request_slot + cooldown, request_slot + cooldown + window]`; the sum saturates at
+    /// `u64::MAX` (never stale). The lower bound is the cooldown gate's, repeated so the helper
+    /// is self-contained.
+    pub(crate) fn bound_redemption_window_open(
+        request_slot: u64,
+        now: u64,
+        cooldown: u64,
+        window: u64,
+    ) -> bool {
+        let mature = request_slot.saturating_add(cooldown);
+        now >= mature && now <= mature.saturating_add(window)
+    }
+
+    #[inline(never)]
+    fn bound_redemption_window_gate(
+        applies: bool,
+        request_slot: u64,
+        now: u64,
+        cooldown: u64,
+    ) -> ProgramResult {
+        if applies
+            && !bound_redemption_window_open(
+                request_slot,
+                now,
+                cooldown,
+                crate::constants::BOUND_REDEMPTION_EXECUTE_WINDOW_SLOTS,
+            )
+        {
+            return Err(PercolatorError::LpVaultRedemptionStale.into());
+        }
+        Ok(())
+    }
+
     fn handle_execute_redemption<'a>(
         program_id: &Pubkey,
         accounts: &'a [AccountInfo<'a>],
@@ -35289,6 +35471,13 @@ pub mod processor {
         if mode != MarketModeV16::Live && mode != MarketModeV16::Resolved {
             return Err(PercolatorError::EngineLockActive.into());
         }
+        // M-U1b: a bound Live exit executes inside the window after maturity (out of line).
+        bound_redemption_window_gate(
+            bound_tail.is_some() && mode == MarketModeV16::Live,
+            redemption.request_slot,
+            now_slot,
+            registry.redemption_cooldown_slots,
+        )?;
         if domain >= configured_slots.saturating_mul(2) || asset_index >= configured_slots {
             return Err(PercolatorError::InvalidInstruction.into());
         }
@@ -42487,6 +42676,21 @@ pub mod processor {
     /// pinned pool's claim PDA `["pool_claim", pool]` (w; created for this market, refused if another
     /// market holds it) and, when the pin moves to a different pool, `[11]` the old pool's claim (w;
     /// released). op 0 takes `[5]` the pinned pool's claim (w; released, rent to the UA).
+    ///
+    /// jobgate round 2 (same-tx sandwich, council gate-840): the spot gate reads the pool's LIVE
+    /// reserves, so an attacker can swap the pinned pool to the band edge, open, and swap back in
+    /// one transaction. What makes that lose is the kappa*depth cap against the pool's swap fee:
+    /// the open is at most `N_cap = kappa_eff * D2` (0.0253 * D2, D2 ~ R / 101.5 on a CPMM), so it
+    /// gains at most `N_cap * gap`, while the round trip pays about `f * R * (gap - g)` in pool
+    /// fees (a fee-less CPMM round trip at the same reserves is lossless). It loses whenever
+    /// `f > ~2.5 bps` (0.0253 / 101.5); tests/jobgate_open_gate.rs
+    /// `gate_same_tx_sandwich_loses_at_n_cap` prices it end to end at 25 and 5 bps. The fee is NOT
+    /// checked here because this instruction cannot read it: neither a Raydium CPMM `PoolState`
+    /// nor a PumpSwap `Pool` stores its fee (CPMM: `AmmConfig.trade_fee_rate`, a separate account;
+    /// PumpSwap: `GlobalConfig` plus the fee program's market-cap tiers), none of those accounts
+    /// is in this instruction's list, and the AMM admin can change them after the pin, so a
+    /// pin-time check would not bind anyway. The floor is an operator rule (release checklist
+    /// "#840 pre-deploy"): never pin a pool whose total swap fee can fall below 3 bps.
     #[inline(never)]
     fn handle_set_depth_source<'a>(
         program_id: &Pubkey,
@@ -51027,7 +51231,7 @@ pub mod processor {
     /// (`kernel_position_route_requires_unit_adl`): an attach (from flat), a flip, or a
     /// same-side resize that grows |position|. A partial reduce and a close to exactly 0 are not
     /// opens. An overflowing delta counts as an open (the engine refuses it anyway).
-    pub(crate) fn fill_opens_position(position_before: i128, delta: i128) -> bool {
+    pub fn fill_opens_position(position_before: i128, delta: i128) -> bool {
         if delta == 0 {
             return false;
         }
@@ -51098,7 +51302,7 @@ pub mod processor {
 
     /// v22dev item 3: the asset's oracle / mark is too old for an OPEN at the authenticated
     /// `now_slot` / `now_unix_ts`. Hybrid: a leg count outside 1..=ORACLE_LEG_CAP is stale.
-    pub(crate) fn oracle_stale_for_open(
+    pub fn oracle_stale_for_open(
         profile: &state::AssetOracleProfileV16,
         now_slot: u64,
         now_unix_ts: i64,
@@ -51353,14 +51557,16 @@ pub mod processor {
         let r = ds::pool_spot_reserves(kind, &pool_data, amounts)?;
         let base_lot_exp = pin.base_decimals as i32 + lot_exp as i32;
         let (conv, exp10) = if pin.quote_mint == collateral_mint {
-            (1u64, base_lot_exp)
+            ((1u64, 1u64), base_lot_exp)
         } else if pin.quote_mint == ds::WSOL_MINT {
             let pyth = accs.get(3)?;
             if *pyth.key != ds::PYTH_SOL_USD_PUSH_FEED {
                 return None;
             }
             let now = Clock::get().ok()?.unix_timestamp;
-            let (sol_usd_e6, _) = oracle_v16::read_pyth_price_e6(
+            // round 2: SOL/USD as the range price -/+ conf (rounded outward), so the Pyth
+            // confidence widens the spot range and can only refuse an open.
+            let sol_usd_e6 = oracle_v16::read_pyth_price_conf_range_e6(
                 pyth,
                 &ds::PYTH_SOL_USD_FEED_ID,
                 now,

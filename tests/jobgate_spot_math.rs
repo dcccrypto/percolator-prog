@@ -60,16 +60,18 @@ proptest! {
     /// The range is rounded OUTWARD and is the tightest such integer range:
     /// lo = floor(q.lo*K / b.hi), hi = ceil(q.hi*K / b.lo), K = conv * 10^exp10.
     #[test]
-    fn range_outward_and_tight(b0 in 1u64.., db in any::<u32>(), q0 in 1u64.., dq in any::<u32>(), conv in 1u64.., e in -30i32..=30) {
+    fn range_outward_and_tight(b0 in 1u64.., db in any::<u32>(), q0 in 1u64.., dq in any::<u32>(), c0 in 1u64.., dc in prop_oneof![Just(0u64), any::<u32>().prop_map(|x| x as u64)], e in -30i32..=30) {
         let b = (b0, b0.saturating_add(db as u64));
         let q = (q0, q0.saturating_add(dq as u64));
-        let (num, den) = if e >= 0 { (u(conv as u128).checked_mul(pow10(e as u32)), u(1)) } else { (Some(u(conv as u128)), pow10((-e) as u32)) };
-        let got = ds::spot_range_e6(b, q, conv, e);
-        let Some(num) = num else { prop_assert!(got.is_none()); return Ok(()); };
-        // exact rationals: lo* = q.0*num/(b.1*den), hi* = q.1*num/(b.0*den)
-        let lo_n = u(q.0 as u128).checked_mul(num);
+        let c = (c0, c0.saturating_add(dc));
+        let k = |cv: u64| if e >= 0 { u(cv as u128).checked_mul(pow10(e as u32)) } else { Some(u(cv as u128)) };
+        let den = if e >= 0 { u(1) } else { pow10((-e) as u32) };
+        let got = ds::spot_range_e6(b, q, c, e);
+        let (Some(num_lo), Some(num_hi)) = (k(c.0), k(c.1)) else { prop_assert!(got.is_none()); return Ok(()); };
+        // exact rationals: lo* = q.0*c.0*10^e/b.1, hi* = q.1*c.1*10^e/b.0
+        let lo_n = u(q.0 as u128).checked_mul(num_lo);
         let lo_d = u(b.1 as u128).checked_mul(den);
-        let hi_n = u(q.1 as u128).checked_mul(num);
+        let hi_n = u(q.1 as u128).checked_mul(num_hi);
         let hi_d = u(b.0 as u128).checked_mul(den);
         match (got, lo_n, lo_d, hi_n, hi_d) {
             (Some((lo, hi)), Some(lo_n), Some(lo_d), Some(hi_n), Some(hi_d)) => {
@@ -83,6 +85,32 @@ proptest! {
             }
             (None, _, _, _, _) => {} // overflow / lo 0 / hi > u64: refuses, which only refuses opens
             _ => prop_assert!(false, "range returned where the reference overflowed"),
+        }
+    }
+
+    /// The Kani harness `kani_spot_range_rounds_outward` stubs `U256::checked_div` with u128
+    /// division (CBMC cannot finish the shift-subtract loop). This pins that model to the
+    /// production (non-Kani, limb) `U256::checked_div` on every u128 operand pair.
+    #[test]
+    fn u256_div_matches_u128_div(a in any::<u128>(), b in any::<u128>(), sa in 0u32..128, sb in 0u32..128) {
+        for (x, y) in [(a, b), (a >> sa, b >> sb), (a, (b >> sb).max(1)), (a >> sa, b)] {
+            let got = u(x).checked_div(u(y));
+            if y == 0 {
+                prop_assert!(got.is_none());
+            } else {
+                prop_assert_eq!(got, Some(u(x / y)));
+            }
+        }
+    }
+
+    /// Widening the conversion range never narrows the spot range (Pyth conf widening only refuses).
+    #[test]
+    fn conv_widening_only_widens(b0 in 1u64..1u64 << 40, q0 in 1u64..1u64 << 40, c in 1u64..1u64 << 30, w in 0u64..1u64 << 20, e in -12i32..=6) {
+        let lo_c = c.saturating_sub(w).max(1);
+        let narrow = ds::spot_range_e6((b0, b0), (q0, q0), (c, c), e);
+        let wide = ds::spot_range_e6((b0, b0), (q0, q0), (lo_c, c + w), e);
+        if let (Some(n), Some(wd)) = (narrow, wide) {
+            prop_assert!(wd.0 <= n.0 && n.1 <= wd.1);
         }
     }
 

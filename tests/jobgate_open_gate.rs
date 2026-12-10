@@ -1475,7 +1475,7 @@ impl Env {
 }
 
 // =====================================================================================================
-// JOBGATE: tests for the in-transaction OPEN GATE (spot proof + 50 bps band on a DEX-pinned asset).
+// JOBGATE: tests for the in-transaction OPEN GATE (spot proof + `ds::SPOT_GATE_BPS` band (30 bps, D7) on a DEX-pinned asset).
 // Written BEFORE the program change (RED against the base binary). Design: ~/jobs-1209/jobgate/DESIGN.md.
 // Raw codes are used so this file compiles against the current program.
 // =====================================================================================================
@@ -1484,8 +1484,8 @@ use percolator_prog::{depth_src_v22 as ds, growth_v19};
 use std::str::FromStr;
 
 const TAKER_CAP: u64 = 30_000_000_000; // $30k margin (as j45)
-const C_REFUSED_UNAVAILABLE: &str = "Custom(150)"; // SpotGateUnavailable
-const C_REFUSED_DIVERGENCE: &str = "Custom(151)"; // SpotMarkDivergence
+const C_REFUSED_UNAVAILABLE: &str = "Custom(162)"; // SpotGateUnavailable
+const C_REFUSED_DIVERGENCE: &str = "Custom(163)"; // SpotMarkDivergence
 const TS0: i64 = 1_800_000_000;
 const WSOL: &str = "So11111111111111111111111111111111111111112";
 const PYTH_PINNED: &str = "7UVimffxr9ow1uXYxsr4LHAcV58mLzhmwaeKvJ1pjLiE";
@@ -1997,7 +1997,7 @@ fn gate_open_refused_spot_above_and_below() {
         s.tick();
         s.env.set_spot(&pool, spot);
         s.env.assert_pinned(name);
-        // clean RED line on a binary without the gate: the same open with NO proof is refused 150.
+        // clean RED line on a binary without the gate: the same open with NO proof is refused 162.
         let r0 = s.env.trade_with_tail(&t, &lp, q, &[]);
         expect_refused(&s.env, &r0, C_REFUSED_UNAVAILABLE, &t, 0, &format!("{name} long open, no proof"));
         let proof = s.env.proof(&pool);
@@ -2012,7 +2012,7 @@ fn gate_open_refused_spot_above_and_below() {
 // 2
 // ---------------------------------------------------------------------------------------------------
 #[test]
-fn gate_open_without_proof_refused_150() {
+fn gate_open_without_proof_refused_162() {
     let mut s = scn(Kind::RaydiumColl, 1, true, "t2a");
     let lp = lp_of(&s);
     let pool = s.pool;
@@ -2027,7 +2027,7 @@ fn gate_open_without_proof_refused_150() {
 }
 
 #[test]
-fn gate_open_wrong_pool_150() {
+fn gate_open_wrong_pool_162() {
     let mut s = scn(Kind::RaydiumColl, 1, true, "t2b");
     let lp = lp_of(&s);
     let pool = s.pool;
@@ -2048,7 +2048,7 @@ fn gate_open_wrong_pool_150() {
 }
 
 #[test]
-fn gate_open_wrong_vault_150() {
+fn gate_open_wrong_vault_162() {
     let mut s = scn(Kind::RaydiumColl, 1, true, "t2c");
     let lp = lp_of(&s);
     let pool = s.pool;
@@ -2075,14 +2075,18 @@ fn gate_open_wrong_vault_150() {
 // 3
 // ---------------------------------------------------------------------------------------------------
 #[test]
-fn gate_boundary_50bps() {
+fn gate_boundary_band() {
+    // round 2 (D7): the band is `ds::SPOT_GATE_BPS` = 30. On the round-1 binary (50 bps) the
+    // "+g + 1e-6" / "-g - 1e-6" / "g + 1" cases FILL (RED).
+    let g = ds::SPOT_GATE_BPS;
+    assert_eq!(g, 30, "D7: the shipped band is 30 bps");
     let mut s = scn(Kind::RaydiumColl, 1, true, "t3");
     let lp = lp_of(&s);
     let pool = s.pool;
     let t = s.trader();
     let q = open_q(&s.env, OPEN_USD);
     let p_last = s.env.eff_price();
-    assert_eq!(p_last % 200, 0, "setup: P_last divisible by 200 so +-50 bps is an exact e6 integer");
+    assert_eq!(p_last * g % 10_000, 0, "setup: +-g bps of P_last is an exact e6 integer");
     let up = |bps: u64| p_last * (10_000 + bps) / 10_000;
     let dn = |bps: u64| p_last * (10_000 - bps) / 10_000;
     // clean RED line on a binary without the gate: pinned + exactly in band but NO proof.
@@ -2091,17 +2095,20 @@ fn gate_boundary_50bps() {
     let r = s.env.trade_with_tail(&t, &lp, q, &[]);
     expect_refused(&s.env, &r, C_REFUSED_UNAVAILABLE, &t, 0, "boundary: exactly P_last, no proof");
 
-    // (label, spot_e6, fills?)  Exactly 50 bps passes; one e6 step past it (spot +-1) is 151.
-    let cases: Vec<(&str, u64, bool)> = vec![
-        ("+50 bps exactly", up(50), true),
-        ("-50 bps exactly", dn(50), true),
-        ("+50 bps + 1e-6", up(50) + 1, false),
-        ("-50 bps - 1e-6", dn(50) - 1, false),
-        ("+51 bps", up(51), false),
-        ("-51 bps", dn(51), false),
+    // (label, spot_e6, fills?)  Exactly g passes; one e6 step past it (spot +-1) is 163.
+    let cases: Vec<(String, u64, bool)> = vec![
+        (format!("+{g} bps exactly"), up(g), true),
+        (format!("-{g} bps exactly"), dn(g), true),
+        (format!("+{g} bps + 1e-6"), up(g) + 1, false),
+        (format!("-{g} bps - 1e-6"), dn(g) - 1, false),
+        (format!("+{} bps", g + 1), up(g + 1), false),
+        (format!("-{} bps", g + 1), dn(g + 1), false),
+        ("+40 bps (inside the round-1 50 bps band)".to_string(), up(40), false),
+        ("-40 bps (inside the round-1 50 bps band)".to_string(), dn(40), false),
     ];
     let mut pos = 0i128;
     for (name, spot, ok) in cases {
+        let name = name.as_str();
         s.tick();
         s.env.set_spot(&pool, spot);
         s.env.assert_pinned(name);
@@ -2172,7 +2179,7 @@ fn gate_exits_allowed_while_diverged() {
 }
 
 #[test]
-fn gate_flip_is_an_open_refused_151() {
+fn gate_flip_is_an_open_refused_163() {
     let mut s = scn(Kind::RaydiumColl, 1, false, "t4b");
     let lp = lp_of(&s);
     let pool = s.pool;
@@ -2236,7 +2243,7 @@ fn gate_depth_cap_refuses_over_cap_open_and_allows_exit() {
     let t0 = s.trader();
     s.tick();
     // control that is live on every binary: the same over-cap open with NO proof. A binary without the
-    // gate clips it by kappa*depth; a gated one refuses it (150). Either way the position is <= cap.
+    // gate clips it by kappa*depth; a gated one refuses it (162). Either way the position is <= cap.
     let r0 = s.env.trade_with_tail(&t0, &lp, big, &[]);
     let pos0 = s.env.position(t0.portfolio);
     println!("GATE_OUT [t5 over-cap open $200, no proof] result={} position={pos0} cap={capq}", err_string(&r0).chars().take(60).collect::<String>());
@@ -2307,19 +2314,19 @@ fn gate_wsol_pyth_fresh_ok_stale_refused() {
     let r = s.env.trade_with_tail(&t, &lp, q, &s.env.proof(&pool));
     expect_fills(&s.env, &r, &t, 0, q, "Pyth age 60 s");
     let pos = q;
-    // age 61 s: refused 150
+    // age 61 s: refused 162
     s.tick();
     s.env.set_pyth_at(pinned_addr, feed_id(), TS0 - 61);
     let r = s.env.trade_with_tail(&t, &lp, q, &s.env.proof(&pool));
     expect_refused(&s.env, &r, C_REFUSED_UNAVAILABLE, &t, pos, "Pyth age 61 s");
-    // fresh data at a DIFFERENT address in the pyth slot: refused 150
+    // fresh data at a DIFFERENT address in the pyth slot: refused 162
     s.tick();
     s.env.set_pyth_at(pinned_addr, feed_id(), TS0);
     let elsewhere = fresh_key();
     s.env.set_pyth_at(elsewhere, feed_id(), TS0);
     let r = s.env.trade_with_tail(&t, &lp, q, &tail_with(elsewhere));
     expect_refused(&s.env, &r, C_REFUSED_UNAVAILABLE, &t, pos, "fresh Pyth at the wrong address");
-    // wrong feed id at the pinned address: refused 150
+    // wrong feed id at the pinned address: refused 162
     s.tick();
     let mut wrong = feed_id();
     wrong[31] ^= 1;
@@ -2346,7 +2353,7 @@ fn gate_wsol_pyth_fresh_ok_stale_refused() {
 // 7
 // ---------------------------------------------------------------------------------------------------
 #[test]
-fn gate_swaps_disabled_or_zero_reserve_150() {
+fn gate_swaps_disabled_or_zero_reserve_162() {
     let mut s = scn(Kind::RaydiumColl, 1, true, "t7");
     let lp = lp_of(&s);
     let pool = s.pool;
@@ -2884,13 +2891,13 @@ fn gate_batch_trade_cpi_open_gated_exit_allowed() {
         let r = s.env.batch_with_tail(&t, &lp, q, fee, &proof);
         println!("GATE_BATCH fee={fee} open proof spot+3% -> {}", err_string(&r).chars().take(90).collect::<String>());
         expect_refused(&s.env, &r, C_REFUSED_DIVERGENCE, &t, pos0, &format!("batch open, proof, spot +3% (fee {fee})"));
-        // (c) proof, spot == P_last: may be refused by a pre-existing growth rule, never 150/151
+        // (c) proof, spot == P_last: may be refused by a pre-existing growth rule, never 162/163
         s.tick();
         s.env.set_spot(&pool, p_last);
         let r = s.env.batch_with_tail(&t, &lp, q, fee, &proof);
         let c = code_of(&r);
         println!("GATE_BATCH fee={fee} open proof spot==P_last -> {} (code {:?}, position {})", err_string(&r).chars().take(90).collect::<String>(), c, s.env.position(t.portfolio));
-        assert!(c != Some(150) && c != Some(151), "in-band open with proof must not be gate-refused: {}", err_string(&r));
+        assert!(c != Some(162) && c != Some(163), "in-band open with proof must not be gate-refused: {}", err_string(&r));
     }
     // (d) reduce-only leg of a pre-pin position, no proof, spot +10%
     s.tick();
@@ -2981,7 +2988,7 @@ fn gate_pinned_before_first_depth_reading_refuses_opens() {
     assert!(!growth_v19::depth_ever(g.depth_source), "setup: still no depth reading");
     assert_eq!(s.env.eff_price(), s.env.eff_price());
     let proof = s.env.proof(&pool);
-    // valid proof, spot == P_last: still refused 150, long and short
+    // valid proof, spot == P_last: still refused 162, long and short
     let r = s.env.trade_with_tail(&t_new, &lp, q, &proof);
     expect_refused(&s.env, &r, C_REFUSED_UNAVAILABLE, &t_new, 0, "no depth yet: long open with valid in-band proof");
     let r = s.env.trade_with_tail(&t_new, &lp, -q, &proof);
@@ -3102,10 +3109,10 @@ fn gate_ab_toxic_attack_old_vs_new() {
     assert!(b.open.is_ok() && b.open_pos > 0, "BASE: the stale-price open must fill: {}", err_string(&b.open));
     assert!(b.caught_up && matches!(b.close, Some(Ok(()))), "BASE: attacker closes after catch-up");
     assert!(b.att_delta > 0, "BASE: attacker gain must be > 0, got {}", b.att_delta);
-    // HEAD: refused 151, nothing moves for the attacker, exits work
+    // HEAD: refused 163, nothing moves for the attacker, exits work
     match &h.open {
         Ok(()) => panic!("HEAD: stale-price open FILLED"),
-        Err(e) => assert!(e.contains(C_REFUSED_DIVERGENCE), "HEAD: expected 151, got {e}"),
+        Err(e) => assert!(e.contains(C_REFUSED_DIVERGENCE), "HEAD: expected 163, got {e}"),
     }
     assert_eq!(h.open_pos, 0, "HEAD: refused open changes nothing");
     assert!(h.bystander_close.is_ok(), "HEAD: a pre-existing position still closes during the divergence: {}", err_string(&h.bystander_close));
@@ -3116,4 +3123,303 @@ fn gate_ab_toxic_attack_old_vs_new() {
     let late = h.late_open.expect("HEAD late open attempted");
     assert!(late.is_ok(), "HEAD: after P_last caught up the in-band open fills: {}", err_string(&late));
     let _ = (b.bystander_close.is_ok(), h.att_delta);
+}
+
+// =====================================================================================================
+// Round 2 (council gate-840): conf widening, same-tx sandwich, LP close past the tightened cap.
+// =====================================================================================================
+
+impl Env {
+    /// `set_pyth_at` with an explicit confidence (Pyth units, expo -8).
+    fn set_pyth_conf(&mut self, addr: Pubkey, publish_time: i64, conf: u64) {
+        self.set_pyth_at(addr, feed_id(), publish_time);
+        let mut a = self.svm.get_account(&addr).unwrap();
+        a.data[81..89].copy_from_slice(&conf.to_le_bytes());
+        self.svm.set_account(addr, a).unwrap();
+    }
+
+    /// The TradeCpi instruction `trade_with_tail` sends, for a multi-instruction transaction.
+    fn trade_cpi_ix(&self, t: &Trader, lp: &Lp, size_q: i128, extra: &[Pubkey]) -> Instruction {
+        let (a_id, _, a_epoch) = self.identity(t.portfolio);
+        let (b_id, b_seq, b_epoch) = self.identity(lp.portfolio);
+        let market_id =
+            state::read_market_trade_preflight(&self.svm.get_account(&self.market).unwrap().data, 0).unwrap().3;
+        let mut accounts = vec![
+            AccountMeta::new(t.kp.pubkey(), true),
+            AccountMeta::new(self.market, false),
+            AccountMeta::new(t.portfolio, false),
+            AccountMeta::new(lp.portfolio, false),
+            AccountMeta::new_readonly(self.matcher, false),
+            AccountMeta::new(lp.ctx, false),
+            AccountMeta::new_readonly(lp.delegate, false),
+        ];
+        accounts.extend(extra.iter().map(|a| AccountMeta::new_readonly(*a, false)));
+        Instruction {
+            program_id: self.pid,
+            accounts,
+            data: ProgInstruction::TradeCpi {
+                account_a_portfolio_id: a_id,
+                account_a_position_epoch: a_epoch,
+                account_b_portfolio_id: b_id,
+                account_b_position_epoch: b_epoch,
+                market_id,
+                account_b_matcher_sequence: b_seq,
+                asset_index: 0,
+                size_q,
+                fee_bps: GROWTH_FEE,
+                limit_price: 0,
+                backing_fee_cap_bps: 10_000,
+            }
+            .encode(),
+        }
+    }
+
+    /// Any instructions in ONE transaction (payer + `signers`).
+    fn send_raw(&mut self, ixs: Vec<Instruction>, signers: &[&Keypair]) -> Result<(), String> {
+        let mut instructions = vec![
+            ComputeBudgetInstruction::request_heap_frame(128 * 1024),
+            ComputeBudgetInstruction::set_compute_unit_limit(1_400_000),
+        ];
+        instructions.extend(ixs);
+        let mut all = vec![&self.payer];
+        all.extend_from_slice(signers);
+        self.svm.expire_blockhash();
+        let tx = Transaction::new_signed_with_payer(&instructions, Some(&self.payer.pubkey()), &all, self.svm.latest_blockhash());
+        match self.svm.send_transaction(tx) {
+            Ok(m) => {
+                self.last_cu = m.compute_units_consumed;
+                Ok(())
+            }
+            Err(e) => Err(format!("{e:?}")),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------
+// R2-4: WSOL conversion widened by the Pyth confidence (council gate-840 item 6)
+// ---------------------------------------------------------------------------------------------------
+#[test]
+fn gate_wsol_conf_widens_range() {
+    let g = ds::SPOT_GATE_BPS;
+    let mut s = scn(Kind::PumpWsol, 1, true, "r2-conf");
+    let lp = lp_of(&s);
+    let pool = s.pool;
+    let pinned = pk(PYTH_PINNED);
+    let t = s.trader();
+    let q = open_q(&s.env, OPEN_USD);
+    let p_last = s.env.eff_price();
+    let conf_10bps = (SOL_PRICE_E8 as u64) / 1_000; // 10 bps of $100
+    // (label, spot offset bps, Pyth conf, fills?)
+    let cases: Vec<(String, u64, u64, bool)> = vec![
+        // spot + conf = g - 5: inside the band either way
+        (format!("spot +{} bps, conf 10 bps", g - 15), g - 15, conf_10bps, true),
+        // spot alone is in band (g - 5) but spot x (1 + conf) is past it: refused 163 only because
+        // of the conf widening (on the round-1 binary this FILLS: RED)
+        (format!("spot +{} bps, conf 10 bps", g - 5), g - 5, conf_10bps, false),
+        // the same spot with a negligible conf fills (control: it is the conf, not the spot)
+        (format!("spot +{} bps, conf 0.01 bps", g - 5), g - 5, 10_000, true),
+    ];
+    let mut pos = 0i128;
+    for (name, off, conf, ok) in cases {
+        let name = name.as_str();
+        s.tick();
+        s.env.set_spot(&pool, p_last * (10_000 + off) / 10_000);
+        s.env.set_pyth_conf(pinned, TS0, conf);
+        s.env.assert_pinned(name);
+        let r = s.env.trade_with_tail(&t, &lp, q, &s.env.proof(&pool));
+        if ok {
+            expect_fills(&s.env, &r, &t, pos, q, name);
+            pos += q;
+        } else {
+            expect_refused(&s.env, &r, C_REFUSED_DIVERGENCE, &t, pos, name);
+        }
+    }
+    // a conf above g/2 is refused as unavailable (162), not as divergence
+    s.tick();
+    s.env.set_spot(&pool, p_last);
+    s.env.set_pyth_conf(pinned, TS0, (SOL_PRICE_E8 as u64) * (g / 2 + 1) / 10_000);
+    let r = s.env.trade_with_tail(&t, &lp, q, &s.env.proof(&pool));
+    expect_refused(&s.env, &r, C_REFUSED_UNAVAILABLE, &t, pos, "Pyth conf above g/2");
+}
+
+// ---------------------------------------------------------------------------------------------------
+// R2-3: same-transaction sandwich at N_cap (council gate-840 item 5)
+// ---------------------------------------------------------------------------------------------------
+//
+// The pinned pool has moved +3% (a real DEX move) and the keeper mark lags, so an honest open is
+// refused 163. The attacker, in ONE transaction: sells base into the pinned pool until its spot is
+// just inside the band, opens a long of N_cap (the whole kappa*depth headroom) at the stale mark,
+// and buys the base back. Every leg is a real SPL transfer into / out of the pinned vaults inside
+// the same transaction as the TradeCpi; only the constant-product pricing (fee on input, fee kept
+// in the pool) is computed here, and the vault authority is a test key standing in for the AMM
+// PDA (the gate never reads the vault authority). The mark then catches up and the attacker
+// closes. Claim: attacker P&L (perp equity delta + DEX legs, both in collateral atoms) < 0.
+
+struct Sandwich {
+    filled: i128,
+    n_cap: u128,
+    dex_net: i128,
+    /// the most the stale mark can pay: filled * (target - P_last) / POS, before any perp fee
+    gross: i128,
+    /// the attacker's actual perp equity change (gross minus trading / growth fees)
+    perp_delta: i128,
+}
+
+fn sandwich_run(fee_bps: u64) -> Sandwich {
+    let label = format!("r2-sandwich-f{fee_bps}");
+    let g = ds::SPOT_GATE_BPS;
+    let mut s = scn(Kind::RaydiumColl, 1, true, &label);
+    let lp = lp_of(&s);
+    let pool = s.pool;
+    let p0 = s.env.eff_price();
+    let att = s.trader();
+    s.tick();
+    s.tick();
+    // a real DEX move: +3%, mark has not moved
+    let target = p0 * 10_300 / 10_000;
+    s.env.set_spot(&pool, target);
+    // the AMM: a test key owns both vaults (stand-in for the pool authority PDA)
+    let amm = fresh_kp();
+    let (b0, q0) = (s.env.tok(pool.base_vault), s.env.tok(pool.quote_vault));
+    s.env.put_vault(pool.base_vault, pool.base_mint, amm.pubkey(), b0);
+    s.env.put_vault(pool.quote_vault, pool.quote_mint, amm.pubkey(), q0);
+    let g8 = growth_rec(&s.env).unwrap();
+    let usable = g8.depth_e6.min(g8.depth_last_good_e6);
+    let n_cap = growth_v19::depth_cap_q_kappa(growth_v19::kappa_eff_bps(5_000, None), Some(usable), s.env.price, POS as u128);
+    assert!(n_cap > 0, "setup: a positive kappa*depth headroom");
+    let n = n_cap as i128;
+    // the honest open is refused
+    let r = s.env.trade_with_tail(&att, &lp, n, &s.env.proof(&pool));
+    expect_refused(&s.env, &r, C_REFUSED_DIVERGENCE, &att, 0, &format!("[{label}] open at +3% without the sandwich"));
+    s.tick();
+    let le = s.env.lot_exp();
+    let (b, q) = (s.env.tok(pool.base_vault) as u128, s.env.tok(pool.quote_vault) as u128);
+    let spot_of = |bb: u128, qq: u128| qq * 10u128.pow(6 + le) / bb; // collateral atoms per lot
+    let p_last = s.env.eff_price() as u128;
+    let edge = p_last * (10_000 + g as u128 - 2) / 10_000; // 2 bps inside the band
+    let keep = 10_000 - fee_bps as u128;
+    // leg 1: sell db base for dq quote (fee on input stays in the pool)
+    let out1 = |db: u128| q * (db * keep / 10_000) / (b + db * keep / 10_000);
+    let (mut lo, mut hi) = (0u128, b);
+    while lo < hi {
+        let m = (lo + hi) / 2;
+        if spot_of(b + m, q - out1(m)) <= edge { hi = m } else { lo = m + 1 }
+    }
+    let db = lo;
+    let dq = out1(db);
+    let (b1, q1) = (b + db, q - dq);
+    // leg 2: buy exactly db base back: smallest x with out(x) >= db
+    let out2 = |x: u128| b1 * (x * keep / 10_000) / (q1 + x * keep / 10_000);
+    let mut x = db * q1 * 10_000 / ((b1 - db) * keep);
+    while out2(x) < db {
+        x += 1;
+    }
+    let att_base = s.env.token_account(pool.base_mint, att.kp.pubkey(), db as u64);
+    let att_quote = s.env.token_account(pool.quote_mint, att.kp.pubkey(), x as u64);
+    let tr = |src: Pubkey, dst: Pubkey, auth: Pubkey, amt: u128| {
+        spl_token::instruction::transfer(&spl_token::ID, &src, &dst, &auth, &[], amt as u64).unwrap()
+    };
+    let before = s.env.equity_of(att.portfolio);
+    let ixs = vec![
+        tr(att_base, pool.base_vault, att.kp.pubkey(), db),
+        tr(pool.quote_vault, att_quote, amm.pubkey(), dq),
+        s.env.trade_cpi_ix(&att, &lp, n, &s.env.proof(&pool)),
+        tr(att_quote, pool.quote_vault, att.kp.pubkey(), x),
+        tr(pool.base_vault, att_base, amm.pubkey(), db),
+    ];
+    let att_kp = att.kp.insecure_clone();
+    let r = s.env.send_raw(ixs, &[&att_kp, &amm]);
+    println!(
+        "R2_SANDWICH [{label}] reserves b={b} q={q} spot={} P_last={p_last} edge={edge} | sell {db} base -> {dq} quote (spot {}), buy back {db} base for {x} quote | n_cap={n_cap} | tx={}",
+        spot_of(b, q),
+        spot_of(b1, q1),
+        err_string(&r).chars().take(80).collect::<String>()
+    );
+    assert!(r.is_ok(), "[{label}] the sandwich transaction must land (it is the attack being priced): {}", err_string(&r));
+    let filled = s.env.position(att.portfolio);
+    assert!(filled > 0 && filled as u128 <= n_cap, "[{label}] filled {filled} within (0, N_cap {n_cap}]");
+    assert_eq!(s.env.tok(att_base), db as u64, "[{label}] base round trip is exact");
+    let dex_net = dq as i128 - x as i128;
+    let pf = s.env.portfolio(att.portfolio);
+    println!(
+        "R2_SANDWICH [{label}] filled {filled} of n_cap {n_cap} q (notional ~{} atoms at P_last); attacker capital {} pnl {} (before: equity {before})",
+        filled * p_last as i128 / POS,
+        pf.capital,
+        pf.pnl
+    );
+    // the keeper mark catches up to the real +3%, the attacker closes
+    for _ in 0..400 {
+        s.env.next_slot();
+        s.env.push_dex_at(&pool, target).expect("keeper mark push (mode 2)");
+        s.crank_all();
+        if s.env.eff_price() == target {
+            break;
+        }
+    }
+    assert_eq!(s.env.eff_price(), target, "[{label}] mark caught up");
+    s.tick();
+    let pos = s.env.position(att.portfolio);
+    let r = s.env.trade_with_tail(&att, &lp, -pos, &[]);
+    assert!(r.is_ok(), "[{label}] close: {}", err_string(&r));
+    let pf = s.env.portfolio(att.portfolio);
+    println!("R2_SANDWICH [{label}] after catch-up, before close: position {pos} capital {} pnl {} P_last {}", pf.capital, pf.pnl, s.env.eff_price());
+    s.tick();
+    let perp_delta = s.env.equity_of(att.portfolio) - before;
+    let gross = filled * (target as i128 - p_last as i128) / POS;
+    println!(
+        "R2_SANDWICH [{label}] fee {fee_bps} bps: gross stale-mark gain {gross} (perp equity delta after fees {perp_delta}) vs DEX round trip {dex_net}: P&L before perp fees {}, after {} collateral atoms; gross gain / DEX cost {:.4}",
+        gross + dex_net,
+        perp_delta + dex_net,
+        gross as f64 / (-dex_net) as f64
+    );
+    Sandwich { filled, n_cap, dex_net, gross, perp_delta }
+}
+
+#[test]
+fn gate_same_tx_sandwich_loses_at_n_cap() {
+    // 25 bps: Raydium CPMM's standard tier. 5 bps: twice the ~2.5 bps break-even
+    // (kappa_eff 0.0253 / 101.5 R-per-D2), the floor below which a pin must not go (tag 123 note).
+    for fee in [25u64, 5] {
+        let r = sandwich_run(fee);
+        assert_eq!(r.filled as u128, r.n_cap, "fee {fee}: the open filled the whole N_cap");
+        assert!(r.gross > 0, "fee {fee}: the stale-mark long gains on price (the attack is real)");
+        assert!(r.dex_net < 0, "fee {fee}: the DEX round trip costs the attacker");
+        // the claim holds even if the perp charged NO fee at all
+        assert!(
+            r.gross + r.dex_net < 0,
+            "fee {fee}: same-tx sandwich at N_cap ({} of {}) must lose before perp fees: gross {} + DEX {}",
+            r.filled, r.n_cap, r.gross, r.dex_net
+        );
+        assert!(r.perp_delta + r.dex_net < 0, "fee {fee}: and after them");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------
+// R2-5: a close that pushes LP inventory past the TIGHTENED ext-v3 cap still fills (council Risk)
+// ---------------------------------------------------------------------------------------------------
+#[test]
+fn gate_close_past_tightened_inventory_cap_fills() {
+    // Before the pin (no depth cap): shorts make the LP net LONG well past what a shallow pool's
+    // kappa*depth cap allows; one small long sits on the other side.
+    let mut s = scn(Kind::RaydiumColl, 1_000, false, "r2-lpcap");
+    let lp = lp_of(&s);
+    let pool = s.pool;
+    let long_user = open_unpinned(&mut s, OPEN_USD, true);
+    let _short1 = open_unpinned(&mut s, 4 * OPEN_USD, false);
+    let _short2 = open_unpinned(&mut s, 4 * OPEN_USD, false);
+    let lp_inv_before = s.env.position(lp.portfolio);
+    s.env.pin_with_depth(&pool, "r2-lpcap");
+    s.tick();
+    let g8 = growth_rec(&s.env).unwrap();
+    let usable = g8.depth_e6.min(g8.depth_last_good_e6);
+    let capq = growth_v19::depth_cap_q_kappa(growth_v19::kappa_eff_bps(5_000, None), Some(usable), s.env.price, POS as u128);
+    println!("R2_LPCAP LP inventory {lp_inv_before} (net long), tightened kappa*depth cap {capq}");
+    assert!(lp_inv_before > 0 && lp_inv_before as u128 > capq, "setup: LP net long ABOVE the tightened cap");
+    // the long user closes: the LP buys, its long inventory GROWS further past the cap
+    let ql = s.env.position(long_user.portfolio);
+    let r = s.env.trade_with_tail(&long_user, &lp, -ql, &[]);
+    expect_fills(&s.env, &r, &long_user, ql, -ql, "long user closes while the LP is net long above the cap");
+    let lp_inv_after = s.env.position(lp.portfolio);
+    println!("R2_LPCAP LP inventory after the close {lp_inv_after}");
+    assert_eq!(lp_inv_after, lp_inv_before + ql, "the LP took the whole close");
 }
