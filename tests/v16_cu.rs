@@ -8236,6 +8236,7 @@ ProgInstruction::PermissionlessCrank {
 // demonstrating that the position-changing route itself now settles the
 // deterministic zero-move funding that accrued in the interim.
 #[test]
+#[ignore = "precondition unreachable after the INV-045 port (upstream f6d0bc57, audit2 U3): the setup pushes a changed mark at slot 51 on an exposed asset at slot_last 0 with window 50 and relies on the setup crank reaching back 50 slots to it; that push is now refused (EngineStale). After any in-window push at P (P <= slot_last + window) a crank leaves slot_last >= P, so a checkpoint still pending after a crank cannot be built. Pending-without-crank funding is covered by the engine path tests; redesign tracked in ~/audit2/upstream/FINDINGS.md (U3 test dispositions)"]
 fn v16_bpf_zero_move_funding_accrues_across_trade_without_crank() {
     const INITIAL_PRICE: u64 = 1_000_000;
     // A modest 10% premium: the solvency-envelope validator
@@ -8685,6 +8686,7 @@ fn setup_accrual_carry_world(
 /// terminal effective price, and the terminal `price_move_remainder_bps_num`
 /// carry are IDENTICAL regardless of call-boundary placement.
 #[test]
+#[ignore = "precondition unreachable after the INV-045 port (upstream f6d0bc57, audit2 U3): the setup pushes a changed mark at slot 51 on an exposed asset at slot_last 0 with window 50 and relies on the setup crank reaching back 50 slots to it; that push is now refused (EngineStale). After any in-window push at P (P <= slot_last + window) a crank leaves slot_last >= P, so a checkpoint still pending after a crank cannot be built. Pending-without-crank funding is covered by the engine path tests; redesign tracked in ~/audit2/upstream/FINDINGS.md (U3 test dispositions)"]
 fn v16_bpf_canonical_accrual_path_matches_regardless_of_call_split_across_pending_mark_transition()
 {
     const INITIAL_PRICE: u64 = 1_000_000;
