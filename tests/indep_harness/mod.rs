@@ -2580,6 +2580,15 @@ impl V16CuEnv {
         }
     }
 
+    /// `crank_asset_before_push` for an authority mark: a push of the target already in force is
+    /// not a change (INV-045 only guards a CHANGED target), so it needs no catch-up and must not
+    /// drag the asset current (and its portfolios through a dispatch) when the scenario has not.
+    pub fn crank_asset_before_push_auth(&mut self, asset_index: u16, now_slot: u64, mark_e6: u64) {
+        if self.market_state().1.assets[asset_index as usize].raw_oracle_target_price != mark_e6 {
+            self.crank_asset_before_push(asset_index, now_slot);
+        }
+    }
+
     pub fn push_ewma_mark_with_cu(&mut self, now_slot: u64, mark_e6: u64) -> u64 {
         self.crank_asset_before_push(0, now_slot);
         let observation_sequence = self.control_sequences(0).oracle_observation + 1;
@@ -2626,7 +2635,7 @@ impl V16CuEnv {
     }
 
     pub fn push_auth_mark_with_cu(&mut self, now_slot: u64, mark_e6: u64) -> u64 {
-        self.crank_asset_before_push(0, now_slot);
+        self.crank_asset_before_push_auth(0, now_slot, mark_e6);
         let observation_sequence = self.control_sequences(0).oracle_observation + 1;
         send_tx(
             &mut self.svm,
@@ -2682,7 +2691,7 @@ impl V16CuEnv {
         now_slot: u64,
         mark_e6: u64,
     ) -> u64 {
-        self.crank_asset_before_push(asset_index, now_slot);
+        self.crank_asset_before_push_auth(asset_index, now_slot, mark_e6);
         let observation_sequence = self.control_sequences(asset_index).oracle_observation + 1;
         let market_id = state::read_market_trade_preflight(&self.svm.get_account(&self.market).unwrap().data, asset_index as usize).unwrap().3;
         send_tx(
@@ -2742,7 +2751,7 @@ impl V16CuEnv {
         now_slot: u64,
         mark_e6: u64,
     ) -> u64 {
-        self.crank_asset_before_push(asset_index, now_slot);
+        self.crank_asset_before_push_auth(asset_index, now_slot, mark_e6);
         self.ensure_signer_account(authority.pubkey());
         let observation_sequence = self.control_sequences(asset_index).oracle_observation + 1;
         let market_id = state::read_market_trade_preflight(&self.svm.get_account(&self.market).unwrap().data, asset_index as usize).unwrap().3;
