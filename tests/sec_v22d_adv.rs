@@ -1430,6 +1430,11 @@ fn conserved(w: &P3, tag: &str) {
 /// the trader cranked (the vault LP is NOT refreshed during the move). Returns before any close.
 fn underwater_world(d0: u64, d1: u64, junior: u64, pushes: usize) -> (P3, Vec<(Keypair, Pubkey)>, (Keypair, Pubkey)) {
     let mut w = P3::new();
+    // INV-045: the push helpers crank an exposed, lagging asset to within the window first. Do
+    // that through a flat bystander portfolio, so the scenario's own accounts (the trader, the
+    // vault LP) are not dispatched by those catch-up cranks.
+    let bystander = Keypair::new();
+    w.env.crank_via = Some(w.env.create_portfolio(&bystander));
     w.create_vault();
     let s0 = Keypair::new();
     let s1 = Keypair::new();
@@ -1447,6 +1452,9 @@ fn underwater_world(d0: u64, d1: u64, junior: u64, pushes: usize) -> (P3, Vec<(K
         let m = MARK.with(|c| c.get()) * 124 / 100;
         MARK.with(|c| c.set(m));
         w.push(m);
+        // INV-045: apply the new target within the window (through the bystander), so the same-mark
+        // re-pushes in `catch_up` are unchanged-vs-target and the trader is not dispatched.
+        w.env.crank_bystander(0);
         w.catch_up(&[tp], 30);
     }
     (w, vec![(s0, a0), (s1, a1)], (t, tp))
