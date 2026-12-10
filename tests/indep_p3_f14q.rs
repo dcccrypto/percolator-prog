@@ -3464,3 +3464,52 @@ fn s1_5_tag100_relabels_the_residual_before_converting_the_vault_lp_claim() {
     assert!(gain + 1 >= face, "SECURITY (S1-5): a third-party tag 100 converted the vault LP's claim at a haircut: face {face}, credited {gain}");
     assert!(s15_residual(&w) < residual, "the residual was relabelled into the pot");
 }
+
+/// audit2/money M-U1b: a BOUND-vault redemption request (tag 76) never expires, and bound tag 77 prices
+/// at execution. A senior who filed 76 long before (already past the 150-slot cooldown) holds a standing,
+/// free exit option: it executes 77 in the slots between an adverse move and the keeper's push, is paid
+/// par, and leaves the stayer the loss. This defeats the #569 cooldown floor (timing_a above only tests a
+/// request filed AT the move). Probe credited to the U1 verifier (verify/upstream-U1-bound-probe.patch).
+fn audit2_prematured_run(move_bps: u64, lag: u64, cooldown: u64, pre: u64, exec_after: u64) -> (u128, u128, String) {
+    let TimingWorld { mut w, a, a_ata, v, v_ata, tp, lp, .. } = timing_world(cooldown);
+    let target = PRICE * (10_000 + move_bps) / 10_000;
+    let sh = w.tok(&a_ata) as u128;
+    let _ = w.request_redeem(&a, a_ata, sh);
+    let mut s = w.slot();
+    let quiet_end = s + pre;
+    while s < quiet_end { s += 4; w.env.svm.warp_to_slot(s); w.env.push_auth_mark_for_asset_as_admin(0, s, PRICE); let _ = w.crank(tp); let _ = w.crank(lp); }
+    let s0 = w.slot();
+    let mut a_paid = None; let mut a_res = String::from("not-run");
+    let end = s0 + lag + 6_000;
+    let mut pushed = false;
+    while s < end {
+        s += 4;
+        w.env.svm.warp_to_slot(s);
+        if a_paid.is_none() && s >= s0 + exec_after {
+            let _ = w.crank_fees_78();
+            let (d, r) = w.execute_redeem_domain(&a, 0);
+            a_res = format!("{:?}", r.as_ref().map(|_| ()).map_err(|e| code(e)));
+            a_paid = Some(if r.is_ok() { w.tok(&d) as u128 } else { 0 });
+        }
+        if s >= s0 + lag {
+            if !pushed { MARK.with(|c| c.set(target)); pushed = true; }
+            w.env.push_auth_mark_for_asset_as_admin(0, s, target);
+            let _ = w.crank(tp); let _ = w.crank(lp);
+        } else {
+            w.env.push_auth_mark_for_asset_as_admin(0, s, PRICE);
+        }
+    }
+    for _ in 0..3 { let s = w.slot() + 1; w.env.svm.warp_to_slot(s); let _ = w.crank(lp); let _ = w.crank(tp); }
+    let v_paid = timing_redeem(&mut w, &v, v_ata, cooldown, &mut |_w: &mut P3| {});
+    (a_paid.unwrap_or(0), v_paid, a_res)
+}
+
+#[test]
+fn audit2_money_bound_prematured_request_cannot_beat_the_cooldown() {
+    let cd = BOUND_COOLDOWN;
+    let (n_a, n_v) = fair_exit_run(4_860, 24, cd, false);
+    eprintln!("AUDIT2 M-U1b null control (nobody races): leaver {n_a} stayer {n_v}");
+    let (a, v, r) = audit2_prematured_run(4_860, 24, cd, 152, 4);
+    eprintln!("AUDIT2 M-U1b 76 filed 152 slots before the move, 77 at +4 (keeper lag 24): leaver {a} ({r}) stayer {v}; stayer charged {}", n_v as i128 - v as i128);
+    assert!(v + 2_000 >= n_v, "M-U1b: a pre-matured bound 76 executed before the adverse push leaves the stayer {v} < fair {n_v} (leaver took {a}, result {r})");
+}
