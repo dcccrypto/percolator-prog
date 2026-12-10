@@ -22665,11 +22665,43 @@ pub mod processor {
                 write_or_init_insurance_ledger(data, ledger, *initialized)?;
             }
         }
+        // audit3 F2-1: an asset-0 domain top-up lands in the same asset-0 insurance that tag 9
+        // (handle_top_up_insurance, `deposit_market_zero_insurance_view`) deposits to and that
+        // tag 41 (WithdrawInsurance, `debit_terminal_insurance_budgets_for_authority_view`) pays
+        // out of for this signer (the domain's insurance authority, checked above). Tag 41
+        // enforces the deposits-only ceiling `insurance_withdraw_deposit_remaining`, so the
+        // deposit must raise it under exactly tag 9's condition (policy armed), or the
+        // authority's own principal is refused at terminal until marketauth disarms the policy.
+        // Domains of assets k>0 are deliberately NOT counted: the ceiling is one market-wide
+        // scalar and tag 9 never counted them either. Separate #[inline(never)] helper: a second
+        // `WrapperConfigV16` copy in this frame overflows the BPF stack.
+        if domain / 2 == 0 {
+            raise_insurance_deposit_ceiling(market_ai, amount)?;
+        }
         transfer_tokens(token_program, source_token, vault_token, signer, amount_u64)?;
         Ok(())
     }
 
-    fn backing_domain_parts_view(
+        /// audit3 F2-1: tag 9's deposits-only ceiling raise (same condition, checked add) for an
+    /// asset-0 `TopUpInsuranceDomain`. No-op when the policy is not armed.
+    #[inline(never)]
+    fn raise_insurance_deposit_ceiling(market_ai: &AccountInfo, amount: u128) -> ProgramResult {
+        let mut data = market_ai.try_borrow_mut_data()?;
+        let mut cfg = {
+            let (cfg, _group) = state::market_view_mut(&mut data)?;
+            cfg
+        };
+        if cfg.insurance_withdraw_deposits_only == 0 {
+            return Ok(());
+        }
+        cfg.insurance_withdraw_deposit_remaining = cfg
+            .insurance_withdraw_deposit_remaining
+            .checked_add(amount)
+            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+        state::write_wrapper_config(&mut data, &cfg)
+    }
+
+fn backing_domain_parts_view(
         group: &state::MarketViewMutV16<'_>,
         domain: usize,
     ) -> Result<(SourceCreditStateV16, percolator::BackingBucketV16), ProgramError> {

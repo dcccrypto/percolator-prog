@@ -31393,8 +31393,9 @@ fn audit2_money_f2_domain_topup_deposit_counted_by_deposits_only_ceiling() {
     );
 }
 
-/// Severity context (passes on base): marketauth can disarm the policy after resolve and the
-/// stranded 500 then leaves, so the strand is recoverable by the market authority.
+/// Was the severity-context control (strand recoverable by disarming). With audit3 F2-1 there is
+/// no strand: the deposited 1,500 leave in full under the armed policy, and the ceiling is then
+/// exactly spent (a further atom is refused), so the ceiling still binds.
 #[test]
 fn audit2_money_f2_ceiling_strand_recoverable_by_marketauth() {
     let mut env = V16CuEnv::new();
@@ -31405,17 +31406,42 @@ fn audit2_money_f2_ceiling_strand_recoverable_by_marketauth() {
     env.top_up_insurance_domain_with_authority(&admin, 0, 500);
     env.resolve();
     assert!(f2_terminal_withdraw(&mut env, 1_000).is_ok());
-    assert!(f2_terminal_withdraw(&mut env, 500).is_err());
-    let authority_epoch = env.control_sequences(0).authority_epoch;
-    let off = send_tx(
-        &mut env.svm,
-        env.program_id,
-        &env.payer.insecure_clone(),
-        ProgInstruction::UpdateInsuranceWithdrawPolicy { deposits_only: 0, cooldown_slots: 0, authority_epoch },
-        vec![AccountMeta::new(admin.pubkey(), true), AccountMeta::new(env.market, false)],
-        &[&admin],
+    assert!(f2_terminal_withdraw(&mut env, 500).is_ok(), "audit3 F2-1: no strand");
+    assert_eq!(f2_remaining(&env), 0, "ceiling exactly spent by the 1,500 deposited");
+    assert!(f2_terminal_withdraw(&mut env, 1).is_err(), "nothing left to withdraw / ceiling binds");
+}
+
+/// audit3 F2-1 negative: with the deposits-only policy NOT armed, tag 9 does not touch the
+/// ceiling counter, and neither may an asset-0 domain top-up (same condition as tag 9).
+#[test]
+fn audit3_f2_1_domain_topup_leaves_ceiling_alone_when_policy_not_armed() {
+    let mut env = V16CuEnv::new();
+    env.svm.warp_to_slot(100);
+    let r0 = f2_remaining(&env);
+    env.top_up_insurance(1_000);
+    let admin = env.admin.insecure_clone();
+    env.top_up_insurance_domain_with_authority(&admin, 0, 500);
+    assert_eq!(f2_remaining(&env), r0, "unarmed policy: counter unchanged by tag 9 and by the domain top-up");
+}
+
+/// audit3 F2-1 scope: a top-up into an asset k>0 domain must NOT raise the market-wide ceiling
+/// (the counter mirrors tag 9, which is asset 0 only; raising it for another asset's deposit would
+/// let a later asset-0 withdrawal exceed asset-0 deposits). Documents the deliberate boundary.
+#[test]
+fn audit3_f2_1_non_asset0_domain_topup_does_not_raise_ceiling() {
+    let mut env = V16CuEnv::new();
+    env.svm.warp_to_slot(100);
+    let ins1 = Keypair::new();
+    let op1 = Keypair::new();
+    env.svm.airdrop(&op1.pubkey(), 1_000_000_000).unwrap();
+    env.activate_asset_with_authorities(
+        1, 101, 100, ins1.pubkey(), op1.pubkey(), env.admin.pubkey(), env.admin.pubkey(),
     );
-    let rest = f2_terminal_withdraw(&mut env, 500);
-    println!("    [F2] disarm in Resolved -> {off:?}; then 500 -> {rest:?}");
-    assert!(off.is_ok() && rest.is_ok());
+    f2_set_deposits_only(&mut env);
+    let r0 = f2_remaining(&env);
+    env.top_up_insurance_domain_with_authority(&ins1, 2, 700);
+    assert_eq!(f2_remaining(&env), r0, "asset-1 domain deposit must not raise the ceiling");
+    let admin = env.admin.insecure_clone();
+    env.top_up_insurance_domain_with_authority(&admin, 0, 300);
+    assert_eq!(f2_remaining(&env) - r0, 300, "asset-0 domain deposit raises it by exactly the amount");
 }
