@@ -32051,3 +32051,141 @@ fn v16_bpf_hybrid_matured_omitted_refresh_rejects_trade_moved_mark() {
         Err(other) => panic!("unexpected error from hint-less victim crank: {other}"),
     }
 }
+
+// RISK seat (council 2026-12-10-rc-prog825) own case, landed as the 825 test gap fix.
+#[test]
+fn v16_bpf_risk_seat_short_mirror_catchup_omitted_rejects_then_converges() {
+    let mut env = V16CuEnv::new_with_init_params(row461_omitted_hybrid_catchup_params());
+    row461_setup_hybrid_and_prime(&mut env);
+    let feed = row461_single_pyth_feed();
+    let victim_owner = Keypair::new();
+    let maker_owner = Keypair::new();
+    let victim = env.create_portfolio(&victim_owner);
+    let maker = env.create_portfolio(&maker_owner);
+    env.deposit(&victim_owner, victim, 10_000_000);
+    env.deposit(&maker_owner, maker, 10_000_000);
+    env.try_trade_asset_with_cu(0, &victim_owner, victim, &maker_owner, maker,
+        -(POS_SCALE as i128), ROW461_PRICE_E6, 0)
+        .expect("open victim SHORT vs maker long");
+    let up_target: u64 = 1_150_000;
+    let attack_slot = 2 + ROW461_IDLE_GAP_SLOTS;
+    let ts = 101 + ROW461_IDLE_GAP_SLOTS as i64;
+    set_test_clock(&mut env, attack_slot, ts);
+    let committed = env.set_pyth_price(&feed, up_target as i64, -6, ts);
+    let keeper_owner = Keypair::new();
+    let keeper = env.create_portfolio(&keeper_owner);
+    env.crank_with_oracle_tail(keeper, ProgInstruction::PermissionlessCrank {
+        now_slot: attack_slot,
+        observations: vec![CrankObservationHint { asset_index: 0, oracle_accounts: 1 }],
+    }, std::slice::from_ref(&committed));
+    let (cfg1, g1) = env.market_state();
+    let partial = g1.assets[0].effective_price;
+    assert_eq!(cfg1.last_good_oracle_slot, attack_slot);
+    assert_eq!(g1.assets[0].raw_oracle_target_price, up_target);
+    assert!(partial > ROW461_PRICE_E6 && partial < up_target, "partial={partial}");
+    assert!(g1.assets[0].slot_last < attack_slot);
+    let before = env.svm.get_account(&env.market);
+    let victim_before = env.svm.get_account(&victim);
+    let r = env.send(ProgInstruction::PermissionlessCrank { now_slot: attack_slot, observations: Vec::new() },
+        vec![AccountMeta::new(env.payer.pubkey(), true), AccountMeta::new(env.market, false),
+             AccountMeta::new(victim, false)], &[]);
+    match r {
+        Err(e) if custom_code(&e) == Some(PercolatorError::EngineNonProgress as u32) => {
+            assert_eq!(env.svm.get_account(&env.market), before);
+            assert_eq!(env.svm.get_account(&victim), victim_before);
+        }
+        Ok(_) => panic!("SHORT mirror: hint-less crank accepted mid-catch-up at partial {partial}"),
+        Err(o) => panic!("unexpected: {o}"),
+    }
+    // Converge: keep hinted-cranking (fresh slots, same report value) until effective == target
+    // and slot_last == now.
+    let mut slot = attack_slot;
+    let mut i = 0;
+    loop {
+        let (_, g) = env.market_state();
+        if g.assets[0].effective_price == up_target && slot > attack_slot { eprintln!("RISK-SEAT: converged price, slot_last={} now={}", g.assets[0].slot_last, slot); break; }
+        i += 1;
+        assert!(i < 2000, "never converged: eff={} slot_last={} now={}", g.assets[0].effective_price, g.assets[0].slot_last, slot);
+        slot += 1;
+        set_test_clock(&mut env, slot, ts + (slot - attack_slot) as i64);
+        let rep = env.set_pyth_price(&feed, up_target as i64, -6, ts + (slot - attack_slot) as i64);
+        let k = Keypair::new();
+        let kp = env.create_portfolio(&k);
+        env.crank_with_oracle_tail(kp, ProgInstruction::PermissionlessCrank {
+            now_slot: slot,
+            observations: vec![CrankObservationHint { asset_index: 0, oracle_accounts: 1 }],
+        }, std::slice::from_ref(&rep));
+    }
+    // Converged, same slot, hint-less refresh of the victim: must be accepted (no pending progress).
+    let r2 = env.send(ProgInstruction::PermissionlessCrank { now_slot: slot, observations: Vec::new() },
+        vec![AccountMeta::new(env.payer.pubkey(), true), AccountMeta::new(env.market, false),
+             AccountMeta::new(victim, false)], &[]);
+    assert!(r2.is_ok(), "converged hint-less refresh must progress, got {:?}", r2.err());
+    eprintln!("RISK-SEAT: partial={partial} converged after {i} cranks at slot {slot}");
+}
+
+// #825 note 3: EWMA_MARK / AUTH_MARK push-then-omit. The fork's push handlers write only
+// `mark_ewma_e6` (`raw_oracle_target_price` is staged when an accrual commits), so the omitted-leg
+// guard must measure these modes against `mark_ewma_e6`. A raw-target (upstream-shaped) guard sees
+// raw == effective and lets a hint-less crank refresh the exposed victim at the old price.
+fn row825_price_managed_omitted_leg_rejects(auth: bool) {
+    const INITIAL_MARK: u64 = 100_000_000;
+    const PUSHED_MARK: u64 = 90_000_000;
+    let mut env = V16CuEnv::new_with_market_params_and_price_move(1, 10_000, 10_000, 24);
+    env.svm.warp_to_slot(1);
+    if auth {
+        env.configure_auth_mark_with_cu(1, INITIAL_MARK);
+    } else {
+        env.configure_ewma_mark_with_cu(1, INITIAL_MARK, 1, 0);
+    }
+    let long_owner = Keypair::new();
+    let short_owner = Keypair::new();
+    let victim = env.create_portfolio(&long_owner);
+    let maker = env.create_portfolio(&short_owner);
+    env.deposit(&long_owner, victim, 100_000_000);
+    env.deposit(&short_owner, maker, 200_000_000);
+    env.trade_with_cu(&long_owner, victim, &short_owner, maker, POS_SCALE as i128, INITIAL_MARK, 0);
+
+    env.svm.warp_to_slot(2);
+    if auth {
+        env.push_auth_mark_with_cu(2, PUSHED_MARK);
+    } else {
+        env.push_ewma_mark_with_cu(2, PUSHED_MARK);
+    }
+    let (cfg, group) = env.market_state();
+    assert_ne!(cfg.mark_ewma_e6, group.assets[0].effective_price, "push must leave a pending mark move");
+    assert_eq!(
+        group.assets[0].raw_oracle_target_price, group.assets[0].effective_price,
+        "the push does not stage raw_oracle_target_price (it would hide the move from a raw-target guard)"
+    );
+
+    let before = env.svm.get_account(&env.market);
+    let victim_before = env.svm.get_account(&victim);
+    let r = env.send(
+        ProgInstruction::PermissionlessCrank { now_slot: 2, observations: Vec::new() },
+        vec![
+            AccountMeta::new(env.payer.pubkey(), true),
+            AccountMeta::new(env.market, false),
+            AccountMeta::new(victim, false),
+        ],
+        &[],
+    );
+    match r {
+        Err(e) if custom_code(&e) == Some(PercolatorError::EngineNonProgress as u32) => {
+            assert_eq!(env.svm.get_account(&env.market), before, "market must roll back exactly");
+            assert_eq!(env.svm.get_account(&victim), victim_before, "victim must roll back exactly");
+        }
+        Ok(_) => panic!("omitted-leg crank accepted over a pending pushed mark (auth={auth})"),
+        Err(o) => panic!("unexpected: {o}"),
+    }
+}
+
+#[test]
+fn v16_bpf_ewma_mark_pushed_then_omitted_refresh_rejects() {
+    row825_price_managed_omitted_leg_rejects(false);
+}
+
+#[test]
+fn v16_bpf_auth_mark_pushed_then_omitted_refresh_rejects() {
+    row825_price_managed_omitted_leg_rejects(true);
+}
