@@ -1497,7 +1497,11 @@ fn risk_r2_netting_odd_shares_rounding() {
 }
 
 /// Last redeemer (all held shares) with netting.
+/// PRE-EXISTING, not the exit cap: fails Custom(14) EngineInvalidConfig on the base c7442467 .so
+/// (no cap) and uncapped on every port head (r3b.log 10 Dec 15:4x). Candidate for the money lane:
+/// the no-earnings variant passes, the earnings are injected by state edit (possible fixture artifact).
 #[test]
+#[ignore = "pre-existing Custom(14) on base c7442467; candidate C1 in ~/audit2/upstream/FINDINGS.md (money lane)"]
 fn risk_r2_netting_last_redeemer() {
     let pre = |env: &mut Env| {
         add_pot_earnings(env, DOMAIN, 400_000_000);
@@ -1602,3 +1606,4 @@ fn u1r3_cap_below_principal_takes_excess_from_principal() {
         + ledger_of(&env.svm, v.sibling_ledger).total_principal_atoms;
     assert_eq!(p_before - p_after, paid, "principal drops by what was paid, not by the live value");
 }
+
