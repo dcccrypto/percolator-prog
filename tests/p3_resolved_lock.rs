@@ -828,6 +828,9 @@ impl World {
         );
         if r.is_ok() {
             self.mark = mark;
+            // INV-045: a crank that is more than one window behind holds a changed reading back, so
+            // the new target is applied by a crank right after the push, while still within the window.
+            let _ = self.do_crank(N_USERS);
         }
         r
     }
