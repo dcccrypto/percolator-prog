@@ -14129,8 +14129,10 @@ fn v16_wrapper_configure_hybrid_oracle_composes_toto_sol_cross_and_rejects_rollb
     .unwrap();
 
     let feeds = [[0x11u8; 32], [0x22u8; 32], [0x33u8; 32]];
-    let mut toto_jpy = pyth_account(&feeds[0], 4_000_000_000, -6, 1, 100);
-    let mut usd_jpy = pyth_account(&feeds[1], 150_000_000, -6, 1, 101);
+    // #831 round 4 (port of upstream 8cc7741e): one common publish time per composite (the
+    // fixture had 100/101/102, now OracleStale at configure). The rewind below still rejects.
+    let mut toto_jpy = pyth_account(&feeds[0], 4_000_000_000, -6, 1, 102);
+    let mut usd_jpy = pyth_account(&feeds[1], 150_000_000, -6, 1, 102);
     let mut sol_usd = pyth_account(&feeds[2], 200_000_000, -6, 1, 102);
     configure_three_leg_hybrid(
         &mut admin,
@@ -14208,8 +14210,10 @@ fn v16_wrapper_non_base_asset_profile_converts_stoxx_eur_to_base_sol() {
     .unwrap();
 
     let feeds = [[0x44u8; 32], [0x45u8; 32], [0x46u8; 32]];
-    let mut stoxx_eur = pyth_account(&feeds[0], 4_500_000_000, -6, 1, 100);
-    let mut eur_usd = pyth_account(&feeds[1], 1_100_000, -6, 1, 101);
+    // #831 round 4 (port of upstream 8cc7741e): every leg of one composite shares ONE publish
+    // time (the fixture had 100/101/102, which is now OracleStale).
+    let mut stoxx_eur = pyth_account(&feeds[0], 4_500_000_000, -6, 1, 102);
+    let mut eur_usd = pyth_account(&feeds[1], 1_100_000, -6, 1, 102);
     let mut sol_usd = pyth_account(&feeds[2], 200_000_000, -6, 1, 102);
     run_ix(
         Instruction::ConfigureHybridOracle {
@@ -14264,8 +14268,9 @@ fn v16_wrapper_non_base_asset_profile_converts_stoxx_eur_to_base_sol() {
     let mut keeper = signer();
     let mut portfolio = portfolio_account();
     init_portfolio(&mut keeper, &mut market, &mut portfolio);
-    stoxx_eur.data = make_pyth(&feeds[0], 4_600_000_000, -6, 1, 103);
-    eur_usd.data = make_pyth(&feeds[1], 1_200_000, -6, 1, 104);
+    // #831 round 4 (8cc7741e): one common publish time (was 103/104/105).
+    stoxx_eur.data = make_pyth(&feeds[0], 4_600_000_000, -6, 1, 105);
+    eur_usd.data = make_pyth(&feeds[1], 1_200_000, -6, 1, 105);
     sol_usd.data = make_pyth(&feeds[2], 200_000_000, -6, 1, 105);
     // ADOPT upstream Group-B subsystem #2 (AutoCrankObservation): `oracle_accounts` must match
     // the number of trailing oracle AccountInfos this hint's asset actually supplies (3, for
@@ -15038,6 +15043,9 @@ fn v16_wrapper_hybrid_fresh_crank_tracks_external_composite_then_after_hours_tra
     let mut keeper_portfolio = portfolio_account();
     init_portfolio(&mut keeper, &mut market, &mut keeper_portfolio);
     toto_jpy.data = make_pyth(&feeds[0], 4_200_000_000, -6, 1, 101);
+    // #831 round 4 (8cc7741e): every leg publishes at the same time (unchanged prices).
+    usd_jpy.data = make_pyth(&feeds[1], 150_000_000, -6, 1, 101);
+    sol_usd.data = make_pyth(&feeds[2], 200_000_000, -6, 1, 101);
     // ADOPT upstream Group-B subsystem #2 (AutoCrankObservation): `oracle_accounts` must match
     // the 3 trailing oracle AccountInfos this hint's 3-leg Hybrid asset actually supplies.
     run_ix(
