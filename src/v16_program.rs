@@ -24785,8 +24785,9 @@ pub mod processor {
             // deposit. Saturating: the Live withdraw is bounded by the domain budget, not by the
             // ceiling, and a lower ceiling only ever restricts the terminal path.
             if asset_index == 0 && cfg.insurance_withdraw_deposits_only != 0 {
-                cfg.insurance_withdraw_deposit_remaining =
-                    cfg.insurance_withdraw_deposit_remaining.saturating_sub(amount);
+                cfg.insurance_withdraw_deposit_remaining = cfg
+                    .insurance_withdraw_deposit_remaining
+                    .saturating_sub(amount);
                 cooldown_dirty = true;
             }
             (cfg, cooldown_dirty)
