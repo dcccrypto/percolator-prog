@@ -56042,22 +56042,6 @@ mod p1_position_cap_kani_proofs {
 mod g8_kani_proofs {
     use crate::growth_v19::*;
 
-    /// Contract proof of `vault_lp_v18::mul_div_floor` in this crate (so lib harnesses can
-    /// `stub_verified` it). Copy of kani/growth `kani_growth_c_mul_div_floor`: u8 operands widened
-    /// to u128; the body is a two-line wrapper over core u128 `checked_mul` and `/`, so the lift
-    /// to u128 is width-independent (trusted base: core u128 arithmetic).
-    #[kani::proof_for_contract(crate::vault_lp_v18::mul_div_floor)]
-    #[kani::solver(cadical)]
-    fn kani_lib_c_mul_div_floor() {
-        let a = kani::any::<u8>() as u128;
-        let b = kani::any::<u8>() as u128;
-        let d = kani::any::<u8>() as u128;
-        let r = crate::vault_lp_v18::mul_div_floor(a, b, d);
-        kani::cover!(d == 0, "d == 0 -> None");
-        kani::cover!(r.is_some_and(|q| q > 0 && (a * b) % d != 0), "inexact floor");
-        kani::cover!(r.is_some_and(|q| b < d && q < a), "fact b <= d: q <= a (strict)");
-    }
-
     /// I-1: `graduation_reset` zeroes c_launch and every depth field (R2.1: including
     /// `DEPTH_EVER` and the last good depth), puts the ceiling at min(L_launch, L_tier) and
     /// stamps `now`.
@@ -56545,14 +56529,8 @@ mod g8_kani_proofs {
     /// capital let a pump pay). Nothing is loosened anywhere.
     /// Mutants: apply λ_eff off the clamp; drop the depth cap off the clamp (old rule); apply it
     /// with no depth; loosen (max instead of min); read the stored ceiling off the clamp.
-    /// `stub_verified(mul_div_floor)` (round 2 of #840): every N_cap here is one u128
-    /// multiply-then-divide, and CBMC did not finish the 128-bit divider in 15 min (laptop and CI
-    /// runner). The stub is the remainder-form contract of `vault_lp_v18::mul_div_floor`, proved by
-    /// `kani_lib_c_mul_div_floor` at the top of this module (u8 operands; the same paper lift to u128 as
-    /// kani/growth `kani_growth_c_mul_div_floor`). Run both: CI job `kani-840`.
     #[kani::proof]
     #[kani::solver(cadical)]
-    #[kani::stub_verified(crate::vault_lp_v18::mul_div_floor)]
     fn kani_g8_off_band_identity() {
         let stored: u16 = kani::any();
         let tgt: u16 = kani::any();

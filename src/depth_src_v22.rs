@@ -939,9 +939,11 @@ mod kani_proofs {
     /// is the proptest `range_outward_and_tight`.
     /// Mutants killed: floor for `hi`; ceil for `lo`; `base.hi` / `base.lo` swapped; `conv.hi` on the
     /// low end; `conv.lo` on the high end.
-    /// One exponent per harness (`kani_spot_range_rounds_outward_{m3..p3}`): with `exp10` symbolic
-    /// CBMC did not finish in 15 min (laptop and CI runner); every value in -3..=3 has its own
-    /// harness, so the claim still covers `|exp10| <= 3` (odd and even, both signs, zero).
+    /// One exponent per harness (`kani_spot_range_rounds_outward_{m3..p3}`; with `exp10` symbolic
+    /// CBMC did not finish in 15 min). VERDICTS (CI runner, 15 min cap): `_m3` SUCCESSFUL; `_m2`,
+    /// `_m1`, `_0`, `_p1`, `_p2`, `_p3` NO VERDICT (timeout), so they are NOT proofs: they are rows
+    /// of ci/kani-nightly-harnesses.tsv. The claim for every exponent rests on the proptest
+    /// `range_outward_and_tight`.
     fn spot_range_rounds_outward_at(e: i32) {
         let b = (kani::any::<u8>() as u64, kani::any::<u8>() as u64);
         let q = (kani::any::<u8>() as u64, kani::any::<u8>() as u64);
@@ -970,24 +972,61 @@ mod kani_proofs {
         kani::cover!(!bad && r.is_none(), "lo floors to 0 refuses");
     }
 
-    macro_rules! spot_range_rounds_outward_harness {
-        ($name:ident, $e:expr) => {
-            #[kani::proof]
-            #[kani::unwind(34)] // `U256 ==` is a 32-byte memcmp loop; `u128::pow` needs <= 3
-            #[kani::stub(percolator::wide_math::U256::checked_div, u256_checked_div_model)]
-            #[kani::stub(percolator::wide_math::U256::checked_mul, u256_checked_mul_model)]
-            fn $name() {
-                spot_range_rounds_outward_at($e);
-            }
-        };
+    #[kani::proof]
+    #[kani::unwind(34)] // `U256 ==` is a 32-byte memcmp loop; `u128::pow` needs <= 3
+    #[kani::stub(percolator::wide_math::U256::checked_div, u256_checked_div_model)]
+    #[kani::stub(percolator::wide_math::U256::checked_mul, u256_checked_mul_model)]
+    fn kani_spot_range_rounds_outward_m3() {
+        spot_range_rounds_outward_at(-3);
     }
-    spot_range_rounds_outward_harness!(kani_spot_range_rounds_outward_m3, -3);
-    spot_range_rounds_outward_harness!(kani_spot_range_rounds_outward_m2, -2);
-    spot_range_rounds_outward_harness!(kani_spot_range_rounds_outward_m1, -1);
-    spot_range_rounds_outward_harness!(kani_spot_range_rounds_outward_0, 0);
-    spot_range_rounds_outward_harness!(kani_spot_range_rounds_outward_p1, 1);
-    spot_range_rounds_outward_harness!(kani_spot_range_rounds_outward_p2, 2);
-    spot_range_rounds_outward_harness!(kani_spot_range_rounds_outward_p3, 3);
+
+    #[kani::proof]
+    #[kani::unwind(34)] // `U256 ==` is a 32-byte memcmp loop; `u128::pow` needs <= 3
+    #[kani::stub(percolator::wide_math::U256::checked_div, u256_checked_div_model)]
+    #[kani::stub(percolator::wide_math::U256::checked_mul, u256_checked_mul_model)]
+    fn kani_spot_range_rounds_outward_m2() {
+        spot_range_rounds_outward_at(-2);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)] // `U256 ==` is a 32-byte memcmp loop; `u128::pow` needs <= 3
+    #[kani::stub(percolator::wide_math::U256::checked_div, u256_checked_div_model)]
+    #[kani::stub(percolator::wide_math::U256::checked_mul, u256_checked_mul_model)]
+    fn kani_spot_range_rounds_outward_m1() {
+        spot_range_rounds_outward_at(-1);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)] // `U256 ==` is a 32-byte memcmp loop; `u128::pow` needs <= 3
+    #[kani::stub(percolator::wide_math::U256::checked_div, u256_checked_div_model)]
+    #[kani::stub(percolator::wide_math::U256::checked_mul, u256_checked_mul_model)]
+    fn kani_spot_range_rounds_outward_0() {
+        spot_range_rounds_outward_at(0);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)] // `U256 ==` is a 32-byte memcmp loop; `u128::pow` needs <= 3
+    #[kani::stub(percolator::wide_math::U256::checked_div, u256_checked_div_model)]
+    #[kani::stub(percolator::wide_math::U256::checked_mul, u256_checked_mul_model)]
+    fn kani_spot_range_rounds_outward_p1() {
+        spot_range_rounds_outward_at(1);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)] // `U256 ==` is a 32-byte memcmp loop; `u128::pow` needs <= 3
+    #[kani::stub(percolator::wide_math::U256::checked_div, u256_checked_div_model)]
+    #[kani::stub(percolator::wide_math::U256::checked_mul, u256_checked_mul_model)]
+    fn kani_spot_range_rounds_outward_p2() {
+        spot_range_rounds_outward_at(2);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)] // `U256 ==` is a 32-byte memcmp loop; `u128::pow` needs <= 3
+    #[kani::stub(percolator::wide_math::U256::checked_div, u256_checked_div_model)]
+    #[kani::stub(percolator::wide_math::U256::checked_mul, u256_checked_mul_model)]
+    fn kani_spot_range_rounds_outward_p3() {
+        spot_range_rounds_outward_at(3);
+    }
 
     fn any_key() -> [u8; 32] {
         kani::any()
