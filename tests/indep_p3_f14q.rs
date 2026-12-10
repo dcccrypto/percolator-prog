@@ -296,6 +296,7 @@ impl P3 {
         let pid = self.env.program_id;
         self.env.svm.set_account(lp, Account { lamports: 1_000_000_000, data: vec![0; len], owner: pid, executable: false, rent_epoch: 0 }).unwrap();
         self.lp = lp;
+        self.env.created_portfolios.push(lp);
         let metas = vec![
             AccountMeta::new(signer.pubkey(), true),
             AccountMeta::new(self.env.market, false),

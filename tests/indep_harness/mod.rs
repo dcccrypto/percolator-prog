@@ -370,6 +370,8 @@ pub struct V16CuEnv {
     pub vault: Pubkey,
     pub vault_authority: Pubkey,
     pub portfolio_account_len: usize,
+    /// Portfolios created on this market (in order); INV-045 catch-up cranks try them in turn.
+    pub created_portfolios: Vec<Pubkey>,
 }
 
 #[derive(Clone, Copy)]
@@ -619,6 +621,7 @@ impl V16CuEnv {
             mint,
             vault,
             vault_authority,
+            created_portfolios: Vec::new(),
             portfolio_account_len: state::portfolio_account_len_for_market_slots(
                 params.max_portfolio_assets as usize,
             )
@@ -658,6 +661,7 @@ impl V16CuEnv {
                 &[owner, &portfolio_kp],
             )
             .expect("init portfolio");
+        self.created_portfolios.push(portfolio);
         (portfolio, cu)
     }
 
@@ -2485,7 +2489,57 @@ impl V16CuEnv {
         .expect("configure ewma_mark mark")
     }
 
+    /// INV-045 (upstream f6d0bc57): the program refuses a changed target on an exposed asset whose
+    /// accrual is more than one window (`max_accrual_dt_slots`) behind, so the push helpers crank
+    /// the asset to within one window first (one crank call accrues at most one window).
+    pub fn crank_asset_before_push(&mut self, asset_index: u16, now_slot: u64) {
+        let now_slot = now_slot.min(self.svm.get_sysvar::<Clock>().slot);
+        for _ in 0..4_096 {
+            let group = self.market_state().1;
+            let window = group.config.max_accrual_dt_slots;
+            let asset = group.assets[asset_index as usize];
+            if group.mode != MarketModeV16::Live
+                || !matches!(
+                    asset.lifecycle,
+                    AssetLifecycleV16::Active | AssetLifecycleV16::DrainOnly
+                )
+                || (asset.oi_eff_long_q == 0 && asset.oi_eff_short_q == 0)
+                || asset.slot_last.saturating_add(window) >= now_slot
+            {
+                return;
+            }
+            let mut advanced = false;
+            for portfolio in self.created_portfolios.clone() {
+                if self.svm.get_account(&portfolio).map_or(true, |a| a.data.is_empty()) {
+                    continue;
+                }
+                self.svm.expire_blockhash();
+                let hint = vec![CrankObservationHint { asset_index, oracle_accounts: 0 }];
+                let r = self.send(
+                    ProgInstruction::PermissionlessCrank { now_slot, observations: hint },
+                    vec![
+                        AccountMeta::new(self.payer.pubkey(), true),
+                        AccountMeta::new(self.market, false),
+                        AccountMeta::new(portfolio, false),
+                    ],
+                    &[],
+                );
+                if r.is_ok()
+                    && self.market_state().1.assets[asset_index as usize].slot_last
+                        != asset.slot_last
+                {
+                    advanced = true;
+                    break;
+                }
+            }
+            if !advanced {
+                return;
+            }
+        }
+    }
+
     pub fn push_ewma_mark_with_cu(&mut self, now_slot: u64, mark_e6: u64) -> u64 {
+        self.crank_asset_before_push(0, now_slot);
         let observation_sequence = self.control_sequences(0).oracle_observation + 1;
         send_tx(
             &mut self.svm,
@@ -2530,6 +2584,7 @@ impl V16CuEnv {
     }
 
     pub fn push_auth_mark_with_cu(&mut self, now_slot: u64, mark_e6: u64) -> u64 {
+        self.crank_asset_before_push(0, now_slot);
         let observation_sequence = self.control_sequences(0).oracle_observation + 1;
         send_tx(
             &mut self.svm,
@@ -2585,6 +2640,7 @@ impl V16CuEnv {
         now_slot: u64,
         mark_e6: u64,
     ) -> u64 {
+        self.crank_asset_before_push(asset_index, now_slot);
         let observation_sequence = self.control_sequences(asset_index).oracle_observation + 1;
         let market_id = state::read_market_trade_preflight(&self.svm.get_account(&self.market).unwrap().data, asset_index as usize).unwrap().3;
         send_tx(
@@ -2644,6 +2700,7 @@ impl V16CuEnv {
         now_slot: u64,
         mark_e6: u64,
     ) -> u64 {
+        self.crank_asset_before_push(asset_index, now_slot);
         self.ensure_signer_account(authority.pubkey());
         let observation_sequence = self.control_sequences(asset_index).oracle_observation + 1;
         let market_id = state::read_market_trade_preflight(&self.svm.get_account(&self.market).unwrap().data, asset_index as usize).unwrap().3;
