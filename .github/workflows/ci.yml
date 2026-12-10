@@ -171,6 +171,69 @@ jobs:
           fi
           grep -q "VERIFICATION:- SUCCESSFUL" "$RUNNER_TEMP/kani831.log"
 
+  # =========================================================================================
+  # #840 spot-gate Kani harnesses, one runner per harness (council gate-840 r1 item 1: verdicts
+  # named by the head SHA, not a loaded laptop). 15 min CBMC cap each. Red unless every harness
+  # prints VERIFICATION:- SUCCESSFUL. Local: cargo kani --lib --features devnet -Z stubbing
+  # -Z unstable-options --harness-timeout 15m --harness <name> --exact
+  # =========================================================================================
+  kani-840:
+    name: "Kani #840 ${{ matrix.harness }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        harness:
+          - depth_src_v22::kani_proofs::kani_spot_band_sound_and_tight
+          - depth_src_v22::kani_proofs::kani_spot_band_widening_never_passes
+          - depth_src_v22::kani_proofs::kani_spot_band_any_g_u16
+          - depth_src_v22::kani_proofs::kani_spot_range_rounds_outward
+          - g8_kani_proofs::kani_g8_off_band_identity
+    env:
+      KANI_VERSION: "0.67.0"
+    steps:
+      - name: checkout percolator-prog
+        uses: actions/checkout@v4
+        with: { path: percolator-prog }
+      - name: load canonical deployed refs
+        id: refs
+        run: grep -E '^[A-Z_]+=' percolator-prog/ci/deployed-refs.env >> "$GITHUB_OUTPUT"
+      - name: checkout engine (path dependency, pinned to ENGINE_CI_SIBLING)
+        uses: actions/checkout@v4
+        with: { repository: dcccrypto/percolator, path: percolator, ref: '${{ steps.refs.outputs.ENGINE_CI_SIBLING }}', token: '${{ secrets.GITHUB_TOKEN }}' }
+      - uses: dtolnay/rust-toolchain@stable
+      - name: cache kani
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+            ~/.kani
+          key: kani-${{ env.KANI_VERSION }}-${{ runner.os }}-v1
+      - name: install kani ${{ env.KANI_VERSION }}
+        run: |
+          if ! cargo kani --version 2>/dev/null | grep -q "$KANI_VERSION"; then
+            cargo install --locked kani-verifier --version "$KANI_VERSION"
+          fi
+          cargo kani setup
+          cargo kani --version
+      - name: run ${{ matrix.harness }}
+        working-directory: percolator-prog
+        env:
+          HARNESS: ${{ matrix.harness }}
+        run: |
+          echo "prog HEAD: $(git rev-parse HEAD)"
+          echo "engine HEAD: $(git -C ../percolator rev-parse HEAD)"
+          set +e
+          cargo kani --lib --features devnet -Z stubbing -Z unstable-options --harness-timeout 15m \
+            --harness "$HARNESS" --exact 2>&1 | tee "$RUNNER_TEMP/kani840.log"
+          grep -E "Verification Time|cover properties|VERIFICATION:-" "$RUNNER_TEMP/kani840.log"
+          if [ "$(grep -c 'VERIFICATION:- SUCCESSFUL' "$RUNNER_TEMP/kani840.log")" != 1 ] || grep -q 'VERIFICATION:- FAILED' "$RUNNER_TEMP/kani840.log"; then
+            echo "::error::$HARNESS: no SUCCESSFUL verdict"
+            exit 1
+          fi
+
   test:
     name: build + test
     runs-on: ubuntu-latest
