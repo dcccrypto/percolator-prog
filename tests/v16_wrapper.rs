@@ -31134,3 +31134,37 @@ fn sync_prog_4760ce35_maintenance_fee_split_is_cadence_independent() {
     assert_eq!(once, every_slot, "one-atom syncs must split like one sync");
     assert_eq!(once, mixed, "odd partitions must split like one sync");
 }
+
+/// Port check of upstream 4760ce35 (#386), write-back side: a handler that writes back a config
+/// copy read before the carry flipped must not roll the carry back (the split would then repeat a
+/// side), and only 0/1 are valid carry values.
+#[test]
+fn sync_prog_4760ce35_config_write_back_keeps_the_fee_split_carry() {
+    let mut admin = signer();
+    let mut market = market_account();
+    let mut owner = signer();
+    let mut portfolio = portfolio_account();
+    init_market_with_ix(
+        &mut admin,
+        &mut market,
+        init_market_ix_with(|ix| {
+            if let Instruction::InitMarket { maintenance_fee_per_slot, .. } = ix {
+                *maintenance_fee_per_slot = 1;
+            }
+        }),
+    );
+    init_portfolio(&mut owner, &mut market, &mut portfolio);
+    deposit(&mut owner, &mut market, &mut portfolio, 1_000);
+    sync_maintenance_fee(&mut market, &mut portfolio, 0).unwrap();
+    let (stale_cfg, _) = state::read_market(&market.data).unwrap();
+    let off = HEADER_LEN + state::MAINTENANCE_FEE_SPLIT_CARRY_OFF;
+    let carry_before = market.data[off];
+    sync_maintenance_fee(&mut market, &mut portfolio, 1).unwrap(); // one odd atom flips the carry
+    let carry_after = market.data[off];
+    assert_ne!(carry_before, carry_after, "an odd split flips the carry");
+    state::write_wrapper_config(&mut market.data, &stale_cfg).unwrap();
+    assert_eq!(market.data[off], carry_after, "a stale config write-back keeps the live carry");
+    let mut bad = stale_cfg;
+    bad._padding0 = 2;
+    assert!(state::write_wrapper_config(&mut market.data, &bad).is_err(), "carry values above 1 are invalid");
+}
