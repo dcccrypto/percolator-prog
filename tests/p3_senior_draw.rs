@@ -755,6 +755,11 @@ fn q1_world(d0: u64, d1: u64, junior: u64, up_pushes: usize) -> (P3, Vec<(Keypai
     w.set_risk(&up, 0).unwrap_or_else(|e| panic!("99: {e}"));
     w.junior_deposit(&admin, junior).unwrap_or_else(|e| panic!("96: {e}"));
     let (t, tp) = w.trader(50_000_000);
+    // INV-045: the push helpers crank an exposed, lagging asset to within the window first, through
+    // a flat bystander portfolio so the scenario's own accounts are not dispatched by those cranks.
+    let bystander = Keypair::new();
+    let bystander_p = w.env.create_portfolio(&bystander);
+    w.env.crank_via = Some(bystander_p);
     let r = w.trade_vs_lp(&t, tp, 3 * U);
     eprintln!("Q1 open long 3 vs vault LP -> {:?} pos {}", r.as_ref().map_err(|e| code(e)), w.pos(tp));
     let lp = w.lp;
@@ -763,11 +768,17 @@ fn q1_world(d0: u64, d1: u64, junior: u64, up_pushes: usize) -> (P3, Vec<(Keypai
         let m = MARK.with(|c| c.get()) * 124 / 100;
         MARK.with(|c| c.set(m));
         w.push(m);
+        // apply the new target within the window (bystander), so the same-mark re-pushes in
+        // `catch_up` are unchanged-vs-target and the trader is not dispatched by the catch-up
+        w.env.crank_bystander(0);
         w.catch_up(&[tp, lp], 30);
         let g = w.env.market_state().1;
         let t_ = w.env.portfolio_state(tp);
         eprintln!("   push -> eff {} tgt {} | trader pos {} cap {} pnl {} | lp pos {}", g.assets[0].effective_price, g.assets[0].raw_oracle_target_price, w.pos(tp), t_.capital, t_.pnl, w.pos(lp));
     }
+    // the bystander has done its job; close it so the wind-down below sees only the scenario's accounts
+    w.env.close_portfolio_with_cu(&bystander, bystander_p);
+    w.env.crank_via = None;
     // trader realises: close (retry while lagged)
     for _ in 0..8 {
         let r = w.trade_vs_lp(&t, tp, -w.pos(tp));
