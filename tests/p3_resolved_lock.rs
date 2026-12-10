@@ -753,6 +753,8 @@ impl World {
 
     fn do_push_asset1(&mut self, mark: u64) -> Result<u64, String> {
         let slot = self.slot();
+        // INV-045 (as in `do_push`)
+        self.env.crank_asset_before_push_auth(1, slot, mark);
         let obs = self.env.control_sequences(1).oracle_observation + 1;
         let admin = self.env.admin.insecure_clone();
         let m = self.env.market;
@@ -807,6 +809,9 @@ impl World {
 
     fn do_push(&mut self, mark: u64) -> Result<u64, String> {
         let slot = self.slot();
+        // INV-045: a changed target on an exposed asset more than one window behind is refused, so
+        // a keeper cranks the asset to within the window first.
+        self.env.crank_asset_before_push_auth(0, slot, mark);
         let obs = self.env.control_sequences(0).oracle_observation + 1;
         let admin = self.env.admin.insecure_clone();
         let m = self.env.market;
