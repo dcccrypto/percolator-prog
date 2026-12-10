@@ -433,7 +433,7 @@ impl Env {
     /// window first (one crank accrues at most one window). If the crank needs a fresh reading,
     /// the unchanged target is re-published first (an unchanged push is not refused).
     fn catch_up_before_push(&mut self) {
-        for _ in 0..4_096 {
+        for _ in 0..50_000 {
             let a = self.engine_asset();
             let window = {
                 let data = self.svm.get_account(&self.market).unwrap().data;
@@ -480,7 +480,10 @@ impl Env {
     }
 
     fn push(&mut self, mark_e6: u64) {
-        self.catch_up_before_push();
+        // an unchanged target is not refused (INV-045 only guards a CHANGED target)
+        if self.engine_asset().raw_oracle_target_price != mark_e6 {
+            self.catch_up_before_push();
+        }
         let admin = self.admin.insecure_clone();
         let seq = self.oracle_seq() + 1;
         let (m, slot) = (self.market, self.slot);
@@ -2446,9 +2449,13 @@ fn v22_band_cap_dead_zone_keeps_exits_open() {
     env.poke_flat_asset_price(1_660);
     env.crank(lp.account).ok();
     env.trade_cpi(&long.0, long.1, &lp, 20_000 * POS_SCALE as i128).expect("open long ($33)");
+    // INV-045: a push may reach back at most one window, so the push goes in one slot after the
+    // trade and the two cranks accrue one slot each toward it (a slot apart, as before they were
+    // two cranks over a two-slot gap).
     env.warp(1);
     env.push(1);
     let _ = env.crank(long.1);
+    env.warp(1);
     let _ = env.crank(lp.account);
     let a = env.engine_asset();
     // 4 bps of 1,660 is 0.664 ticks a slot. The asset was two slots behind, so the two cranks
