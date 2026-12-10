@@ -791,6 +791,11 @@ impl Env {
                     true,
                 )
                 .map_err(|e| format!("{e:?}"))?;
+            // INV-045: this accrual stands in for a real oracle push + crank, and a push moves the
+            // target in force. Leaving the old target in place makes the later crank read the new
+            // price as a CHANGED target on an asset more than one window behind and hold it back.
+            group.markets[asset_index as usize].engine.asset.raw_oracle_target_price =
+                percolator::V16PodU64::new(effective_price);
         }
         self.svm.set_account(self.market, acct).unwrap();
         Ok(())
