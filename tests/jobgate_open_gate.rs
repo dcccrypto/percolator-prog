@@ -3359,7 +3359,8 @@ fn sandwich_run(fee_bps: u64) -> Sandwich {
     assert_eq!(s.env.eff_price(), target, "[{label}] mark caught up");
     s.tick();
     let pos = s.env.position(att.portfolio);
-    let r = s.env.trade_with_tail(&att, &lp, -pos, &[]);
+    // #841 LT-1: a close on a spot-gated asset carries the spot proof (162 without); spot is at P_last here, so no wait (104)
+    let r = s.env.trade_with_tail(&att, &lp, -pos, &s.env.proof(&pool));
     assert!(r.is_ok(), "[{label}] close: {}", err_string(&r));
     let pf = s.env.portfolio(att.portfolio);
     println!("R2_SANDWICH [{label}] after catch-up, before close: position {pos} capital {} pnl {} P_last {}", pf.capital, pf.pnl, s.env.eff_price());
@@ -3417,7 +3418,8 @@ fn gate_close_past_tightened_inventory_cap_fills() {
     assert!(lp_inv_before > 0 && lp_inv_before as u128 > capq, "setup: LP net long ABOVE the tightened cap");
     // the long user closes: the LP buys, its long inventory GROWS further past the cap
     let ql = s.env.position(long_user.portfolio);
-    let r = s.env.trade_with_tail(&long_user, &lp, -ql, &[]);
+    // #841 LT-1: the close carries the spot proof (162 without); spot is at P_last, no favourable-side wait
+    let r = s.env.trade_with_tail(&long_user, &lp, -ql, &s.env.proof(&pool));
     expect_fills(&s.env, &r, &long_user, ql, -ql, "long user closes while the LP is net long above the cap");
     let lp_inv_after = s.env.position(lp.portfolio);
     println!("R2_LPCAP LP inventory after the close {lp_inv_after}");

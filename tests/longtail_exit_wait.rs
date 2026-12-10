@@ -2675,11 +2675,15 @@ fn lt1_no_hold_when_mark_inside_range() {
     let mut c = pinned_with(growth_params(), Kind::PumpWsol, "lt1-nohold");
     let (t, q) = c.open(2 * OPEN_USD, true);
     let p = c.p_last;
-    // vault spot 0.999 P, unclaimed creator fees 0.45% of the vault: range ~[0.9945 P, 0.999 P]
-    let hi = p * 999 / 1000;
+    // vault spot P, unclaimed creator fees 0.55% of the vault: range ~[0.9945 P, P], width 55 bps <= 2g
+    // (g = 30 bps). The mark P sits at the top of the range, so the rule must not hold: the midpoint
+    // 0.99725 P is within g of P. (Recomputed for g = 30 bps (#840 round 2); the 50 bps version of this
+    // test used [0.9945 P, 0.999 P], whose midpoint 0.99675 P is 0.25 bps past the 30 bps band.)
+    let hi = p;
     let lo_est = set_range(&mut c, p * 9945 / 10_000, hi);
     println!("LT1-NOHOLD range ~[{lo_est}, {hi}] P_last={p} band_lo={}", p * 997 / 1000);
     assert!(lo_est < p * 997 / 1000 && hi >= p * 997 / 1000, "setup: lo just outside, hi inside the band");
+    assert!(hi >= p && (lo_est + hi) * 10_000 >= 2 * p * 9_970, "setup: the mark is in the range and the midpoint is within g of it");
     // keeper keeps pushing P every slot (mode 2), cranking everyone
     for _ in 0..3 {
         c.s.tick();
@@ -2687,7 +2691,7 @@ fn lt1_no_hold_when_mark_inside_range() {
     }
     let proof = c.proof();
     let r = c.reduce_now(&t, -q, &proof);
-    expect_fills(&c.s.env, &r, &t, q, -q, "mark inside range [0.9945P,0.999P], long close, first attempt fills");
+    expect_fills(&c.s.env, &r, &t, q, -q, "mark inside range [0.9945P,P], long close, first attempt fills");
 }
 
 #[test]
@@ -2697,24 +2701,27 @@ fn lt1_mid_width_open_then_exit_judged_at_mid() {
     let p = c.p_last;
     let t = c.s.trader();
     let q = open_q(&c.s.env, 2 * OPEN_USD);
-    // open on an 80 bps wide range around P: ~[0.996 P, 1.004 P]
+    // open on a 50 bps wide range around P: ~[0.9975 P, 1.0025 P] (the open gate admits widths <= 2g =
+    // 60 bps at g = 30; the 80 bps range of the 50 bps-band version of this test is now refused 163)
     c.s.tick();
-    let lo_est = set_range(&mut c, p * 996 / 1000, p * 1004 / 1000);
-    println!("LT1-MIDWIDTH open range ~[{lo_est}, {}] P_last={p}", p * 1004 / 1000);
+    let lo_est = set_range(&mut c, p * 9975 / 10000, p * 10025 / 10000);
+    println!("LT1-MIDWIDTH open range ~[{lo_est}, {}] P_last={p}", p * 10025 / 10000);
     let proof = c.proof();
     let lp = lp_of(&c.s);
     let r = c.s.env.trade_with_tail(&t, &lp, q, &proof);
-    assert!(r.is_ok(), "setup: the open on an 80 bps wide range must be admitted: {}", err_string(&r));
+    assert!(r.is_ok(), "setup: the open on a 50 bps wide range must be admitted: {}", err_string(&r));
     assert_eq!(c.s.env.position(t.portfolio), q);
-    // spot moves: range ~[0.988 P, 0.996 P], midpoint 0.992 P
+    // spot moves: range ~[0.9935 P, 0.9985 P] (50 bps <= 2g), midpoint 0.996 P = 40 bps below P_last > g;
+    // its top 0.9985 P is inside the band, so judging the closer-friendly end (the wide rule) would fill
     c.s.tick();
     c.s.env.set_pump_fees(&c.pool, 0, 0);
-    let hi = p * 9975 / 10000;
-    let lo_est = set_range(&mut c, p * 988 / 1000, hi);
+    let hi = p * 9985 / 10000;
+    let lo_est = set_range(&mut c, p * 9935 / 10000, hi);
     println!("LT1-MIDWIDTH exit range ~[{lo_est}, {hi}] mid={} P_last={p}", (lo_est + hi) / 2);
     assert_eq!(c.s.env.eff_price(), p, "setup: P_last has not moved");
+    assert!((lo_est + hi) / 2 < p * 997 / 1000 && hi >= p * 997 / 1000, "setup: midpoint past g, top inside the band");
     let r = c.reduce_now(&t, -q, &proof);
-    expect_refused(&c.s.env, &r, C104, &t, q, "long close, range [0.988P,0.996P] judged at its midpoint");
+    expect_refused(&c.s.env, &r, C104, &t, q, "long close, range [0.9935P,0.9985P] judged at its midpoint 0.996P");
 }
 
 #[test]
