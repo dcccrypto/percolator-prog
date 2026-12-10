@@ -204,6 +204,10 @@ struct Env {
     price: u64,
     /// The created vault's `redemption_cooldown_slots`.
     cooldown: u64,
+    /// M-U1b: `earn_execute` already warped the cooldown for the request in flight, so a repeat
+    /// (a refusal, then recall / harvest, then the same 77 again) must not warp a second cooldown:
+    /// that would land past the bound execute window. Reset by `earn_request`.
+    exec_warped: bool,
 }
 
 #[allow(dead_code)]
@@ -310,6 +314,7 @@ impl Env {
             paid_out: 0,
             price: p.price,
             cooldown: p.cooldown,
+            exec_warped: false,
         };
         env.svm.warp_to_slot(1);
         let admin = env.admin.insecure_clone();
@@ -1023,6 +1028,7 @@ impl Env {
     }
 
     fn earn_request(&mut self, d: &Depositor, shares: u128) {
+        self.exec_warped = false;
         let kp = d.kp.insecure_clone();
         self.send(
             ProgInstruction::RequestRedeemLpSharesV22 { shares, min_payout_atoms: 1, keeper_ok: 0 },
@@ -1044,8 +1050,11 @@ impl Env {
     fn earn_execute(&mut self, d: &Depositor, tail: Option<Pubkey>) -> Result<u64, String> {
         // #569 / D22: a bound vault's cooldown is >= 150 slots, so the request matures only
         // after a clock warp (setup change only; every assertion is unchanged).
-        self.slot += self.cooldown;
-        self.svm.warp_to_slot(self.slot);
+        if !self.exec_warped {
+            self.slot += self.cooldown;
+            self.svm.warp_to_slot(self.slot);
+            self.exec_warped = true;
+        }
         self.earn_execute_nowarp(d, tail)
     }
 
