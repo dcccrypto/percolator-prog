@@ -31168,3 +31168,60 @@ fn sync_prog_4760ce35_config_write_back_keeps_the_fee_split_carry() {
     bad._padding0 = 2;
     assert!(state::write_wrapper_config(&mut market.data, &bad).is_err(), "carry values above 1 are invalid");
 }
+
+/// Port check of upstream 47268c9a ("consume terminal insurance debit epoch"): upstream's per-asset
+/// insurance withdrawal had a Resolved branch (unsigned) that checked but did not consume the
+/// authority epoch, so the same debit could land twice. Ours has no such branch: the per-asset
+/// withdrawal is Live-only (handle_withdraw_insurance_asset passes require_live_mode = true to
+/// verify_domain_withdrawal_preflight, which refuses a non-Live market with InvalidInstruction = 9,
+/// before any state is read; the handler also re-checks `group.header.mode != 0`) and its Live debit consumes the epoch (AUD-S1-24). The terminal
+/// payout (tag 41, WithdrawInsurance) takes no epoch and is bound to the current insurance
+/// authority's own reserve and own token account.
+#[test]
+fn sync_prog_47268c9a_per_asset_insurance_debit_is_refused_after_resolve() {
+    let mut admin = signer().writable();
+    let mut market = market_account();
+    let mint = init_market(&mut admin, &mut market);
+    af_place_asset0_insurance_keys(&mut market, Some(admin.key.to_bytes()), Some(admin.key.to_bytes()));
+    let mut source = user_token_account(admin.key, mint, 50);
+    let mut vault = vault_token_account(&market, mint, 50);
+    let mut token_program = token_program_account();
+    run_ix(
+        Instruction::TopUpInsurance { market_id: 1, intent_id: next_intent_id(), amount: 50, authority_epoch: state::read_asset_control_sequences(&market.data, 0).unwrap().authority_epoch },
+        &mut [&mut admin, &mut market, &mut source, &mut vault, &mut token_program],
+    )
+    .unwrap();
+    let market_id0 = state::read_market_trade_preflight(&market.data, 0).map(|t| t.3).unwrap();
+    // Live control: the same per-asset debit succeeds before resolve (so the refusal below is the mode).
+    {
+        let mut vault_auth = vault_authority_account(&market);
+        let mut dest = user_token_account(admin.key, mint, 0);
+        let ok = run_ix(
+            Instruction::WithdrawInsuranceAsset {
+                market_id: market_id0,
+                asset_index: 0,
+                amount: 10,
+                authority_epoch: state::read_asset_control_sequences(&market.data, 0).unwrap().authority_epoch,
+            },
+            &mut [&mut admin, &mut market, &mut dest, &mut vault, &mut vault_auth, &mut token_program],
+        );
+        println!("live control: {ok:?}");
+        ok.expect("Live per-asset insurance debit succeeds");
+    }
+    run_ix(Instruction::ResolveMarket { asset_generation_frontier: state::read_asset_generation_frontier(&market.data).unwrap(), authority_epoch: state::read_asset_control_sequences(&market.data, 0).unwrap().authority_epoch }, &mut [&mut admin, &mut market]).unwrap();
+    assert_eq!(state::read_market_trade_preflight(&market.data, 0).map(|t| t.3).unwrap(), market_id0, "same asset generation after resolve");
+    let resolved = market.data.clone();
+    let mut vault_auth = vault_authority_account(&market);
+    let mut dest = user_token_account(admin.key, mint, 0);
+    let r = run_ix(
+        Instruction::WithdrawInsuranceAsset {
+            market_id: market_id0,
+            asset_index: 0,
+            amount: 10,
+            authority_epoch: state::read_asset_control_sequences(&market.data, 0).unwrap().authority_epoch,
+        },
+        &mut [&mut admin, &mut market, &mut dest, &mut vault, &mut vault_auth, &mut token_program],
+    );
+    println!("per-asset withdraw after resolve: {r:?}");
+    assert_err_and_market_unchanged(r, &market, &resolved);
+}
