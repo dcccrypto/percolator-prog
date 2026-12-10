@@ -1258,10 +1258,26 @@ impl Env {
         )
     }
 
+    /// INV-045 (upstream f6d0bc57): a changed target on an exposed asset more than one window behind
+    /// is refused. These worlds idle for hundreds of thousands of slots with open interest and
+    /// `max_accrual_dt_slots = 1`, so cranking the asset current would take that many crank calls
+    /// (one window each). The idle interval is a constant-price, zero-funding no-op for the asset, so
+    /// fixture it directly (STATE POKE, like `poke_flat_asset_price` in v22_band_rent): the asset's
+    /// accrual clock is set to the current slot.
+    fn poke_asset_accrued_to_now(&mut self) {
+        let mut acct = self.svm.get_account(&self.market).unwrap();
+        {
+            let (_, g) = state::market_view_mut(&mut acct.data).unwrap();
+            g.markets[0].engine.asset.slot_last = percolator::V16PodU64::new(self.slot);
+        }
+        self.svm.set_account(self.market, acct).unwrap();
+    }
+
     /// Push a new auth mark and advance one slot per `move_bps` step until the engine's
     /// effective price reaches it, cranking every listed portfolio at each step.
     fn move_price(&mut self, target: u64, crank: &[Pubkey]) {
         let admin = self.admin.insecure_clone();
+        self.poke_asset_accrued_to_now();
         for _ in 0..200 {
             self.slot += 1;
             self.svm.warp_to_slot(self.slot);
@@ -3324,6 +3340,7 @@ fn bond_coupon_gate_uses_the_lag_worse_value_like_108_110() {
         env.trade(&t, &lp, 1_000 * UQ).expect("long 1,000 vs the vault LP");
         let target = if lag { 2 * PRICE } else { PRICE };
         let admin = env.admin.insecure_clone();
+        env.poke_asset_accrued_to_now();
         env.slot += 1;
         env.svm.warp_to_slot(env.slot);
         let seq = env.oracle_seq() + 1;
@@ -3335,7 +3352,11 @@ fn bond_coupon_gate_uses_the_lag_worse_value_like_108_110() {
         )
         .expect("push mark");
         env.crank(lp.portfolio).expect("crank vault LP");
-        env.crank(t.portfolio).expect("crank trader");
+        // the asset is current (fixture poke above), so with no jump (the control) the trader has
+        // nothing to advance: EngineNonProgress (22) is the only accepted refusal
+        if let Err(e) = env.crank(t.portfolio) {
+            assert!(!lag && e.contains("Custom(22)"), "crank trader: {e}");
+        }
         let g = env.market_state().1;
         if lag {
             assert!(g.assets[0].effective_price < g.assets[0].raw_oracle_target_price, "vacuity: a pending lag");
@@ -4928,6 +4949,7 @@ fn settle_expect(tr: &state::BondTrancheV20, now: u64, rate: u32, open: bool) ->
 
 fn pending_push_2x(env: &mut Env) {
     let admin = env.admin.insecure_clone();
+    env.poke_asset_accrued_to_now();
     env.slot += 1;
     env.svm.warp_to_slot(env.slot);
     let seq = env.oracle_seq() + 1;
