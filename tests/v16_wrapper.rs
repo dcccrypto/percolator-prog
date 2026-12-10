@@ -31089,3 +31089,48 @@ fn afr4_unsigned_resolved_backing_payout_to_module_key_refused_wallet_kept() {
     )
     .expect("unsigned Resolved settle to a wallet beneficiary (W4-PAYOUT)");
 }
+
+// Port check of upstream 4760ce35 (#386): the long/short split of side-neutral maintenance revenue
+// must not depend on the permissionless SyncMaintenanceFee cadence (call boundaries are
+// attacker-chosen). Same assertions as upstream issue386_maintenance_fee_split_is_cadence_independent
+// and v16_program_maintenance_fee_split_is_cadence_independent.
+fn sync_4760ce35_domains_after(syncs: &[u64]) -> (u128, u128) {
+    let mut admin = signer();
+    let mut market = market_account();
+    let mut owner = signer();
+    let mut portfolio = portfolio_account();
+    init_market_with_ix(
+        &mut admin,
+        &mut market,
+        init_market_ix_with(|ix| {
+            if let Instruction::InitMarket {
+                maintenance_fee_per_slot,
+                ..
+            } = ix
+            {
+                *maintenance_fee_per_slot = 1;
+            }
+        }),
+    );
+    init_portfolio(&mut owner, &mut market, &mut portfolio);
+    deposit(&mut owner, &mut market, &mut portfolio, 1_000);
+    for &slot in syncs {
+        sync_maintenance_fee(&mut market, &mut portfolio, slot).expect("permissionless maintenance sync");
+    }
+    let (_, group) = state::read_market(&market.data).unwrap();
+    (group.insurance_domain_budget[0], group.insurance_domain_budget[1])
+}
+
+#[test]
+fn sync_prog_4760ce35_maintenance_fee_split_is_cadence_independent() {
+    let base = sync_4760ce35_domains_after(&[0]);
+    let sub = |d: (u128, u128)| (d.0 - base.0, d.1 - base.1);
+    let once = sub(sync_4760ce35_domains_after(&[0, 11]));
+    let every_slot = sub(sync_4760ce35_domains_after(&(0..=11).collect::<Vec<_>>()));
+    let mixed = sub(sync_4760ce35_domains_after(&[0, 3, 4, 11]));
+    println!("once={once:?} every_slot={every_slot:?} mixed={mixed:?}");
+    assert_eq!(once.0 + once.1, 11, "the whole fee reaches asset-0 insurance");
+    assert_eq!(once, (5, 6), "long receives floor(T/2) of the cumulative total");
+    assert_eq!(once, every_slot, "one-atom syncs must split like one sync");
+    assert_eq!(once, mixed, "odd partitions must split like one sync");
+}
