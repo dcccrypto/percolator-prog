@@ -3458,3 +3458,228 @@ fn kani_v16_position_epoch_sync_policy_is_total_and_exact() {
         }
     }
 }
+
+// ─────────────────────────────────────────────────────────────────────────────────────────
+// #831 round 4: port of upstream 8cc7741e's INV-020 Kani harnesses (exact upstream bodies) and
+// the Hybrid open-bound guard proof (council prog831r3 P4b / P4c).
+// ─────────────────────────────────────────────────────────────────────────────────────────
+
+/// Port of upstream 8cc7741e `kani_v16_composite_oracle_epochs_are_exactly_coherent`: every
+/// selected leg in one composite price shares one publish time; one leg is always coherent and
+/// every two- or three-leg disagreement is rejected (all full-width i64 triples).
+#[kani::proof]
+fn kani_v16_composite_oracle_epochs_are_exactly_coherent() {
+    use percolator_prog::oracle_v16::oracle_publish_times_are_coherent;
+    let publish_times: [i64; 3] = kani::any();
+
+    assert!(oracle_publish_times_are_coherent(&publish_times[..1]));
+    assert_eq!(
+        oracle_publish_times_are_coherent(&publish_times[..2]),
+        publish_times[0] == publish_times[1]
+    );
+    assert_eq!(
+        oracle_publish_times_are_coherent(&publish_times),
+        publish_times[0] == publish_times[1] && publish_times[0] == publish_times[2]
+    );
+}
+
+/// Port of upstream 8cc7741e `kani_v16_empty_composite_epoch_is_invalid`.
+#[kani::proof]
+fn kani_v16_empty_composite_epoch_is_invalid() {
+    use percolator_prog::oracle_v16::oracle_publish_times_are_coherent;
+    assert!(!oracle_publish_times_are_coherent(&[]));
+}
+
+/// #831 round 4 (P4b): the Hybrid open guard predicate is EXACTLY "some leg was never observed
+/// (<= 0) or some leg's own age exceeds min(max_staleness_secs, 60)": the stalest leg decides.
+/// Full-width i64 leg times and clock, every u64 `max_staleness_secs`, 3 legs (1- and 2-leg sets
+/// are prefixes: covered by `_one_leg_never_loosened` / `_other_leg_never_refreshes`).
+#[kani::proof]
+#[kani::unwind(4)]
+#[kani::solver(cadical)]
+fn kani_v22_831_hybrid_open_bound_stalest_leg_decides() {
+    use percolator_prog::oracle_v16::oracle_legs_stale_for_open;
+    let t: [i64; 3] = kani::any();
+    let now: i64 = kani::any();
+    let mss: u64 = kani::any();
+    let bound: i128 = if mss < 60 { mss as i128 } else { 60 };
+    let s0 = t[0] <= 0 || (now as i128) - (t[0] as i128) > bound;
+    let s1 = t[1] <= 0 || (now as i128) - (t[1] as i128) > bound;
+    let s2 = t[2] <= 0 || (now as i128) - (t[2] as i128) > bound;
+    kani::cover!(s0 || s1 || s2, "stale outcome reachable");
+    kani::cover!(!(s0 || s1 || s2), "fresh outcome reachable");
+    assert_eq!(oracle_legs_stale_for_open(&t, now, mss), s0 || s1 || s2);
+}
+
+/// #831 round 4: a creator `max_staleness_secs` never loosens the 60 s bound (council prover
+/// P-MB): a leg whose own publish age exceeds 60 s refuses an open for EVERY u64 value.
+#[kani::proof]
+#[kani::unwind(3)]
+#[kani::solver(cadical)]
+fn kani_v22_831_hybrid_open_bound_one_leg_never_loosened() {
+    use percolator_prog::oracle_v16::oracle_legs_stale_for_open;
+    let t: i64 = kani::any();
+    let now: i64 = kani::any();
+    let mss: u64 = kani::any();
+    kani::assume(t > 0 && (now as i128) - (t as i128) > 60);
+    kani::cover!(mss >= 60, "assume reachable with a loose creator bound");
+    kani::cover!(mss < 60, "assume reachable with a tight creator bound");
+    assert!(oracle_legs_stale_for_open(&[t], now, mss));
+}
+
+/// #831 round 4: a leg advancing never refreshes another leg (council prog831r3 finding 1a): if
+/// leg 0 alone is stale, leg 1 holding ANY publish time keeps the open refused.
+#[kani::proof]
+#[kani::unwind(3)]
+#[kani::solver(cadical)]
+fn kani_v22_831_hybrid_open_bound_other_leg_never_refreshes() {
+    use percolator_prog::oracle_v16::oracle_legs_stale_for_open;
+    let stale_leg: i64 = kani::any();
+    let other_leg: i64 = kani::any();
+    let now: i64 = kani::any();
+    let mss: u64 = kani::any();
+    kani::assume(oracle_legs_stale_for_open(&[stale_leg], now, mss));
+    kani::cover!(stale_leg <= 0, "assume reachable: never-observed leg");
+    kani::cover!(stale_leg > 0, "assume reachable: aged leg");
+    kani::cover!(other_leg > 0 && (now as i128) - (other_leg as i128) <= 0, "fresh other leg reachable");
+    assert!(oracle_legs_stale_for_open(&[stale_leg, other_leg], now, mss));
+    assert!(oracle_legs_stale_for_open(&[other_leg, stale_leg], now, mss));
+}
+
+/// #831 round 4: an empty leg set is never fresh.
+#[kani::proof]
+fn kani_v22_831_hybrid_open_bound_empty_is_stale() {
+    use percolator_prog::oracle_v16::oracle_legs_stale_for_open;
+    let now: i64 = kani::any();
+    let mss: u64 = kani::any();
+    kani::cover!(mss == 0, "mss 0 reachable");
+    kani::cover!(mss > 60, "mss > 60 reachable");
+    assert!(oracle_legs_stale_for_open(&[], now, mss));
+}
+
+/// #831 exit classification (council prover finding 2): `fill_opens_position` classifies a
+/// same-side reduce, an exact close and a no-op as NOT opening (exits are never refused by the
+/// open guard) and an attach from flat, a flip, a same-side grow of |pos| and an overflowing
+/// delta as opening. Full-width i128 position and delta, no assumes.
+#[kani::proof]
+fn kani_v22_831_fill_opens_position_exit_classification() {
+    use percolator_prog::processor::fill_opens_position;
+    let p: i128 = kani::any();
+    let d: i128 = kani::any();
+    match p.checked_add(d) {
+        None => {
+            kani::cover!(true, "overflow reachable");
+            assert!(fill_opens_position(p, d));
+        }
+        Some(after) => {
+            let not_open = d == 0
+                || (p != 0 && after == 0)
+                || (p != 0 && (p > 0) == (after > 0) && after.unsigned_abs() <= p.unsigned_abs());
+            if not_open {
+                kani::cover!(d == 0, "no-op reachable");
+                kani::cover!(p != 0 && after == 0, "exact close reachable");
+                kani::cover!(after != 0 && d != 0 && after.unsigned_abs() < p.unsigned_abs(), "partial reduce reachable");
+                assert!(!fill_opens_position(p, d));
+            } else {
+                kani::cover!(p == 0 && d != 0, "attach reachable");
+                kani::cover!(p != 0 && (p > 0) != (after > 0) && after != 0, "flip reachable");
+                kani::cover!(p != 0 && (p > 0) == (after > 0) && after.unsigned_abs() > p.unsigned_abs(), "grow reachable");
+                assert!(fill_opens_position(p, d));
+            }
+        }
+    }
+}
+
+/// #831 open staleness, `processor::oracle_stale_for_open` over ANY oracle mode / leg count /
+/// times / slots. Actual rules (src/v16_program.rs):
+///  - AUTH_MARK (3) and EWMA_MARK (2): stale iff `now_slot.saturating_sub(last_good_oracle_slot)
+///    > 150` (OPEN_MAX_ORACLE_AGE_SLOTS), regardless of leg data.
+///  - HYBRID (1): leg count 0 or > ORACLE_LEG_CAP (3) is stale; otherwise stale iff any of the
+///    first `count` stored leg publish times is <= 0 or older than `min(max_staleness_secs, 60)`
+///    seconds behind `now_unix_ts` (stalest leg decides). Slots play no part.
+///  - MANUAL (0) and any other mode byte: not gated, never stale.
+/// No assumes; full-width values.
+#[kani::proof]
+#[kani::unwind(5)]
+#[kani::solver(cadical)]
+fn kani_v22_831_oracle_stale_for_open_rules() {
+    use percolator_prog::constants::{ORACLE_LEG_CAP, OPEN_MAX_ORACLE_AGE_SLOTS};
+    use percolator_prog::processor::oracle_stale_for_open;
+    use percolator_prog::state::AssetOracleProfileV16;
+    let mut profile = AssetOracleProfileV16::default();
+    profile.oracle_mode = kani::any();
+    profile.oracle_leg_count = kani::any();
+    profile.max_staleness_secs = kani::any();
+    profile.last_good_oracle_slot = kani::any();
+    profile.oracle_leg_publish_times = kani::any();
+    let now_slot: u64 = kani::any();
+    let now: i64 = kani::any();
+    let stale = oracle_stale_for_open(&profile, now_slot, now);
+    match profile.oracle_mode {
+        2 | 3 => {
+            let slot_stale = now_slot.saturating_sub(profile.last_good_oracle_slot) > OPEN_MAX_ORACLE_AGE_SLOTS;
+            kani::cover!(slot_stale, "auth/ewma stale reachable");
+            kani::cover!(!slot_stale, "auth/ewma fresh reachable");
+            assert_eq!(stale, slot_stale);
+        }
+        1 => {
+            let count = profile.oracle_leg_count as usize;
+            if count == 0 || count > ORACLE_LEG_CAP {
+                kani::cover!(count == 0, "hybrid zero legs reachable");
+                kani::cover!(count > ORACLE_LEG_CAP, "hybrid too many legs reachable");
+                assert!(stale);
+            } else {
+                let bound: i128 = if profile.max_staleness_secs < 60 { profile.max_staleness_secs as i128 } else { 60 };
+                let mut expect = false;
+                let mut i = 0;
+                while i < count {
+                    let t = profile.oracle_leg_publish_times[i];
+                    expect |= t <= 0 || (now as i128) - (t as i128) > bound;
+                    i += 1;
+                }
+                kani::cover!(expect, "hybrid stale reachable");
+                kani::cover!(!expect, "hybrid fresh reachable");
+                assert_eq!(stale, expect);
+            }
+        }
+        _ => {
+            kani::cover!(profile.oracle_mode == 0, "manual reachable");
+            kani::cover!(profile.oracle_mode > 3, "unknown mode reachable");
+            assert!(!stale);
+        }
+    }
+}
+
+/// #831 r5 note 2: the 60 s / 61 s boundary, stated as literal ages (independent of the restated
+/// `min(max_staleness_secs, 60)` formula in the harnesses above). A Hybrid asset with one
+/// observed leg (publish time > 0) and `max_staleness_secs >= 60` (the creator value can only
+/// tighten the bound, so >= 60 is the case where 60 is the effective bound) opens at a publish
+/// age of exactly 60 s and is refused at exactly 61 s. No assumes: the conditions are `if`s, and
+/// the covers prove both boundary cases are reached.
+#[kani::proof]
+#[kani::unwind(2)]
+#[kani::solver(cadical)]
+fn kani_v22_831_hybrid_open_boundary_60_open_61_refused() {
+    use percolator_prog::processor::oracle_stale_for_open;
+    use percolator_prog::state::AssetOracleProfileV16;
+    let t: i64 = kani::any();
+    let now: i64 = kani::any();
+    let mut profile = AssetOracleProfileV16::default();
+    profile.oracle_mode = 1;
+    profile.oracle_leg_count = 1;
+    profile.max_staleness_secs = kani::any();
+    profile.oracle_leg_publish_times = [t, kani::any(), kani::any()];
+    let now_slot: u64 = kani::any();
+    let stale = oracle_stale_for_open(&profile, now_slot, now);
+    let age = (now as i128) - (t as i128);
+    if profile.max_staleness_secs >= 60 && t > 0 {
+        kani::cover!(age == 60 && !stale, "age 60 opens");
+        kani::cover!(age == 61 && stale, "age 61 refused");
+        if age == 60 {
+            assert!(!stale);
+        }
+        if age == 61 {
+            assert!(stale);
+        }
+    }
+}
