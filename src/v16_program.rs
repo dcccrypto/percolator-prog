@@ -24438,13 +24438,10 @@ pub mod processor {
     /// 1 `[writable]` market. Clears matched, value-free spent-backing history (consumed ==
     /// provider receivable <= spent, nothing live) from an empty Recovery/Retired asset through
     /// the engine's `canonicalize_spent_backing_history_not_atomic`, which refuses anything else.
-    /// Moves no tokens. Ours-only notes: (1) a domain an LP vault funds has the vault registry
-    /// PDA as its backing authority (`handle_deposit_to_lp_vault`, LpVaultAuthorityMismatch),
-    /// which no outside signer holds, so a vault pot's ledger never sees this reset; the same
-    /// means a vault-backed asset left with matched history stays unclearable here. (2) For a
-    /// non-vault domain the next BackingDomainLedger sync books the cleared `consumed` as a
-    /// recovery; harmless there (only vault NAV reads loss - recovery, and withdrawals are
-    /// bounded by `total_principal_atoms`).
+    /// Moves no tokens. Ours-only note: a domain an LP vault funds has the vault registry PDA as
+    /// its backing authority (`handle_deposit_to_lp_vault`, LpVaultAuthorityMismatch), which no
+    /// outside signer holds, so the BackingDomainLedger watermark of a vault pot cannot see this
+    /// reset as a recovery.
     #[inline(never)]
     fn handle_canonicalize_spent_backing_history<'a>(
         program_id: &Pubkey,
