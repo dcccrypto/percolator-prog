@@ -31308,6 +31308,109 @@ fn issue749_unsigned_terminal_insurance_payout_is_primary_mint_only() {
     assert_eq!(env.token_amount(junk_dest), 100);
 }
 
+/// #831 round 4 (council prog831r3 P4d): a FORCED CLOSE (permissionless liquidation crank) on a
+/// Hybrid asset whose external price is STALE by its own publish age is never refused by the
+/// open guard. Same fixture as
+/// `v16_bpf_hybrid_trade_driven_liquidation_reward_is_not_reclaimable_by_self_cranked_attacker`;
+/// after the after-hours print the clock moves 1,000 s past the only Pyth publish (publish age
+/// 1,000 s > 60 s), an OPEN is refused with OracleStaleOpen (140), and the liquidation of the
+/// short still goes through.
+#[test]
+fn v16_bpf_831_hybrid_stale_publish_forced_close_is_never_refused() {
+    let mut env = V16CuEnv::new_with_init_params(production_risk_params());
+    env.update_liquidation_fee_policy_with_cu(10_000);
+    env.svm.warp_to_slot(1);
+    let mut clock = env.svm.get_sysvar::<Clock>();
+    clock.unix_timestamp = 100;
+    env.svm.set_sysvar(&clock);
+    let feed = [0xa5u8; 32];
+    let leg0 = env.set_pyth_price(&feed, 1_000_000, -6, 100);
+    env.try_configure_hybrid_asset_with_cu(0, 1, 0, [feed, [0u8; 32], [0u8; 32]], &[leg0], 1, 100, 0, 0, 1)
+        .expect("configure single-leg hybrid oracle");
+    let long_owner = Keypair::new();
+    let short_owner = Keypair::new();
+    let mover_owner = Keypair::new();
+    let mover2_owner = Keypair::new();
+    let long_account = env.create_portfolio(&long_owner);
+    let short_account = env.create_portfolio(&short_owner);
+    let mover_account = env.create_portfolio(&mover_owner);
+    let mover2_account = env.create_portfolio(&mover2_owner);
+    env.deposit(&long_owner, long_account, 1_000_000);
+    env.deposit(&short_owner, short_account, 50_000);
+    env.deposit(&mover_owner, mover_account, 10_000_000);
+    env.deposit(&mover2_owner, mover2_account, 10_000_000);
+    env.trade_with_cu(&long_owner, long_account, &short_owner, short_account, POS_SCALE as i128, 1_000_000, 0);
+    // After-hours print (publish age 0 here: this suite's clock stays at unix 100) moves the
+    // fallback mark above the short's entry, making the short liquidatable.
+    env.svm.warp_to_slot(25);
+    env.trade_with_cu(&mover_owner, mover_account, &mover2_owner, mover2_account, POS_SCALE as i128, 2_000_000, 0);
+    // The external price is now 1,000 s old by its own publish time.
+    let mut clock = env.svm.get_sysvar::<Clock>();
+    clock.unix_timestamp = 100 + 1_000;
+    env.svm.set_sysvar(&clock);
+    let open = env.try_trade_asset_with_cu(0, &mover_owner, mover_account, &mover2_owner, mover2_account, POS_SCALE as i128, 1_000_000, 0);
+    let code = percolator_prog::error::PercolatorError::OracleStaleOpen as u32;
+    assert!(
+        open.as_ref().is_err_and(|e| e.contains(&format!("Custom({code})"))),
+        "publish age 1,000 s: an OPEN must be refused with OracleStaleOpen, got {open:?}"
+    );
+    let short_before = env.portfolio_state(short_account);
+    let (_, market_before) = env.market_state();
+    for _ in 0..6 {
+        env.svm.expire_blockhash();
+        send_tx(
+            &mut env.svm,
+            env.program_id,
+            &env.payer,
+            ProgInstruction::PermissionlessCrank {
+                now_slot: 25,
+                observations: vec![CrankObservationHint { asset_index: 0, oracle_accounts: 0 }],
+            },
+            vec![
+                AccountMeta::new(mover_owner.pubkey(), true),
+                AccountMeta::new(env.market, false),
+                AccountMeta::new(short_account, false),
+                AccountMeta::new(mover_account, false),
+            ],
+            &[&mover_owner],
+        )
+        .expect("a forced close on a stale Hybrid price is never refused");
+        let (_, m) = env.market_state();
+        let s = env.portfolio_state(short_account);
+        if m.insurance > market_before.insurance || percolator::active_bitmap_is_empty(s.active_bitmap) {
+            break;
+        }
+    }
+    let short_after = env.portfolio_state(short_account);
+    assert!(
+        !percolator::active_bitmap_is_empty(short_before.active_bitmap)
+            && (percolator::active_bitmap_is_empty(short_after.active_bitmap)
+                || short_after.capital < short_before.capital),
+        "the stale-price forced close must actually liquidate the short"
+    );
+    // The healthy long's exact close (both sides reduce) is never refused by the stale-open
+    // guard. After this deficit liquidation the engine may hold the asset in ADL reduce-only
+    // (EngineAdlReduceOnly, 120); that answer must be IDENTICAL at a fresh clock (publish age 0),
+    // i.e. it is not a staleness refusal.
+    let close = |env: &mut V16CuEnv| {
+        env.try_trade_asset_with_cu(0, &long_owner, long_account, &mover2_owner, mover2_account, -(POS_SCALE as i128), 1_000_000, 0)
+    };
+    let stale_close = close(&mut env);
+    println!("publish age 1,000 s: the long's exact close: {stale_close:?}");
+    if let Err(e) = stale_close {
+        assert!(!e.contains(&format!("Custom({code})")), "an exit was refused as a stale open: {e}");
+        let mut clock = env.svm.get_sysvar::<Clock>();
+        clock.unix_timestamp = 100;
+        env.svm.set_sysvar(&clock);
+        env.svm.expire_blockhash();
+        let fresh_close = close(&mut env);
+        println!("publish age 0: the same close: {fresh_close:?}");
+        let fresh_err = fresh_close.expect_err("same state, same close: same outcome at a fresh clock");
+        let code_of = |e: &str| e.split("Custom(").nth(1).map(|t| t.split(')').next().unwrap().to_string());
+        assert_eq!(code_of(&e), code_of(&fresh_err), "the close's outcome does not depend on staleness");
+    }
+}
+
 // ════════════════════════ audit2/money F2 (ours) ════════════════════════
 fn f2_set_deposits_only(env: &mut V16CuEnv) {
     let admin = env.admin.insecure_clone();
