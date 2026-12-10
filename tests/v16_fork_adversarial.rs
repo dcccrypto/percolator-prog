@@ -1032,7 +1032,10 @@ impl Env {
 // ===========================================================================
 #[test]
 fn adv_fee_revenue_not_trader_residual() {
-    let mut env = Env::new(0);
+    // INV-046 finding 6 (upstream 5e286a61): a signed `fee_bps` is a ceiling, not the charge;
+    // every route charges the market base (+ any mark fee). This test expects its signed 100 bps
+    // to be charged, so it installs 100 bps as the market's base fee (as upstream did).
+    let mut env = Env::new(100);
     let lp = Keypair::new();
     let user = Keypair::new();
     let lp_acct = env.create_portfolio(&lp);
@@ -1553,7 +1556,10 @@ fn adv_min_position_whipsaw_no_rounding_mint() {
 // ===========================================================================
 #[test]
 fn adv_many_one_unit_trades_no_rounding_accumulation() {
-    let mut env = Env::new(0);
+    // INV-046 finding 6 (upstream 5e286a61): a signed `fee_bps` is a ceiling, not the charge;
+    // every route charges the market base (+ any mark fee). This test expects its signed 100 bps
+    // to be charged, so it installs 100 bps as the market's base fee (as upstream did).
+    let mut env = Env::new(100);
     let user = Keypair::new();
     let lp = Keypair::new();
     let ua = env.create_portfolio(&user);
