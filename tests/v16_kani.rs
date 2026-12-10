@@ -3506,6 +3506,8 @@ fn kani_v22_831_hybrid_open_bound_stalest_leg_decides() {
     let s0 = t[0] <= 0 || (now as i128) - (t[0] as i128) > bound;
     let s1 = t[1] <= 0 || (now as i128) - (t[1] as i128) > bound;
     let s2 = t[2] <= 0 || (now as i128) - (t[2] as i128) > bound;
+    kani::cover!(s0 || s1 || s2, "stale outcome reachable");
+    kani::cover!(!(s0 || s1 || s2), "fresh outcome reachable");
     assert_eq!(oracle_legs_stale_for_open(&t, now, mss), s0 || s1 || s2);
 }
 
@@ -3520,6 +3522,8 @@ fn kani_v22_831_hybrid_open_bound_one_leg_never_loosened() {
     let now: i64 = kani::any();
     let mss: u64 = kani::any();
     kani::assume(t > 0 && (now as i128) - (t as i128) > 60);
+    kani::cover!(mss >= 60, "assume reachable with a loose creator bound");
+    kani::cover!(mss < 60, "assume reachable with a tight creator bound");
     assert!(oracle_legs_stale_for_open(&[t], now, mss));
 }
 
@@ -3535,6 +3539,9 @@ fn kani_v22_831_hybrid_open_bound_other_leg_never_refreshes() {
     let now: i64 = kani::any();
     let mss: u64 = kani::any();
     kani::assume(oracle_legs_stale_for_open(&[stale_leg], now, mss));
+    kani::cover!(stale_leg <= 0, "assume reachable: never-observed leg");
+    kani::cover!(stale_leg > 0, "assume reachable: aged leg");
+    kani::cover!(other_leg > 0 && (now as i128) - (other_leg as i128) <= 0, "fresh other leg reachable");
     assert!(oracle_legs_stale_for_open(&[stale_leg, other_leg], now, mss));
     assert!(oracle_legs_stale_for_open(&[other_leg, stale_leg], now, mss));
 }
@@ -3545,5 +3552,100 @@ fn kani_v22_831_hybrid_open_bound_empty_is_stale() {
     use percolator_prog::oracle_v16::oracle_legs_stale_for_open;
     let now: i64 = kani::any();
     let mss: u64 = kani::any();
+    kani::cover!(mss == 0, "mss 0 reachable");
+    kani::cover!(mss > 60, "mss > 60 reachable");
     assert!(oracle_legs_stale_for_open(&[], now, mss));
+}
+
+/// #831 exit classification (council prover finding 2): `fill_opens_position` classifies a
+/// same-side reduce, an exact close and a no-op as NOT opening (exits are never refused by the
+/// open guard) and an attach from flat, a flip, a same-side grow of |pos| and an overflowing
+/// delta as opening. Full-width i128 position and delta, no assumes.
+#[kani::proof]
+fn kani_v22_831_fill_opens_position_exit_classification() {
+    use percolator_prog::processor::fill_opens_position;
+    let p: i128 = kani::any();
+    let d: i128 = kani::any();
+    match p.checked_add(d) {
+        None => {
+            kani::cover!(true, "overflow reachable");
+            assert!(fill_opens_position(p, d));
+        }
+        Some(after) => {
+            let not_open = d == 0
+                || (p != 0 && after == 0)
+                || (p != 0 && (p > 0) == (after > 0) && after.unsigned_abs() <= p.unsigned_abs());
+            if not_open {
+                kani::cover!(d == 0, "no-op reachable");
+                kani::cover!(p != 0 && after == 0, "exact close reachable");
+                kani::cover!(after != 0 && d != 0 && after.unsigned_abs() < p.unsigned_abs(), "partial reduce reachable");
+                assert!(!fill_opens_position(p, d));
+            } else {
+                kani::cover!(p == 0 && d != 0, "attach reachable");
+                kani::cover!(p != 0 && (p > 0) != (after > 0) && after != 0, "flip reachable");
+                kani::cover!(p != 0 && (p > 0) == (after > 0) && after.unsigned_abs() > p.unsigned_abs(), "grow reachable");
+                assert!(fill_opens_position(p, d));
+            }
+        }
+    }
+}
+
+/// #831 open staleness, `processor::oracle_stale_for_open` over ANY oracle mode / leg count /
+/// times / slots. Actual rules (src/v16_program.rs):
+///  - AUTH_MARK (3) and EWMA_MARK (2): stale iff `now_slot.saturating_sub(last_good_oracle_slot)
+///    > 150` (OPEN_MAX_ORACLE_AGE_SLOTS), regardless of leg data.
+///  - HYBRID (1): leg count 0 or > ORACLE_LEG_CAP (3) is stale; otherwise stale iff any of the
+///    first `count` stored leg publish times is <= 0 or older than `min(max_staleness_secs, 60)`
+///    seconds behind `now_unix_ts` (stalest leg decides). Slots play no part.
+///  - MANUAL (0) and any other mode byte: not gated, never stale.
+/// No assumes; full-width values.
+#[kani::proof]
+#[kani::unwind(5)]
+#[kani::solver(cadical)]
+fn kani_v22_831_oracle_stale_for_open_rules() {
+    use percolator_prog::constants::{ORACLE_LEG_CAP, OPEN_MAX_ORACLE_AGE_SLOTS};
+    use percolator_prog::processor::oracle_stale_for_open;
+    use percolator_prog::state::AssetOracleProfileV16;
+    let mut profile = AssetOracleProfileV16::default();
+    profile.oracle_mode = kani::any();
+    profile.oracle_leg_count = kani::any();
+    profile.max_staleness_secs = kani::any();
+    profile.last_good_oracle_slot = kani::any();
+    profile.oracle_leg_publish_times = kani::any();
+    let now_slot: u64 = kani::any();
+    let now: i64 = kani::any();
+    let stale = oracle_stale_for_open(&profile, now_slot, now);
+    match profile.oracle_mode {
+        2 | 3 => {
+            let slot_stale = now_slot.saturating_sub(profile.last_good_oracle_slot) > OPEN_MAX_ORACLE_AGE_SLOTS;
+            kani::cover!(slot_stale, "auth/ewma stale reachable");
+            kani::cover!(!slot_stale, "auth/ewma fresh reachable");
+            assert_eq!(stale, slot_stale);
+        }
+        1 => {
+            let count = profile.oracle_leg_count as usize;
+            if count == 0 || count > ORACLE_LEG_CAP {
+                kani::cover!(count == 0, "hybrid zero legs reachable");
+                kani::cover!(count > ORACLE_LEG_CAP, "hybrid too many legs reachable");
+                assert!(stale);
+            } else {
+                let bound: i128 = if profile.max_staleness_secs < 60 { profile.max_staleness_secs as i128 } else { 60 };
+                let mut expect = false;
+                let mut i = 0;
+                while i < count {
+                    let t = profile.oracle_leg_publish_times[i];
+                    expect |= t <= 0 || (now as i128) - (t as i128) > bound;
+                    i += 1;
+                }
+                kani::cover!(expect, "hybrid stale reachable");
+                kani::cover!(!expect, "hybrid fresh reachable");
+                assert_eq!(stale, expect);
+            }
+        }
+        _ => {
+            kani::cover!(profile.oracle_mode == 0, "manual reachable");
+            kani::cover!(profile.oracle_mode > 3, "unknown mode reachable");
+            assert!(!stale);
+        }
+    }
 }

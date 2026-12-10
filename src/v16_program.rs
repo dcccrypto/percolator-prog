@@ -51033,7 +51033,7 @@ pub mod processor {
     /// (`kernel_position_route_requires_unit_adl`): an attach (from flat), a flip, or a
     /// same-side resize that grows |position|. A partial reduce and a close to exactly 0 are not
     /// opens. An overflowing delta counts as an open (the engine refuses it anyway).
-    pub(crate) fn fill_opens_position(position_before: i128, delta: i128) -> bool {
+    pub fn fill_opens_position(position_before: i128, delta: i128) -> bool {
         if delta == 0 {
             return false;
         }
@@ -51104,7 +51104,7 @@ pub mod processor {
 
     /// v22dev item 3: the asset's oracle / mark is too old for an OPEN at the authenticated
     /// `now_slot` / `now_unix_ts`. Hybrid: a leg count outside 1..=ORACLE_LEG_CAP is stale.
-    pub(crate) fn oracle_stale_for_open(
+    pub fn oracle_stale_for_open(
         profile: &state::AssetOracleProfileV16,
         now_slot: u64,
         now_unix_ts: i64,
