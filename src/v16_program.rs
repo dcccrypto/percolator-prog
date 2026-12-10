@@ -2088,8 +2088,16 @@ VaultLpMultiAssetMarket,
         /// Custom(138); 137 is prog#816's `CloseSlabAuxRentOpen`; 139 is reserved (front). SDK
         /// agent: `InsuranceAuthorityFrozen = 138`.
         InsuranceAuthorityFrozen = 138,
+        /// audit3 D1: RETIRE (tag 65 ASSET_ACTION_RETIRE) of an asset k>0 refused because the asset
+        /// still carries an unclaimed creator-fee pot (`creator_fee_claimable_atoms != 0`) that a
+        /// live admin, or a recorded payee, can still claim through tag 90. Claim it first (tag 90),
+        /// then retire. A burned admin with no payee is NOT refused: its pot is re-booked to the
+        /// protocol fee leg (as CloseSlab does). Custom(160): 139-153 are claimed by open PRs
+        /// (#820, #831, #832, #840); see ops ledger v22-allocations.md 2026-12-10.
+        CreatorFeePotOutstanding = 160,
     }
     const _: () = assert!(PercolatorError::CloseSlabAuxRentOpen as u32 == 137);
+    const _: () = assert!(PercolatorError::CreatorFeePotOutstanding as u32 == 160);
     const _: () = assert!(PercolatorError::InsuranceAuthorityFrozen as u32 == 138);
     const _: () = assert!(PercolatorError::CreatorFeePayeeInvalid as u32 == 136);
     const _: () = assert!(PercolatorError::DepthInputInvalid as u32 == 128);
@@ -22658,8 +22666,40 @@ pub mod processor {
                 write_or_init_insurance_ledger(data, ledger, *initialized)?;
             }
         }
+        // audit3 F2-1: an asset-0 domain top-up lands in the same asset-0 insurance that tag 9
+        // (handle_top_up_insurance, `deposit_market_zero_insurance_view`) deposits to and that
+        // tag 41 (WithdrawInsurance, `debit_terminal_insurance_budgets_for_authority_view`) pays
+        // out of for this signer (the domain's insurance authority, checked above). Tag 41
+        // enforces the deposits-only ceiling `insurance_withdraw_deposit_remaining`, so the
+        // deposit must raise it under exactly tag 9's condition (policy armed), or the
+        // authority's own principal is refused at terminal until marketauth disarms the policy.
+        // Domains of assets k>0 are deliberately NOT counted: the ceiling is one market-wide
+        // scalar and tag 9 never counted them either. Separate #[inline(never)] helper: a second
+        // `WrapperConfigV16` copy in this frame overflows the BPF stack.
+        if domain / 2 == 0 {
+            raise_insurance_deposit_ceiling(market_ai, amount)?;
+        }
         transfer_tokens(token_program, source_token, vault_token, signer, amount_u64)?;
         Ok(())
+    }
+
+    /// audit3 F2-1: tag 9's deposits-only ceiling raise (same condition, checked add) for an
+    /// asset-0 `TopUpInsuranceDomain`. No-op when the policy is not armed.
+    #[inline(never)]
+    fn raise_insurance_deposit_ceiling(market_ai: &AccountInfo, amount: u128) -> ProgramResult {
+        let mut data = market_ai.try_borrow_mut_data()?;
+        let mut cfg = {
+            let (cfg, _group) = state::market_view_mut(&mut data)?;
+            cfg
+        };
+        if cfg.insurance_withdraw_deposits_only == 0 {
+            return Ok(());
+        }
+        cfg.insurance_withdraw_deposit_remaining = cfg
+            .insurance_withdraw_deposit_remaining
+            .checked_add(amount)
+            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+        state::write_wrapper_config(&mut data, &cfg)
     }
 
     fn backing_domain_parts_view(
@@ -24735,9 +24775,20 @@ pub mod processor {
             }
             // #396: record this withdrawal against the market-wide cooldown clock (shared with
             // the terminal path), applied to a single cfg binding then persisted once below.
-            let cooldown_dirty = cfg.insurance_withdraw_cooldown_slots > 0;
+            let mut cooldown_dirty = cfg.insurance_withdraw_cooldown_slots > 0;
             if cooldown_dirty {
                 cfg.last_insurance_withdraw_slot = now_slot;
+            }
+            // audit3 F2-1 r2 (council a3-wrap-r2 attacker): asset-0 deposits (tag 9 and asset-0
+            // TopUpInsuranceDomain) raise the deposits-only ceiling, so an asset-0 Live withdraw
+            // must lower it, or deposit/withdraw cycles inflate the terminal ceiling with no net
+            // deposit. Saturating: the Live withdraw is bounded by the domain budget, not by the
+            // ceiling, and a lower ceiling only ever restricts the terminal path.
+            if asset_index == 0 && cfg.insurance_withdraw_deposits_only != 0 {
+                cfg.insurance_withdraw_deposit_remaining = cfg
+                    .insurance_withdraw_deposit_remaining
+                    .saturating_sub(amount);
+                cooldown_dirty = true;
             }
             (cfg, cooldown_dirty)
         };
@@ -29657,6 +29708,31 @@ pub mod processor {
                     }
                     if authenticated_slot < group.header.current_slot.get() {
                         return Err(PercolatorError::EngineStale.into());
+                    }
+                    // audit3 D1: RETIRE rewrites this slot's profile to a fresh one (pot 0), and a
+                    // retired slot is re-activatable by anyone (the activate path writes another
+                    // fresh profile with a NEW asset_admin), so a pot cannot be carried across
+                    // RETIRE: it would be erased on reuse or handed to the next creator, and tag 90
+                    // is Refused once the zeroed admin is gone. Erasing it here would leave the atoms
+                    // in unbudgeted insurance with no owed leg (CloseSlab burns them). So a
+                    // claimable pot must be claimed first (refuse); an orphaned one (burned admin,
+                    // no payee: `creator_pot_orphaned`, the rule CloseSlab's rebook uses) is moved to
+                    // the protocol fee leg so the owed-legs sum is kept.
+                    let pot = existing_profile.creator_fee_claimable_atoms;
+                    if pot != 0 {
+                        if crate::creator_fee_payee_v22::creator_pot_orphaned(
+                            &existing_profile.asset_admin,
+                            state::profile_has_creator_fee_payee(&existing_profile),
+                            pot,
+                            false,
+                        ) {
+                            cfg.protocol_fee_accrued_atoms = cfg
+                                .protocol_fee_accrued_atoms
+                                .checked_add(pot as u128)
+                                .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+                        } else {
+                            return Err(PercolatorError::CreatorFeePotOutstanding.into());
+                        }
                     }
                     let lifecycle = group.markets[asset_index].engine.asset.lifecycle;
                     let retired_policy_count =
