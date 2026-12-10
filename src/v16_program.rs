@@ -2088,8 +2088,15 @@ VaultLpMultiAssetMarket,
         /// Custom(138); 137 is prog#816's `CloseSlabAuxRentOpen`; 139 is reserved (front). SDK
         /// agent: `InsuranceAuthorityFrozen = 138`.
         InsuranceAuthorityFrozen = 138,
+        /// audit3 D1: RETIRE (tag 65 ASSET_ACTION_RETIRE) of an asset k>0 refused because the asset
+        /// still carries an unclaimed creator-fee pot (`creator_fee_claimable_atoms != 0`) that a
+        /// live admin, or a recorded payee, can still claim through tag 90. Claim it first (tag 90),
+        /// then retire. A burned admin with no payee is NOT refused: its pot is re-booked to the
+        /// protocol fee leg (as CloseSlab does). Custom(140); 139 stays reserved (see 138).
+        CreatorFeePotOutstanding = 140,
     }
     const _: () = assert!(PercolatorError::CloseSlabAuxRentOpen as u32 == 137);
+    const _: () = assert!(PercolatorError::CreatorFeePotOutstanding as u32 == 140);
     const _: () = assert!(PercolatorError::InsuranceAuthorityFrozen as u32 == 138);
     const _: () = assert!(PercolatorError::CreatorFeePayeeInvalid as u32 == 136);
     const _: () = assert!(PercolatorError::DepthInputInvalid as u32 == 128);
@@ -29657,6 +29664,31 @@ pub mod processor {
                     }
                     if authenticated_slot < group.header.current_slot.get() {
                         return Err(PercolatorError::EngineStale.into());
+                    }
+                    // audit3 D1: RETIRE rewrites this slot's profile to a fresh one (pot 0), and a
+                    // retired slot is re-activatable by anyone (the activate path writes another
+                    // fresh profile with a NEW asset_admin), so a pot cannot be carried across
+                    // RETIRE: it would be erased on reuse or handed to the next creator, and tag 90
+                    // is Refused once the zeroed admin is gone. Erasing it here would leave the atoms
+                    // in unbudgeted insurance with no owed leg (CloseSlab burns them). So a
+                    // claimable pot must be claimed first (refuse); an orphaned one (burned admin,
+                    // no payee: `creator_pot_orphaned`, the rule CloseSlab's rebook uses) is moved to
+                    // the protocol fee leg so the owed-legs sum is kept.
+                    let pot = existing_profile.creator_fee_claimable_atoms;
+                    if pot != 0 {
+                        if crate::creator_fee_payee_v22::creator_pot_orphaned(
+                            &existing_profile.asset_admin,
+                            state::profile_has_creator_fee_payee(&existing_profile),
+                            pot,
+                            false,
+                        ) {
+                            cfg.protocol_fee_accrued_atoms = cfg
+                                .protocol_fee_accrued_atoms
+                                .checked_add(pot as u128)
+                                .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+                        } else {
+                            return Err(PercolatorError::CreatorFeePotOutstanding.into());
+                        }
                     }
                     let lifecycle = group.markets[asset_index].engine.asset.lifecycle;
                     let retired_policy_count =

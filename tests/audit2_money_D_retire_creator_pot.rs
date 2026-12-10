@@ -381,6 +381,7 @@ fn withdraw_creator_fee(
     authority: &mut TestAccount,
     market: &mut TestAccount,
     mint: Pubkey,
+    asset_index: u16,
     amount: u128,
 ) -> Result<(), ProgramError> {
     let mut dest = user_token_account(authority.key, mint, 0);
@@ -390,8 +391,8 @@ fn withdraw_creator_fee(
     run_ix(
         Instruction::WithdrawCreatorFee {
             amount,
-            asset_index: 0,
-            authority_epoch: state::read_asset_control_sequences(&market.data, 0)
+            asset_index,
+            authority_epoch: state::read_asset_control_sequences(&market.data, asset_index as usize)
                 .unwrap()
                 .authority_epoch,
         },
@@ -405,7 +406,6 @@ fn withdraw_creator_fee(
         ],
     )
 }
-
 
 /// Total of every fee claim the wrapper still owes out of insurance (the same sum
 /// `outstanding_fee_legs_view` / CloseSlab's F4 rule counts).
@@ -423,45 +423,99 @@ fn owed_fee_legs(market: &TestAccount) -> u128 {
         + creator
 }
 
-/// Carol activated asset 1 (she is its `asset_admin`, GH#420: asset 1's creator cut accrues
-/// to asset 1's own profile and only she can claim it via tag 90). Her asset earned 100 atoms
-/// of creator fees, still sitting in unbudgeted insurance. The market authority (Alice) then
-/// RETIREs the empty asset 1. Correct behaviour: Carol's 100 atoms stay owed somewhere (her
-/// pot, or re-booked to another leg as CloseSlab's `rebook_orphaned_fee_legs_view` does), so
-/// the wrapper's total owed fee legs is unchanged and the atoms are not burned at CloseSlab.
+/// Seeds Carol as asset 1's admin with a 100-atom creator pot backed by unbudgeted insurance
+/// (what a trade's creator cut leaves in `header.insurance`).
+fn seed_carol_pot(market: &mut TestAccount, carol: Pubkey, admin: [u8; 32]) {
+    let _ = carol;
+    let mut p1 = state::read_asset_oracle_profile(&market.data, 1).unwrap();
+    p1.asset_admin = admin;
+    p1.creator_fee_claimable_atoms = 100;
+    state::write_asset_oracle_profile(&mut market.data, 1, &p1).unwrap();
+    let (cfg, mut group) = state::read_market(&market.data).unwrap();
+    group.insurance = 10_000;
+    group.vault = 10_000;
+    group.c_tot = 0;
+    state::write_market(&mut market.data, &cfg, &group).unwrap();
+}
+
+/// audit3 D1. Carol is asset 1's `asset_admin` and her asset earned 100 atoms of creator fees,
+/// still in unbudgeted insurance. RETIRE would rewrite the slot's profile (pot 0) and a retired
+/// slot is re-activatable with a new admin, so the pot cannot ride through RETIRE. Required:
+/// RETIRE is refused (Custom(140)) while a claimable pot exists, nothing moves, the owed legs are
+/// unchanged; Carol then claims via tag 90 and receives exactly 100; the owed legs drop to 0 in
+/// step with insurance (conservation); and only then RETIRE succeeds.
 #[test]
 fn retire_nonzero_asset_keeps_creator_fee_pot_owed() {
     let mut alice = signer();
     let mut market = market_account();
-    init_two_asset_market(&mut alice, &mut market);
-    let carol = Pubkey::new_unique();
-
-    // Asset 1 belongs to Carol and holds 100 atoms of claimable creator fees, backed by
-    // unbudgeted insurance (what a trade's creator cut leaves in `header.insurance`).
-    let mut p1 = state::read_asset_oracle_profile(&market.data, 1).unwrap();
-    p1.asset_admin = carol.to_bytes();
-    p1.creator_fee_claimable_atoms = 100;
-    state::write_asset_oracle_profile(&mut market.data, 1, &p1).unwrap();
-    {
-        let (cfg, mut group) = state::read_market(&market.data).unwrap();
-        group.insurance = 10_000;
-        group.vault = 10_000;
-        group.c_tot = 0;
-        state::write_market(&mut market.data, &cfg, &group).unwrap();
-    }
+    let mint = init_two_asset_market(&mut alice, &mut market);
+    let mut carol = TestAccount::new(Pubkey::new_unique(), Pubkey::new_unique(), 0).signer();
+    seed_carol_pot(&mut market, carol.key, carol.key.to_bytes());
     let owed_before = owed_fee_legs(&market);
     assert_eq!(owed_before, 100, "fixture: Carol's pot is the only owed leg");
 
-    run_ix(retire_ix(&market, 1, 2), &mut [&mut alice, &mut market])
-        .expect("marketauth may retire the empty asset 1");
-    let (_, g) = state::read_market(&market.data).unwrap();
-    assert_eq!(g.assets[1].lifecycle, AssetLifecycleV16::Retired);
-    assert_eq!(g.insurance, 10_000, "the 100 atoms are still inside insurance");
-
-    let owed_after = owed_fee_legs(&market);
+    // 1. RETIRE with a claimable pot is refused and changes nothing.
+    let snapshot = market.data.clone();
     assert_eq!(
-        owed_after, owed_before,
-        "RETIRE erased Carol's unclaimed creator fees: owed legs {owed_before} -> {owed_after}; \
-         the atoms stay in unbudgeted insurance with no claimant and CloseSlab burns them"
+        run_ix(retire_ix(&market, 1, 2), &mut [&mut alice, &mut market]),
+        Err(ProgramError::Custom(140)),
+        "RETIRE must refuse while the asset's creator pot is claimable"
     );
+    assert_eq!(market.data, snapshot, "a refused RETIRE must not touch the market");
+    assert_eq!(owed_fee_legs(&market), owed_before);
+
+    // 2. Carol's tag 90 claim pays the whole pot out of insurance and the vault.
+    let (_, g0) = state::read_market(&market.data).unwrap();
+    //    (This host harness stubs the SPL transfer CPI, so the payout is observed through the
+    //    wrapper-side debits below, which are committed before the CPI.)
+    withdraw_creator_fee(&mut carol, &mut market, mint, 1, 100)
+        .expect("Carol claims her asset-1 creator pot");
+    assert_eq!(
+        state::read_asset_oracle_profile(&market.data, 1).unwrap().creator_fee_claimable_atoms,
+        0,
+        "the pot is fully debited"
+    );
+    let (_, g1) = state::read_market(&market.data).unwrap();
+    assert_eq!(g1.insurance, g0.insurance - 100, "claim debits insurance by the pot");
+    assert_eq!(g1.vault, g0.vault - 100, "claim debits the vault by the pot");
+    assert_eq!(owed_fee_legs(&market), 0, "owed legs fall by exactly what was paid");
+
+    // 3. With the pot claimed RETIRE succeeds; nothing owed is erased (owed legs stay 0 and
+    //    insurance still covers them).
+    run_ix(retire_ix(&market, 1, 2), &mut [&mut alice, &mut market])
+        .expect("marketauth may retire the empty asset 1 once the pot is claimed");
+    let (_, g2) = state::read_market(&market.data).unwrap();
+    assert_eq!(g2.assets[1].lifecycle, AssetLifecycleV16::Retired);
+    assert_eq!(g2.insurance, g1.insurance);
+    assert_eq!(owed_fee_legs(&market), 0);
+}
+
+/// audit3 D1, orphaned branch: the admin was burned and no payee was recorded, so tag 90 is
+/// Refused for everyone and nobody can ever claim the pot. Refusing RETIRE would wedge the slot
+/// for ever, so RETIRE succeeds and re-books the pot to the protocol fee leg (the same move
+/// CloseSlab's rebook makes): the owed-legs sum (the F4 sum CloseSlab refuses on) is unchanged,
+/// so CloseSlab still accounts for the atoms instead of burning them.
+#[test]
+fn retire_orphaned_creator_pot_rebooks_to_protocol_leg() {
+    let mut alice = signer();
+    let mut market = market_account();
+    init_two_asset_market(&mut alice, &mut market);
+    seed_carol_pot(&mut market, Pubkey::new_unique(), [0u8; 32]);
+    let (cfg0, _) = state::read_market(&market.data).unwrap();
+    let owed_before = owed_fee_legs(&market);
+    assert_eq!(owed_before, 100);
+
+    run_ix(retire_ix(&market, 1, 2), &mut [&mut alice, &mut market])
+        .expect("an orphaned pot must not block RETIRE");
+    let (cfg1, g1) = state::read_market(&market.data).unwrap();
+    assert_eq!(g1.assets[1].lifecycle, AssetLifecycleV16::Retired);
+    assert_eq!(g1.insurance, 10_000, "the 100 atoms are still inside insurance");
+    assert_eq!(
+        state::read_asset_oracle_profile(&market.data, 1)
+            .unwrap()
+            .creator_fee_claimable_atoms,
+        0
+    );
+    assert_eq!(cfg1.protocol_fee_accrued_atoms, cfg0.protocol_fee_accrued_atoms + 100);
+    assert_eq!(owed_fee_legs(&market), owed_before, "owed legs unchanged: nothing erased");
 }
