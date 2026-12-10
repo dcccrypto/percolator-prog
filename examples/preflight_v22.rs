@@ -14,6 +14,11 @@
 //!       [--max-leverage-x100 300] [--max-staleness-secs 30] [--oracle pyth|any]
 //!       [--oi-cap-q-max <Q>] [--max-front-bps 0] [--resolve-stale-max-slots <slots>]
 //!       [--max-mark-age-slots <slots>] [--no-matcher]
+//!       [--lp-portfolio <asset>=lp.bin]... [--now-slot <slot>] [--print-lp-portfolios] [--print-matcher-ctx]
+//! J4/J5 checks (evidence: ~/jobs-1209/job4-5-REPORT.md): J45-DEPTH-CAP / J45-DEPTH-NONE / J45-SPREAD /
+//! J45-CAP-SLOT. J45-DEPTH-CAP needs C_m, which is NOT in the market account: it is the vault LP
+//! portfolio's conservative equity, so pass the LP portfolio account (`--lp-portfolio`;
+//! scripts/preflight-v22.sh fetches it). Without it the check is WARN "C_m not decoded".
 //! Exit code: 0 = every check PASS or WARN, 1 = at least one FAIL, 2 = usage / decode error.
 //!
 //! Defaults are the devnet wave-1 config (v22-launch-opinions-2026-12-08: SOL single-asset,
@@ -21,6 +26,7 @@
 
 use percolator::{AssetLifecycleV16, MarketModeV16};
 use percolator_prog::constants::{ORACLE_MODE_AUTH_MARK, ORACLE_MODE_EWMA_MARK, ORACLE_MODE_HYBRID_AFTER_HOURS, ORACLE_MODE_MANUAL};
+use percolator_prog::growth_v19;
 use percolator_prog::state;
 
 /// Program bounds for `ConfigurePermissionlessResolve` (tag 38), quoted for the report only.
@@ -68,6 +74,10 @@ struct Opts {
     resolve_stale_max_slots: Option<u64>,
     max_mark_age_slots: Option<u64>,
     no_matcher: bool,
+    lp_portfolio: Vec<(usize, String)>,
+    now_slot: Option<u64>,
+    print_lp_portfolios: bool,
+    print_matcher_ctx: bool,
 }
 
 fn usage(msg: &str) -> ! {
@@ -88,6 +98,10 @@ fn parse() -> Opts {
         resolve_stale_max_slots: None,
         max_mark_age_slots: None,
         no_matcher: false,
+        lp_portfolio: Vec::new(),
+        now_slot: None,
+        print_lp_portfolios: false,
+        print_matcher_ctx: false,
     };
     let mut it = std::env::args().skip(1);
     let num = |v: Option<String>, k: &str| -> u128 {
@@ -104,6 +118,14 @@ fn parse() -> Opts {
                 let (i, p) = v.split_once('=').unwrap_or_else(|| usage("--matcher-ctx needs <asset>=<path>"));
                 o.matcher_ctx.push((i.parse().unwrap_or_else(|_| usage("bad asset index")), p.to_string()));
             }
+            "--lp-portfolio" => {
+                let v = it.next().unwrap_or_else(|| usage("--lp-portfolio needs <asset>=<path>"));
+                let (i, p) = v.split_once('=').unwrap_or_else(|| usage("--lp-portfolio needs <asset>=<path>"));
+                o.lp_portfolio.push((i.parse().unwrap_or_else(|_| usage("bad asset index")), p.to_string()));
+            }
+            "--now-slot" => o.now_slot = Some(num(it.next(), &a) as u64),
+            "--print-lp-portfolios" => o.print_lp_portfolios = true,
+            "--print-matcher-ctx" => o.print_matcher_ctx = true,
             "--json" => o.json = true,
             "--no-matcher" => o.no_matcher = true,
             "--max-leverage-x100" => o.max_leverage_x100 = num(it.next(), &a) as u64,
@@ -130,6 +152,84 @@ fn parse() -> Opts {
         usage("--max-leverage-x100 must be > 0");
     }
     o
+}
+
+
+// ---- J4/J5 pure decision functions (evidence: ~/jobs-1209/job4-5-REPORT.md) ----
+
+/// kappa_eff cap of the rc23 depth rule, in bps of 10_000 (0.0253; J4 section 0 "N_cap" row).
+const J45_KAPPA_EFF_BPS: u128 = 253;
+/// Minimum matcher base spread + trading fee per side, bps (J5: 3x-vol SOL loses 1,266 bps/day at 20).
+const J45_MIN_SPREAD_PLUS_FEE_BPS: u64 = 35;
+/// Matcher ctx: trading_fee_bps u32 at CTX_VAMM_OFFSET + 48, base_spread_bps u32 at + 52
+/// (the matcher's own layout; same offsets j45/scripts/decode-markets.mts reads).
+const MATCHER_TRADING_FEE_AT: usize = MATCHER_CTX_VAMM_OFFSET + 48;
+const MATCHER_BASE_SPREAD_AT: usize = MATCHER_CTX_VAMM_OFFSET + 52;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DepthCap {
+    /// Not an AUTH_MARK market, or no depth source ever set, or the clamp is enforced.
+    NotApplicable,
+    /// C_m == 0: no LP, N_cap = 0.
+    NoLp,
+    /// C_m not supplied / not decodable.
+    CmUnknown,
+    Pass,
+    Fail,
+}
+
+/// J45-DEPTH-CAP decision. Amounts in e6 USD. `n_cap_usd_e6` = lambda * C_m (None = C_m unknown),
+/// `cap_depth_usd_e6` = the program's cap depth (0 when a depth source is set but nothing usable).
+/// Fails when N_cap > 0.0253 * depth, i.e. n_cap * 10_000 > 253 * depth.
+fn depth_cap_decision(auth_mark: bool, depth_set: bool, clamp: bool, n_cap_usd_e6: Option<u128>, cap_depth_usd_e6: u64) -> DepthCap {
+    if !auth_mark || !depth_set || clamp {
+        return DepthCap::NotApplicable;
+    }
+    match n_cap_usd_e6 {
+        None => DepthCap::CmUnknown,
+        Some(0) => DepthCap::NoLp,
+        Some(n) => {
+            if n.saturating_mul(10_000) > J45_KAPPA_EFF_BPS * cap_depth_usd_e6 as u128 {
+                DepthCap::Fail
+            } else {
+                DepthCap::Pass
+            }
+        }
+    }
+}
+
+/// J45-DEPTH-NONE: an AUTH_MARK market that never had a depth source (growth off counts as none).
+fn depth_none_decision(auth_mark: bool, depth_set: bool) -> bool {
+    auth_mark && !depth_set
+}
+
+/// J45-SPREAD: true (WARN) when spread + fee < 35 bps on an AUTH_MARK market.
+fn spread_low(auth_mark: bool, spread_bps: u64, fee_bps: u64) -> bool {
+    auth_mark && spread_bps.saturating_add(fee_bps) < J45_MIN_SPREAD_PLUS_FEE_BPS
+}
+
+/// J45-CAP-SLOT: seconds a 10% move takes at `cap` bps/slot, 2.5 slots/s: 1000 / (cap * 2.5).
+/// None when cap is 0 (no move possible / program refuses 0).
+fn secs_for_10pct(cap_bps_per_slot: u64) -> Option<f64> {
+    if cap_bps_per_slot == 0 {
+        None
+    } else {
+        Some(1000.0 / (cap_bps_per_slot as f64 * 2.5))
+    }
+}
+
+fn usd(e6: u128) -> String {
+    format!("${}.{:02}", e6 / 1_000_000, (e6 % 1_000_000) / 10_000)
+}
+
+/// Conservative LP equity (capital + min(pnl,0) + min(fee_credits,0), floored at 0), atoms.
+fn conservative_equity(capital: u128, pnl: i128, fee_credits: i128) -> u128 {
+    let e = capital as i128 + pnl.min(0) + fee_credits.min(0);
+    if e > 0 { e as u128 } else { 0 }
+}
+
+fn read_ctx_u32(c: &[u8], at: usize) -> Option<u64> {
+    c.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as u64)
 }
 
 fn oracle_mode_name(m: u8) -> &'static str {
@@ -194,6 +294,28 @@ fn main() {
         "this wrapper build has no fronting field: effective max_front_bps = 0 (devnet wave-1 requires 0)",
     );
 
+    let lp_files: std::collections::BTreeMap<usize, &String> = o.lp_portfolio.iter().map(|(i, p)| (*i, p)).collect();
+    if o.print_lp_portfolios {
+        for (i, asset) in group.assets.iter().enumerate() {
+            if asset.market_id == 0 {
+                continue;
+            }
+            if let Ok(v) = state::read_asset_vault_lp(&data, i) {
+                if v.vault_lp_portfolio != [0u8; 32] {
+                    println!("{i}={}", solana_program::pubkey::Pubkey::new_from_array(v.vault_lp_portfolio));
+                }
+            }
+        }
+        return;
+    }
+    if o.print_matcher_ctx {
+        for (i, p) in &o.lp_portfolio {
+            if let Some(cfg) = std::fs::read(p).ok().and_then(|b| state::read_portfolio_matcher_config(&b).ok()) {
+                println!("{i}={}", solana_program::pubkey::Pubkey::new_from_array(cfg.matcher_context));
+            }
+        }
+        return;
+    }
     let ctx_files: std::collections::BTreeMap<usize, &String> = o.matcher_ctx.iter().map(|(i, p)| (*i, p)).collect();
     let mut live_assets = 0usize;
     for (i, asset) in group.assets.iter().enumerate() {
@@ -272,6 +394,73 @@ fn main() {
             Ok(None) => r.add(&s, "tiers <= beta leverage", Verdict::Pass, "growth tiers off (IM governs)"),
             Err(e) => r.add(&s, "growth decode", Verdict::Fail, format!("{e:?}")),
         }
+
+        // ---- J4/J5 manipulation + toxic-flow checks (read-only; evidence ~/jobs-1209/job4-5-REPORT.md) ----
+        let auth_mark = prof.oracle_mode == ORACLE_MODE_AUTH_MARK;
+        let growth = state::read_asset_growth(&data, i, im).ok().flatten();
+        let depth_set = growth.as_ref().is_some_and(|g| growth_v19::depth_ever(g.depth_source) || growth_v19::depth_source_of(g.depth_source) != 0);
+        // J45-DEPTH-CAP (J4: profitable pump once N_cap > ~0.28*depth at 30 bps pool fee; rc23 caps at 0.0253 only on band markets).
+        if let Some(g) = growth.as_ref().filter(|_| auth_mark && depth_set) {
+            let now = o.now_slot.unwrap_or_else(|| g.depth_slot.max(g.depth_last_good_slot));
+            let fresh = growth_v19::fresh_depth_e6(g.depth_e6, g.depth_prev_e6, g.depth_slot, g.depth_source, now);
+            let tw_min = g.depth_tw_min_e6();
+            let fresh = growth_v19::usable_depth_e6(fresh, g.depth_last_good_e6, tw_min);
+            let cap_depth = growth_v19::cap_depth_e6(g.depth_source, fresh, g.depth_last_good_e6, g.depth_last_good_slot, now, tw_min);
+            let dec = growth_v19::collateral_decimals_of(g.collateral_decimals_p1) as u32;
+            // C_m in atoms -> e6 USD (collateral is a USD stablecoin; depth_e6 is e6 USD).
+            let c_m = lp_files.get(&i).and_then(|p| std::fs::read(p).ok()).and_then(|b| state::read_portfolio(&b).ok()).map(|pf| {
+                let atoms = conservative_equity(pf.capital.into(), pf.pnl.into(), pf.fee_credits.into());
+                if dec <= 6 { atoms * 10u128.pow(6 - dec) } else { atoms / 10u128.pow(dec - 6) }
+            });
+            // No vault-LP portfolio bound on the asset (pointer all zero) means no LP: C_m = 0.
+            let c_m = c_m.or_else(|| state::read_asset_vault_lp(&data, i).ok().filter(|v| v.vault_lp_portfolio == [0u8; 32]).map(|_| 0));
+            let n_cap = c_m.map(|c| c.saturating_mul(g.lambda_bps as u128) / 10_000);
+            let clamp = growth_v19::clamp_enforced_for(group.config.band_bps, g.r_gap_bps);
+            let depth_usd_e6 = cap_depth.unwrap_or(0);
+            let depth_note = if cap_depth.is_none() { " (source set but no usable depth: treated as 0)" } else { "" };
+            match depth_cap_decision(auth_mark, depth_set, clamp, n_cap, depth_usd_e6) {
+                DepthCap::Fail => r.add(&s, "J45-DEPTH-CAP", Verdict::Fail, format!(
+                    "off-band market: N_cap {} exceeds kappa_eff*depth {} (J4: profitable pump once N_cap > ~0.28*depth at 30 bps pool fee); depth {}{depth_note}, lambda {} bps, C_m {}, band_bps {}, clamp off",
+                    usd(n_cap.unwrap()), usd(depth_usd_e6 as u128 * J45_KAPPA_EFF_BPS / 10_000), usd(depth_usd_e6 as u128), g.lambda_bps, usd(c_m.unwrap()), group.config.band_bps)),
+                DepthCap::Pass => r.add(&s, "J45-DEPTH-CAP", Verdict::Pass, format!("N_cap {} <= kappa_eff*depth {} (depth {}{depth_note})", usd(n_cap.unwrap()), usd(depth_usd_e6 as u128 * J45_KAPPA_EFF_BPS / 10_000), usd(depth_usd_e6 as u128))),
+                DepthCap::NoLp => r.add(&s, "J45-DEPTH-CAP", Verdict::Pass, format!("no LP (C_m 0, N_cap $0.00); depth {}{depth_note}", usd(depth_usd_e6 as u128))),
+                DepthCap::CmUnknown => r.add(&s, "J45-DEPTH-CAP", Verdict::Warn, format!("C_m not decoded (no --lp-portfolio: it is the LP portfolio's equity, not in the market account), cannot compare N_cap to kappa_eff*depth {} (depth {}{depth_note})", usd(depth_usd_e6 as u128 * J45_KAPPA_EFF_BPS / 10_000), usd(depth_usd_e6 as u128))),
+                DepthCap::NotApplicable => r.add(&s, "J45-DEPTH-CAP", Verdict::Pass, format!("clamp enforced (band_bps {}, r_gap {}): the program caps N_cap at kappa_eff*depth", group.config.band_bps, g.r_gap_bps)),
+            }
+        } else {
+            let why = if !auth_mark { "not AUTH_MARK" } else { "no depth source ever set (see J45-DEPTH-NONE)" };
+            r.add(&s, "J45-DEPTH-CAP", Verdict::Pass, format!("n/a: {why}"));
+        }
+        // J45-DEPTH-NONE (J4: with no depth source OI is bounded only by LP capital).
+        if depth_none_decision(auth_mark, depth_set) {
+            r.add(&s, "J45-DEPTH-NONE", Verdict::Warn, "no depth cap; OI bounded only by LP capital - confirm source pool is deep and multi-venue");
+        } else {
+            r.add(&s, "J45-DEPTH-NONE", Verdict::Pass, if auth_mark { "depth source set" } else { "n/a: not AUTH_MARK" });
+        }
+        // J45-SPREAD (J5: keeper-priced market needs spread+fee >= 35 bps; 3x-vol SOL loses 1,266 bps/day at 20).
+        // Reads the matcher's base trading fee and base spread; the v2 block's adaptive fee_lo/fee_hi are not added.
+        if !auth_mark {
+            r.add(&s, "J45-SPREAD", Verdict::Pass, "n/a: not AUTH_MARK");
+        } else {
+            let ctx = ctx_files.get(&i).and_then(|p| std::fs::read(p).ok());
+            let decoded = ctx.as_ref().and_then(|c| {
+                let magic_ok = c.len() >= MATCHER_CTX_VAMM_OFFSET + 8
+                    && u64::from_le_bytes(c[MATCHER_CTX_VAMM_OFFSET..MATCHER_CTX_VAMM_OFFSET + 8].try_into().unwrap()) == MATCHER_MAGIC;
+                if !magic_ok { return None; }
+                Some((read_ctx_u32(c, MATCHER_BASE_SPREAD_AT)?, read_ctx_u32(c, MATCHER_TRADING_FEE_AT)?))
+            });
+            match decoded {
+                Some((sp, fee)) if spread_low(auth_mark, sp, fee) => r.add(&s, "J45-SPREAD", Verdict::Warn, format!("keeper-priced market: spread+fee {} bps < {J45_MIN_SPREAD_PLUS_FEE_BPS} (J5 3x-vol SOL loses 1,266 bps/day at 20); spread {sp} + fee {fee}", sp + fee)),
+                Some((sp, fee)) => r.add(&s, "J45-SPREAD", Verdict::Pass, format!("spread+fee {} bps >= {J45_MIN_SPREAD_PLUS_FEE_BPS}; spread {sp} + fee {fee}", sp + fee)),
+                None => r.add(&s, "J45-SPREAD", Verdict::Warn, "not decoded: no readable matcher ctx (no LP / no --matcher-ctx / bad magic); cannot check spread+fee >= 35 bps"),
+            }
+        }
+        // J45-CAP-SLOT (INFO, J4 section 0: the per-slot cap sets how long a pump must be held).
+        {
+            let cap = group.config.max_price_move_bps_per_slot;
+            let t = secs_for_10pct(cap).map_or("n/a".to_string(), |t| format!("{t:.0}"));
+            r.add(&s, "J45-CAP-SLOT", Verdict::Pass, format!("INFO max_price_move_bps_per_slot {cap}; a 10% move takes {t} s (10% / (cap*2.5 per s))"));
+        }
         // (8b) matcher context: mark age > 0.
         if o.no_matcher {
             r.add(&s, "matcher mark age > 0", Verdict::Warn, "skipped (--no-matcher)");
@@ -328,4 +517,68 @@ fn main() {
         println!("{}", if r.failed() { "PREFLIGHT: FAIL" } else { "PREFLIGHT: PASS" });
     }
     std::process::exit(if r.failed() { 1 } else { 0 });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const E6: u128 = 1_000_000;
+
+    #[test]
+    fn depth_cap_fails_above_kappa() {
+        // depth $1,000 -> limit $25.30; N_cap $25.31 fails, $25.30 passes.
+        assert_eq!(depth_cap_decision(true, true, false, Some(25_310_000), 1_000_000_000), DepthCap::Fail);
+        assert_eq!(depth_cap_decision(true, true, false, Some(25_300_000), 1_000_000_000), DepthCap::Pass);
+        // SOL-like: $1,250 LP vs $1,000 depth.
+        assert_eq!(depth_cap_decision(true, true, false, Some(1250 * E6), 1_000_000_000), DepthCap::Fail);
+    }
+
+    #[test]
+    fn depth_cap_edges() {
+        assert_eq!(depth_cap_decision(true, true, false, Some(0), 1_000_000_000), DepthCap::NoLp);
+        assert_eq!(depth_cap_decision(true, true, false, Some(0), 0), DepthCap::NoLp);
+        assert_eq!(depth_cap_decision(true, true, true, Some(1250 * E6), 1_000_000), DepthCap::NotApplicable); // clamp on
+        assert_eq!(depth_cap_decision(true, false, false, Some(1250 * E6), 0), DepthCap::NotApplicable); // never had depth
+        assert_eq!(depth_cap_decision(false, true, false, Some(1250 * E6), 1), DepthCap::NotApplicable); // not AUTH_MARK
+        assert_eq!(depth_cap_decision(true, true, false, None, 5), DepthCap::CmUnknown);
+        // depth 0 with any LP: fails.
+        assert_eq!(depth_cap_decision(true, true, false, Some(1), 0), DepthCap::Fail);
+        // no overflow at extremes.
+        assert_eq!(depth_cap_decision(true, true, false, Some(u128::MAX), u64::MAX), DepthCap::Fail);
+    }
+
+    #[test]
+    fn depth_none() {
+        assert!(depth_none_decision(true, false));
+        assert!(!depth_none_decision(true, true));
+        assert!(!depth_none_decision(false, false));
+    }
+
+    #[test]
+    fn spread_threshold() {
+        assert!(spread_low(true, 10, 10));
+        assert!(spread_low(true, 17, 17));
+        assert!(!spread_low(true, 18, 17));
+        assert!(!spread_low(true, 35, 0));
+        assert!(!spread_low(false, 0, 0));
+        assert!(spread_low(true, 0, 0));
+        assert!(!spread_low(true, u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn cap_slot_seconds() {
+        assert_eq!(secs_for_10pct(0), None);
+        assert_eq!(secs_for_10pct(1), Some(400.0));
+        assert_eq!(secs_for_10pct(4), Some(100.0));
+        assert_eq!(secs_for_10pct(10_000), Some(0.04));
+    }
+
+    #[test]
+    fn equity_and_usd() {
+        assert_eq!(conservative_equity(100, -30, -20), 50);
+        assert_eq!(conservative_equity(100, 50, 5), 100);
+        assert_eq!(conservative_equity(10, -30, 0), 0);
+        assert_eq!(usd(1_250_043_800), "$1250.04");
+    }
 }
