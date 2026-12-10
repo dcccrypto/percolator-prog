@@ -22682,7 +22682,7 @@ pub mod processor {
         Ok(())
     }
 
-        /// audit3 F2-1: tag 9's deposits-only ceiling raise (same condition, checked add) for an
+    /// audit3 F2-1: tag 9's deposits-only ceiling raise (same condition, checked add) for an
     /// asset-0 `TopUpInsuranceDomain`. No-op when the policy is not armed.
     #[inline(never)]
     fn raise_insurance_deposit_ceiling(market_ai: &AccountInfo, amount: u128) -> ProgramResult {
@@ -22701,7 +22701,7 @@ pub mod processor {
         state::write_wrapper_config(&mut data, &cfg)
     }
 
-fn backing_domain_parts_view(
+    fn backing_domain_parts_view(
         group: &state::MarketViewMutV16<'_>,
         domain: usize,
     ) -> Result<(SourceCreditStateV16, percolator::BackingBucketV16), ProgramError> {

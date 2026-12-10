@@ -354,12 +354,9 @@ fn activate_ix(
 }
 
 fn retire_ix(market: &TestAccount, asset_index: u16, now_slot: u64) -> Instruction {
-    let (current_market_id, _next) = state::read_asset_lifecycle_generation_preflight(
-        &market.data,
-        asset_index as usize,
-        false,
-    )
-    .unwrap_or((0, 0));
+    let (current_market_id, _next) =
+        state::read_asset_lifecycle_generation_preflight(&market.data, asset_index as usize, false)
+            .unwrap_or((0, 0));
     Instruction::UpdateAssetLifecycle {
         market_id: current_market_id,
         action: processor::ASSET_ACTION_RETIRE,
@@ -392,9 +389,12 @@ fn withdraw_creator_fee(
         Instruction::WithdrawCreatorFee {
             amount,
             asset_index,
-            authority_epoch: state::read_asset_control_sequences(&market.data, asset_index as usize)
-                .unwrap()
-                .authority_epoch,
+            authority_epoch: state::read_asset_control_sequences(
+                &market.data,
+                asset_index as usize,
+            )
+            .unwrap()
+            .authority_epoch,
         },
         &mut [
             authority,
@@ -452,7 +452,10 @@ fn retire_nonzero_asset_keeps_creator_fee_pot_owed() {
     let mut carol = TestAccount::new(Pubkey::new_unique(), Pubkey::new_unique(), 0).signer();
     seed_carol_pot(&mut market, carol.key, carol.key.to_bytes());
     let owed_before = owed_fee_legs(&market);
-    assert_eq!(owed_before, 100, "fixture: Carol's pot is the only owed leg");
+    assert_eq!(
+        owed_before, 100,
+        "fixture: Carol's pot is the only owed leg"
+    );
 
     // 1. RETIRE with a claimable pot is refused and changes nothing.
     let snapshot = market.data.clone();
@@ -461,7 +464,10 @@ fn retire_nonzero_asset_keeps_creator_fee_pot_owed() {
         Err(ProgramError::Custom(140)),
         "RETIRE must refuse while the asset's creator pot is claimable"
     );
-    assert_eq!(market.data, snapshot, "a refused RETIRE must not touch the market");
+    assert_eq!(
+        market.data, snapshot,
+        "a refused RETIRE must not touch the market"
+    );
     assert_eq!(owed_fee_legs(&market), owed_before);
 
     // 2. Carol's tag 90 claim pays the whole pot out of insurance and the vault.
@@ -471,14 +477,28 @@ fn retire_nonzero_asset_keeps_creator_fee_pot_owed() {
     withdraw_creator_fee(&mut carol, &mut market, mint, 1, 100)
         .expect("Carol claims her asset-1 creator pot");
     assert_eq!(
-        state::read_asset_oracle_profile(&market.data, 1).unwrap().creator_fee_claimable_atoms,
+        state::read_asset_oracle_profile(&market.data, 1)
+            .unwrap()
+            .creator_fee_claimable_atoms,
         0,
         "the pot is fully debited"
     );
     let (_, g1) = state::read_market(&market.data).unwrap();
-    assert_eq!(g1.insurance, g0.insurance - 100, "claim debits insurance by the pot");
-    assert_eq!(g1.vault, g0.vault - 100, "claim debits the vault by the pot");
-    assert_eq!(owed_fee_legs(&market), 0, "owed legs fall by exactly what was paid");
+    assert_eq!(
+        g1.insurance,
+        g0.insurance - 100,
+        "claim debits insurance by the pot"
+    );
+    assert_eq!(
+        g1.vault,
+        g0.vault - 100,
+        "claim debits the vault by the pot"
+    );
+    assert_eq!(
+        owed_fee_legs(&market),
+        0,
+        "owed legs fall by exactly what was paid"
+    );
 
     // 3. With the pot claimed RETIRE succeeds; nothing owed is erased (owed legs stay 0 and
     //    insurance still covers them).
@@ -509,13 +529,23 @@ fn retire_orphaned_creator_pot_rebooks_to_protocol_leg() {
         .expect("an orphaned pot must not block RETIRE");
     let (cfg1, g1) = state::read_market(&market.data).unwrap();
     assert_eq!(g1.assets[1].lifecycle, AssetLifecycleV16::Retired);
-    assert_eq!(g1.insurance, 10_000, "the 100 atoms are still inside insurance");
+    assert_eq!(
+        g1.insurance, 10_000,
+        "the 100 atoms are still inside insurance"
+    );
     assert_eq!(
         state::read_asset_oracle_profile(&market.data, 1)
             .unwrap()
             .creator_fee_claimable_atoms,
         0
     );
-    assert_eq!(cfg1.protocol_fee_accrued_atoms, cfg0.protocol_fee_accrued_atoms + 100);
-    assert_eq!(owed_fee_legs(&market), owed_before, "owed legs unchanged: nothing erased");
+    assert_eq!(
+        cfg1.protocol_fee_accrued_atoms,
+        cfg0.protocol_fee_accrued_atoms + 100
+    );
+    assert_eq!(
+        owed_fee_legs(&market),
+        owed_before,
+        "owed legs unchanged: nothing erased"
+    );
 }
