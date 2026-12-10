@@ -31003,6 +31003,20 @@ pub mod processor {
             if next_mark == 0 || next_mark > percolator::MAX_ORACLE_PRICE {
                 return Err(PercolatorError::OracleInvalid.into());
             }
+            // PORT upstream f6d0bc57 (INV-045, catch-up after idle slots): a changed target on an
+            // exposed asset more than one window behind waits until a crank has accrued the older
+            // slots toward the target in force; the pusher may crank first in the same transaction.
+            if next_mark
+                != group.markets[asset_index_usize]
+                    .engine
+                    .asset
+                    .raw_oracle_target_price
+                    .get()
+                && asset_has_effective_open_interest_view(&group, asset_index_usize)
+                && !asset_accrual_within_one_window_view(&group, asset_index_usize, authenticated_slot)
+            {
+                return Err(PercolatorError::EngineStale.into());
+            }
             // FIX (ADOPT upstream 06192caa, adapted): record the mark transition
             // in the funding checkpoint BEFORE committing it as the live
             // `mark_ewma_e6` -- a push that lands ahead of the engine's own
@@ -31388,6 +31402,20 @@ pub mod processor {
                 ControlSequenceLane::OracleObservation,
                 observation_sequence,
             )?;
+            // PORT upstream f6d0bc57 (INV-045, catch-up after idle slots): a changed target on an
+            // exposed asset more than one window behind waits until a crank has accrued the older
+            // slots toward the target in force; the pusher may crank first in the same transaction.
+            if mark_e6
+                != group.markets[asset_index_usize]
+                    .engine
+                    .asset
+                    .raw_oracle_target_price
+                    .get()
+                && asset_has_effective_open_interest_view(&group, asset_index_usize)
+                && !asset_accrual_within_one_window_view(&group, asset_index_usize, authenticated_slot)
+            {
+                return Err(PercolatorError::EngineStale.into());
+            }
             // FIX (ADOPT upstream 06192caa, adapted): same non-retroactive
             // checkpoint recording as `handle_push_ewma_mark` above.
             if mark_e6 != profile.mark_ewma_e6 {
@@ -51379,6 +51407,32 @@ pub mod processor {
         Ok((target, fresh_oracle_read))
     }
 
+    /// PORT upstream f6d0bc57 (INV-045): true when the asset's accrual is at most one window
+    /// (`max_accrual_dt_slots`) behind `now_slot` (or ahead of it). A changed target that nobody
+    /// pays for (an authority push, an EWMA push, the crank's own reading) may reach back at most
+    /// one window; one window of movement is what the solvency envelope sizes maintenance for.
+    fn asset_accrual_within_one_window_view(
+        group: &state::MarketViewMutV16<'_>,
+        asset_index: usize,
+        now_slot: u64,
+    ) -> bool {
+        let window = group.header.config.max_accrual_dt_slots.get();
+        group.markets.get(asset_index).is_some_and(|market| {
+            now_slot
+                .checked_sub(market.engine.asset.slot_last.get())
+                .map_or(true, |lag| lag <= window)
+        })
+    }
+
+    fn asset_has_effective_open_interest_view(
+        group: &state::MarketViewMutV16<'_>,
+        asset_index: usize,
+    ) -> bool {
+        group.markets.get(asset_index).is_some_and(|market| {
+            market.engine.asset.oi_eff_long_q.get() != 0 || market.engine.asset.oi_eff_short_q.get() != 0
+        })
+    }
+
     /// One crank observation of `asset_index`: read the target, move the price toward it and
     /// accrue the asset to `now_slot` (bounded per call). Shared by the permissionless crank
     /// (the price path liquidation uses) and the ADL / settle-rent refresh.
@@ -51408,7 +51462,7 @@ pub mod processor {
         now_unix_ts: i64,
         oracle_accounts: &[AccountInfo],
     ) -> Result<(percolator::AccrueAssetOutcomeV16, AutoCrankObservationV16), ProgramError> {
-        let (target, fresh_oracle_read) = hybrid_target_for_crank_view(
+        let (mut target, mut fresh_oracle_read) = hybrid_target_for_crank_view(
             cfg,
             profile,
             group,
@@ -51417,6 +51471,25 @@ pub mod processor {
             now_unix_ts,
             oracle_accounts,
         )?;
+        // PORT upstream f6d0bc57 (INV-045, catch-up after idle slots): on an exposed asset more
+        // than one window behind, a changed target waits. This crank accrues toward the target in
+        // force (each call accrues at most one window, `asset_segment_dt_view`); the reading is not
+        // consumed (a hybrid re-reads the same price; auth/EWMA marks keep `mark_ewma_e6`), so a
+        // later crank at most one window behind applies it to that last window only.
+        let staged_target = group.markets[asset_index]
+            .engine
+            .asset
+            .raw_oracle_target_price
+            .get();
+        if staged_target != 0
+            && target != staged_target
+            && asset_has_effective_open_interest_view(group, asset_index)
+            && !asset_accrual_within_one_window_view(group, asset_index, now_slot)
+        {
+            target = staged_target;
+            fresh_oracle_read = false;
+            profile.oracle_target_price_e6 = staged_target;
+        }
         let asset = group.markets[asset_index].engine.asset;
         let asset_slot = asset.slot_last.get();
         let current = asset.effective_price.get();
