@@ -1024,6 +1024,11 @@ impl CrosscutEnv {
                     true,
                 )
                 .expect("accrue");
+            // INV-045: this accrual stands in for a real oracle push + crank, and a push moves the
+            // target in force; otherwise the later crank holds the new price back as a changed
+            // target on an asset more than one window behind.
+            group.markets[CROSSCUT_ASSET as usize].engine.asset.raw_oracle_target_price =
+                percolator::V16PodU64::new(effective_price);
         }
         self.svm.set_account(self.market, acct).unwrap();
     }
