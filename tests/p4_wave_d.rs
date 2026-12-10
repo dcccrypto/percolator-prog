@@ -1901,6 +1901,7 @@ fn g9_restore_repays_backstop_first() {
         let m = MARK.with(|c| c.get()) * 80 / 100;
         MARK.with(|c| c.set(m.max(PRICE / 4)));
         w.push(m.max(PRICE / 4));
+        w.env.crank_bystander(0); // INV-045: apply the new target within the window (bystander, no dispatch of the scenario's accounts)
         let lp = w.lp;
         w.catch_up(&[tp, lp], 30);
     }
@@ -2303,6 +2304,7 @@ fn xprog_insurance_loss_spreads_pro_rata_over_stakers_and_classes() {
         let m = MARK.with(|c| c.get()) * 124 / 100;
         MARK.with(|c| c.set(m));
         w.push(m);
+        w.env.crank_bystander(0); // INV-045: apply the new target within the window (bystander, no dispatch of the scenario's accounts)
         w.catch_up(&[tp_xp2], 30);
     }
     let (l0, d0, sup0) = pool_view(&w, &p);
@@ -2400,6 +2402,7 @@ fn g9_resolved_settle_repays_backstop_first() {
         let m = MARK.with(|c| c.get()) * 80 / 100;
         MARK.with(|c| c.set(m.max(PRICE / 4)));
         w.push(m.max(PRICE / 4));
+        w.env.crank_bystander(0); // INV-045: apply the new target within the window (bystander, no dispatch of the scenario's accounts)
         let lp = w.lp;
         w.catch_up(&[tp, lp], 30);
     }
@@ -2616,6 +2619,7 @@ fn sec_d7_junior_only_vault_never_g9() {
         let m = MARK.with(|c| c.get()) * 124 / 100;
         MARK.with(|c| c.set(m));
         w.push(m);
+        w.env.crank_bystander(0); // INV-045: apply the new target within the window (bystander, no dispatch of the scenario's accounts)
         w.catch_up(&[tp], 30);
     }
     seed_units(&mut w, 20_000_000);
@@ -2730,6 +2734,7 @@ fn w4_restore_from_positioned_lp() {
         let m = MARK.with(|c| c.get()) * 80 / 100;
         MARK.with(|c| c.set(m.max(PRICE / 4)));
         w.push(m.max(PRICE / 4));
+        w.env.crank_bystander(0); // INV-045: apply the new target within the window (bystander, no dispatch of the scenario's accounts)
         let lp = w.lp;
         w.catch_up(&[tp, lp], 30);
     }
@@ -3184,6 +3189,7 @@ fn sec2_g9_dust_seniors_epochs() {
             let m = MARK.with(|c| c.get()) * 124 / 100;
             MARK.with(|c| c.set(m));
             w.push(m);
+            w.env.crank_bystander(0); // INV-045: apply the new target within the window (bystander, no dispatch of the scenario's accounts)
             let lp = w.lp;
             w.catch_up(&[tp, lp], 30);
         }
@@ -3233,6 +3239,7 @@ fn r6_restore_leaves_im_buffer() {
         let m = MARK.with(|c| c.get()) * 80 / 100;
         MARK.with(|c| c.set(m.max(PRICE / 4)));
         w.push(m.max(PRICE / 4));
+        w.env.crank_bystander(0); // INV-045: apply the new target within the window (bystander, no dispatch of the scenario's accounts)
         let lp = w.lp;
         w.catch_up(&[tp, lp], 30);
     }

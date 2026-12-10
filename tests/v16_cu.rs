@@ -2570,7 +2570,7 @@ impl V16CuEnv {
     /// the asset to within one window first (one crank call accrues at most one window).
     fn crank_asset_before_push(&mut self, asset_index: u16, now_slot: u64) {
         let now_slot = now_slot.min(self.svm.get_sysvar::<Clock>().slot);
-        for _ in 0..4_096 {
+        for _ in 0..50_000 {
             let group = self.market_state().1;
             let window = group.config.max_accrual_dt_slots;
             let asset = group.assets[asset_index as usize];
