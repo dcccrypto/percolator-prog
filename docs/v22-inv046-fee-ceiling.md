@@ -192,7 +192,7 @@ That closes departures 2-5. The floor removal (9aa74ea0) is the top item, becaus
 exit cost above. The forced-close note can go in the same PR. (Round 2's option (B), "refuse for
 good", is withdrawn: the clamp is in.)
 
-## Landing order with percolator-prog#831
+## Landing order with percolator-prog#831 (DONE: #831 merged as e44d73ee; merged into #836, `trade_nocpi_at` signs the market max, dev_gate_stale_open 31/31 on the combined tree)
 
 #831 (stale-open guard, OracleStaleOpen 140) is open on the same base; its head is 2144f7d9 as of
 8 Dec ~17:15 London (it was 8704fbd1 in round 2), with its own council rounds running. Measured on a
