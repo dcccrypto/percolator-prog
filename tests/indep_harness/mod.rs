@@ -372,6 +372,9 @@ pub struct V16CuEnv {
     pub portfolio_account_len: usize,
     /// Portfolios created on this market (in order); INV-045 catch-up cranks try them in turn.
     pub created_portfolios: Vec<Pubkey>,
+    /// When set, the INV-045 catch-up cranks go through this (flat, bystander) portfolio only, so a
+    /// scenario's own accounts are not dispatched (settled/liquidated) by the helper.
+    pub crank_via: Option<Pubkey>,
 }
 
 #[derive(Clone, Copy)]
@@ -622,6 +625,7 @@ impl V16CuEnv {
             vault,
             vault_authority,
             created_portfolios: Vec::new(),
+            crank_via: None,
             portfolio_account_len: state::portfolio_account_len_for_market_slots(
                 params.max_portfolio_assets as usize,
             )
@@ -2509,7 +2513,11 @@ impl V16CuEnv {
                 return;
             }
             let mut advanced = false;
-            for portfolio in self.created_portfolios.clone() {
+            let candidates = match self.crank_via {
+                Some(p) => vec![p],
+                None => self.created_portfolios.clone(),
+            };
+            for portfolio in candidates {
                 if self.svm.get_account(&portfolio).map_or(true, |a| a.data.is_empty()) {
                     continue;
                 }
@@ -2587,6 +2595,25 @@ impl V16CuEnv {
         if self.market_state().1.assets[asset_index as usize].raw_oracle_target_price != mark_e6 {
             self.crank_asset_before_push(asset_index, now_slot);
         }
+    }
+
+    /// One crank of the asset through the bystander portfolio set in `crank_via` (errors ignored: a
+    /// current asset answers NonProgress). Applies a freshly pushed target within the window.
+    pub fn crank_bystander(&mut self, asset_index: u16) {
+        let Some(portfolio) = self.crank_via else { return };
+        self.svm.expire_blockhash();
+        let hint = vec![CrankObservationHint { asset_index, oracle_accounts: 0 }];
+        let now_slot = self.svm.get_sysvar::<Clock>().slot;
+        let _ = self.send(
+            ProgInstruction::PermissionlessCrank { now_slot, observations: hint },
+            vec![
+                AccountMeta::new(self.payer.pubkey(), true),
+                AccountMeta::new(self.market, false),
+                AccountMeta::new(portfolio, false),
+            ],
+            &[],
+        );
+        self.svm.expire_blockhash();
     }
 
     pub fn push_ewma_mark_with_cu(&mut self, now_slot: u64, mark_e6: u64) -> u64 {
