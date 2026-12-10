@@ -12898,6 +12898,50 @@ pub mod oracle_v16 {
         Ok(e6 as u64)
     }
 
+    /// jobgate (round 2): the Pyth price as an e6 RANGE `[floor((price - conf) e6), ceil((price + conf) e6)]`,
+    /// with every check of `read_pyth_price_e12` (owner, discriminator, FULL verification, feed id,
+    /// staleness, `conf_bps` filter, exponent). Used by the spot gate's WSOL conversion so the Pyth
+    /// confidence WIDENS the spot range outward (the gate needs the whole range in band, so a wider
+    /// range can only refuse). `Err` when the low end is not positive.
+    pub fn read_pyth_price_conf_range_e6(
+        price_ai: &AccountInfo,
+        expected_feed_id: &[u8; 32],
+        now_unix_ts: i64,
+        max_staleness_secs: u64,
+        conf_bps: u16,
+    ) -> Result<(u64, u64), ProgramError> {
+        let (price_e12, _) =
+            read_pyth_price_e12(price_ai, expected_feed_id, now_unix_ts, max_staleness_secs, conf_bps)?;
+        let data = price_ai.try_borrow_data()?;
+        let msg = <PriceFeedMessage as BorshDeserialize>::deserialize(
+            &mut &data[OFF_PRICE_FEED_MESSAGE..],
+        )
+        .map_err(|_| PercolatorError::OracleInvalid)?;
+        // conf at e12, rounded UP (the exponent was range-checked by read_pyth_price_e12).
+        let scale = msg.exponent + 12;
+        let conf = msg.conf as u128;
+        let conf_e12 = if scale >= 0 {
+            conf.checked_mul(10u128.pow(scale as u32))
+                .ok_or(PercolatorError::EngineArithmeticOverflow)?
+        } else {
+            let d = 10u128.pow((-scale) as u32);
+            conf / d + u128::from(conf % d != 0)
+        };
+        let lo_e12 = price_e12.checked_sub(conf_e12).ok_or(PercolatorError::OracleInvalid)?;
+        // + 1 e12 unit when the price itself was floored (negative scale): the high end stays >= the
+        // exact `price + conf`.
+        let hi_e12 = price_e12
+            .checked_add(conf_e12)
+            .and_then(|x| x.checked_add(u128::from(scale < 0)))
+            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+        let lo = lo_e12 / LEG_E12_PER_E6;
+        let hi = hi_e12 / LEG_E12_PER_E6 + u128::from(hi_e12 % LEG_E12_PER_E6 != 0);
+        if lo == 0 || hi > u64::MAX as u128 {
+            return Err(PercolatorError::OracleInvalid.into());
+        }
+        Ok((lo as u64, hi as u64))
+    }
+
     pub fn read_pyth_price_e6(
         price_ai: &AccountInfo,
         expected_feed_id: &[u8; 32],
@@ -42592,6 +42636,21 @@ pub mod processor {
     /// pinned pool's claim PDA `["pool_claim", pool]` (w; created for this market, refused if another
     /// market holds it) and, when the pin moves to a different pool, `[11]` the old pool's claim (w;
     /// released). op 0 takes `[5]` the pinned pool's claim (w; released, rent to the UA).
+    ///
+    /// jobgate round 2 (same-tx sandwich, council gate-840): the spot gate reads the pool's LIVE
+    /// reserves, so an attacker can swap the pinned pool to the band edge, open, and swap back in
+    /// one transaction. What makes that lose is the kappa*depth cap against the pool's swap fee:
+    /// the open is at most `N_cap = kappa_eff * D2` (0.0253 * D2, D2 ~ R / 101.5 on a CPMM), so it
+    /// gains at most `N_cap * gap`, while the round trip pays about `f * R * (gap - g)` in pool
+    /// fees (a fee-less CPMM round trip at the same reserves is lossless). It loses whenever
+    /// `f > ~2.5 bps` (0.0253 / 101.5); tests/jobgate_open_gate.rs
+    /// `gate_same_tx_sandwich_loses_at_n_cap` prices it end to end at 25 and 5 bps. The fee is NOT
+    /// checked here because this instruction cannot read it: neither a Raydium CPMM `PoolState`
+    /// nor a PumpSwap `Pool` stores its fee (CPMM: `AmmConfig.trade_fee_rate`, a separate account;
+    /// PumpSwap: `GlobalConfig` plus the fee program's market-cap tiers), none of those accounts
+    /// is in this instruction's list, and the AMM admin can change them after the pin, so a
+    /// pin-time check would not bind anyway. The floor is an operator rule (release checklist
+    /// "#840 pre-deploy"): never pin a pool whose total swap fee can fall below 3 bps.
     #[inline(never)]
     fn handle_set_depth_source<'a>(
         program_id: &Pubkey,
@@ -51415,14 +51474,16 @@ pub mod processor {
         let r = ds::pool_spot_reserves(kind, &pool_data, amounts)?;
         let base_lot_exp = pin.base_decimals as i32 + lot_exp as i32;
         let (conv, exp10) = if pin.quote_mint == collateral_mint {
-            (1u64, base_lot_exp)
+            ((1u64, 1u64), base_lot_exp)
         } else if pin.quote_mint == ds::WSOL_MINT {
             let pyth = accs.get(3)?;
             if *pyth.key != ds::PYTH_SOL_USD_PUSH_FEED {
                 return None;
             }
             let now = Clock::get().ok()?.unix_timestamp;
-            let (sol_usd_e6, _) = oracle_v16::read_pyth_price_e6(
+            // round 2: SOL/USD as the range price -/+ conf (rounded outward), so the Pyth
+            // confidence widens the spot range and can only refuse an open.
+            let sol_usd_e6 = oracle_v16::read_pyth_price_conf_range_e6(
                 pyth,
                 &ds::PYTH_SOL_USD_FEED_ID,
                 now,
