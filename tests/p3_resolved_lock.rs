@@ -520,6 +520,7 @@ impl World {
         }
         let owner = self.owners[u].insecure_clone();
         let red = state::derive_lp_redemption(&self.env.program_id, &reg, &owner.pubkey()).0;
+        let __x76 = exit_cap_accts::extra(&self.env.svm, &self.env.program_id, &reg);
         self.send(
             ProgInstruction::RequestRedeemLpSharesV22 { shares, min_payout_atoms: 1, keeper_ok: 0 },
             vec![
@@ -531,7 +532,7 @@ impl World {
                 AccountMeta::new(red, false),
                 AccountMeta::new_readonly(spl_token::ID, false),
                 AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
-            ],
+            ].into_iter().chain(__x76).collect::<Vec<_>>(),
             &[&owner],
         )?;
         self.do_lp_execute(u)
@@ -6333,3 +6334,5 @@ fn vpg_p2_1_halted_payout_ledger_fails_the_exits_closed() {
     assert!(r102.is_err(), "102 fails closed on a halted payout ledger");
     assert_eq!(w.env.svm.get_account(&w.env.market).unwrap().data, before, "nothing moved");
 }
+
+mod exit_cap_accts;

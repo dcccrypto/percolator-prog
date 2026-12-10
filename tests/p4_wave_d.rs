@@ -226,6 +226,7 @@ impl P3 {
 
     fn request_redeem(&mut self, who: &Keypair, ata: Pubkey, shares: u128) -> Result<u64, String> {
         let red = state::derive_lp_redemption(&self.env.program_id, &self.registry, &who.pubkey()).0;
+        let __x76 = exit_cap_accts::extra(&self.env.svm, &self.env.program_id, &self.registry);
         let metas = vec![
             AccountMeta::new(who.pubkey(), true),
             AccountMeta::new(self.registry, false),
@@ -235,7 +236,7 @@ impl P3 {
             AccountMeta::new(red, false),
             AccountMeta::new_readonly(spl_token::ID, false),
             AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
-        ];
+        ].into_iter().chain(__x76).collect::<Vec<_>>();
         let r = self.send(ProgInstruction::RequestRedeemLpSharesV22 { shares, min_payout_atoms: 1, keeper_ok: 0 }, metas, &[who]);
         if r.is_ok() { bound_cooldown_note(&self.env.svm); }
         r
@@ -4361,3 +4362,5 @@ fn gh_654_bad_debt_recredit_is_shared_pro_rata_in_either_order() {
     assert_eq!(seen[0], seen[1], "same payout and creator share in either order");
 }
 
+
+mod exit_cap_accts;

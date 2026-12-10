@@ -556,6 +556,7 @@ fn request(env: &mut Env, v: &Vault, shares: u128) {
     let payer = env.payer.insecure_clone();
     let (escrow, _) = derive_lp_escrow(&env.program_id, &env.market);
     let (redemption, _) = derive_lp_redemption(&env.program_id, &v.registry, &lp.pubkey());
+    let __x76 = exit_cap_accts::extra(&env.svm, &env.program_id, &v.registry);
     send(
         &mut env.svm,
         env.program_id,
@@ -570,7 +571,7 @@ fn request(env: &mut Env, v: &Vault, shares: u128) {
             AccountMeta::new(redemption, false),
             AccountMeta::new_readonly(spl_token::ID, false),
             AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
-        ],
+        ].into_iter().chain(__x76).collect::<Vec<_>>(),
         &[&lp],
     )
     .expect("request redeem");
@@ -1318,14 +1319,19 @@ fn s1_18_legacy_floorless_request_is_refused_on_chain() {
     assert!(e.contains("InvalidInstructionData"), "decode refusal, got {e}");
     assert!(env.svm.get_account(&redemption).map_or(true, |a| a.data.is_empty()), "no request account created");
     assert_eq!(token_amount(&env.svm, v.lp_ata), lp_before, "no shares escrowed");
+    let __x76 = exit_cap_accts::extra(&env.svm, &env.program_id, &v.registry);
     send(
         &mut env.svm,
         env.program_id,
         &payer,
         ProgInstruction::RequestRedeemLpSharesV22 { shares, min_payout_atoms: 1, keeper_ok: 0 },
-        metas,
+        metas.into_iter().chain(__x76).collect(),
         &[&lp],
     )
     .expect("the floored form is accepted");
-    assert_eq!(env.svm.get_account(&redemption).unwrap().data.len(), state::lp_redemption_v22_account_len());
+    // audit2/upstream exit cap: a Live request on a cooldown vault also carries the v2.3 exit-cap
+    // extension, so the account is the v2.3 length (v2.2 extension + 16 bytes).
+    assert_eq!(env.svm.get_account(&redemption).unwrap().data.len(), state::lp_redemption_v23_account_len());
 }
+
+mod exit_cap_accts;

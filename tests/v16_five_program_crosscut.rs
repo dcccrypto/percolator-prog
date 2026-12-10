@@ -1176,6 +1176,7 @@ impl CrosscutEnv {
         lp_ata: Pubkey,
         lp_amount: u128,
     ) {
+        let __x76 = exit_cap_accts::extra(&self.svm, &self.program_id, &self.lp_registry);
         let wix = Instruction {
             program_id: self.program_id,
             accounts: vec![
@@ -1187,7 +1188,7 @@ impl CrosscutEnv {
                 AccountMeta::new(redemption, false),
                 AccountMeta::new_readonly(spl_token_classic_id(), false),
                 AccountMeta::new_readonly(system_program::ID, false),
-            ],
+            ].into_iter().chain(__x76).collect::<Vec<_>>(),
             // v17: RequestRedeemLpShares field renamed lp_amount → shares.
             data: ProgInstruction::RequestRedeemLpSharesV22 { shares: lp_amount, min_payout_atoms: 1, keeper_ok: 0 }.encode(),
         };
@@ -4595,3 +4596,5 @@ fn afr4_single_asset_unsigned_module_key_settle_refused_then_creator_escapes() {
     assert_eq!(env.token_amount(env.vault), 0);
     assert!(env.af_frozen());
 }
+
+mod exit_cap_accts;

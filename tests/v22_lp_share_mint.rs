@@ -468,6 +468,7 @@ fn try_redeem(env: &mut Env, d: &Depositor, shares: u128) -> Result<u64, String>
     let pid = env.program_id;
     let payer = env.payer.insecure_clone();
     let kp = d.kp.insecure_clone();
+    let __x76 = exit_cap_accts::extra(&env.svm, &env.program_id, &env.registry);
     send(
         &mut env.svm,
         pid,
@@ -483,7 +484,7 @@ fn try_redeem(env: &mut Env, d: &Depositor, shares: u128) -> Result<u64, String>
                 AccountMeta::new(d.redemption, false),
                 AccountMeta::new_readonly(spl_token::ID, false),
                 AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
-            ],
+            ].into_iter().chain(__x76).collect::<Vec<_>>(),
         )],
         &[&kp],
     )?;
@@ -1777,3 +1778,5 @@ fn print_tag_74_compute_units() {
     }
     FIXED_MARKET.with(|c| c.set(None));
 }
+
+mod exit_cap_accts;

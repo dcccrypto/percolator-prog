@@ -1026,6 +1026,7 @@ impl Env {
 
     fn earn_request(&mut self, d: &Depositor, shares: u128) {
         let kp = d.kp.insecure_clone();
+        let __x76 = exit_cap_accts::extra(&self.svm, &self.pid, &self.registry);
         self.send(
             ProgInstruction::RequestRedeemLpSharesV22 { shares, min_payout_atoms: 1, keeper_ok: 0 },
             vec![
@@ -1037,7 +1038,7 @@ impl Env {
                 AccountMeta::new(d.redemption, false),
                 AccountMeta::new_readonly(spl_token::ID, false),
                 AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
-            ],
+            ].into_iter().chain(__x76).collect::<Vec<_>>(),
             &[&kp],
         )
         .expect("request redeem");
@@ -7830,3 +7831,5 @@ fn issue749_settle_resolved_junior_payout_is_primary_mint_unless_the_junior_sign
     err_has(&stranger, PercolatorError::InvalidMint);
     run(true).expect("the junior owner, signing, may name the secondary mint");
 }
+
+mod exit_cap_accts;

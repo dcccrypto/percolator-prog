@@ -243,6 +243,7 @@ impl P3 {
 
     fn request_redeem(&mut self, who: &Keypair, ata: Pubkey, shares: u128) -> Result<u64, String> {
         let red = state::derive_lp_redemption(&self.env.program_id, &self.registry, &who.pubkey()).0;
+        let __x76 = exit_cap_accts::extra(&self.env.svm, &self.env.program_id, &self.registry);
         let metas = vec![
             AccountMeta::new(who.pubkey(), true),
             AccountMeta::new(self.registry, false),
@@ -252,7 +253,7 @@ impl P3 {
             AccountMeta::new(red, false),
             AccountMeta::new_readonly(spl_token::ID, false),
             AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
-        ];
+        ].into_iter().chain(__x76).collect::<Vec<_>>();
         let r = self.send(ProgInstruction::RequestRedeemLpSharesV22 { shares, min_payout_atoms: 1, keeper_ok: 0 }, metas, &[who]);
         if r.is_ok() { bound_cooldown_note(&self.env.svm); }
         r
@@ -3468,3 +3469,5 @@ fn s1_5_tag100_relabels_the_residual_before_converting_the_vault_lp_claim() {
     assert!(gain + 1 >= face, "SECURITY (S1-5): a third-party tag 100 converted the vault LP's claim at a haircut: face {face}, credited {gain}");
     assert!(s15_residual(&w) < residual, "the residual was relabelled into the pot");
 }
+
+mod exit_cap_accts;

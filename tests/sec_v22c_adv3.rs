@@ -1060,6 +1060,7 @@ impl Env {
 
     fn earn_request(&mut self, d: &Depositor, shares: u128) {
         let kp = d.kp.insecure_clone();
+        let __x76 = exit_cap_accts::extra(&self.svm, &self.pid, &self.registry);
         self.send(
             ProgInstruction::RequestRedeemLpSharesV22 { shares, min_payout_atoms: 1, keeper_ok: 0 },
             vec![
@@ -1071,7 +1072,7 @@ impl Env {
                 AccountMeta::new(d.redemption, false),
                 AccountMeta::new_readonly(spl_token::ID, false),
                 AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
-            ],
+            ].into_iter().chain(__x76).collect::<Vec<_>>(),
             &[&kp],
         )
         .expect("request redeem");
@@ -3093,3 +3094,5 @@ fn settle_expect(tr: &state::BondTrancheV20, now: u64, rate: u32, open: bool) ->
     )
     .unwrap()
 }
+
+mod exit_cap_accts;

@@ -732,6 +732,7 @@ fn bound_cooldown_wait(svm: &mut litesvm::LiteSVM) {
 
         pub fn request_redeem(&mut self, who: &Keypair, ata: Pubkey, shares: u128) -> Result<u64, String> {
             let red = state::derive_lp_redemption(&self.env.program_id, &self.registry, &who.pubkey()).0;
+            let __x76 = exit_cap_accts::extra(&self.env.svm, &self.env.program_id, &self.registry);
             let metas = vec![
                 AccountMeta::new(who.pubkey(), true),
                 AccountMeta::new(self.registry, false),
@@ -741,7 +742,7 @@ fn bound_cooldown_wait(svm: &mut litesvm::LiteSVM) {
                 AccountMeta::new(red, false),
                 AccountMeta::new_readonly(spl_token::ID, false),
                 AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
-            ];
+            ].into_iter().chain(__x76).collect::<Vec<_>>();
             let r = self.send(ProgInstruction::RequestRedeemLpSharesV22 { shares, min_payout_atoms: 1, keeper_ok: 0 }, metas, &[who]);
             if r.is_ok() { bound_cooldown_note(&self.env.svm); }
             r
@@ -1163,3 +1164,5 @@ fn gate_p3_recall_bound_on_synthetic_shortfall() {
     assert_eq!(w.held(), held0, "no SPL movement");
     assert_eq!(w.recall(&stranger, 1, 0).err().and_then(|e| custom_code(&e)), Some(76), "no shortfall left -> 76");
 }
+
+mod exit_cap_accts;

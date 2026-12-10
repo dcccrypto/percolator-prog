@@ -513,6 +513,9 @@ fn request_accounts(env: &Env, d: &Depositor) -> Vec<AccountMeta> {
         AccountMeta::new_readonly(spl_token::ID, false),
         AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
     ]
+    .into_iter()
+    .chain(exit_cap_accts::extra(&env.svm, &env.program_id, &env.registry))
+    .collect()
 }
 
 fn execute_accounts(env: &Env, d: &Depositor) -> Vec<AccountMeta> {
@@ -1050,3 +1053,5 @@ fn cancel_wrong_signer_rejected() {
         "escrow untouched by the rejected cancel"
     );
 }
+
+mod exit_cap_accts;

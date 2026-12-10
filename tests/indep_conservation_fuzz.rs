@@ -484,6 +484,7 @@ impl World {
         }
         let owner = self.owners[u].insecure_clone();
         let red = state::derive_lp_redemption(&self.env.program_id, &reg, &owner.pubkey()).0;
+        let __x76 = exit_cap_accts::extra(&self.env.svm, &self.env.program_id, &reg);
         self.send(
             ProgInstruction::RequestRedeemLpSharesV22 { shares, min_payout_atoms: 1, keeper_ok: 0 },
             vec![
@@ -495,7 +496,7 @@ impl World {
                 AccountMeta::new(red, false),
                 AccountMeta::new_readonly(spl_token::ID, false),
                 AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
-            ],
+            ].into_iter().chain(__x76).collect::<Vec<_>>(),
             &[&owner],
         )?;
         self.do_lp_execute(u)
@@ -4026,3 +4027,5 @@ fn indep_p3_terminal_recredit_only_seniors_can_redeem() {
     eprintln!("terminal-recredit-only: wind_down -> {r:?}; 78 errors {e78:?}");
     r.expect("seniors must always redeem on a terminal-flat Resolved market with no fees pending");
 }
+
+mod exit_cap_accts;

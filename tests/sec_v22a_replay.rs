@@ -1206,6 +1206,7 @@ impl Replay {
         let escrow = state::derive_lp_escrow(&pid, &self.env.market).0;
         let red = state::derive_lp_redemption(&pid, &self.registry, &who.pubkey()).0;
         self.env.svm.expire_blockhash();
+        let __x76 = exit_cap_accts::extra(&self.env.svm, &self.env.program_id, &self.registry);
         self.env.send(
             ProgInstruction::RequestRedeemLpSharesV22 { shares, min_payout_atoms: 1, keeper_ok: 0 },
             vec![
@@ -1217,7 +1218,7 @@ impl Replay {
                 AccountMeta::new(red, false),
                 AccountMeta::new_readonly(spl_token::ID, false),
                 AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
-            ],
+            ].into_iter().chain(__x76).collect::<Vec<_>>(),
             &[who],
         )?;
         self.hold(self.lm.earn_cooldown + 1, &[]);
@@ -2447,6 +2448,7 @@ impl Replay {
                 keeper_ok,
             },
         };
+        let __x76 = exit_cap_accts::extra(&self.env.svm, &self.env.program_id, &self.registry);
         self.env.send(
             ix,
             vec![
@@ -2458,7 +2460,7 @@ impl Replay {
                 AccountMeta::new(red, false),
                 AccountMeta::new_readonly(spl_token::ID, false),
                 AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
-            ],
+            ].into_iter().chain(__x76).collect::<Vec<_>>(),
             &[who],
         )
     }
@@ -3426,3 +3428,5 @@ fn r3m1_world_bps(target: u64) -> R3m1 {
     walk_only(&mut r, target, &[a1, lp]);
     R3m1 { r, q, a1k, a1, a2k, a2, h, h_ata, m, m_ata }
 }
+
+mod exit_cap_accts;

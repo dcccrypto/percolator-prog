@@ -388,6 +388,7 @@ impl Replay {
                 keeper_ok,
             },
         };
+        let __x76 = exit_cap_accts::extra(&self.env.svm, &self.env.program_id, &self.registry);
         self.env.send(
             ix,
             vec![
@@ -399,7 +400,7 @@ impl Replay {
                 AccountMeta::new(red, false),
                 AccountMeta::new_readonly(spl_token::ID, false),
                 AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
-            ],
+            ].into_iter().chain(__x76).collect::<Vec<_>>(),
             &[who],
         )
     }
@@ -551,3 +552,5 @@ fn s10_redemption_refresh_moves_nothing_and_the_next_tag5_crank_does() {
     eprintln!("S10-77 loser cash (d0, d1) after the tag-5 cranks {after_5:?}");
     assert!(after_5.0 + 1_000 <= after_77.0, "the tag-5 refresh crank moved loser cash out of domain 0: {after_77:?} -> {after_5:?}");
 }
+
+mod exit_cap_accts;
