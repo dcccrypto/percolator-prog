@@ -2569,6 +2569,8 @@ impl V16CuEnv {
                     != asset.slot_last
                 {
                     advanced = true;
+                    // a fresh blockhash so the caller's next (possibly byte-identical) tx is not a replay
+                    self.svm.expire_blockhash();
                     break;
                 }
             }
