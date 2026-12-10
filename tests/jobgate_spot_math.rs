@@ -88,8 +88,8 @@ proptest! {
         }
     }
 
-    /// The Kani harness `kani_spot_range_rounds_outward` stubs `U256::checked_div` with u128
-    /// division (CBMC cannot finish the shift-subtract loop). This pins that model to the
+    /// The Kani harnesses `kani_spot_range_rounds_outward_*` stub `U256::checked_div` with a
+    /// floor-division model (CBMC cannot finish the shift-subtract loop). This pins floor division to the
     /// production (non-Kani, limb) `U256::checked_div` on every u128 operand pair.
     #[test]
     fn u256_div_matches_u128_div(a in any::<u128>(), b in any::<u128>(), sa in 0u32..128, sb in 0u32..128) {

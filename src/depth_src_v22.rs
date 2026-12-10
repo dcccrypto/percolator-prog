@@ -895,7 +895,7 @@ mod kani_proofs {
     }
 
     /// Kani models of `U256::checked_div` / `U256::checked_mul`, used ONLY by
-    /// `kani_spot_range_rounds_outward`. CBMC does not finish the real U256 code at this width
+    /// `kani_spot_range_rounds_outward_*`. CBMC does not finish the real U256 code at this width
     /// (the shift-subtract division loop, `div_rem_u256`, and the 128x128 widening multiply; round
     /// 1 timed out, CBMC status 15), nor a u32 `/` (round 2: timed out at 15 min with u8 inputs).
     /// Both models ASSERT (never assume) that the operands and the product fit u32, so an input
@@ -939,16 +939,13 @@ mod kani_proofs {
     /// is the proptest `range_outward_and_tight`.
     /// Mutants killed: floor for `hi`; ceil for `lo`; `base.hi` / `base.lo` swapped; `conv.hi` on the
     /// low end; `conv.lo` on the high end.
-    #[kani::proof]
-    #[kani::unwind(34)] // `U256 ==` is a 32-byte memcmp loop; `u128::pow` needs <= 3
-    #[kani::stub(percolator::wide_math::U256::checked_div, u256_checked_div_model)]
-    #[kani::stub(percolator::wide_math::U256::checked_mul, u256_checked_mul_model)]
-    fn kani_spot_range_rounds_outward() {
+    /// One exponent per harness (`kani_spot_range_rounds_outward_{m3..p3}`): with `exp10` symbolic
+    /// CBMC did not finish in 15 min (laptop and CI runner); every value in -3..=3 has its own
+    /// harness, so the claim still covers `|exp10| <= 3` (odd and even, both signs, zero).
+    fn spot_range_rounds_outward_at(e: i32) {
         let b = (kani::any::<u8>() as u64, kani::any::<u8>() as u64);
         let q = (kani::any::<u8>() as u64, kani::any::<u8>() as u64);
         let c = (kani::any::<u8>() as u64, kani::any::<u8>() as u64);
-        let e: i8 = kani::any();
-        let e = (e % 4) as i32; // -3..=3, every value reachable
         let r = spot_range_e6(b, q, c, e);
         let bad = b.0 == 0 || q.0 == 0 || c.0 == 0 || b.0 > b.1 || q.0 > q.1 || c.0 > c.1;
         if bad {
@@ -961,18 +958,36 @@ mod kani_proofs {
             assert!(0 < lo && lo <= hi);
             // every product below is < 2^44 (u8 * u8 * 10^3 * u8 * 10^3), checked by Kani's
             // overflow checks
-            let lo_n = q.0 * c.0 * m; // exact low spot = lo_n / lo_d
+            let lo_n = q.0 * (c.0 * m); // exact low spot = lo_n / lo_d
             let lo_d = b.1 * den;
-            let hi_n = q.1 * c.1 * m; // exact high spot = hi_n / hi_d
+            let hi_n = q.1 * (c.1 * m); // exact high spot = hi_n / hi_d
             let hi_d = b.0 * den;
             assert!(lo * lo_d <= lo_n && lo_n < (lo + 1) * lo_d, "lo = floor(exact low)");
             assert!(hi * hi_d >= hi_n && hi_n > (hi - 1) * hi_d, "hi = ceil(exact high)");
         }
-        kani::cover!(r.is_some() && e < 0, "negative exponent priced");
-        kani::cover!(r.is_some() && e > 0, "positive exponent priced");
+        kani::cover!(r.is_some(), "priced");
         kani::cover!(matches!(r, Some((lo, hi)) if lo < hi) && c.0 < c.1, "conf widening gives a proper range");
         kani::cover!(!bad && r.is_none(), "lo floors to 0 refuses");
     }
+
+    macro_rules! spot_range_rounds_outward_harness {
+        ($name:ident, $e:expr) => {
+            #[kani::proof]
+            #[kani::unwind(34)] // `U256 ==` is a 32-byte memcmp loop; `u128::pow` needs <= 3
+            #[kani::stub(percolator::wide_math::U256::checked_div, u256_checked_div_model)]
+            #[kani::stub(percolator::wide_math::U256::checked_mul, u256_checked_mul_model)]
+            fn $name() {
+                spot_range_rounds_outward_at($e);
+            }
+        };
+    }
+    spot_range_rounds_outward_harness!(kani_spot_range_rounds_outward_m3, -3);
+    spot_range_rounds_outward_harness!(kani_spot_range_rounds_outward_m2, -2);
+    spot_range_rounds_outward_harness!(kani_spot_range_rounds_outward_m1, -1);
+    spot_range_rounds_outward_harness!(kani_spot_range_rounds_outward_0, 0);
+    spot_range_rounds_outward_harness!(kani_spot_range_rounds_outward_p1, 1);
+    spot_range_rounds_outward_harness!(kani_spot_range_rounds_outward_p2, 2);
+    spot_range_rounds_outward_harness!(kani_spot_range_rounds_outward_p3, 3);
 
     fn any_key() -> [u8; 32] {
         kani::any()
