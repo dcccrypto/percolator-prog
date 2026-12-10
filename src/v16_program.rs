@@ -34013,8 +34013,11 @@ pub mod processor {
     /// keep their own pricing, so both return `None`.
     ///
     /// Extra tag 76 accounts when capped (non-bound vaults only): [8] market (ro) ·
-    /// [9] own backing ledger (ro) · [10] sibling backing ledger (ro). The quote skips tag 77's pre-pricing bookkeeping (senior
-    /// draw, cross-pot netting); it can only read high there, and a high cap does not bind.
+    /// [9] own backing ledger (ro) · [10] sibling backing ledger (ro). The quote adds the A3
+    /// cross-pot netting tag 77 applies before pricing (read-only, on the HIGHER reading whatever
+    /// the pots' freshness, as the rescue does): without it a hedged pair priced per-pot E3 and an
+    /// honest exit was capped 4.5% below its unchanged value (council audit2-upstream finding 2).
+    /// A high cap only fails to bind; a low one underpays, so every term errs high.
     #[inline(never)]
     fn request_redemption_exit_cap_quote<'a>(
         program_id: &Pubkey,
@@ -34081,6 +34084,33 @@ pub mod processor {
             registry.total_lp_shares_outstanding,
         )
         .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+        // A3 cross-pot netting, read-only: tag 77 relabels `m` of ledger principal so the vault's
+        // NAV reads `E3 + m = min(ΣP, Σphys)`; the payout is floor(shares * (nav + m) / total),
+        // at most `atoms + floor(shares * m / total) + 1`.
+        let m = {
+            let mut market_data = market_ai.try_borrow_mut_data()?;
+            let (_, group) = state::market_view_mut(&mut market_data)?;
+            rescue_cross_pot_netting_ro(
+                &group,
+                market_key.to_bytes(),
+                registry_pda.to_bytes(),
+                registry.domain,
+                &ledger_ai.try_borrow_data()?,
+                &sibling_ledger_ai.try_borrow_data()?,
+            )?
+        };
+        let atoms = if m == 0 {
+            atoms
+        } else {
+            atoms
+                .checked_add(percolator::wide_math::wide_mul_div_floor_u128(
+                    shares,
+                    m,
+                    registry.total_lp_shares_outstanding,
+                ))
+                .and_then(|a| a.checked_add(1))
+                .ok_or(PercolatorError::EngineArithmeticOverflow)?
+        };
         let cap = core::cmp::max(atoms, par);
         Ok(Some(u64::try_from(cap).unwrap_or(u64::MAX)))
     }
