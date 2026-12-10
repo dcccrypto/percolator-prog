@@ -204,6 +204,10 @@ struct Env {
     price: u64,
     /// The created vault's `redemption_cooldown_slots`.
     cooldown: u64,
+    /// M-U1b: `earn_execute` already warped the cooldown for the request in flight, so a repeat
+    /// (a refusal, then recall / harvest, then the same 77 again) must not warp a second cooldown:
+    /// that would land past the bound execute window. Reset by `earn_request`.
+    exec_warped: bool,
 }
 
 #[allow(dead_code)]
@@ -310,6 +314,7 @@ impl Env {
             paid_out: 0,
             price: p.price,
             cooldown: p.cooldown,
+            exec_warped: false,
         };
         env.svm.warp_to_slot(1);
         let admin = env.admin.insecure_clone();
@@ -489,6 +494,22 @@ impl Env {
         let (_, g) = self.market_state();
         let spl = self.tok(self.vault_token) as u128;
         assert_eq!(spl, g.vault, "[{what}] SPL vault {spl} != engine header.vault {}", g.vault);
+        // A4 (v22dev/dev-prog, 8 Dec 2026; ~/v22launch-1208/devnet/out/dev-prog-conservation-identity.md):
+        // the ledger identity V == C + I + E + floor(Fnum / BOUND_SCALE) + R with the junior residual
+        // R >= 0 -- the engine refuses any state with the senior stack above the vault
+        // (`validate_header_aggregate_totals`), but the wrapper also writes these header totals
+        // directly on the LP-vault / backing paths, so assert it after every step from outside.
+        let senior = g.c_tot + g.insurance + g.backing_provider_earnings_total
+            + g.source_fresh_backing_total_num / percolator::BOUND_SCALE;
+        assert!(
+            senior <= g.vault,
+            "[{what}] R < 0: C {} + I {} + E {} + Fa {} = {senior} > V {}",
+            g.c_tot,
+            g.insurance,
+            g.backing_provider_earnings_total,
+            g.source_fresh_backing_total_num / percolator::BOUND_SCALE,
+            g.vault
+        );
         assert_eq!(
             self.paid_in - self.paid_out,
             spl,
@@ -1007,6 +1028,7 @@ impl Env {
     }
 
     fn earn_request(&mut self, d: &Depositor, shares: u128) {
+        self.exec_warped = false;
         let kp = d.kp.insecure_clone();
         self.send(
             ProgInstruction::RequestRedeemLpSharesV22 { shares, min_payout_atoms: 1, keeper_ok: 0 },
@@ -1028,8 +1050,11 @@ impl Env {
     fn earn_execute(&mut self, d: &Depositor, tail: Option<Pubkey>) -> Result<u64, String> {
         // #569 / D22: a bound vault's cooldown is >= 150 slots, so the request matures only
         // after a clock warp (setup change only; every assertion is unchanged).
-        self.slot += self.cooldown;
-        self.svm.warp_to_slot(self.slot);
+        if !self.exec_warped {
+            self.slot += self.cooldown;
+            self.svm.warp_to_slot(self.slot);
+            self.exec_warped = true;
+        }
         self.earn_execute_nowarp(d, tail)
     }
 
@@ -7432,6 +7457,61 @@ fn f2_world2() -> (Env, Lp, Vec<Trader>, Trader) {
     (env, lp, ts, h)
 }
 
+/// A matched liquidation (tag 5 with the bound vault LP appended) reshapes the vault LP outside
+/// any matcher. The crank handler applies the band-forced-close policy to it (matcher capability
+/// invalidated, `position_epoch` NOT advanced); the instruction-level port135 sweep must not then
+/// advance it anyway. Otherwise every trade a user signed against the vault LP's epoch before an
+/// unrelated liquidation is refused with `EngineStale`, on every liquidation in a cascade.
+#[test]
+fn f2_matched_liquidation_keeps_the_vault_lp_position_epoch() {
+    let (mut env, lp, t) = f2_world();
+    // A second user builds a TradeCpi against the vault LP before the liquidation lands.
+    let u = env.new_trader(5_000_000);
+    let (u_id, _, u_epoch) = env.identity(u.portfolio);
+    let (lp_id, lp_seq, lp_epoch0) = env.identity(lp.portfolio);
+    let lp_pos0 = env.position(lp.portfolio);
+    f2_liquidate(&mut env, &t, Some(lp.portfolio));
+    assert_ne!(env.position(lp.portfolio), lp_pos0, "fixture: the close was matched against the vault LP");
+    // The user's trade, built against the pre-liquidation epoch, still lands.
+    let (cfg, _) = env.market_state();
+    let market_id =
+        state::read_market_trade_preflight(&env.svm.get_account(&env.market).unwrap().data, 0).unwrap().3;
+    let kp = u.kp.insecure_clone();
+    env.svm.expire_blockhash();
+    env.send(
+        ProgInstruction::TradeCpi {
+            account_a_portfolio_id: u_id,
+            account_a_position_epoch: u_epoch,
+            account_b_portfolio_id: lp_id,
+            account_b_position_epoch: lp_epoch0,
+            market_id,
+            account_b_matcher_sequence: lp_seq,
+            asset_index: 0,
+            size_q: POS,
+            fee_bps: cfg.trade_fee_base_bps,
+            limit_price: 0,
+            backing_fee_cap_bps: 10_000,
+        },
+        vec![
+            AccountMeta::new(u.kp.pubkey(), true),
+            AccountMeta::new(env.market, false),
+            AccountMeta::new(u.portfolio, false),
+            AccountMeta::new(lp.portfolio, false),
+            AccountMeta::new_readonly(env.matcher, false),
+            AccountMeta::new(lp.ctx, false),
+            AccountMeta::new_readonly(lp.delegate, false),
+        ],
+        &[&kp],
+    )
+    .expect("a trade signed against the vault LP before the liquidation still lands");
+    let (_, _, lp_epoch1) = env.identity(lp.portfolio);
+    assert_eq!(
+        lp_epoch1, lp_epoch0,
+        "a matched liquidation must not advance the vault LP's position_epoch"
+    );
+    env.assert_conserved("matched liquidation keeps the LP epoch");
+}
+
 #[test]
 fn f2_regression_tag5_sequential_matched_liquidations_then_opens_both_ways() {
     let (mut env, lp, ts, h) = f2_world2();
@@ -7468,7 +7548,33 @@ fn f2_regression_tag5_matched_close_on_a_latched_market_neither_deepens_nor_lift
     let a0 = env.a_factors();
     assert!(a0.1 < percolator::ADL_ONE);
     f2_liquidate(&mut env, &ts[1], Some(lp.portfolio));
-    assert_eq!(env.a_factors(), a0, "matched close: A unchanged on a latched asset");
+    // 2026-12-08 (v22dev/dev-prog): since engine #386 (upstream 3a690205) each side's A index is
+    // RE-DERIVED from its totals after every change, A = max(1, floor(ADL_ONE * oi_eff / raw_basis_sum))
+    // (`kernel_side_adl_index`), so a matched close moves A by rounding (measured 924845230769230 ->
+    // 924845235027245, 4.6e-9 relative) and "A exactly unchanged" no longer holds. What "neither
+    // deepens nor lifts" means on the new rule: A is the engine's own derivation of the post-close
+    // totals, stays below ADL_ONE (the latch is not lifted), and moves by at most one rounding step of
+    // that derivation (it is not deepened). The latch MODE is pinned below (new opens still refused).
+    let a1 = env.a_factors();
+    let (_, g) = env.market_state();
+    let asset = &g.assets[0];
+    assert!(a1.1 < percolator::ADL_ONE, "matched close: the latch is not lifted");
+    for (name, a_before, a_after, oi, raw) in [
+        ("long", a0.0, a1.0, asset.oi_eff_long_q, asset.raw_basis_sum_long_q),
+        ("short", a0.1, a1.1, asset.oi_eff_short_q, asset.raw_basis_sum_short_q),
+    ] {
+        if raw == 0 || oi == raw {
+            continue; // side flat or un-haircut: A is ADL_ONE / carried, nothing to re-derive
+        }
+        let derived = (percolator::ADL_ONE * oi / raw).max(1);
+        assert_eq!(a_after, derived, "{name}: A is the engine's derivation of the post-close totals");
+        let step = percolator::ADL_ONE / raw + 1;
+        assert!(
+            a_after.abs_diff(a_before) <= step,
+            "{name}: matched close moved A by {} > one rounding step {step} ({a_before} -> {a_after})",
+            a_after.abs_diff(a_before)
+        );
+    }
     for p in ts.iter().map(|t| t.portfolio).chain([h.portfolio]) {
         env.svm.expire_blockhash();
         let _ = env.crank(p);
@@ -7641,4 +7747,93 @@ fn audit660_f4101_crank_never_grows_a_non_portfolio_program_account() {
     // The ledger and registry still pass their own exact-length checks: Earn deposits work.
     let d2 = env.new_depositor();
     env.earn_deposit(&d2, 1_000_000, None).expect("ledger + registry still usable after the attack");
+}
+
+/// #749 (fork-only path): VaultLpSettleResolved (tag 101) is permissionless and its payout goes to
+/// the junior owner's token account. A stranger cannot route that payout to the creator's
+/// secondary mint; the junior owner itself, signing as the caller, may.
+#[test]
+fn issue749_settle_resolved_junior_payout_is_primary_mint_unless_the_junior_signs() {
+    let run = |caller_is_junior: bool| -> Result<(), String> {
+        let mut env = Env::new(Params::default());
+        let admin = env.admin.insecure_clone();
+        // Tag 60 (vault still empty): a secondary mint of the creator's making.
+        let junk = Pubkey::new_unique();
+        env.svm
+            .set_account(
+                junk,
+                Account {
+                    lamports: 1_000_000_000,
+                    data: make_mint_data(),
+                    owner: spl_token::ID,
+                    executable: false,
+                    rent_epoch: 0,
+                },
+            )
+            .unwrap();
+        let authority_epoch =
+            state::read_asset_control_sequences(&env.svm.get_account(&env.market).unwrap().data, 0)
+                .unwrap()
+                .authority_epoch;
+        let mint = env.mint;
+        let market = env.market;
+        env.send(
+            ProgInstruction::UpdateBaseUnitMints {
+                primary_mint: mint.to_bytes(),
+                secondary_mint: junk.to_bytes(),
+                authority_epoch,
+            },
+            vec![
+                AccountMeta::new(admin.pubkey(), true),
+                AccountMeta::new(market, false),
+                AccountMeta::new_readonly(mint, false),
+                AccountMeta::new_readonly(junk, false),
+            ],
+            &[&admin],
+        )
+        .expect("tag 60 on an empty vault");
+        let lp = env.bind(1_000);
+        let d = env.new_depositor();
+        env.earn_deposit(&d, 10_000_000, Some(lp.portfolio)).expect("earn");
+        env.junior_deposit_as(&admin, lp.portfolio, 20_000_000).expect("junior");
+        env.resolve();
+        let junk_vault = canonical_vault_ata(&env.vault_authority, &junk);
+        env.svm
+            .set_account(
+                junk_vault,
+                Account {
+                    lamports: 1_000_000_000,
+                    data: make_token_data(junk, env.vault_authority, 20_000_000),
+                    owner: spl_token::ID,
+                    executable: false,
+                    rent_epoch: 0,
+                },
+            )
+            .unwrap();
+        let junk_dest = env.token_account(junk, admin.pubkey(), 0);
+        let caller = if caller_is_junior { admin.insecure_clone() } else { Keypair::new() };
+        env.svm.airdrop(&caller.pubkey(), 10_000_000_000).unwrap();
+        env.svm.expire_blockhash();
+        env.send(
+            ProgInstruction::VaultLpSettleResolved { topup: 0 },
+            vec![
+                AccountMeta::new(caller.pubkey(), true),
+                AccountMeta::new(env.market, false),
+                AccountMeta::new_readonly(env.registry, false),
+                AccountMeta::new(env.vault_lp, false),
+                AccountMeta::new(lp.portfolio, false),
+                AccountMeta::new(env.ledger, false),
+                AccountMeta::new_readonly(env.sibling, false),
+                AccountMeta::new(junk_dest, false),
+                AccountMeta::new(junk_vault, false),
+                AccountMeta::new_readonly(env.vault_authority, false),
+                AccountMeta::new_readonly(spl_token::ID, false),
+                AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
+            ],
+            &[&caller],
+        )
+    };
+    let stranger = run(false);
+    err_has(&stranger, PercolatorError::InvalidMint);
+    run(true).expect("the junior owner, signing, may name the secondary mint");
 }

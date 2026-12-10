@@ -57,25 +57,36 @@
 #    2  v16_nft_e2e                                  [UNDIAGNOSED - tracked]
 #
 # Reducing this list is tracked work, not a licence to ignore failures.
-v16_wrapper_close_portfolio_rejects_non_empty_and_closes_empty
-v16_wrapper_close_slab_requires_admin_resolved_empty_market
-v16_wrapper_domain_withdrawals_reject_admin_before_shutdown_and_accept_secondary_mint
-v16_wrapper_fee_redirect_policy_is_admin_gated_and_trade_fees_bypass_domain_budgets
-v16_wrapper_insurance_ledger_tracks_topup_profit_loss_and_withdrawal
-v16_wrapper_insurance_policy_deposit_only_leaves_fee_growth_behind
-v16_wrapper_insurance_policy_enforces_bps_cap_and_cooldown
-v16_wrapper_maintenance_fee_is_permissionless_and_capital_capped
-v16_wrapper_maintenance_fee_policy_splits_optional_cranker_share
-v16_wrapper_non_main_domain_insurance_isolated_from_global_withdrawals
-v16_wrapper_permissionless_dynamic_market_drains_after_positions_close
-v16_wrapper_permissionless_market_shutdown_force_closes_recovers_and_reuses_slot
-v16_wrapper_resolved_insurance_authority_can_withdraw_all_remaining_insurance
-v16_wrapper_shutdown_admin_drain_timeout_ledgers_and_backing_earnings
-v16_wrapper_shutdown_asset_force_closes_drains_retires_and_reuses_slot
-v16_wrapper_underfunded_flat_sync_sweeps_remaining_capital_once
-v16_wrapper_update_asset_authority_rejects_after_resolve_to_freeze_terminal_claims
-v16_wrapper_withdraw_insurance_limited_is_live_only_and_terminal_uses_authority
-v16_wrapper_withdraw_insurance_requires_operator_and_healthy_market
+# 2026-12-08 (v22dev/dev-prog, KNOWN_FAILING triage, readiness item 6): 25 entries REMOVED, they pass (every exit-path entry).
+# The "19 x sol_invoke_signed not available" cause above was wrong (the default host stub returns Ok).
+# Measured causes, fixed in tests/v16_wrapper.rs WITHOUT touching src/ or weakening a check:
+#   - the harness served no Clock; WithdrawInsurance / WithdrawInsuranceAsset read Clock::get()? and
+#     fail closed (F-1, #395) -> the harness now serves the market's current_slot to those two only;
+#   - ClosePortfolio rent goes to the writable CLOSER since #398 (tests asserted the market slab; the
+#     shared close_portfolio helper now passes the closer writable); creator fees are per asset (GH#420);
+#   - SyncMaintenanceFee no longer auto-closes / takes rent (VULN-03, #393; tests pinned the old
+#     behaviour), and a cranker reward needs the cranker owner's signature at [3];
+#   - a fresh zeroed canonical backing ledger per call lost the top-up's state (one PDA = one account);
+#     one test derived the DOMAIN-0 ledger PDA for domain-2/3 withdrawals; earnings withdrawals pin the
+#     canonical ledger PDA (AUD-S1-14), so self-made ledgers were refused InvalidArgument;
+#   - HARNESS MEMORY BUG: solana-program 1.18 AccountInfo::realloc writes the new length into the 8 bytes
+#     BEFORE the data pointer (runtime input layout); on a bare Vec that corrupted a neighbouring heap
+#     allocation (seen as byte 12,280 -> 16 in other tests' markets) and hid every shrink. run_ix now
+#     runs the processor on loader-shaped buffers (process_on_host_buffers);
+#   - asset 0's insurance keys are the stake vault_auth PDA (authfreeze-d5d3ee7): ledger and terminal-
+#     withdrawal tests place a signable key (af_place_asset0_insurance_keys) -- else capacity 0 -> LockActive;
+#   - W4-PAYOUT + F-3/D-STAKE-1: a bound backing reserve pays its recorded owner and the admin drain is
+#     refused; the shutdown tests now pin the refusal and the owner's own withdrawal; the admin-drain
+#     "too early" probe no longer leans on the market-wide loss_stale_active byte E-LSA stopped reading; CloseSlab leaves a 16-byte tombstone, not zeroes.
+#   - the 5 f05_* (C-W-04 Recovery -> Resolved liveness): the fixture hand-zeroed a side's OI/counts but
+#     not its #386 raw_basis_sum_*_q, so the engine's audit scan refused the state (InvalidConfig, Custom 14)
+#     before the behaviour under test ran. No assertion changed.
+#   - f2_regression_tag5_matched_close_*: since #386 A is re-derived floor(ADL_ONE*oi_eff/raw_basis_sum); the
+#     test now asserts A == that derivation, A < ADL_ONE and |dA| <= one rounding step (it asserted A exact).
+# The 2 entries left (p2_fee_channel_*) are NOT an exit path (the fee channel is off on devnet:
+# max_requested_fee_bps = 0). CI runs them against the DEPLOYED matcher line (P2_MATCHER_SO = MATCHER_DEPLOYED
+# 2b08537), which predates the GH#36 requested-fee floor fix; they assert the floor. Measured locally: both
+# pass against release/v22-matcher 4bf14108. Remove them when MATCHER_DEPLOYED moves to the RC matcher.
 
 #    1  BatchTradeCpi 14-leg x 4-tail exceeds the CU ceiling  [REAL FINDING - tracked]
 #       v16_cu is now 98 passed / 1 failed. The other ten former entries here are FIXED:
@@ -168,11 +179,6 @@ p2_fee_channel_refuses_without_taker_consent_or_above_protocol_max
 # that flipped the market to Recovery, is now refused EngineInvalidConfig (Custom 14) by the engine, so
 # the Recovery -> Resolved route these tests walk is never entered. Engine behaviour on the new pin; the
 # fixture needs rebuilding against it.
-f05_f02_lock_is_the_close_slot_available_gate_16955
-f05_f02_pending_residual_ledger_is_never_booked_through_the_wired_crank
-f05_f02_route3_open_ledger_still_hits_lock_active_through_the_wired_crank
-f05_old_c_w_04_lock_assertions_must_now_fail - should panic
-f05_permissionless_crank_advances_recovery_to_resolved_and_unlocks_bystanders
 #
 # (4) 1 test (was 4), other engine behaviour changes on the new pin:
 #  - f2_regression_tag5_*: #386 re-derives each side's A index from its raw-basis sum after every change
@@ -181,4 +187,3 @@ f05_permissionless_crank_advances_recovery_to_resolved_and_unlocks_bystanders
 #  - 2026-12-04 (rc23 28470922 + engine e474de3d): q8_engine_liquidation_refusal_surface_is_pinned,
 #    v16_w2_autocrank_d63c4dc9_* and v16_wrapper_configuring_empty_asset_* now PASS and are removed
 #    (measured locally with scripts/local-test-env.sh: 2313 passed / 90 failed, failing set = this list).
-f2_regression_tag5_matched_close_on_a_latched_market_neither_deepens_nor_lifts
