@@ -1621,10 +1621,21 @@ fn c7_world(senior_per_domain: u64) -> C7 {
     for _ in 0..9 {
         let m = MARK.with(|c| c.get()) * 10_450 / 10_000;
         MARK.with(|c| c.set(m));
-        let s = w.slot() + 520;
-        w.env.svm.warp_to_slot(s);
+        // INV-045: the program refuses a changed target on an exposed asset more than one window
+        // (500 slots) behind, and a crank more than one window behind holds a changed reading back.
+        // So the new mark goes in first (the asset is current), and the 520 slots pass in two
+        // 260-slot halves, each crank within the window; the same mark is re-published before each
+        // (an unchanged target, not refused) to keep the reading fresh for the trader crank.
         w.push(m);
-        let _ = w.crank(tp); // trader only — LP not refreshed during the move
+        for _ in 0..2 {
+            let s = w.slot() + 260;
+            w.env.svm.warp_to_slot(s);
+            w.push(m);
+            // Accrue through the unrelated flat seed trader: the asset is now kept current, so a crank
+            // of the trader (or the LP) would settle its PnL mid-move, which the 520-slot gaps
+            // (cranks that stopped at the bounded catch-up) never did here.
+            let _ = w.crank(seedp);
+        }
     }
     {
         let g = w.env.market_state().1;
