@@ -141,11 +141,6 @@ impl P3 {
         env.svm.add_program(matcher, &bytes);
         env.svm.warp_to_slot(1);
         env.configure_auth_mark_for_asset_as_admin(0, 1, PRICE);
-        // INV-045: the push helpers crank an exposed, lagging asset to within the window first. Do
-        // that through a flat bystander portfolio, so the scenario's own accounts (the trader, the
-        // vault LP) are not dispatched by those catch-up cranks.
-        let bystander = Keypair::new();
-        env.crank_via = Some(env.create_portfolio(&bystander));
         let pid = env.program_id;
         let market = env.market;
         let (registry, _) = state::derive_lp_vault_registry(&pid, &market);
@@ -1449,6 +1444,11 @@ fn conserved(w: &P3, tag: &str) {
 /// the trader cranked (the vault LP is NOT refreshed during the move). Returns before any close.
 fn underwater_world(d0: u64, d1: u64, junior: u64, pushes: usize) -> (P3, Vec<(Keypair, Pubkey)>, (Keypair, Pubkey)) {
     let mut w = P3::new();
+    // INV-045: the push helpers crank an exposed, lagging asset to within the window first. Do
+    // that through a flat bystander portfolio, so the scenario's own accounts (the trader, the
+    // vault LP) are not dispatched by those catch-up cranks.
+    let bystander = Keypair::new();
+    w.env.crank_via = Some(w.env.create_portfolio(&bystander));
     w.create_vault();
     let s0 = Keypair::new();
     let s1 = Keypair::new();
