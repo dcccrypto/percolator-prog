@@ -103,6 +103,15 @@ proptest! {
         }
     }
 
+    /// Same for the `U256::checked_mul` model: equals u128 multiplication whenever the product
+    /// fits u128 (the model's domain is the smaller u64 one).
+    #[test]
+    fn u256_mul_matches_u128_mul(a in any::<u64>(), b in any::<u64>(), sa in 0u32..64, sb in 0u32..64) {
+        for (x, y) in [(a as u128, b as u128), ((a >> sa) as u128, (b >> sb) as u128), (u64::MAX as u128, b as u128)] {
+            prop_assert_eq!(u(x).checked_mul(u(y)), Some(u(x * y)));
+        }
+    }
+
     /// Widening the conversion range never narrows the spot range (Pyth conf widening only refuses).
     #[test]
     fn conv_widening_only_widens(b0 in 1u64..1u64 << 40, q0 in 1u64..1u64 << 40, c in 1u64..1u64 << 30, w in 0u64..1u64 << 20, e in -12i32..=6) {
