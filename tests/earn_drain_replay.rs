@@ -4222,6 +4222,11 @@ fn a6_liquidating_refreshes_cu(legs: &[u16]) -> u64 {
     // v2.2 F1: cross maintenance with a DUST shortfall (see `walk_to_dust_crossing`): the refreshes stay
     // refresh-only, so the 77's inline refreshes still meet a current, liquidatable certificate.
     walk_to_dust_crossing(&mut r, &tr, lp);
+    // engine #431 S1(a): the tag-77 inline refreshes carry no vault LP, so a SOLVENT liquidation is
+    // refused there at unit A. Walk on (refresh-free, LP cranks only) until the traders are BANKRUPT:
+    // a bankrupt liquidation (mode 0 ADL) is still admitted inline, which is what A6 measures.
+    let eff_now = r.env.market_state().1.assets[0].effective_price;
+    walk_only(&mut r, eff_now * 92 / 100, &[lp]);
     r.request_76(&h, h_ata, Some((1, 1))).expect("H 76 keeper_ok");
     r.env.svm.warp_to_slot(r.now() + r.lm.earn_cooldown + 1);
     crank_all(&mut r);

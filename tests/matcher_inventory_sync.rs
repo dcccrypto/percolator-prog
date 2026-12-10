@@ -604,6 +604,35 @@ impl Env {
         )
     }
 
+    /// engine #431 S1(a): a partial tag 44 (or a solvent liquidation) at unit A is refused, so a test
+    /// that needs an ADL-scaled side gets it from a BANKRUPT close (mode 0, still admitted): the
+    /// security-test hook zeroes `portfolio`'s capital and gives it pnl -1 (no provenance tag), then a
+    /// permissionless crank liquidates the whole leg and ADL-scales the opposite side by its size.
+    fn bankrupt_close(&mut self, portfolio: Pubkey) {
+        let mut market_account = self.svm.get_account(&self.market).expect("market");
+        let mut pdata = self.svm.get_account(&portfolio).expect("portfolio");
+        let (cfg, mut group) = state::read_market(&market_account.data).unwrap();
+        let mut p = state::read_portfolio(&pdata.data).unwrap();
+        group.c_tot -= p.capital;
+        group.vault -= p.capital;
+        p.capital = 0;
+        assert_eq!(p.pnl, 0, "bankrupt_close expects neutral starting pnl");
+        p.pnl = -1;
+        group.negative_pnl_account_count += 1;
+        p.health_cert.valid = false;
+        state::write_market(&mut market_account.data, &cfg, &group).unwrap();
+        state::write_portfolio(&mut pdata.data, &p).unwrap();
+        self.svm.set_account(self.market, market_account).unwrap();
+        self.svm.set_account(portfolio, pdata).unwrap();
+        for _ in 0..4 {
+            let _ = self.crank(portfolio);
+            if self.eff(portfolio) == 0 {
+                return;
+            }
+        }
+        panic!("fixture: the bankrupt close did not liquidate the leg");
+    }
+
     fn finalize_resets(&mut self) {
         let m = self.market;
         for side in 0..2u8 {
@@ -802,10 +831,14 @@ fn sync_adl_partial_drift_heals_on_the_next_reducing_fill() {
     let s = CAP / 4;
     env.trade_cpi(&short.0, short.1, &lp, -s)
         .expect("short opens");
-    env.trade_cpi(&long.0, long.1, &lp, CAP + s)
+    // engine #431 S1(a): the half that used to exit by tag 44 at unit A is a second long closed
+    // bankrupt (mode 0): the same CAP / 2 leaves the long side and the short side is ADL-scaled alike.
+    let half = env.trader();
+    env.trade_cpi(&long.0, long.1, &lp, CAP / 2 + s)
         .expect("long opens");
-    env.rebalance_reduce(&long.0, long.1, (CAP / 2) as u128)
-        .expect("tag 44 half exit");
+    env.trade_cpi(&half.0, half.1, &lp, CAP / 2)
+        .expect("second long opens");
+    env.bankrupt_close(half.1);
     let lp_real = env.eff(lp.account);
     assert!(
         lp_real > -CAP && lp_real < 0,
@@ -931,9 +964,13 @@ fn sec_v2_value_matches_engine_oi_after_adl() {
         let mut env = canonical_env();
         let lp = env.lp(CAP);
         let long = env.trader();
-        env.trade_cpi(&long.0, long.1, &lp, CAP).expect("long opens");
-        env.rebalance_reduce(&long.0, long.1, (CAP / frac + 12_345) as u128)
-            .expect("tag 44 partial");
+        // engine #431 S1(a): the partial that used to exit by tag 44 at unit A is a second long of
+        // that size closed bankrupt (mode 0): same uneven ADL of the short side (the LP).
+        let k = CAP / frac + 12_345;
+        let part = env.trader();
+        env.trade_cpi(&long.0, long.1, &lp, CAP - k).expect("long opens");
+        env.trade_cpi(&part.0, part.1, &lp, k).expect("second long opens");
+        env.bankrupt_close(part.1);
         let (ol, os, al, ash) = sec_oi(&env);
         eprintln!("frac {frac}: oi_long {ol} oi_short {os} a_long {al} a_short {ash} eff_lp {} counter {}", env.eff(lp.account), env.counter(&lp));
         assert!(ash < percolator::ADL_ONE, "short side ADL'd");
@@ -1006,9 +1043,14 @@ fn taker_reducing_flag_uses_adl_effective_position_on_legacy_asset() {
     env.trade_cpi(&y.0, y.1, &lp2, -size).expect("y opens short");
     assert_eq!(env.eff(lp1.account), 0);
     assert_eq!(env.eff(lp2.account), size);
-    // x exits through tag 44: the engine ADL-scales the short side (t and y) by ~1/2.
-    env.rebalance_reduce(&x.0, x.1, size as u128)
-        .expect("tag 44 full exit of the only other long");
+    // x exits: the engine ADL-scales the short side (t and y) by ~1/2. engine #431 S1(a): a tag 44
+    // at unit A that does not drain the opposite side is refused, so x's exit is a bankrupt close.
+    err_custom(
+        &env.rebalance_reduce(&x.0, x.1, size as u128),
+        22,
+        "tag 44 at unit A (opposite side not drained) is refused",
+    );
+    env.bankrupt_close(x.1);
     let (_, _, a_long, a_short) = sec_oi(&env);
     assert_eq!(a_long, percolator::ADL_ONE, "long side untouched");
     assert!(a_short < percolator::ADL_ONE, "short side ADL'd");
@@ -1062,6 +1104,11 @@ fn cert_current(env: &Env, portfolio: Pubkey) -> (bool, u64, u64) {
     (current, cert.cert_risk_epoch, group.header.risk_epoch.get())
 }
 
+fn err_custom(r: &Result<u64, String>, code: u32, what: &str) {
+    let e = r.as_ref().expect_err(what);
+    assert!(e.contains(&format!("Custom({code})")), "{what}: {e}");
+}
+
 fn slot(env: &Env) -> u64 {
     env.svm.get_sysvar::<solana_sdk::clock::Clock>().slot
 }
@@ -1076,14 +1123,17 @@ fn health_cert_invalidated_by_adl_a_change_same_slot() {
     let mut env = canonical_env();
     let lp = env.lp(CAP);
     let long = env.trader();
-    env.trade_cpi(&long.0, long.1, &lp, CAP / 2).expect("long opens");
+    // engine #431 S1(a): the CAP / 8 that used to exit by tag 44 is a second long closed bankrupt in
+    // the same slot (mode 0 ADL of the short side, the LP).
+    let part = env.trader();
+    env.trade_cpi(&long.0, long.1, &lp, CAP / 2 - CAP / 8).expect("long opens");
+    env.trade_cpi(&part.0, part.1, &lp, CAP / 8).expect("second long opens");
     // The trade's own post-fill health check certifies both portfolios.
     let s0 = slot(&env);
     let (current0, cert_re0, re0) = cert_current(&env, lp.account);
     assert!(current0, "precondition: LP cert current after the crank (cert re {cert_re0}, market re {re0})");
     let (_, _, _, a_short0) = sec_oi(&env);
-    env.rebalance_reduce(&long.0, long.1, (CAP / 8) as u128)
-        .expect("tag 44 partial exit: ADL-scales the short side (the LP)");
+    env.bankrupt_close(part.1);
     assert_eq!(slot(&env), s0, "same slot");
     let (_, _, _, a_short1) = sec_oi(&env);
     assert!(a_short1 < a_short0, "A_short changed: {a_short0} -> {a_short1}");

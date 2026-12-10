@@ -18123,7 +18123,9 @@ fn v16_wrapper_rebalance_reduce_is_owner_signed_and_strictly_reduces_risk() {
     assert_err_and_market_unchanged(unauthorized, &market, &before_market);
     assert_eq!(long_account.data, before_account);
 
-    run_ix(
+    // engine #431 S1(a): a PARTIAL owner reduce at unit A is refused (EngineNonProgress =
+    // Custom(22)) and writes nothing; only a full drain of the opposite side is admitted.
+    let partial = run_ix(
         Instruction::RebalanceReduce {
             portfolio_id: portfolio_identity(&long_account).0,
             position_epoch: portfolio_identity(&long_account).2,
@@ -18134,12 +18136,30 @@ fn v16_wrapper_rebalance_reduce_is_owner_signed_and_strictly_reduces_risk() {
             &mut long_owner,
             &mut market,
             &mut long_account],
+    );
+    assert_eq!(partial, Err(ProgramError::Custom(22)));
+    assert_eq!(market.data, before_market);
+    assert_eq!(long_account.data, before_account);
+
+    // engine #431 S1(a): the owner-signed strict reduce is tested as a FULL drain (admitted).
+    run_ix(
+        Instruction::RebalanceReduce {
+            portfolio_id: portfolio_identity(&long_account).0,
+            position_epoch: portfolio_identity(&long_account).2,
+            asset_index: 0,
+            reduce_q: 2 * POS_SCALE,
+        },
+        &mut [
+            &mut long_owner,
+            &mut market,
+            &mut long_account],
     )
     .unwrap();
     let (_, group) = state::read_market(&market.data).unwrap();
     let long = state::read_portfolio(&long_account.data).unwrap();
-    assert_eq!(long.legs[0].basis_pos_q, POS_SCALE as i128);
-    assert_eq!(group.assets[0].oi_eff_long_q, POS_SCALE);
+    assert_eq!(long.legs[0].basis_pos_q, 0);
+    assert_eq!(group.assets[0].oi_eff_long_q, 0);
+    assert_eq!(group.assets[0].oi_eff_short_q, 0);
 }
 
 #[test]
@@ -26197,7 +26217,25 @@ fn cw02_adl_recovery_pair() -> (
     let mut market = market_account_with_capacity(2);
     let mut long_account = portfolio_account_for_market_slots(2);
     let mut short_account = portfolio_account_for_market_slots(2);
-    let _mint = init_market(&mut admin, &mut market);
+    let mut victim_owner = signer();
+    let mut victim = portfolio_account_for_market_slots(2);
+    // engine #431 S1(a): a partial tag 44 at unit A is refused, so the ADL episode is opened by a
+    // bankrupt liquidation (admitted) of a thinly-margined third long; that needs 10% margins.
+    let _mint = init_market_with_ix(
+        &mut admin,
+        &mut market,
+        init_market_ix_with(|ix| {
+            if let Instruction::InitMarket {
+                maintenance_margin_bps,
+                initial_margin_bps,
+                ..
+            } = ix
+            {
+                *maintenance_margin_bps = 1_000;
+                *initial_margin_bps = 1_000;
+            }
+        }),
+    );
 
     run_ix(
         Instruction::ConfigurePermissionlessResolve {
@@ -26249,8 +26287,92 @@ fn cw02_adl_recovery_pair() -> (
     )
     .unwrap();
 
+    // engine #431 S1(a): open the ADL episode with a BANKRUPT liquidation (admitted at unit A).
+    // V is a thin 1-unit long against the same short; the mark falls 150 -> 100 and V's loss (50)
+    // exceeds its 20 of capital, so the crank closes it in ADL mode and A_short drops below ONE.
+    init_portfolio(&mut victim_owner, &mut market, &mut victim);
+    deposit(&mut victim_owner, &mut market, &mut victim, 20);
+    let asset1_market_id = state::read_market_trade_preflight(&market.data, 1)
+        .map(|t| t.3)
+        .unwrap_or(0);
+    run_ix(
+        Instruction::TradeNoCpi {
+            account_a_portfolio_id: portfolio_identity(&victim).0,
+            account_a_position_epoch: portfolio_identity(&victim).2,
+            account_b_portfolio_id: portfolio_identity(&short_account).0,
+            account_b_position_epoch: portfolio_identity(&short_account).2,
+            market_id: asset1_market_id,
+            asset_index: 1,
+            size_q: POS_SCALE as i128,
+            exec_price: 150,
+            fee_bps: 0,
+            backing_fee_cap_bps: 10_000,
+        },
+        &mut [
+            &mut victim_owner,
+            &mut short_owner,
+            &mut market,
+            &mut victim,
+            &mut short_account,
+        ],
+    )
+    .unwrap();
+    run_ix(
+        Instruction::ConfigureAuthMark {
+            market_id: asset1_market_id,
+            asset_index: 1,
+            now_slot: 1,
+            initial_mark_e6: 150,
+            observation_sequence: state::read_asset_control_sequences(&market.data, 1)
+                .unwrap()
+                .oracle_observation
+                + 1,
+        },
+        &mut [&mut admin, &mut market],
+    )
+    .unwrap();
+    run_ix(
+        Instruction::PushAuthMark {
+            market_id: asset1_market_id,
+            asset_index: 1,
+            now_slot: 2,
+            mark_e6: 100,
+            observation_sequence: state::read_asset_control_sequences(&market.data, 1)
+                .unwrap()
+                .oracle_observation
+                + 1,
+        },
+        &mut [&mut admin, &mut market],
+    )
+    .unwrap();
+    for _ in 0..4 {
+        let _ = run_ix(
+            Instruction::PermissionlessCrank {
+                now_slot: 2,
+                observations: vec![CrankObservationHint {
+                    asset_index: 1,
+                    oracle_accounts: 0,
+                }],
+            },
+            &mut [&mut cranker, &mut market, &mut victim],
+        );
+        let v = state::read_portfolio(&victim.data).unwrap();
+        if !has_active_leg_for_asset(&v, 1) {
+            break;
+        }
+    }
+    {
+        let v = state::read_portfolio(&victim.data).unwrap();
+        assert!(!has_active_leg_for_asset(&v, 1), "the bankrupt victim was liquidated");
+        let (_, g) = state::read_market(&market.data).unwrap();
+        assert!(
+            g.assets[1].a_long < percolator::ADL_ONE || g.assets[1].a_short < percolator::ADL_ONE,
+            "the bankrupt liquidation opened an ADL episode"
+        );
+    }
+
     // The A-scaling event: an owner-signed partial risk reduction on each side,
-    // i.e. the engine's own ADL/A-scaling path (`rebalance_reduce_position_not_atomic`),
+    // (now inside the episode, so admitted) i.e. the engine's own ADL/A-scaling path (`rebalance_reduce_position_not_atomic`),
     // the same one the engine spec test
     // `v16_recovery_pair_close_clamps_stale_work_to_dual_adl_effective_oi`
     // (2c38570a:tests/v16_spec_tests.rs:2509) uses to make raw > effective.

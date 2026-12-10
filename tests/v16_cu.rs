@@ -12910,6 +12910,9 @@ fn v16_bpf_ewma_mark_liquidation_reward_never_reclaimable_by_self_cranked_attack
         1_000_000,
         0,
     );
+    // engine #431 S1(a): a solvent liquidation at unit A is refused, so latch an ADL episode first (admitted).
+    let (z, _y_owner, _y) = s1a_open_latch_pair(&mut env, 1_000_000);
+    s1a_latch_adl_episode(&mut env, z);
 
     // Push the EWMA mark up by 1% via an ADMIN-authenticated push -- since
     // initial_margin_bps == maintenance_margin_bps here, ANY move against the short at
@@ -13084,6 +13087,8 @@ fn v16_bpf_hybrid_trade_driven_liquidation_reward_is_not_reclaimable_by_self_cra
     // `max_price_move_bps_per_slot=24` -> at most a 0.24% move from the current engine
     // price) is more than enough to push the short's mark above its entry price and make
     // it liquidatable while it stays solvent.
+    // engine #431 S1(a): open the latch pair now (an episode is reduce-only); latch it after the attacker's trade.
+    let (z, _y_owner, _y) = s1a_open_latch_pair(&mut env, 1_000_000);
     env.svm.warp_to_slot(25);
     env.trade_with_cu(
         &attacker_owner,
@@ -13100,6 +13105,9 @@ fn v16_bpf_hybrid_trade_driven_liquidation_reward_is_not_reclaimable_by_self_cra
         "the attacker's own trade must have moved the after-hours Hybrid mark, got {}",
         attacker_move_cfg.mark_ewma_e6
     );
+
+    // engine #431 S1(a): a solvent liquidation at unit A is refused, so latch an ADL episode (admitted path).
+    s1a_latch_adl_episode(&mut env, z);
 
     let short_before = env.portfolio_state(short_account);
     let (_, market_before) = env.market_state();
@@ -14743,6 +14751,55 @@ fn v16_bpf_hybrid_fresh_oracle_trade_opens_and_closes() {
     }
 }
 
+/// engine #431 S1(a): a SOLVENT unilateral liquidation / partial tag 44 at unit A is refused, but both
+/// are admitted once the market is inside an ADL episode (A < ADL_ONE). Opens a small long (Z) vs short (Y)
+/// pair at `price` (call BEFORE anything that must open positions: an episode is reduce-only).
+fn s1a_open_latch_pair(env: &mut V16CuEnv, price: u64) -> (Pubkey, Keypair, Pubkey) {
+    env.top_up_insurance(1_000_000);
+    let z_owner = Keypair::new();
+    let y_owner = Keypair::new();
+    let z = env.create_portfolio(&z_owner);
+    let y = env.create_portfolio(&y_owner);
+    // generous margin even at 100% IM: notional is price / 20 for 1/20 unit
+    let margin = std::cmp::max(1_000_000u128, price as u128 / 10);
+    env.deposit(&z_owner, z, margin);
+    env.deposit(&y_owner, y, margin);
+    env.trade_with_cu(&z_owner, z, &y_owner, y, (POS_SCALE / 20) as i128, price, 0);
+    (z, y_owner, y)
+}
+
+/// engine #431 S1(a): latch the episode through an ADMITTED path: force the pair's long (Z) bankrupt and
+/// crank it (mode 0 liquidation, insurance absorbs the loss); the short side is ADL-scaled by Z's size.
+fn s1a_latch_adl_episode(env: &mut V16CuEnv, z: Pubkey) {
+    env.force_portfolio_bankruptcy_for_security_test(z, 500);
+    for _ in 0..6 {
+        env.svm.expire_blockhash();
+        let slot = env.svm.get_sysvar::<Clock>().slot;
+        let _ = env.send(
+            ProgInstruction::PermissionlessCrank {
+                now_slot: slot,
+                observations: vec![CrankObservationHint {
+                    asset_index: 0,
+                    oracle_accounts: 0,
+                }],
+            },
+            vec![
+                AccountMeta::new(env.payer.pubkey(), true),
+                AccountMeta::new(env.market, false),
+                AccountMeta::new(z, false),
+            ],
+            &[],
+        );
+        if env.market_state().1.assets[0].a_short < ADL_ONE {
+            break;
+        }
+    }
+    assert!(
+        env.market_state().1.assets[0].a_short < ADL_ONE,
+        "fixture: the bankrupt liquidation latched an ADL episode"
+    );
+}
+
 fn production_risk_params() -> V16CuMarketParams {
     V16CuMarketParams {
         h_max: 6_480_000,
@@ -15339,6 +15396,10 @@ fn v16_bpf_auth_mark_target_effective_lag_counts_toward_liquidation_health() {
         INITIAL_MARK,
         0,
     );
+    // engine #431 S1(a): the lag liquidation below is of a solvent account, refused at unit A, so latch an
+    // ADL episode first through an admitted path (a bankrupt pair account); the long is on the unscaled side.
+    let (z, _y_owner, _y) = s1a_open_latch_pair(&mut env, INITIAL_MARK);
+    s1a_latch_adl_episode(&mut env, z);
 
     env.svm.warp_to_slot(2);
     env.push_auth_mark_with_cu(2, TARGET_MARK);
@@ -15699,12 +15760,14 @@ fn v16_bpf_recovery_and_reset_tags_are_bounded_and_update_state() {
         0,
     );
 
-    let reduce_cu = reduce_env.rebalance_reduce_with_cu(&long_owner, long_account, 0, POS_SCALE);
+    // engine #431 S1(a): a PARTIAL tag 44 at unit A is refused; the FULL drain (the close empties the opposite
+    // side) is admitted, so the whole 2-unit leg is reduced and the CU/state checks run on that.
+    let reduce_cu = reduce_env.rebalance_reduce_with_cu(&long_owner, long_account, 0, 2 * POS_SCALE);
     assert_cu_within("RebalanceReduce", reduce_cu, CUSTODY_CU_LIMIT);
     let (_, group) = reduce_env.market_state();
     let long = reduce_env.portfolio_state(long_account);
-    assert_eq!(long.legs[0].basis_pos_q, POS_SCALE as i128);
-    assert_eq!(group.assets[0].oi_eff_long_q, POS_SCALE);
+    assert_eq!(long.legs[0].basis_pos_q, 0);
+    assert_eq!(group.assets[0].oi_eff_long_q, 0);
 
     let mut forfeit_env = V16CuEnv::new();
     let long_owner = Keypair::new();
@@ -17297,6 +17360,10 @@ fn v16_fzs1_real_partial_adl_flat_accrual_mints_under_asymmetric_a() {
         "short leg a_basis frozen at ADL_ONE"
     );
 
+    // engine #431 S1(a): a partial tag 44 at unit A is refused, so the ADL episode is latched first by a
+    // BANKRUPT liquidation of a small extra long (admitted); the long's half-close below then runs inside it.
+    let (z, _y_owner, _y) = s1a_open_latch_pair(&mut env, INITIAL_PRICE);
+    s1a_latch_adl_episode(&mut env, z);
     // REAL partial ADL: long unilaterally closes HALF (engine path, no hand-mutation).
     env.rebalance_reduce_with_cu(&long_owner, long_account, 0, POS_SCALE);
     let (_, g_adl) = env.market_state();
@@ -29755,10 +29822,12 @@ fn v16_program_issue406_rebalance_reduce_invalidates_lp_matcher_capability() {
         0,
     );
     assert_eq!(env.issue406_matcher_config(lp).enabled(), 1);
-    env.rebalance_reduce_with_cu(&lp_owner, lp, 0, POS_SCALE);
-    assert_eq!(
-        active_leg_for_asset(&env.portfolio_state(lp), 0).basis_pos_q,
-        -(POS_SCALE as i128)
+    // engine #431 S1(a): a PARTIAL tag 44 at unit A is refused; the FULL drain (the taker's whole long) is
+    // admitted and moves the LP outside the matcher just the same.
+    env.rebalance_reduce_with_cu(&lp_owner, lp, 0, 2 * POS_SCALE);
+    assert!(
+        !has_active_leg_for_asset(&env.portfolio_state(lp), 0),
+        "the owner's full tag-44 exit flattened the LP"
     );
     assert_eq!(
         issue406_matcher_inventory(&env.svm.get_account(&ctx).unwrap().data),
@@ -29855,6 +29924,10 @@ fn issue406_liquidated_lp(env: &mut V16CuEnv, matcher_program: Pubkey) -> Issue4
         "a fill through the LP's own matcher keeps its capability"
     );
 
+    // engine #431 S1(a): the solvent public liquidation below is refused at unit A, so an ADL episode is
+    // latched first through an admitted path (a small bankrupt long Z vs short Y); Y is drained at the end.
+    let (z, y_owner, y) = s1a_open_latch_pair(env, PRICE);
+    s1a_latch_adl_episode(env, z);
     let before_liquidation_q = active_leg_for_asset(&env.portfolio_state(lp), 0)
         .basis_pos_q
         .unsigned_abs();
@@ -29895,6 +29968,12 @@ fn issue406_liquidated_lp(env: &mut V16CuEnv, matcher_program: Pubkey) -> Issue4
         .unsigned_abs();
     env.svm.expire_blockhash();
     env.rebalance_reduce_with_cu(&taker_owner, taker, 0, taker_raw);
+    // engine #431 S1(a): drain the latch pair's short too (admitted: the long side is empty), so both sides reset.
+    let y_raw = active_leg_for_asset(&env.portfolio_state(y), 0)
+        .basis_pos_q
+        .unsigned_abs();
+    env.svm.expire_blockhash();
+    env.rebalance_reduce_with_cu(&y_owner, y, 0, y_raw);
     for side in 0..2u8 {
         env.svm.expire_blockhash();
         let _ = env.send(

@@ -94,7 +94,9 @@ fn q8_engine_liquidation_refusal_surface_is_pinned() {
     // (see `f1_refresh_liq_v22::F1Inputs`):
     //   BStale / Stale          -> b_stale + the certified-refresh precondition
     //   NonProgress             -> certified_liq_deficit != 0, shortfall_material, legs_reducible
-    //                              (zero effective size / empty side = no unilateral close capacity)
+    //                              (zero effective size / empty side = no unilateral close capacity);
+    //                              engine #431 S1(a) adds a second source: a solvent (no own-leg shortfall)
+    //                              unilateral close at unit A with no admitting matched close
     //   LockActive              -> live, legs_reducible (pending domain-loss barrier), mode != 0
     //   RecoveryRequired        -> declares Recovery (the intended Q3 valve; the instruction
     //                              commits it, it is not a reverting refusal)
@@ -166,6 +168,15 @@ fn q8_engine_liquidation_refusal_surface_is_pinned() {
             "refresh_account_and_certify_not_atomic",
             "require_active_leg_slot_for_asset",
             "require_asset_live_reducible",
+            // engine #431 S1(a) (Lean 74d0e1b): a SOLVENT unilateral close may not take the asset off unit A.
+            // Reviewed against `f1_follow_on_wanted`: the helper's only new refusal is NonProgress (already in the
+            // pinned error set above), raised when the account has no own-leg shortfall after principal and no
+            // matched close is possible at unit A. The wrapper screen `f1_follow_on_wanted` already returns false
+            // for a non-bankrupt (no material shortfall) account, and the S1(a) refusal surfaces as the existing
+            // NonProgress class (Custom(22)): a crank whose only work is a refused Liquidate returns it, a crank that
+            // also accrued succeeds and leaves the account untouched. The engine's own predicates
+            // (`s1a_closed_leg_own_shortfall`, `matched_close_possible`) are read-only and sit inside this helper.
+            "require_s1a_unilateral_close_admitted",
             "risk_score_unchecked",
             "set_account_pnl",
             "settle_negative_pnl_from_principal_core_not_atomic",

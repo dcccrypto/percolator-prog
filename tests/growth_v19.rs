@@ -929,6 +929,30 @@ impl Env {
         )
     }
 
+    /// engine #431 S1(a): tag 5 with the bound vault LP appended as the optional trailing counterparty,
+    /// so a solvent liquidation is a matched close (no A change) and is admitted.
+    fn crank_with_lp(&mut self, portfolio: Pubkey, lp: Pubkey) -> Result<u64, String> {
+        let slot = self.svm.get_sysvar::<Clock>().slot + 1;
+        self.svm.warp_to_slot(slot);
+        let (payer, m) = (self.payer.pubkey(), self.market);
+        self.send(
+            ProgInstruction::PermissionlessCrank {
+                now_slot: slot,
+                observations: vec![CrankObservationHint {
+                    asset_index: 0,
+                    oracle_accounts: 0,
+                }],
+            },
+            vec![
+                AccountMeta::new(payer, true),
+                AccountMeta::new(m, false),
+                AccountMeta::new(portfolio, false),
+                AccountMeta::new(lp, false),
+            ],
+            &[],
+        )
+    }
+
     /// Tag 93 with the growth-v19 dial trailer, signed by `signer`.
     fn set_growth_dials(
         &mut self,
@@ -1361,7 +1385,8 @@ fn growth_over_imr_dyn_position_is_not_liquidated_and_can_close() {
                                     // (the first crank re-certifies the seeded state; liquidation follows within a few cranks)
     let mut liquidated = false;
     for i in 0..3 {
-        let r = env.crank(vp);
+        // engine #431 S1(a): a solvent liquidation is admitted only as a matched close against the vault LP
+        let r = env.crank_with_lp(vp, lp.account);
         eprintln!(
             "NC crank V #{i}: {:?} pos {}",
             r.as_ref()

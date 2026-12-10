@@ -1241,6 +1241,16 @@ fn reduce_event_rebalance_reduce_full_and_clipped() {
     let taker_account = env.portfolio(&taker, 1_000_000);
     let lp = env.lp(1_000_000);
     env.trade_cpi(&taker, taker_account, &lp, 10 * Q).expect("open");
+    // engine #431 S1(a): a partial tag 44 at unit A is refused and emits nothing.
+    let e = env.reduce(&taker, taker_account, 4 * Q as u128).expect_err("partial tag 44 at unit A");
+    assert!(e.contains("Custom(22)"), "EngineNonProgress: {e}");
+    assert_eq!(env.pos(taker_account), 10 * Q);
+    // Inside an ADL episode tag 44 runs: a 2-unit long closed bankrupt scales the short side
+    // (the LP, raw 12) by 10/12, after which the LP's effective short is 10 again.
+    let part = Keypair::new();
+    let part_account = env.portfolio(&part, 1_000_000);
+    env.trade_cpi(&part, part_account, &lp, 2 * Q).expect("open part");
+    env.bankrupt_close(part_account);
 
     // Request 4 of 10: executed exactly 4, the long is reduced (negative signed size).
     let cu = env.reduce(&taker, taker_account, 4 * Q as u128).expect("reduce 4");
@@ -1467,6 +1477,56 @@ fn attribution_rule_is_frame_based() {
 
 impl Env {
     /// Tag 105 SetAdlWindDownMaxSlots (tighten-only), signed by the mocked upgrade authority.
+    /// Tag 5 on `portfolio` (no vault LP appended).
+    fn crank(&mut self, portfolio: Pubkey) -> Result<u64, String> {
+        let now_slot = self.clock_slot();
+        let (payer, m) = (self.payer.pubkey(), self.market);
+        self.send(
+            ProgInstruction::PermissionlessCrank {
+                now_slot,
+                observations: vec![percolator_prog::ix::CrankObservationHint {
+                    asset_index: 0,
+                    oracle_accounts: 0,
+                }],
+            },
+            vec![
+                AccountMeta::new(payer, true),
+                AccountMeta::new(m, false),
+                AccountMeta::new(portfolio, false),
+            ],
+            &[],
+        )
+    }
+
+    /// engine #431 S1(a): a partial tag 44 at unit A is refused, so an ADL episode of a chosen depth
+    /// comes from a BANKRUPT close (mode 0, still admitted): zero `portfolio`'s capital, pnl -1, and
+    /// crank it; its whole leg leaves its side and the opposite side is ADL-scaled by that size.
+    fn bankrupt_close(&mut self, portfolio: Pubkey) {
+        let mut market_account = self.svm.get_account(&self.market).unwrap();
+        let mut pdata = self.svm.get_account(&portfolio).unwrap();
+        let (cfg, mut group) = state::read_market(&market_account.data).unwrap();
+        let mut p = state::read_portfolio(&pdata.data).unwrap();
+        group.c_tot -= p.capital;
+        group.vault -= p.capital;
+        p.capital = 0;
+        assert_eq!(p.pnl, 0, "bankrupt_close expects neutral starting pnl");
+        p.pnl = -1;
+        group.negative_pnl_account_count += 1;
+        p.health_cert.valid = false;
+        state::write_market(&mut market_account.data, &cfg, &group).unwrap();
+        state::write_portfolio(&mut pdata.data, &p).unwrap();
+        self.svm.set_account(self.market, market_account).unwrap();
+        self.svm.set_account(portfolio, pdata).unwrap();
+        for _ in 0..4 {
+            self.svm.expire_blockhash();
+            let _ = self.crank(portfolio);
+            if self.pos(portfolio) == 0 {
+                return;
+            }
+        }
+        panic!("fixture: the bankrupt close did not liquidate the leg");
+    }
+
     fn set_adl_max_slots(&mut self, max_episode_slots: u32) {
         let ua = self.upgrade_authority.insecure_clone();
         let (pd, market) = (self.program_data, self.market);
@@ -1534,10 +1594,17 @@ fn d24_episode_after_reduce(reduce_q: u128) -> (Env, Pubkey, Pubkey) {
     let mut env = Env::new();
     let taker = Keypair::new();
     let taker_account = env.portfolio(&taker, 1_000_000);
+    // engine #431 S1(a): tag 44 at unit A is refused (pinned in d24_one_unit_tag44_...), so the
+    // `reduce_q` that left the long side through tag 44 is now a second long of that size closed
+    // BANKRUPT (mode 0): the same A_short = (1,000 - reduce_q) / 1,000 on the same 1,000-unit book.
+    let part = Keypair::new();
+    let part_account = env.portfolio(&part, 1_000_000);
     let lp = env.lp(1_000_000);
-    env.trade_cpi(&taker, taker_account, &lp, 1_000 * Q).expect("open 1,000 units");
+    let rest = 1_000 * Q - reduce_q as i128;
+    env.trade_cpi(&taker, taker_account, &lp, rest).expect("open the rest");
+    env.trade_cpi(&part, part_account, &lp, reduce_q as i128).expect("open the part");
     env.set_adl_max_slots(5);
-    env.reduce(&taker, taker_account, reduce_q).expect("tag 44 exit");
+    env.bankrupt_close(part_account);
     // Arm the episode (first observation), let the bound elapse, then call again.
     let _ = env.adl_wind_down(lp.account);
     env.warp_by(6);
@@ -1551,6 +1618,20 @@ fn d24_episode_after_reduce(reduce_q: u128) -> (Env, Pubkey, Pubkey) {
 /// no episode is even armed.
 #[test]
 fn d24_one_unit_tag44_does_not_make_healthy_legs_force_closable() {
+    // engine #431 S1(a): the #554 trigger itself is gone: a one-unit tag 44 at unit A is refused and
+    // moves nothing (A stays ADL_ONE). D24 still holds for a one-unit BANKRUPT close (below).
+    {
+        let mut env = Env::new();
+        let taker = Keypair::new();
+        let taker_account = env.portfolio(&taker, 1_000_000);
+        let lp = env.lp(1_000_000);
+        env.trade_cpi(&taker, taker_account, &lp, 1_000 * Q).expect("open 1,000 units");
+        let e = env.reduce(&taker, taker_account, Q as u128).expect_err("one-unit tag 44 at unit A");
+        assert!(e.contains("Custom(22)"), "EngineNonProgress: {e}");
+        let a = env.group().assets[0].clone();
+        assert_eq!((a.a_long, a.a_short), (ADL_ONE, ADL_ONE), "A untouched");
+        assert_eq!(env.pos(taker_account), 1_000 * Q, "nothing moved");
+    }
     let (mut env, lp_account, _taker_account) = d24_episode_after_reduce(Q as u128);
     let a = env.group().assets[0].clone();
     assert!(a.a_short < ADL_ONE || a.a_long < ADL_ONE, "vacuity: the one-unit exit DID put the asset in ADL reduce-only (A {}/{})", a.a_long, a.a_short);
