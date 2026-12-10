@@ -16552,7 +16552,7 @@ fn v16_attack_live_insurance_withdraw_rejects_while_stressed_or_hlocked() {
 // the liened-winner case covers the LIVE lien path, not resolved-mode open capital. Non-vacuous: the same
 // withdrawal succeeds on the live empty market first.
 #[test]
-fn v16_attack_resolved_backing_withdraw_requires_full_user_wind_down() {
+fn v16_attack_resolved_backing_withdraw_takes_only_surplus_while_users_open() {
     let mut env = V16CuEnv::new();
     env.top_up_backing_bucket(1, 1_000, 100_000); // domain 1 (asset-0 short) backing, admin-authorized
     let dest = env.token_account(env.admin.pubkey(), 0);
@@ -16598,20 +16598,24 @@ fn v16_attack_resolved_backing_withdraw_requires_full_user_wind_down() {
         ],
         &[&env.admin.insecure_clone()],
     );
-    assert!(
-        r.is_err(),
-        "resolved-mode backing withdrawal must reject while users still hold capital/claims"
-    );
+    // PORT upstream a13094c9 (#451, audit2 U8): with portfolios or capital left, the SIGNED provider
+    // may take the engine's resolved surplus (withdraw_resolved_counterparty_backing_surplus_not_atomic:
+    // Fresh backing no source claim or junior receipt can still need, capped at principal). This
+    // user holds capital only (no position, no claim on the backing), so the 100 atoms are surplus.
+    // The security property this test guards is unchanged: users' senior claims stay covered.
+    r.expect("resolved: signed provider withdraws unneeded backing surplus while user capital is open");
     let g_after = env.market_state().1;
     assert_eq!(
-        g_after.vault, vault_before,
-        "rejected resolved backing withdrawal must leave the vault untouched"
+        g_after.vault,
+        vault_before - 100,
+        "exactly the withdrawn surplus leaves the vault"
     );
     assert_eq!(
         env.token_amount(dest),
-        dest_before,
-        "no backing tokens may leave to the authority before users are wound down"
+        dest_before + 100,
+        "the provider receives exactly the surplus"
     );
+    assert_eq!(g_after.c_tot, g.c_tot, "user capital untouched");
     assert!(
         g_after.vault >= g_after.c_tot + g_after.insurance,
         "senior conservation intact"
@@ -27597,12 +27601,12 @@ fn issue_668_init_portfolio_refuses_a_non_rent_exempt_account() {
 }
 
 #[test]
-fn v22_market_realloc_ceiling_is_absolute_on_a_system_created_account() {
+fn v22_market_realloc_appends_past_10k_on_a_system_created_account() {
     // A market created by a REAL system `createAccount` at capacity 1. ActivateAsset appends by
     // `realloc`: indexes 1 and 2 (new lengths 6,656 / 9,285 B in the -rem layout) succeed; index 3
-    // needs 11,914 B, an INCREASE of only ~2.6 kB over the real prior length -- far inside
-    // MAX_PERMITTED_DATA_INCREASE if the runtime's incremental rule applied -- yet it is refused,
-    // because the program's `realloc` measures against `original_data_len == 0`.
+    // needs 11,914 B, an INCREASE of only ~2.6 kB over the real prior length, inside
+    // MAX_PERMITTED_DATA_INCREASE. It was refused before upstream b40bd9a0 because `realloc`
+    // measured against `original_data_len == 0`.
     let mut env = V16CuEnv::new_with_init_params(V16CuMarketParams {
         system_created_market: true,
         ..V16CuMarketParams::default()
@@ -27617,10 +27621,12 @@ fn v22_market_realloc_ceiling_is_absolute_on_a_system_created_account() {
             .unwrap_or_else(|e| panic!("append to capacity {} must work: {e}", i + 1));
     }
     assert_eq!(env.svm.get_account(&env.market).unwrap().data.len(), cap3);
-    let r = env.try_activate_asset_with_authorities(3, 7, 100, admin, admin, admin, admin);
-    let e = r.expect_err("capacity 4 (> 10,240 B) is refused although the real delta is small");
-    assert!(e.contains("InvalidRealloc"), "expected InvalidRealloc, got {e}");
-    assert_eq!(env.svm.get_account(&env.market).unwrap().data.len(), cap3, "no partial growth");
+    // PORT upstream b40bd9a0 (#436, audit2 U5): with anchor-lang-v2/account-resize the entrypoint
+    // records the original data length, so the runtime's incremental rule applies and the append to
+    // capacity 4 (past 10,240 B total) succeeds. Before the port this was refused InvalidRealloc.
+    env.try_activate_asset_with_authorities(3, 7, 100, admin, admin, admin, admin)
+        .unwrap_or_else(|e| panic!("append to capacity 4 (> 10,240 B) must work after the port: {e}"));
+    assert_eq!(env.svm.get_account(&env.market).unwrap().data.len(), cap4, "grown to capacity 4");
 }
 
 
