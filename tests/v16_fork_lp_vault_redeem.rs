@@ -3861,9 +3861,9 @@ fn audit2_queued_exit_earns_nothing_after_the_request() {
     env.svm.expire_blockhash();
     execute(&mut env, &d).expect("77");
     let paid = tok(&env.svm, d.dest);
-    assert!(
-        paid <= value_at_request,
-        "queued exit captured post-request yield: paid {paid} > value at request {value_at_request}"
+    assert_eq!(
+        paid, value_at_request,
+        "queued exit must be paid exactly its value at request (no post-request yield)"
     );
 }
 

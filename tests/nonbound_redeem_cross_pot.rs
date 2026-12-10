@@ -1334,4 +1334,111 @@ fn s1_18_legacy_floorless_request_is_refused_on_chain() {
     assert_eq!(env.svm.get_account(&redemption).unwrap().data.len(), state::lp_redemption_v23_account_len());
 }
 
+// ---- audit2/upstream U1 round 2 (council audit2-upstream 07:49 findings 2 and 7) ----
+// Exit cap = min(live, cap); cap = max(request quote, principal par). These pin the cap EXACTLY:
+// it must never bind without a post-request value change, and must bind at the request value
+// when there is one.
+
+/// A loser's settled loss routed physically into pot `domain` (phys > principal), no principal
+/// booked (council Risk seat fixture).
+fn u1r2_route_into_pot(env: &mut Env, domain: u16, atoms: u128) {
+    with_market(env, |g| {
+        let n = atoms * BOUND_SCALE;
+        g.source_backing_buckets[domain as usize].fresh_unliened_backing_num += n;
+        g.source_credit[domain as usize].fresh_reserved_backing_num += n;
+        g.source_fresh_backing_total_num += n;
+        g.vault += atoms;
+    });
+    let bal = token_amount(&env.svm, env.vault_token) as u128;
+    let (mint, va) = (env.collateral_mint, vault_authority(env));
+    set_token(&mut env.svm, env.vault_token, mint, va, (bal + atoms) as u64);
+}
+
+/// Zero the v2.3 exit-cap extension (the pre-port, uncapped request) for an A/B comparison.
+fn u1r2_drop_cap(env: &mut Env, v: &Vault) {
+    let (redemption, _) = derive_lp_redemption(&env.program_id, &v.registry, &v.lp.pubkey());
+    let mut a = env.svm.get_account(&redemption).unwrap();
+    assert_eq!(a.data.len(), state::lp_redemption_v23_account_len(), "capped request expected");
+    let lo = state::lp_redemption_v22_account_len();
+    for b in &mut a.data[lo..state::lp_redemption_v23_account_len()] {
+        *b = 0;
+    }
+    env.svm.set_account(redemption, a).unwrap();
+}
+
+/// Scenario runner: `pre` mutates the market before tag 76, `post` between 76 and 77.
+/// Returns (paid, shares, total shares at request).
+fn u1r2_run(
+    cap_on: bool,
+    pre: impl FnOnce(&mut Env),
+    post: impl FnOnce(&mut Env),
+) -> (u128, u128, u128) {
+    let mut env = setup();
+    let v = vault(&mut env);
+    deposit(&mut env, &v, 1_000_000_000, DOMAIN);
+    deposit(&mut env, &v, 1_000_000_000, SIBLING_DOMAIN);
+    pre(&mut env);
+    let total = registry_shares(&env, &v);
+    let shares = token_amount(&env.svm, v.lp_ata) as u128 / 10;
+    request(&mut env, &v, shares);
+    if !cap_on {
+        u1r2_drop_cap(&mut env, &v);
+    }
+    post(&mut env);
+    env.svm.expire_blockhash();
+    execute(&mut env, &v, DOMAIN).expect("execute");
+    (token_amount(&env.svm, v.dest) as u128, shares, total)
+}
+
+/// Council finding 2 (RED on a4790f6f: capped 209,999,895 < fair 219,999,890). Nothing changes
+/// between request and execute, so the cap must not bind: the request quote has to include the
+/// A3 cross-pot netting tag 77 applies (own pot phys 1.1e9 > P, sibling phys 0.9e9 < P).
+#[test]
+fn u1r2_exit_cap_quote_includes_cross_pot_netting() {
+    let pre = |env: &mut Env| {
+        add_pot_earnings(env, DOMAIN, 400_000_000); // LP share 200M at fee_share 50%
+        consume_pot_backing(env, SIBLING_DOMAIN, 100_000_000);
+        u1r2_route_into_pot(env, DOMAIN, 100_000_000);
+    };
+    let (capped, s, total) = u1r2_run(true, pre, |_| {});
+    let (uncapped, _, _) = u1r2_run(false, pre, |_| {});
+    let fair = floor_mul_div(s, 2_000_000_000 + 200_000_000, total);
+    assert_eq!(uncapped, fair, "uncapped exit = netted fair value");
+    assert_eq!(capped, fair, "exit cap bound with no value change: capped {capped} vs fair {fair}");
+}
+
+/// Council finding 7: the cap binds at EXACTLY the request-time value when the vault gains after
+/// the request (the uncapped exit would take the post-request yield).
+#[test]
+fn u1r2_post_request_gain_pays_exactly_the_request_value() {
+    let (capped, s, total) = u1r2_run(true, |_| {}, |env| add_pot_earnings(env, DOMAIN, 400_000_000));
+    let (uncapped, _, _) = u1r2_run(false, |_| {}, |env| add_pot_earnings(env, DOMAIN, 400_000_000));
+    let at_request = floor_mul_div(s, 2_000_000_000, total);
+    assert_eq!(uncapped, floor_mul_div(s, 2_200_000_000, total), "control: uncapped takes the gain");
+    assert_eq!(capped, at_request, "capped exit = value at request");
+}
+
+/// Council finding 7, loss side: a post-request loss flows through in full (min(live, cap) = live).
+#[test]
+fn u1r2_post_request_loss_pays_live() {
+    let post = |env: &mut Env| consume_pot_backing(env, SIBLING_DOMAIN, 100_000_000);
+    let (capped, s, total) = u1r2_run(true, |_| {}, post);
+    let (uncapped, _, _) = u1r2_run(false, |_| {}, post);
+    assert_eq!(capped, uncapped, "a loss is never capped");
+    assert_eq!(capped, floor_mul_div(s, 1_900_000_000, total));
+}
+
+/// Council finding 7, par floor: a request filed during a pot dip (quote 1.9e9-based) is capped at
+/// the principal par, not the dip, so the recovered exit is paid par.
+#[test]
+fn u1r2_dip_at_request_is_floored_at_par() {
+    let pre = |env: &mut Env| consume_pot_backing(env, SIBLING_DOMAIN, 100_000_000);
+    let post = |env: &mut Env| u1r2_route_into_pot(env, SIBLING_DOMAIN, 100_000_000);
+    let (capped, s, total) = u1r2_run(true, pre, post);
+    let (uncapped, _, _) = u1r2_run(false, pre, post);
+    let par = floor_mul_div(s, 2_000_000_000, total);
+    assert_eq!(uncapped, par, "control: the dip recovered");
+    assert_eq!(capped, par, "the cap must not lock in the request-time dip");
+}
+
 mod exit_cap_accts;
