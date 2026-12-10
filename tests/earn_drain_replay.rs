@@ -2887,6 +2887,19 @@ fn run_h_ops(ops: &[HOp]) -> (Option<HExitRecord>, u32) {
         let lc = r.loss_current_now();
         let genuine_clear = r.no_genuine_loss_now();
         let reference = r.reference_payout(h_shares as u128);
+        // audit2/upstream U1 exit cap: a Live non-bound execute pays min(live, request-time
+        // value). Read the cap the 76 stored; the exact A3 check compares against the capped value.
+        let exit_cap = {
+            let red = r.redemption_pda(&h.pubkey());
+            r.env
+                .svm
+                .get_account(&red)
+                .and_then(|a| state::read_lp_redemption_exit_cap(&a.data).ok().flatten())
+        };
+        let reference = match exit_cap {
+            Some(c) => reference.min(c as u128),
+            None => reference,
+        };
         let reg = state::read_lp_vault_registry(&r.env.svm.get_account(&r.registry).unwrap().data).unwrap();
         let par = h_shares as u128 * r.principal_total() / reg.total_lp_shares_outstanding;
         let wire = if inline {
@@ -2902,7 +2915,7 @@ fn run_h_ops(ops: &[HOp]) -> (Option<HExitRecord>, u32) {
                 if lc {
                     assert!(
                         (paid as u128).abs_diff(reference) <= 2,
-                        "I-X2/A3: paid {paid}, combined all-touched reference {reference}"
+                        "I-X2/A3: paid {paid}, combined all-touched reference min(live, exit cap {exit_cap:?}) {reference}"
                     );
                 } else {
                     assert!(genuine_clear, "A5: a stale exit executed while a genuine loss was pending (paid {paid})");
