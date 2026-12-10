@@ -47,6 +47,12 @@ mod inv_045_staged_target_cap_anchor;
 #[path = "invariants/cu/inv_031_provider_protection_floor.rs"]
 mod inv_031_provider_protection_floor;
 
+#[path = "invariants/cu/sync_prog_f6d0bc57_idle_catchup.rs"]
+mod sync_prog_f6d0bc57_idle_catchup;
+
+#[path = "invariants/cu/sync_prog_fdd2519c_header_check.rs"]
+mod sync_prog_fdd2519c_header_check;
+
 
 thread_local! {
     /// v2.2 fill events: logs of the last transaction (success or failure) sent by this test thread.
