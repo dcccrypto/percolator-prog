@@ -82,6 +82,16 @@ fn liq_fixture() -> Liq {
     )
     .expect("fixture: open the position");
     push_base_ewma_mark(&mut admin, &mut market, 1, 999_999);
+    // INV-045: the asset is exposed and one window (1 slot) wide, so crank it to slot 1 (with the
+    // healthy long account, so the short side is not touched) before the second push at slot 2.
+    run_ix(
+        Instruction::PermissionlessCrank {
+            now_slot: 1,
+            observations: vec![CrankObservationHint { asset_index: 0, oracle_accounts: 0 }],
+        },
+        &mut [&mut admin, &mut market, &mut long_account],
+    )
+    .expect("fixture: crank within the window before the second push");
     push_base_ewma_mark(&mut admin, &mut market, 2, 999_999);
     assert!(position_open(&short_account), "fixture: the short side holds a position");
 
