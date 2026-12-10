@@ -3245,10 +3245,21 @@ fn p3_exit_after_uncranked_push_past_resolve_maturity_is_refused() {
     let c = w.crank(tp);
     assert!(c.as_ref().is_err_and(|e| e.contains(&format!("Custom({stale})"))), "crank past maturity: {c:?}");
     assert_eq!(pending_prices(&w), (PRICE, PRICE, PENDING_UP), "the push is still uncommitted");
+    // M-U1b: the original request matured ~9,000 slots ago, so it is also past the execute window and
+    // is refused as stale (161) before pricing. Extra assertion, kept alongside the #666 corner below.
+    let (d, r) = w.execute_redeem_domain(&a, 0);
+    let paid = w.tok(&d);
+    assert!(r.as_ref().is_err_and(|e| e.contains(&format!("Custom({})", U1_STALE))), "77 on the stale original request: {r:?}, A paid {paid}");
+    assert_eq!(paid, 0, "A paid {paid}");
+    // The #666 corner itself needs a request whose 77 lands INSIDE the window: cancel (81), re-request
+    // (76), and let maturity arrive with no crank committing the push (the harness helper waits for it).
+    u1_cancel(&mut w, &a, a_ata).expect("81");
+    w.request_redeem(&a, a_ata, sh).expect("re-76");
     let (d, r) = w.execute_redeem_domain(&a, 0);
     let paid = w.tok(&d);
     assert!(r.as_ref().is_err_and(|e| e.contains(&format!("Custom({stale})"))), "77 past resolve maturity: {r:?}, A paid {paid}");
     assert_eq!(paid, 0, "A paid {paid}");
+    assert_eq!(pending_prices(&w), (PRICE, PRICE, PENDING_UP), "the push is still uncommitted at the re-requested 77");
     let s2 = w.slot() + 1;
     w.env.resolve_stale_permissionless_with_cu(s2);
     let g = w.env.market_state().1;
@@ -3469,7 +3480,10 @@ fn s1_5_tag100_relabels_the_residual_before_converting_the_vault_lp_claim() {
 /// at execution. A senior who filed 76 long before (already past the 150-slot cooldown) holds a standing,
 /// free exit option: it executes 77 in the slots between an adverse move and the keeper's push, is paid
 /// par, and leaves the stayer the loss. This defeats the #569 cooldown floor (timing_a above only tests a
-/// request filed AT the move). Probe credited to the U1 verifier (verify/upstream-U1-bound-probe.patch).
+/// request filed AT the move). The witness below files 76 `pre` = 1000 slots before the move, a genuinely
+/// STANDING request (matured ~850 slots before the move). A request that matures within the execute window
+/// of the move (the original pre=152 shape) is the band #569 already accepts, so no request-based rule can
+/// close it; only the standing option is closed (BOUND_REDEMPTION_EXECUTE_WINDOW_SLOTS). Probe credited to the U1 verifier (verify/upstream-U1-bound-probe.patch).
 fn audit2_prematured_run(move_bps: u64, lag: u64, cooldown: u64, pre: u64, exec_after: u64) -> (u128, u128, String) {
     let TimingWorld { mut w, a, a_ata, v, v_ata, tp, lp, .. } = timing_world(cooldown);
     let target = PRICE * (10_000 + move_bps) / 10_000;
@@ -3509,7 +3523,126 @@ fn audit2_money_bound_prematured_request_cannot_beat_the_cooldown() {
     let cd = BOUND_COOLDOWN;
     let (n_a, n_v) = fair_exit_run(4_860, 24, cd, false);
     eprintln!("AUDIT2 M-U1b null control (nobody races): leaver {n_a} stayer {n_v}");
-    let (a, v, r) = audit2_prematured_run(4_860, 24, cd, 152, 4);
-    eprintln!("AUDIT2 M-U1b 76 filed 152 slots before the move, 77 at +4 (keeper lag 24): leaver {a} ({r}) stayer {v}; stayer charged {}", n_v as i128 - v as i128);
+    let (a, v, r) = audit2_prematured_run(4_860, 24, cd, 1_000, 4);
+    eprintln!("AUDIT2 M-U1b 76 filed 1000 slots before the move (standing), 77 at +4 (keeper lag 24): leaver {a} ({r}) stayer {v}; stayer charged {}", n_v as i128 - v as i128);
     assert!(v + 2_000 >= n_v, "M-U1b: a pre-matured bound 76 executed before the adverse push leaves the stayer {v} < fair {n_v} (leaver took {a}, result {r})");
+}
+
+/// M-U1b residual, pinned on purpose (council a3-wrap round 1: risk, clerk, trader, lp). The audit's
+/// original shape files 76 `pre` = 152 slots before the move, so the request matures 2 slots before
+/// it and the holder runs 77 at move+4, inside the execute window and before the keeper's push
+/// (lag 24). That exit is still paid at the pre-push price and the stayer still pays: it is the
+/// #569 band (a decision taken a cooldown before the move, priced before a push that lags), plus
+/// at most a BOUND_REDEMPTION_EXECUTE_WINDOW_SLOTS option on whether to run 77. #843 closes the
+/// STANDING option only (`audit2_money_bound_prematured_request_cannot_beat_the_cooldown`). The
+/// in-window option goes away when a keeper runs matured bound 77s at maturity (bound 77 is
+/// permissionless); that is a keeper follow-up, not an on-chain rule. If this test ever fails, the
+/// band has closed: update the docs on BOUND_REDEMPTION_EXECUTE_WINDOW_SLOTS and delete this test.
+#[test]
+fn audit3_u1_residual_band_request_maturing_at_the_move_is_paid_pre_push() {
+    let cd = BOUND_COOLDOWN;
+    let (n_a, n_v) = fair_exit_run(4_860, 24, cd, false);
+    let (a, v, r) = audit2_prematured_run(4_860, 24, cd, 152, 4);
+    eprintln!("AUDIT3 U1 residual band: 76 filed 152 slots before the move, 77 at +4 (lag 24): leaver {a} ({r}) vs fair {n_a}; stayer {v} vs fair {n_v}");
+    assert_eq!(r, "Ok(())", "the in-window 77 executes");
+    assert!(a > n_a && v < n_v, "residual band expected (leaver paid pre-push, stayer charged): leaver {a} fair {n_a}, stayer {v} fair {n_v}");
+}
+
+
+// ═════════════ M-U1b: the bound-vault execute window (BOUND_REDEMPTION_EXECUTE_WINDOW_SLOTS) ═════════════
+
+const U1_WINDOW: u64 = percolator_prog::constants::BOUND_REDEMPTION_EXECUTE_WINDOW_SLOTS;
+const U1_STALE: u32 = percolator_prog::error::PercolatorError::LpVaultRedemptionStale as u32;
+
+fn u1_cancel(w: &mut P3, k: &Keypair, ata: Pubkey) -> Result<u64, String> {
+    let red = state::derive_lp_redemption(&w.env.program_id, &w.registry, &k.pubkey()).0;
+    let (reg, mint, esc) = (w.registry, w.lp_mint, w.escrow);
+    w.send(ProgInstruction::CancelRedemption, vec![AccountMeta::new(k.pubkey(), true), AccountMeta::new_readonly(reg, false), AccountMeta::new(red, false), AccountMeta::new_readonly(mint, false), AccountMeta::new(ata, false), AccountMeta::new(esc, false), AccountMeta::new_readonly(spl_token::ID, false)], &[k])
+}
+
+/// Execute a bound 77 for `k` at exactly `slot`: warp to slot-1, push a fresh mark (`push` advances
+/// one slot), harvest (78), then 77.
+fn u1_exec_at(w: &mut P3, k: &Keypair, slot: u64) -> (Pubkey, Result<u64, String>) {
+    w.env.svm.warp_to_slot(slot - 1);
+    w.push(MARK.with(|c| c.get()));
+    assert_eq!(w.slot(), slot, "helper lands exactly on the requested slot");
+    let _ = w.crank_fees_78();
+    w.execute_redeem_domain(k, 0)
+}
+
+fn u1_code(r: &Result<u64, String>) -> Option<u32> { r.as_ref().err().and_then(|e| code(e)) }
+
+/// (b) Boundary: 77 at exactly request + cooldown and at request + cooldown + WINDOW succeed;
+/// request + cooldown + WINDOW + 1 is refused with LpVaultRedemptionStale. Each of the two users is
+/// filed at its own slot so the three offsets run in one world (the +1 case uses a re-request).
+#[test]
+fn audit3_u1_window_boundaries() {
+    let TimingWorld { mut w, a, a_ata, v, v_ata, .. } = timing_world(BOUND_COOLDOWN);
+    let sh_a = w.tok(&a_ata) as u128;
+    w.request_redeem(&a, a_ata, sh_a).expect("76 a");
+    let ra = w.slot();
+    // stale by one: v files later so its own boundary is exercised after a is paid.
+    let (d, r) = u1_exec_at(&mut w, &a, ra + BOUND_COOLDOWN);
+    assert!(r.is_ok() && w.tok(&d) > 0, "77 at exactly request + cooldown must pay: {r:?}");
+    let sh_v = w.tok(&v_ata) as u128;
+    w.request_redeem(&v, v_ata, sh_v).expect("76 v");
+    let rv = w.slot();
+    let (d, r) = u1_exec_at(&mut w, &v, rv + BOUND_COOLDOWN + U1_WINDOW);
+    assert!(r.is_ok() && w.tok(&d) > 0, "77 at request + cooldown + WINDOW must pay: {r:?}");
+}
+
+/// (b)+(f) stale -> 77 refused (Custom 161) -> 81 returns the escrowed shares -> 76 again ->
+/// after the cooldown 77 inside the window pays. The refusal is exactly at +WINDOW+1.
+#[test]
+fn audit3_u1_stale_cancel_rerequest_flow() {
+    let TimingWorld { mut w, a, a_ata, .. } = timing_world(BOUND_COOLDOWN);
+    let sh = w.tok(&a_ata) as u128;
+    w.request_redeem(&a, a_ata, sh).expect("76");
+    let r0 = w.slot();
+    assert_eq!(w.tok(&a_ata), 0, "shares escrowed");
+    let (d, r) = u1_exec_at(&mut w, &a, r0 + BOUND_COOLDOWN + U1_WINDOW + 1);
+    assert_eq!(u1_code(&r), Some(U1_STALE), "77 one slot past the window must be refused as stale: {r:?}");
+    assert_eq!(w.tok(&d), 0, "no payout on a stale request");
+    // A much later attempt is refused the same way (the request never revives).
+    let (_, r) = u1_exec_at(&mut w, &a, r0 + BOUND_COOLDOWN + 10_000);
+    assert_eq!(u1_code(&r), Some(U1_STALE), "late 77 stays stale: {r:?}");
+    // 81 has no maturity/window condition: the shares come back whole.
+    u1_cancel(&mut w, &a, a_ata).expect("81 cancels a stale request");
+    assert_eq!(w.tok(&a_ata) as u128, sh, "escrowed shares returned in full");
+    // Re-request; 77 inside the new window pays (the harness's execute helper waits for maturity itself).
+    w.request_redeem(&a, a_ata, sh).expect("re-76");
+    let r1 = w.slot();
+    let (d, r) = u1_exec_at(&mut w, &a, r1 + BOUND_COOLDOWN + 1);
+    assert!(r.is_ok() && w.tok(&d) > 0, "77 inside the window after the re-request pays: {r:?}");
+}
+
+/// (d) A Resolved-mode bound 77 long after maturity still succeeds (no window in Resolved).
+#[test]
+fn audit3_u1_resolved_bound_77_long_after_maturity_pays() {
+    let TimingWorld { mut w, a, a_ata, t, tp, .. } = timing_world(BOUND_COOLDOWN);
+    let sh = w.tok(&a_ata) as u128;
+    w.request_redeem(&a, a_ata, sh).expect("76 in Live");
+    let r0 = w.slot();
+    let _ = w.env.resolve();
+    let m = w.env.market;
+    let jo = w.env.admin.pubkey();
+    for _ in 0..6 {
+        let _ = w.settle_resolved(jo, 0);
+        let _ = w.settle_resolved(jo, 1);
+        let dest = w.token(t.pubkey(), 0);
+        let nft = Pubkey::find_program_address(&[b"nft_registry", m.as_ref()], &w.env.program_id).0;
+        let _ = w.send(ProgInstruction::CloseResolved { fee_rate_per_slot: 0 }, vec![
+            AccountMeta::new_readonly(t.pubkey(), false), AccountMeta::new(m, false), AccountMeta::new(tp, false),
+            AccountMeta::new(dest, false), AccountMeta::new(w.env.vault, false), AccountMeta::new_readonly(w.env.vault_authority, false),
+            AccountMeta::new_readonly(spl_token::ID, false), AccountMeta::new_readonly(nft, false)], &[]);
+        let s = w.slot() + 50; w.env.svm.warp_to_slot(s);
+    }
+    let _ = w.terminal_cleanup(&[(tp, t.pubkey())]);
+    let late = (r0 + BOUND_COOLDOWN + U1_WINDOW + 500).max(w.slot() + 1);
+    w.env.svm.warp_to_slot(late);
+    assert!(w.slot() > r0 + BOUND_COOLDOWN + U1_WINDOW, "vacuity: well past the Live window");
+    assert_eq!(w.env.market_state().1.mode, percolator::MarketModeV16::Resolved, "vacuity: Resolved");
+    let (mut dest, mut r) = w.execute_redeem_domain(&a, 0);
+    if r.is_err() { let x = w.execute_redeem_domain(&a, 1); dest = x.0; r = x.1; }
+    assert!(r.is_ok() && w.tok(&dest) > 0, "Resolved bound 77 long after maturity must still pay: {r:?}");
 }
