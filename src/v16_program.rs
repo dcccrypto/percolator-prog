@@ -332,6 +332,10 @@ pub mod constants {
     //     STOP-and-report; it also bounds how large a market can ever grow
     //     via this exact code path in PRODUCTION, not just in tests, which
     //     makes this a HIGH-PRIORITY finding independent of this unit.
+    //     FIXED (PORT upstream b40bd9a0, #436): Cargo.toml enables
+    //     `anchor-lang-v2/account-resize`, so Pinocchio records the original
+    //     data length that legacy `AccountInfo::realloc` reads; one-slot
+    //     appends now grow past 10 KiB (tests/sync_prog_b40bd9a0_realloc_probe.rs).
     //
     //   - `sync/w2-tb3` ("adopt intent_id one-shot replay nonce on top-up
     //     instructions") appends `insurance_top_up: u64` +
@@ -54862,6 +54866,12 @@ pub mod entrypoint {
         pubkey::Pubkey,
     };
 
+    // PORT upstream b40bd9a0 (#436): the processor grows accounts through the legacy
+    // `AccountInfo::realloc`, whose bounds check reads the original data length from the four bytes
+    // preceding `key` (`RuntimeAccount.padding`). Pinocchio records that length there only with its
+    // `account-resize` feature, which `anchor-lang-v2/account-resize` turns on in Cargo.toml. Without
+    // it the field stays zero and every growth past MAX_PERMITTED_DATA_INCREASE bytes of TOTAL size
+    // fails with InvalidRealloc (tests/sync_prog_b40bd9a0_realloc_probe.rs).
     entrypoint!(process_instruction);
 
     fn process_instruction(

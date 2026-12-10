@@ -68,7 +68,7 @@ num-traits = "0.2"
 # features: A-1/A-4/A-6/A-9/A-10 + lp_vault module). runtime-vec-api DROPPED
 # per v17 convergence Standing Decision 1.
 percolator = { path = "../percolator", features = ["fork-facade"] }
-anchor-lang-v2 = { git = "https://github.com/solana-foundation/anchor", rev = "e3cf760826fa0a60f247635ea0572e59861ec9b5", package = "anchor-lang-v2", default-features = false, features = ["alloc", "guardrails"], optional = true }
+anchor-lang-v2 = { git = "https://github.com/solana-foundation/anchor", rev = "e3cf760826fa0a60f247635ea0572e59861ec9b5", package = "anchor-lang-v2", default-features = false, features = ["alloc", "guardrails", "account-resize"], optional = true }
 
 [target.'cfg(not(target_os = "solana"))'.dependencies]
 # Host tests use the zero-copy account/view API (same as SBF target).
