@@ -32148,8 +32148,8 @@ fn row825_price_managed_omitted_leg_rejects(auth: bool) {
     let short_owner = Keypair::new();
     let victim = env.create_portfolio(&long_owner);
     let maker = env.create_portfolio(&short_owner);
-    env.deposit(&long_owner, victim, 100_000_000);
-    env.deposit(&short_owner, maker, 200_000_000);
+    env.deposit(&long_owner, victim, 300_000_000);
+    env.deposit(&short_owner, maker, 300_000_000);
     env.trade_with_cu(&long_owner, victim, &short_owner, maker, POS_SCALE as i128, INITIAL_MARK, 0);
 
     env.svm.warp_to_slot(2);
