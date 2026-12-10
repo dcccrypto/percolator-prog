@@ -463,6 +463,10 @@ impl Replay {
 
     fn push(&mut self, live_slot: u64, live_now: u64, mark: u64) {
         self.warp_live(live_slot);
+        // INV-045: a changed target on an exposed asset more than one window behind is refused, so
+        // a keeper cranks the asset to within the window before pushing.
+        let clock_slot = self.env.svm.get_sysvar::<solana_sdk::clock::Clock>().slot;
+        self.env.crank_asset_before_push(0, clock_slot);
         let observation_sequence = self.env.control_sequences(0).oracle_observation + 1;
         let market_id = state::read_market_trade_preflight(
             &self.env.svm.get_account(&self.env.market).unwrap().data,
