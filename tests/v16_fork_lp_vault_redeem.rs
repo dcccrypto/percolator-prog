@@ -3832,3 +3832,19 @@ fn paused_cross_pot_exit_needs_no_rebalance_live() {
 fn paused_cross_pot_exit_needs_no_rebalance_resolved() {
     paused_cross_pot_exit_needs_no_rebalance(true);
 }
+
+/// M-U1b control (scope): the execute window applies to BOUND vaults in Live only. A non-bound
+/// vault's matured request still executes arbitrarily long after maturity (the holder signs).
+#[test]
+fn nonbound_77_long_after_maturity_is_unchanged_by_the_bound_window() {
+    const CD: u64 = 150;
+    let mut env = setup_vault(CD);
+    let d = new_depositor(&mut env, DEPOSIT);
+    request(&mut env, &d, MINTED).expect("request");
+    let req_slot = env.svm.get_sysvar::<solana_sdk::clock::Clock>().slot;
+    let late = req_slot + CD + percolator_prog::constants::BOUND_REDEMPTION_EXECUTE_WINDOW_SLOTS + 10_000;
+    env.svm.warp_to_slot(late);
+    env.svm.expire_blockhash();
+    execute(&mut env, &d).expect("non-bound 77 long after maturity");
+    assert_eq!(tok(&env.svm, d.dest), MINTED as u64);
+}

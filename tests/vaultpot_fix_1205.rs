@@ -467,7 +467,9 @@ fn c03_run(shares: u128) -> (Result<(), ProgramError>, Pots, Pots) {
             registry: reg_pda.to_bytes(),
             redeemer: redeemer.key.to_bytes(),
             shares,
-            request_slot: 0,
+            // M-U1b: the host clock stub is slot 1_000 and the cooldown is 0, so a request at slot 0 would be
+            // stale (past the bound execute window); file it at the clock slot so 77 lands at maturity.
+            request_slot: 1_000,
             version: LP_VAULT_VERSION,
             bump: red_bump,
             _padding: [0u8; 6],
