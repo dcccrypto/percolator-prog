@@ -18971,6 +18971,7 @@ pub mod processor {
                 )?
             };
             let base_fee_bps = fee_quote.fee_bps;
+            let quote_supported_move_bps = fee_quote.supported_move_bps;
             let fee_bps = base_fee_bps
                 .checked_add(lp_requested_fee_bps)
                 .ok_or(PercolatorError::EngineArithmeticOverflow)?;
@@ -19153,10 +19154,11 @@ pub mod processor {
             // below. With the channel off `base_owed = u128::MAX` and this is the legacy split.
             // F-1 (security round 3): the base-fee four-way split, the P2 LP credit and the
             // accrual into cfg / this asset's profile run in their own frame (unchanged).
-            if single_trade_accrue_fee_split_view(
+            if single_trade_accrue_route_and_mark_view(
                 &mut cfg,
                 &mut oracle_profile,
                 &mut group,
+                &mut account_a,
                 &mut account_b,
                 &SingleTradeFeeIn {
                     fee_a: outcome.fee_a,
@@ -19165,45 +19167,15 @@ pub mod processor {
                     size_abs,
                     fee_basis_price,
                     base_fee_bps,
+                    quote_supported_move_bps,
+                    exec_price,
+                    backing_domain_fee,
+                    keys: (account_a_ai.key, account_b_ai.key),
+                    asset_index: asset_index as usize,
                 },
             )? {
                 cfg_after = Some(cfg);
             }
-            // v2.2 item 2: route the asset's unrouted rent to the bound vault LP (account_b on
-            // the CPI route; either side on NoCpi) and refresh its rent N_cap snapshot.
-            vault_lp_rent_route_and_snapshot_view(
-                &mut group,
-                &mut account_b,
-                account_b_ai.key,
-                asset_index as usize,
-            )?;
-            vault_lp_rent_route_and_snapshot_view(
-                &mut group,
-                &mut account_a,
-                account_a_ai.key,
-                asset_index as usize,
-            )?;
-            // INV-046 r3 clamp: the mark moves at most what the collected base + mark fee pays for.
-            let supported_move_bps = collected_supported_move_bps(
-                fee_quote,
-                size_abs,
-                fee_basis_price,
-                fee_bps,
-                outcome.fee_a,
-                outcome.fee_b,
-            )?;
-            update_hybrid_mark_after_trade_view(
-                &mut oracle_profile,
-                &group,
-                asset_index as usize,
-                exec_price,
-                outcome
-                    .fee_a
-                    .checked_add(outcome.fee_b)
-                    .and_then(|v| v.checked_add(backing_domain_fee))
-                    .ok_or(PercolatorError::EngineArithmeticOverflow)?,
-                supported_move_bps,
-            )?;
             write_oracle_profile_to_view(&mut group, asset_index as usize, &oracle_profile)?;
             if asset_index == 0 && oracle_v16::profile_is_price_managed(&oracle_profile) {
                 cfg.mark_ewma_e6 = oracle_profile.mark_ewma_e6;
@@ -49594,13 +49566,19 @@ pub mod processor {
     }
 
     /// F-1 (security round 3): inputs of `single_trade_accrue_fee_split_view`.
-    struct SingleTradeFeeIn {
+    struct SingleTradeFeeIn<'a> {
         fee_a: u128,
         fee_b: u128,
         lp_requested_fee_bps: u64,
         size_abs: u128,
         fee_basis_price: u64,
         base_fee_bps: u64,
+        // Read by `single_trade_accrue_route_and_mark_view` only (one struct, one temp).
+        quote_supported_move_bps: u64,
+        exec_price: u64,
+        backing_domain_fee: u128,
+        keys: (&'a Pubkey, &'a Pubkey),
+        asset_index: usize,
     }
 
     /// F-1 (security round 3): the single executor's base-fee four-way split, P2 LP credit and
@@ -49612,7 +49590,7 @@ pub mod processor {
         oracle_profile: &mut state::AssetOracleProfileV16,
         group: &mut state::MarketViewMutV16<'_>,
         account_b: &mut percolator::PortfolioV16ViewMut<'_>,
-        f: &SingleTradeFeeIn,
+        f: &SingleTradeFeeIn<'_>,
     ) -> Result<bool, ProgramError> {
         let base_owed = if f.lp_requested_fee_bps == 0 {
             u128::MAX
@@ -52877,6 +52855,51 @@ pub mod processor {
         )?;
         write_oracle_profile_to_view(group, asset_index, &profile)
             .map_err(|_| V16Error::InvalidConfig)
+    }
+
+    /// The single executor's tail, moved out of `handle_trade_nocpi_zero_copy` in one piece
+    /// (SBF frame gate; same statements, same order): the fee accrual
+    /// (`single_trade_accrue_fee_split_view`), the rent route to each side, the INV-046 r3 clamp
+    /// (`collected_supported_move_bps`: the mark moves at most what the collected base + mark fee
+    /// pays for) and the post-trade mark update. Returns the accrual's "cfg dirtied" flag.
+    #[inline(never)]
+    fn single_trade_accrue_route_and_mark_view(
+        cfg: &mut WrapperConfigV16,
+        oracle_profile: &mut state::AssetOracleProfileV16,
+        group: &mut state::MarketViewMutV16<'_>,
+        account_a: &mut percolator::PortfolioV16ViewMut<'_>,
+        account_b: &mut percolator::PortfolioV16ViewMut<'_>,
+        f: &SingleTradeFeeIn<'_>,
+    ) -> Result<bool, ProgramError> {
+        let dirtied = single_trade_accrue_fee_split_view(cfg, oracle_profile, group, account_b, f)?;
+        // v2.2 item 2: route the asset's unrouted rent to the bound vault LP (account_b on
+        // the CPI route; either side on NoCpi) and refresh its rent N_cap snapshot.
+        vault_lp_rent_route_and_snapshot_view(group, account_b, f.keys.1, f.asset_index)?;
+        vault_lp_rent_route_and_snapshot_view(group, account_a, f.keys.0, f.asset_index)?;
+        let supported_move_bps = collected_supported_move_bps(
+            HybridTradeFeeQuote {
+                fee_bps: 0,
+                supported_move_bps: f.quote_supported_move_bps,
+            },
+            f.size_abs,
+            f.fee_basis_price,
+            // The total rate the caller built the trade request with (quote + P2 request, checked).
+            f.base_fee_bps.wrapping_add(f.lp_requested_fee_bps),
+            f.fee_a,
+            f.fee_b,
+        )?;
+        update_hybrid_mark_after_trade_view(
+            oracle_profile,
+            group,
+            f.asset_index,
+            f.exec_price,
+            f.fee_a
+                .checked_add(f.fee_b)
+                .and_then(|v| v.checked_add(f.backing_domain_fee))
+                .ok_or(PercolatorError::EngineArithmeticOverflow)?,
+            supported_move_bps,
+        )?;
+        Ok(dirtied)
     }
 
     /// `supported_move_bps` (INV-046 r3 clamp, ADAPT upstream c8cf4de8 #198): the average moves at

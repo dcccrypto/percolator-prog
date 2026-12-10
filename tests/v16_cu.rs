@@ -32262,7 +32262,8 @@ fn v16_bpf_831_hybrid_stale_publish_forced_close_is_never_refused() {
     // After-hours print (publish age 0 here: this suite's clock stays at unix 100) moves the
     // fallback mark above the short's entry, making the short liquidatable.
     env.svm.warp_to_slot(25);
-    env.trade_with_cu(&mover_owner, mover_account, &mover2_owner, mover2_account, POS_SCALE as i128, 2_000_000, 0);
+    // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was 0).
+    env.trade_with_cu(&mover_owner, mover_account, &mover2_owner, mover2_account, POS_SCALE as i128, 2_000_000, env.market_max_fee_bps());
     // The external price is now 1,000 s old by its own publish time.
     let mut clock = env.svm.get_sysvar::<Clock>();
     clock.unix_timestamp = 100 + 1_000;
