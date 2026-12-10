@@ -117,6 +117,7 @@ fn variant_name(ix: &Instruction) -> &'static str {
         Instruction::WithdrawBackingBucketEarnings { .. } => "WithdrawBackingBucketEarnings",
         Instruction::SyncBackingDomainLedger { .. } => "SyncBackingDomainLedger",
         Instruction::SyncInsuranceLedger { .. } => "SyncInsuranceLedger",
+        Instruction::CanonicalizeSpentBackingHistory { .. } => "CanonicalizeSpentBackingHistory",
         Instruction::ConfigurePermissionlessResolve { .. } => "ConfigurePermissionlessResolve",
         Instruction::ResolveStalePermissionless { .. } => "ResolveStalePermissionless",
         Instruction::ConfigureHybridOracle { .. } => "ConfigureHybridOracle",
