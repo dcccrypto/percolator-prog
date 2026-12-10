@@ -1182,6 +1182,26 @@ pub mod constants {
     /// (`vault_lp_equity_lag_bounds_ro`); the cooldown bounds the gap between a move seen
     /// off-chain and its push landing.
     pub const MIN_BOUND_VAULT_REDEMPTION_COOLDOWN_SLOTS: u64 = 150;
+    /// M-U1b: a bound vault's matured redemption request executes only in
+    /// `[request_slot + cooldown, request_slot + cooldown + WINDOW]`; past it the request is stale
+    /// (`LpVaultRedemptionStale`) and the holder cancels (tag 81) and re-requests (tag 76).
+    ///
+    /// Why: bound tag 77 is priced at execution, and without an upper bound the HOLDER chooses
+    /// the exit slot. A senior who filed 76 long ago keeps a free standing exit and runs it when
+    /// an adverse move is visible off-chain but the keeper's push has not landed, so the price is
+    /// set at the holder's decision rather than ~cooldown after it, which defeats the #569 policy
+    /// above. With the window the price is set at most WINDOW slots after a decision taken
+    /// cooldown earlier. Bound 77 is permissionless, so a keeper (or any stayer) can execute a
+    /// matured request at maturity; the window only bounds what a holder gains if nobody does.
+    ///
+    /// Residual, stated honestly: a request that matures within WINDOW slots of an unpushed move
+    /// is still paid pre-push (the #569 band). With rolling requests that is about
+    /// (lag + WINDOW) / (cooldown + WINDOW) of a holder's shares, versus all of them before. The
+    /// window removes the standing option; it does not make pre-push pricing post-push. WINDOW is
+    /// 32 slots (~13 s) so a wallet approval or a 5 s keeper cadence still lands inside it.
+    /// Applies to a BOUND registry in Live mode only (Resolved prices on physical backing;
+    /// non-bound exits need the redeemer's signature).
+    pub const BOUND_REDEMPTION_EXECUTE_WINDOW_SLOTS: u64 = 32;
     /// Upper bound for `insurance_withdraw_cooldown_slots` (#427). Same magnitude and
     /// same reason as `MAX_LP_REDEMPTION_COOLDOWN_SLOTS`: ~1 year at 2.5 slots/s.
     ///
@@ -2095,7 +2115,14 @@ VaultLpMultiAssetMarket,
         /// protocol fee leg (as CloseSlab does). Custom(160): 139-153 are claimed by open PRs
         /// (#820, #831, #832, #840); see ops ledger v22-allocations.md 2026-12-10.
         CreatorFeePotOutstanding = 160,
+        /// M-U1b: tag 77 on a BOUND vault in Live mode, after the execute window
+        /// (`BOUND_REDEMPTION_EXECUTE_WINDOW_SLOTS`) that follows the cooldown. Cancel (tag 81) and
+        /// re-request (tag 76). Custom(161): 139-153 are claimed by open PRs (#820, #831, #832,
+        /// #840) and 160 is prog#842's `CreatorFeePotOutstanding`; see ops ledger
+        /// v22-allocations.md 2026-12-10. SDK agent: `LpVaultRedemptionStale = 161`.
+        LpVaultRedemptionStale = 161,
     }
+    const _: () = assert!(PercolatorError::LpVaultRedemptionStale as u32 == 161);
     const _: () = assert!(PercolatorError::CloseSlabAuxRentOpen as u32 == 137);
     const _: () = assert!(PercolatorError::CreatorFeePotOutstanding as u32 == 160);
     const _: () = assert!(PercolatorError::InsuranceAuthorityFrozen as u32 == 138);
@@ -34968,6 +34995,40 @@ pub mod processor {
         Ok((atoms_out, principal_out, earnings_out))
     }
 
+    /// M-U1b: pure window test. True while `now` is in
+    /// `[request_slot + cooldown, request_slot + cooldown + window]`; the sum saturates at
+    /// `u64::MAX` (never stale). The lower bound is the cooldown gate's, repeated so the helper
+    /// is self-contained.
+    pub(crate) fn bound_redemption_window_open(
+        request_slot: u64,
+        now: u64,
+        cooldown: u64,
+        window: u64,
+    ) -> bool {
+        let mature = request_slot.saturating_add(cooldown);
+        now >= mature && now <= mature.saturating_add(window)
+    }
+
+    #[inline(never)]
+    fn bound_redemption_window_gate(
+        applies: bool,
+        request_slot: u64,
+        now: u64,
+        cooldown: u64,
+    ) -> ProgramResult {
+        if applies
+            && !bound_redemption_window_open(
+                request_slot,
+                now,
+                cooldown,
+                crate::constants::BOUND_REDEMPTION_EXECUTE_WINDOW_SLOTS,
+            )
+        {
+            return Err(PercolatorError::LpVaultRedemptionStale.into());
+        }
+        Ok(())
+    }
+
     fn handle_execute_redemption<'a>(
         program_id: &Pubkey,
         accounts: &'a [AccountInfo<'a>],
@@ -35121,6 +35182,13 @@ pub mod processor {
         if mode != MarketModeV16::Live && mode != MarketModeV16::Resolved {
             return Err(PercolatorError::EngineLockActive.into());
         }
+        // M-U1b: a bound Live exit executes inside the window after maturity (out of line).
+        bound_redemption_window_gate(
+            bound_tail.is_some() && mode == MarketModeV16::Live,
+            redemption.request_slot,
+            now_slot,
+            registry.redemption_cooldown_slots,
+        )?;
         if domain >= configured_slots.saturating_mul(2) || asset_index >= configured_slots {
             return Err(PercolatorError::InvalidInstruction.into());
         }
