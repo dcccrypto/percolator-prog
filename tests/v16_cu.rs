@@ -32636,3 +32636,572 @@ fn audit3_f2_1_topup_withdraw_cycle_does_not_inflate_ceiling() {
         );
     }
 }
+
+// Issue #461 regression (port of upstream 07b95084) - a split (hinted-then-omitted) catch-up must
+// not bypass the Hybrid health guard. `reject_incomplete_asset_health_observation_view` measures an
+// omitted observation against the committed oracle target; before the fix it read
+// `profile.mark_ewma_e6`, which a bounded catch-up crank (`canonical_accrual_path_for_target_view`)
+// had already overwritten with the partial effective price while also stamping
+// `last_good_oracle_slot = now`. A follow-up crank with no hints in the same slot then saw
+// target == effective == current, passed the guard, and let the engine refresh the exposed account
+// at the partial price, committing a flat segment the authenticated oracle never authorized - and
+// liquidating against it. Driven entirely through the public instructions `ConfigureHybridOracle` /
+// `TradeNoCpi` / `PermissionlessCrank` against the real compiled SBF program, this pins the intended
+// behavior: while the Hybrid asset is still short of its committed target in normal (non-matured)
+// mode, the hint-less crank must reject (EngineNonProgress) with exact rollback.
+const ROW461_PRICE_E6: u64 = 1_000_000;
+// Full committed downward target. 15% below the opening mark: far enough that one bounded
+// (max_accrual_dt_slots == 1)-step catch-up at the 100 bps/slot cap cannot reach it.
+const ROW461_COMMITTED_TARGET_E6: u64 = 850_000;
+const ROW461_IDLE_GAP_SLOTS: u64 = 300;
+
+fn row461_omitted_hybrid_catchup_params() -> V16CuMarketParams {
+    // The guard rejects an omitted observation if it would move price OR change funding. Nonzero
+    // funding would reject on the funding leg and mask the price-omission defect under test, so
+    // funding is zeroed to isolate it. Zero funding plus 100% maintenance margin and no liquidation
+    // fee satisfies the engine's exact-solvency envelope, so the market initializes cleanly. A
+    // 1-slot accrual window with a 100 bps/slot move cap reproduces the issue's "small max_dt"
+    // variant: one hinted crank advances exactly one bounded step and leaves the effective price
+    // ~1% below the opening mark, far above the 15% committed target.
+    V16CuMarketParams {
+        max_portfolio_assets: 1,
+        h_max: 6_480_000,
+        initial_price: ROW461_PRICE_E6,
+        min_nonzero_mm_req: 1,
+        min_nonzero_im_req: 2,
+        maintenance_margin_bps: 10_000,
+        initial_margin_bps: 10_000,
+        max_trading_fee_bps: 10_000,
+        liquidation_fee_bps: 0,
+        liquidation_fee_cap: 0,
+        min_liquidation_abs: 0,
+        max_price_move_bps_per_slot: 100,
+        max_accrual_dt_slots: 1,
+        max_abs_funding_e9_per_slot: 0,
+        min_funding_lifetime_slots: 1,
+        ..V16CuMarketParams::default()
+    }
+}
+
+fn row461_single_pyth_feed() -> [u8; 32] {
+    [0x61u8; 32]
+}
+
+/// Configure asset 0 as a single-leg Hybrid Pyth oracle and establish a fresh mark at the opening
+/// price, so `last_good_oracle_slot` / `raw_oracle_target_price` settle before the idle gap.
+fn row461_setup_hybrid_and_prime(env: &mut V16CuEnv) {
+    let feed = row461_single_pyth_feed();
+    let mut feeds = [[0u8; 32]; 3];
+    feeds[0] = feed;
+
+    // Configure at slot 1 with an initial fresh report at the opening price.
+    set_test_clock(env, 1, 100);
+    let initial = env.set_pyth_price(&feed, ROW461_PRICE_E6 as i64, -6, 100);
+    env.try_configure_hybrid_with_cu(
+        1,
+        0,
+        feeds,
+        std::slice::from_ref(&initial),
+        1,
+        100,
+        0,
+        0,
+        // hybrid_soft_stale_slots far larger than any idle gap here: the live oracle never matures
+        // into the mark fallback, so the normal-mode clause governs the whole test.
+        1_000_000,
+    )
+    .expect("configure single-leg hybrid oracle");
+
+    // Prime a fresh mark at slot 2.
+    set_test_clock(env, 2, 101);
+    let fresh = env.set_pyth_price(&feed, ROW461_PRICE_E6 as i64, -6, 101);
+    let keeper = Keypair::new();
+    let keeper_portfolio = env.create_portfolio(&keeper);
+    env.crank_with_oracle_tail(
+        keeper_portfolio,
+        ProgInstruction::PermissionlessCrank {
+            now_slot: 2,
+            // one single-leg Pyth account in the tail, so the hint must declare it
+            observations: vec![CrankObservationHint {
+                asset_index: 0,
+                oracle_accounts: 1,
+            }],
+        },
+        std::slice::from_ref(&fresh),
+    );
+
+    let (cfg, group) = env.market_state();
+    assert_eq!(cfg.last_good_oracle_slot, 2, "prime must mark oracle fresh");
+    assert_eq!(
+        group.assets[0].effective_price, ROW461_PRICE_E6,
+        "prime must settle the effective price at the opening mark"
+    );
+    assert_eq!(
+        group.assets[0].raw_oracle_target_price, ROW461_PRICE_E6,
+        "prime must settle the committed target at the opening mark"
+    );
+}
+
+#[test]
+fn v16_bpf_hybrid_split_catchup_omitted_refresh_rejects_partial_price() {
+    let mut env = V16CuEnv::new_with_init_params(row461_omitted_hybrid_catchup_params());
+    row461_setup_hybrid_and_prime(&mut env);
+
+    let feed = row461_single_pyth_feed();
+
+    // Open an exposed long position at the opening mark (victim long vs. maker short), so the asset
+    // carries nonzero OI and the omitted-observation price step runs with `exposed = true`.
+    let victim_owner = Keypair::new();
+    let maker_owner = Keypair::new();
+    let victim = env.create_portfolio(&victim_owner);
+    let maker = env.create_portfolio(&maker_owner);
+    env.deposit(&victim_owner, victim, 10_000_000);
+    env.deposit(&maker_owner, maker, 10_000_000);
+    env.try_trade_asset_with_cu(
+        0,
+        &victim_owner,
+        victim,
+        &maker_owner,
+        maker,
+        POS_SCALE as i128,
+        ROW461_PRICE_E6,
+        0,
+    )
+    .expect("open victim long vs maker short at the opening mark");
+
+    // Idle past the bounded-catch-up horizon, then commit the full downward target via a fresh
+    // authenticated Pyth report.
+    let attack_slot = 2 + ROW461_IDLE_GAP_SLOTS;
+    set_test_clock(&mut env, attack_slot, 101 + ROW461_IDLE_GAP_SLOTS as i64);
+    let committed = env.set_pyth_price(
+        &feed,
+        ROW461_COMMITTED_TARGET_E6 as i64,
+        -6,
+        101 + ROW461_IDLE_GAP_SLOTS as i64,
+    );
+
+    // One hinted crank: it performs only the bounded catch-up and returns early, but it has already
+    // set last_good_oracle_slot = now and overwritten mark_ewma_e6 with the partial effective
+    // price, while raw_oracle_target_price carries the full committed target.
+    let keeper_owner = Keypair::new();
+    let keeper = env.create_portfolio(&keeper_owner);
+    env.crank_with_oracle_tail(
+        keeper,
+        ProgInstruction::PermissionlessCrank {
+            now_slot: attack_slot,
+            // one single-leg Pyth account in the tail, so the hint must declare it
+            observations: vec![CrankObservationHint {
+                asset_index: 0,
+                oracle_accounts: 1,
+            }],
+        },
+        std::slice::from_ref(&committed),
+    );
+
+    let (cfg_after_hint, group_after_hint) = env.market_state();
+    let partial_price = group_after_hint.assets[0].effective_price;
+    let committed_target = group_after_hint.assets[0].raw_oracle_target_price;
+    let asset_slot_after_hint = group_after_hint.assets[0].slot_last;
+
+    // Confirm the state is genuinely mid-catch-up at a PARTIAL price (the precondition the guard
+    // must defend):
+    assert_eq!(
+        cfg_after_hint.last_good_oracle_slot, attack_slot,
+        "hinted crank must stamp the oracle fresh for the current slot"
+    );
+    assert!(
+        committed_target < ROW461_PRICE_E6,
+        "fresh report must have committed the downward target"
+    );
+    assert!(
+        partial_price > committed_target,
+        "one bounded crank must stop ABOVE the committed target (partial catch-up): \
+         effective={partial_price} target={committed_target}"
+    );
+    assert!(
+        asset_slot_after_hint < attack_slot,
+        "bounded catch-up must leave the asset still stale (slot_last {asset_slot_after_hint} < now {attack_slot})"
+    );
+    assert_eq!(
+        cfg_after_hint.mark_ewma_e6, partial_price,
+        "the pre-fix guard target (mark_ewma_e6) carries the partial price, so only the committed \
+         raw_oracle_target_price can expose the pending movement"
+    );
+
+    // A crank with NO hints on the victim, in the same slot: the engine selects RefreshAccount and
+    // fills the missing observation with (effective, 0). The guard must reject it - the
+    // authenticated target is still ahead of the partial price with dt > 0 - rolling back exactly.
+    let before = env.svm.get_account(&env.market);
+    let victim_before = env.svm.get_account(&victim);
+    let result = env.send(
+        ProgInstruction::PermissionlessCrank {
+            now_slot: attack_slot,
+            observations: Vec::new(),
+        },
+        vec![
+            AccountMeta::new(env.payer.pubkey(), true),
+            AccountMeta::new(env.market, false),
+            AccountMeta::new(victim, false),
+        ],
+        &[],
+    );
+
+    match result {
+        Err(error) if custom_code(&error) == Some(PercolatorError::EngineNonProgress as u32) => {
+            assert_eq!(
+                env.svm.get_account(&env.market),
+                before,
+                "rejected omitted-observation crank must roll back the market exactly"
+            );
+            assert_eq!(
+                env.svm.get_account(&victim),
+                victim_before,
+                "rejected omitted-observation crank must roll back the victim exactly"
+            );
+        }
+        Ok(_) => {
+            let (_, group_after) = env.market_state();
+            panic!(
+                "issue #461 regressed: hint-less crank on the exposed victim was ACCEPTED \
+                 mid-catch-up and committed a flat segment at the PARTIAL price. The guard must \
+                 compare the committed raw_oracle_target_price({committed_target}) rather than \
+                 mark_ewma_e6({partial_price}). asset_slot_last advanced {} -> {} at price {} \
+                 while the authenticated target was still {}.",
+                asset_slot_after_hint,
+                group_after.assets[0].slot_last,
+                group_after.assets[0].effective_price,
+                group_after.assets[0].raw_oracle_target_price,
+            );
+        }
+        Err(other) => panic!("unexpected error from hint-less victim crank: {other}"),
+    }
+}
+
+// Issue #762 follow-up: the soft-stale-MATURED Hybrid arm of the omitted-observation guard. Once
+// Hybrid has matured into the mark fallback, the crank feeds `mark_ewma_e6` (the oracle read is
+// stale or absent) and a trade moves that mark through `update_hybrid_mark_after_trade_view`
+// without touching `raw_oracle_target_price`. The guard must therefore keep measuring a matured
+// Hybrid omission against the mark, the same split `stored_mark_target_for_zero_move_accrual_view`
+// makes. Measuring it against the lagging raw target would see target == effective == current,
+// pass with zero funding, and let a hint-less crank refresh the exposed victim at the old price
+// while the matured mark the crank would actually feed has moved.
+// Slot-3 authenticated move: +0.5%, inside one 100 bps/slot step, so the asset settles on it.
+const ROW762_MOVED_PRICE_E6: u64 = 1_005_000;
+
+fn row762_matured_hybrid_params() -> V16CuMarketParams {
+    // Same zero-funding envelope as row461 (so only the price leg can make the guard reject), but
+    // an accrual window wide enough that the slot-10 crank catches the 7-slot idle gap (3 -> 10) up in one
+    // step (the engine requires min_funding_lifetime_slots >= max_accrual_dt_slots).
+    V16CuMarketParams {
+        max_accrual_dt_slots: 10,
+        min_funding_lifetime_slots: 10,
+        ..row461_omitted_hybrid_catchup_params()
+    }
+}
+
+#[test]
+fn v16_bpf_hybrid_matured_omitted_refresh_rejects_trade_moved_mark() {
+    let mut env = V16CuEnv::new_with_init_params(row762_matured_hybrid_params());
+    let feed = row461_single_pyth_feed();
+    let mut feeds = [[0u8; 32]; 3];
+    feeds[0] = feed;
+
+    // Configure at slot 1 with a 3-slot soft-stale threshold, then prime a fresh mark at slot 2.
+    set_test_clock(&mut env, 1, 100);
+    let initial = env.set_pyth_price(&feed, ROW461_PRICE_E6 as i64, -6, 100);
+    env.try_configure_hybrid_with_cu(1, 0, feeds, std::slice::from_ref(&initial), 1, 100, 0, 0, 3)
+        .expect("configure single-leg hybrid oracle");
+    set_test_clock(&mut env, 2, 101);
+    let fresh = env.set_pyth_price(&feed, ROW461_PRICE_E6 as i64, -6, 101);
+    let keeper_owner = Keypair::new();
+    let keeper = env.create_portfolio(&keeper_owner);
+    env.crank_with_oracle_tail(
+        keeper,
+        ProgInstruction::PermissionlessCrank {
+            now_slot: 2,
+            observations: vec![CrankObservationHint {
+                asset_index: 0,
+                oracle_accounts: 1,
+            }],
+        },
+        std::slice::from_ref(&fresh),
+    );
+
+    // Exposed victim long vs maker short at the opening mark, while the oracle is still fresh.
+    let victim_owner = Keypair::new();
+    let maker_owner = Keypair::new();
+    let victim = env.create_portfolio(&victim_owner);
+    let maker = env.create_portfolio(&maker_owner);
+    env.deposit(&victim_owner, victim, 10_000_000);
+    env.deposit(&maker_owner, maker, 10_000_000);
+    env.try_trade_asset_with_cu(
+        0,
+        &victim_owner,
+        victim,
+        &maker_owner,
+        maker,
+        POS_SCALE as i128,
+        ROW461_PRICE_E6,
+        0,
+    )
+    .expect("open victim long vs maker short at the opening mark");
+    // A second pair, opened now so that its later after-hours trade can be risk-REDUCING on both
+    // sides: the slot-3 move leaves the asset loss-stale, which refuses risk-increasing trades
+    // (EngineLossStale) until losers are recertified, and recertifying would touch the victim.
+    let long2_owner = Keypair::new();
+    let short2_owner = Keypair::new();
+    let long2 = env.create_portfolio(&long2_owner);
+    let short2 = env.create_portfolio(&short2_owner);
+    env.deposit(&long2_owner, long2, 10_000_000);
+    env.deposit(&short2_owner, short2, 10_000_000);
+    env.try_trade_asset_with_cu(
+        0,
+        &long2_owner,
+        long2,
+        &short2_owner,
+        short2,
+        2 * POS_SCALE as i128,
+        ROW461_PRICE_E6,
+        0,
+    )
+    .expect("open second long/short pair at the opening mark");
+
+    // Slot 3, still fresh: a small authenticated move (within one 100 bps step) so the victim's
+    // position is stale against the asset and the crank must actually recertify it (an unmoved
+    // asset leaves the victim current and the engine answers NoAction before the guard runs).
+    set_test_clock(&mut env, 3, 102);
+    let moved = env.set_pyth_price(&feed, ROW762_MOVED_PRICE_E6 as i64, -6, 102);
+    env.crank_with_oracle_tail(
+        keeper,
+        ProgInstruction::PermissionlessCrank {
+            now_slot: 3,
+            observations: vec![CrankObservationHint {
+                asset_index: 0,
+                oracle_accounts: 1,
+            }],
+        },
+        std::slice::from_ref(&moved),
+    );
+
+    // Slot 10: no newer report (same publish time), so last_good_oracle_slot stays at 3 and the
+    // Hybrid profile is soft-stale-matured (10 - 3 >= 3). A hinted crank with the unchanged report
+    // catches the asset up to slot 10 at the unchanged price.
+    let matured_slot = 10;
+    set_test_clock(&mut env, matured_slot, 102);
+    env.crank_with_oracle_tail(
+        keeper,
+        ProgInstruction::PermissionlessCrank {
+            now_slot: matured_slot,
+            observations: vec![CrankObservationHint {
+                asset_index: 0,
+                oracle_accounts: 1,
+            }],
+        },
+        std::slice::from_ref(&moved),
+    );
+
+    // A matured (after-hours) trade above the index moves the fallback EWMA mark, leaving the
+    // effective price and the committed raw target where they were. short2 buys back half from
+    // long2: risk-reducing for both, and the victim is not touched.
+    env.try_trade_asset_with_cu(
+        0,
+        &short2_owner,
+        short2,
+        &long2_owner,
+        long2,
+        POS_SCALE as i128,
+        ROW762_MOVED_PRICE_E6 * 150 / 100,
+        // After #836 the signed fee is a ceiling and the mark moves only as far as the fee it
+        // pays: sign the market max (10_000 bps) so the over-index print moves the mark.
+        10_000,
+    )
+    .expect("matured risk-reducing after-hours trade above the index");
+
+    let (cfg_before, group_before) = env.market_state();
+    let current = group_before.assets[0].effective_price;
+    assert_eq!(cfg_before.last_good_oracle_slot, 3, "no newer report may land");
+    assert_eq!(current, ROW762_MOVED_PRICE_E6, "after-hours trade must not move the index");
+    assert_eq!(
+        group_before.assets[0].raw_oracle_target_price, current,
+        "the committed raw target lags the matured mark (it equals the unchanged index)"
+    );
+    assert!(
+        cfg_before.mark_ewma_e6 > current,
+        "the matured trade must move the fallback mark above the index: mark={} index={current}",
+        cfg_before.mark_ewma_e6
+    );
+
+    // Slot 11: a hint-less crank on the exposed victim. The crank would feed the matured mark, so
+    // the omission is pending price progress and must reject with exact rollback.
+    let attack_slot = matured_slot + 1;
+    set_test_clock(&mut env, attack_slot, 102);
+    let before = env.svm.get_account(&env.market);
+    let victim_before = env.svm.get_account(&victim);
+    let result = env.send(
+        ProgInstruction::PermissionlessCrank {
+            now_slot: attack_slot,
+            observations: Vec::new(),
+        },
+        vec![
+            AccountMeta::new(env.payer.pubkey(), true),
+            AccountMeta::new(env.market, false),
+            AccountMeta::new(victim, false),
+        ],
+        &[],
+    );
+    match result {
+        Err(error) if custom_code(&error) == Some(PercolatorError::EngineNonProgress as u32) => {
+            assert_eq!(env.svm.get_account(&env.market), before, "market must roll back exactly");
+            assert_eq!(env.svm.get_account(&victim), victim_before, "victim must roll back exactly");
+        }
+        Ok(_) => {
+            let (_, group_after) = env.market_state();
+            panic!(
+                "matured-Hybrid omission was ACCEPTED: the guard measured against the lagging \
+                 raw_oracle_target_price instead of the matured mark ({}); asset advanced to slot {} \
+                 at price {}",
+                cfg_before.mark_ewma_e6, group_after.assets[0].slot_last,
+                group_after.assets[0].effective_price,
+            );
+        }
+        Err(other) => panic!("unexpected error from hint-less victim crank: {other}"),
+    }
+}
+
+// RISK seat (council 2026-12-10-rc-prog825) own case, landed as the 825 test gap fix.
+#[test]
+fn v16_bpf_risk_seat_short_mirror_catchup_omitted_rejects_then_converges() {
+    let mut env = V16CuEnv::new_with_init_params(row461_omitted_hybrid_catchup_params());
+    row461_setup_hybrid_and_prime(&mut env);
+    let feed = row461_single_pyth_feed();
+    let victim_owner = Keypair::new();
+    let maker_owner = Keypair::new();
+    let victim = env.create_portfolio(&victim_owner);
+    let maker = env.create_portfolio(&maker_owner);
+    env.deposit(&victim_owner, victim, 10_000_000);
+    env.deposit(&maker_owner, maker, 10_000_000);
+    env.try_trade_asset_with_cu(0, &victim_owner, victim, &maker_owner, maker,
+        -(POS_SCALE as i128), ROW461_PRICE_E6, 0)
+        .expect("open victim SHORT vs maker long");
+    let up_target: u64 = 1_150_000;
+    let attack_slot = 2 + ROW461_IDLE_GAP_SLOTS;
+    let ts = 101 + ROW461_IDLE_GAP_SLOTS as i64;
+    set_test_clock(&mut env, attack_slot, ts);
+    let committed = env.set_pyth_price(&feed, up_target as i64, -6, ts);
+    let keeper_owner = Keypair::new();
+    let keeper = env.create_portfolio(&keeper_owner);
+    env.crank_with_oracle_tail(keeper, ProgInstruction::PermissionlessCrank {
+        now_slot: attack_slot,
+        observations: vec![CrankObservationHint { asset_index: 0, oracle_accounts: 1 }],
+    }, std::slice::from_ref(&committed));
+    let (cfg1, g1) = env.market_state();
+    let partial = g1.assets[0].effective_price;
+    assert_eq!(cfg1.last_good_oracle_slot, attack_slot);
+    assert_eq!(g1.assets[0].raw_oracle_target_price, up_target);
+    assert!(partial > ROW461_PRICE_E6 && partial < up_target, "partial={partial}");
+    assert!(g1.assets[0].slot_last < attack_slot);
+    let before = env.svm.get_account(&env.market);
+    let victim_before = env.svm.get_account(&victim);
+    let r = env.send(ProgInstruction::PermissionlessCrank { now_slot: attack_slot, observations: Vec::new() },
+        vec![AccountMeta::new(env.payer.pubkey(), true), AccountMeta::new(env.market, false),
+             AccountMeta::new(victim, false)], &[]);
+    match r {
+        Err(e) if custom_code(&e) == Some(PercolatorError::EngineNonProgress as u32) => {
+            assert_eq!(env.svm.get_account(&env.market), before);
+            assert_eq!(env.svm.get_account(&victim), victim_before);
+        }
+        Ok(_) => panic!("SHORT mirror: hint-less crank accepted mid-catch-up at partial {partial}"),
+        Err(o) => panic!("unexpected: {o}"),
+    }
+    // Converge: keep hinted-cranking (fresh slots, same report value) until effective == target
+    // and slot_last == now.
+    let mut slot = attack_slot;
+    let mut i = 0;
+    loop {
+        let (_, g) = env.market_state();
+        if g.assets[0].effective_price == up_target && slot > attack_slot { eprintln!("RISK-SEAT: converged price, slot_last={} now={}", g.assets[0].slot_last, slot); break; }
+        i += 1;
+        assert!(i < 2000, "never converged: eff={} slot_last={} now={}", g.assets[0].effective_price, g.assets[0].slot_last, slot);
+        slot += 1;
+        set_test_clock(&mut env, slot, ts + (slot - attack_slot) as i64);
+        let rep = env.set_pyth_price(&feed, up_target as i64, -6, ts + (slot - attack_slot) as i64);
+        let k = Keypair::new();
+        let kp = env.create_portfolio(&k);
+        env.crank_with_oracle_tail(kp, ProgInstruction::PermissionlessCrank {
+            now_slot: slot,
+            observations: vec![CrankObservationHint { asset_index: 0, oracle_accounts: 1 }],
+        }, std::slice::from_ref(&rep));
+    }
+    // Converged, same slot, hint-less refresh of the victim: must be accepted (no pending progress).
+    let r2 = env.send(ProgInstruction::PermissionlessCrank { now_slot: slot, observations: Vec::new() },
+        vec![AccountMeta::new(env.payer.pubkey(), true), AccountMeta::new(env.market, false),
+             AccountMeta::new(victim, false)], &[]);
+    assert!(r2.is_ok(), "converged hint-less refresh must progress, got {:?}", r2.err());
+    eprintln!("RISK-SEAT: partial={partial} converged after {i} cranks at slot {slot}");
+}
+
+// #825 note 3: EWMA_MARK / AUTH_MARK push-then-omit. The fork's push handlers write only
+// `mark_ewma_e6` (`raw_oracle_target_price` is staged when an accrual commits), so the omitted-leg
+// guard must measure these modes against `mark_ewma_e6`. A raw-target (upstream-shaped) guard sees
+// raw == effective and lets a hint-less crank refresh the exposed victim at the old price.
+fn row825_price_managed_omitted_leg_rejects(auth: bool) {
+    const INITIAL_MARK: u64 = 100_000_000;
+    const PUSHED_MARK: u64 = 90_000_000;
+    let mut env = V16CuEnv::new_with_market_params_and_price_move(1, 10_000, 10_000, 24);
+    env.svm.warp_to_slot(1);
+    if auth {
+        env.configure_auth_mark_with_cu(1, INITIAL_MARK);
+    } else {
+        env.configure_ewma_mark_with_cu(1, INITIAL_MARK, 1, 0);
+    }
+    let long_owner = Keypair::new();
+    let short_owner = Keypair::new();
+    let victim = env.create_portfolio(&long_owner);
+    let maker = env.create_portfolio(&short_owner);
+    env.deposit(&long_owner, victim, 300_000_000);
+    env.deposit(&short_owner, maker, 300_000_000);
+    env.trade_with_cu(&long_owner, victim, &short_owner, maker, POS_SCALE as i128, INITIAL_MARK, 0);
+
+    env.svm.warp_to_slot(2);
+    if auth {
+        env.push_auth_mark_with_cu(2, PUSHED_MARK);
+    } else {
+        env.push_ewma_mark_with_cu(2, PUSHED_MARK);
+    }
+    let (cfg, group) = env.market_state();
+    assert_ne!(cfg.mark_ewma_e6, group.assets[0].effective_price, "push must leave a pending mark move");
+    assert_eq!(
+        group.assets[0].raw_oracle_target_price, group.assets[0].effective_price,
+        "the push does not stage raw_oracle_target_price (it would hide the move from a raw-target guard)"
+    );
+
+    let before = env.svm.get_account(&env.market);
+    let victim_before = env.svm.get_account(&victim);
+    let r = env.send(
+        ProgInstruction::PermissionlessCrank { now_slot: 2, observations: Vec::new() },
+        vec![
+            AccountMeta::new(env.payer.pubkey(), true),
+            AccountMeta::new(env.market, false),
+            AccountMeta::new(victim, false),
+        ],
+        &[],
+    );
+    match r {
+        Err(e) if custom_code(&e) == Some(PercolatorError::EngineNonProgress as u32) => {
+            assert_eq!(env.svm.get_account(&env.market), before, "market must roll back exactly");
+            assert_eq!(env.svm.get_account(&victim), victim_before, "victim must roll back exactly");
+        }
+        Ok(_) => panic!("omitted-leg crank accepted over a pending pushed mark (auth={auth})"),
+        Err(o) => panic!("unexpected: {o}"),
+    }
+}
+
+#[test]
+fn v16_bpf_ewma_mark_pushed_then_omitted_refresh_rejects() {
+    row825_price_managed_omitted_leg_rejects(false);
+}
+
+#[test]
+fn v16_bpf_auth_mark_pushed_then_omitted_refresh_rejects() {
+    row825_price_managed_omitted_leg_rejects(true);
+}

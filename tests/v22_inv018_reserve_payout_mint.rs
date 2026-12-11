@@ -268,7 +268,9 @@ impl Env {
                 maintenance_margin_bps: 10_000,
                 initial_margin_bps: 10_000,
                 max_trading_fee_bps: 10_000,
-                trade_fee_base_bps: 0,
+                // INV-046 (#836): a signed `fee_bps` is only the payer's ceiling; the charge is the
+                // market base, so the 500 bps taker fee this file relies on is set here (was 0).
+                trade_fee_base_bps: FEE_BPS,
                 liquidation_fee_bps: 0,
                 liquidation_fee_cap: 0,
                 min_liquidation_abs: 0,
