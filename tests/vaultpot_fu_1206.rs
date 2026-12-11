@@ -577,3 +577,294 @@ fn c01_nonbound_release_halted_ledger_fails_closed() {
     assert_eq!(o.pot1, (1_400_000, 1_000_000, 1_000_000));
     assert_eq!(o.withdrawn, 0);
 }
+
+// ---- testgaps-1207 (#810 / #809 C-01): non-bound stray release, branches the PR left untested ----
+//
+// `c01_release_run` fixes the stray in pot 1 only, the need at 400_000, the snapshot captured, one
+// open receipt and a created sibling ledger. `tg_release_run` makes those knobs: stray in both
+// pots (the loop's `need - released` cap and its early break), a need already met, a halted ledger with NO stray (P2-1 must not fail an exit that has nothing to
+// release), no open receipt (terminal-flat without receipts), and a never-created sibling ledger
+// (`data_is_empty` -> principal 0).
+
+#[derive(Clone, Copy)]
+struct TgCfg {
+    pot0: (u128, u128),
+    pot1: (u128, u128),
+    ledger0_p: u128,
+    /// `None`: the pot-1 ledger PDA is passed but was never created (empty, system-owned).
+    ledger1_p: Option<u128>,
+    snapshot_residual: u128,
+    halted: bool,
+    /// Create the winner portfolio holding the open receipt (else no portfolio is materialized).
+    receipt_open: bool,
+    shares: u128,
+}
+
+impl Default for TgCfg {
+    fn default() -> Self {
+        Self {
+            pot0: (600_000, 1_000_000),
+            pot1: (1_400_000, 1_000_000),
+            ledger0_p: 1_000_000,
+            ledger1_p: Some(1_000_000),
+            snapshot_residual: 100_000,
+            halted: false,
+            receipt_open: true,
+            shares: 1_000,
+        }
+    }
+}
+
+/// The `c01_release_run` world with `TgCfg`'s knobs; tag 77 always exits pot 0 (domain 0).
+/// `header.vault` = snapshot residual + both pots' fresh backing (so the claim-free residual
+/// equals `snapshot_residual`).
+fn tg_release_run(c: TgCfg) -> C01Out {
+    let pid = program_id();
+    let mut admin = TestAccount::new(Pubkey::new_unique(), solana_program::system_program::id(), 0)
+        .signer()
+        .writable();
+    let market_key = Pubkey::new_unique();
+    let mut market = TestAccount::new(market_key, pid, MARKET_ACCOUNT_LEN).writable();
+    let mint_key = Pubkey::new_unique();
+    let mut mint = make_mint(mint_key, 100_000_000, admin.key);
+    let vault_total = c.snapshot_residual + c.pot0.0 + c.pot1.0;
+    let (vault_auth_key, _) = Pubkey::find_program_address(&[b"vault", market_key.as_ref()], &pid);
+    let mut vault_auth = TestAccount::new(vault_auth_key, solana_program::system_program::id(), 0);
+    let mut vault_token = make_token_account(
+        canonical_vault_key(vault_auth_key, mint_key),
+        mint_key,
+        vault_auth_key,
+        vault_total as u64,
+    )
+    .writable();
+    let mut token_program = TestAccount::new(spl_token::id(), solana_program::bpf_loader::id(), 0).executable();
+    init_single_slot_market(&mut admin, &mut market, &mut mint, &mut vault_token, &mut vault_auth, &mut token_program);
+
+    let mut winner_owner = TestAccount::new(Pubkey::new_unique(), solana_program::system_program::id(), 0).signer();
+    let mut winner_pf = TestAccount::new(Pubkey::new_unique(), pid, PORTFOLIO_ACCOUNT_LEN).writable();
+    if c.receipt_open {
+        init_portfolio(&mut winner_owner, &mut market, &mut winner_pf);
+    }
+
+    let (reg_pda, reg_bump) = state::derive_lp_vault_registry(&pid, &market_key);
+    let (lp_mint_key, lp_mint_bump) = Pubkey::find_program_address(&[b"lp_mint", market_key.as_ref()], &pid);
+    let (escrow_pda, _) = state::derive_lp_escrow(&pid, &market_key);
+    let mut reg_acc = TestAccount::new(reg_pda, pid, state::lp_vault_registry_account_len()).writable();
+    let reg = state::LpVaultRegistryV16 {
+        market_group: market_key.to_bytes(),
+        lp_mint: lp_mint_key.to_bytes(),
+        total_lp_shares_outstanding: 2_000_000,
+        redemption_cooldown_slots: 0,
+        fee_share_bps: 10_000,
+        oi_reservation_threshold_bps: 0,
+        domain: 0,
+        paused: 0,
+        version: LP_VAULT_VERSION,
+        bump: reg_bump,
+        mint_bump: lp_mint_bump,
+        ..Default::default()
+    };
+    state::init_lp_vault_registry(&mut reg_acc.data, &reg).unwrap();
+    set_asset0_backing_auth(&mut market.data, reg_pda);
+
+    set_pot_fresh(&mut market.data, 0, c.pot0.0, c.pot0.1, LP_VAULT_BACKING_EXPIRY_SLOT);
+    set_pot_fresh(&mut market.data, 1, c.pot1.0, c.pot1.1, LP_VAULT_BACKING_EXPIRY_SLOT);
+    {
+        let (_, mut g) = state::market_view_mut(&mut market.data).unwrap();
+        g.header.mode = 1; // Resolved
+        g.header.resolved_slot = V16PodU64::new(1_000);
+        g.header.current_slot = V16PodU64::new(1_000);
+        g.header.vault = V16PodU128::new(vault_total);
+        g.header.payout_snapshot_captured = 1;
+        g.header.payout_snapshot = V16PodU128::new(c.snapshot_residual);
+        let ledger = ResolvedPayoutLedgerV16 {
+            snapshot_residual: c.snapshot_residual,
+            terminal_claim_exact_receipts_num: 500_000 * BOUND_SCALE,
+            terminal_claim_bound_unreceipted_num: 0,
+            current_payout_rate_num: c.snapshot_residual.min(500_000) * BOUND_SCALE,
+            current_payout_rate_den: 500_000 * BOUND_SCALE,
+            payout_halted: c.halted,
+            ..Default::default()
+        };
+        g.header.resolved_payout_ledger = ResolvedPayoutLedgerV16Account::from_runtime(&ledger);
+        g.validate_shape().expect("valid market shape");
+    }
+    if c.receipt_open {
+        set_receipt_only_count(&mut market.data, 1);
+        let mut pf = state::portfolio_view_mut_for_market_slots(&mut winner_pf.data, 1).unwrap();
+        let rc = ResolvedPayoutReceiptV16 {
+            present: true,
+            finalized: false,
+            terminal_positive_claim_face: 500_000,
+            prior_bound_contribution_num: 500_000 * BOUND_SCALE,
+            paid_effective: c.snapshot_residual.min(500_000),
+            ..Default::default()
+        };
+        pf.header.resolved_payout_receipt = ResolvedPayoutReceiptV16Account::from_runtime(&rc);
+    }
+
+    let mut redeemer = TestAccount::new(Pubkey::new_unique(), solana_program::system_program::id(), 0)
+        .signer()
+        .writable();
+    let (red_pda, red_bump) = state::derive_lp_redemption(&pid, &reg_pda, &redeemer.key);
+    let mut red_acc = TestAccount::new(red_pda, pid, state::lp_redemption_account_len()).writable();
+    state::init_lp_redemption(
+        &mut red_acc.data,
+        &state::LpRedemptionV16 {
+            registry: reg_pda.to_bytes(),
+            redeemer: redeemer.key.to_bytes(),
+            shares: c.shares,
+            request_slot: 100,
+            version: LP_VAULT_VERSION,
+            bump: red_bump,
+            _padding: [0u8; 6],
+        },
+    )
+    .unwrap();
+    let mut lp_mint = make_mint(lp_mint_key, 2_000_000, reg_pda).writable();
+    let mut escrow = make_token_account(escrow_pda, lp_mint_key, reg_pda, c.shares as u64).writable();
+    let mut redeemer_dest = make_token_account(Pubkey::new_unique(), mint_key, redeemer.key, 0).writable();
+    let mut ledger0 = make_ledger(market_key, reg_pda, 0, c.ledger0_p);
+    let mut ledger1 = match c.ledger1_p {
+        Some(p) => make_ledger(market_key, reg_pda, 1, p),
+        None => {
+            let (pda, _) = state::derive_lp_backing_ledger(&pid, &market_key, 1);
+            TestAccount::new(pda, solana_program::system_program::id(), 0).writable()
+        }
+    };
+
+    let vault_before = state::market_view_mut(&mut market.data).unwrap().1.header.vault.get();
+    let r77 = run_ix(
+        Instruction::ExecuteRedemption { domain: 0 },
+        &mut [
+            &mut admin,
+            &mut market,
+            &mut reg_acc,
+            &mut red_acc,
+            &mut lp_mint,
+            &mut escrow,
+            &mut vault_token,
+            &mut vault_auth,
+            &mut ledger0,
+            &mut redeemer_dest,
+            &mut token_program,
+            &mut ledger1,
+            &mut redeemer,
+        ],
+    );
+    let pl = payout_ledger(&mut market.data);
+    let vault_after = state::market_view_mut(&mut market.data).unwrap().1.header.vault.get();
+    let payout_snapshot = state::market_view_mut(&mut market.data).unwrap().1.header.payout_snapshot.get();
+    let l1p = if ledger1.data.is_empty() { 0 } else { ledger_principal(&ledger1) };
+    C01Out {
+        withdrawn: vault_before - vault_after,
+        pot0: read_pot_state(&mut market.data, 0),
+        pot1: read_pot_state(&mut market.data, 1),
+        ledger_p: (ledger_principal(&ledger0), l1p),
+        snapshot_residual: pl.snapshot_residual,
+        rate: (pl.current_payout_rate_num, pl.current_payout_rate_den),
+        payout_snapshot,
+        residual: residual_atoms(&mut market.data),
+        r77,
+    }
+}
+
+/// Stray in BOTH pots (pot 0: 1_300_000 fresh vs 1_000_000 owned/principal = 300_000; pot 1:
+/// 400_000), need 400_000: the release takes all of pot 0's 300_000, then only the remaining
+/// 100_000 from pot 1, and stops at the need. Ledgers, owned counters and principal mirrors are
+/// untouched; `header.vault` moves only by the exit.
+#[test]
+fn tg_c01_release_spans_two_pots_and_stops_at_need() {
+    let o = tg_release_run(TgCfg { pot0: (1_300_000, 1_000_000), ..TgCfg::default() });
+    eprintln!("tg two-pot release: {:?}", o);
+    o.r77.as_ref().expect("the exit still pays");
+    assert_eq!(o.snapshot_residual, 500_000, "released exactly the 400_000 need");
+    assert_eq!(o.payout_snapshot, 500_000);
+    assert_eq!(o.rate, (500_000 * BOUND_SCALE, 500_000 * BOUND_SCALE));
+    assert_eq!(o.pot1, (1_300_000, 1_000_000, 1_000_000), "pot 1 gave only need - pot 0's 300_000");
+    // Pot 0: its 300_000 stray released, then the exit paid from owned principal only. With
+    // both pots' principal backed (1_000_000 + 1_000_000 for 2_000_000 shares) 1_000 shares pay
+    // exactly 1_000.
+    assert_eq!(o.withdrawn, 1_000, "1_000 shares at NAV 1.0");
+    let w = o.withdrawn;
+    assert_eq!(o.pot0, (1_000_000 - w, 1_000_000 - w, 1_000_000 - w), "release took only pot 0's stray");
+    assert_eq!(o.ledger_p, (1_000_000 - w, 1_000_000), "LP ledger principal moved only by the exit");
+    assert_eq!(o.residual, 500_000);
+}
+
+/// Need already met (snapshot residual 500_000 = the receipt face): nothing is released, the
+/// ledger and the stray are left exactly as they were.
+#[test]
+fn tg_c01_release_noop_when_need_already_met() {
+    let o = tg_release_run(TgCfg { snapshot_residual: 500_000, ..TgCfg::default() });
+    eprintln!("tg need met: {:?}", o);
+    o.r77.as_ref().expect("the exit still pays");
+    assert_eq!(o.snapshot_residual, 500_000);
+    assert_eq!(o.payout_snapshot, 500_000, "payout snapshot not double-credited");
+    assert_eq!(o.rate, (500_000 * BOUND_SCALE, 500_000 * BOUND_SCALE), "rate unchanged");
+    assert_eq!(o.residual, 500_000, "residual unchanged");
+    assert_eq!(o.pot1, (1_400_000, 1_000_000, 1_000_000), "stray stays in pot 1");
+    // Per-pot E3 (receipts open): min(P, phys) = 600_000 + 1_000_000 over 2_000_000 shares, so
+    // 1_000 shares pay 800, all from pot 0's owned principal; pot 1's ledger is untouched.
+    assert_eq!(o.withdrawn, 800);
+    assert_eq!(o.pot0, (600_000 - 800, 1_000_000 - 800, 1_000_000 - 800));
+    assert_eq!(o.ledger_p, (1_000_000 - 800, 1_000_000));
+}
+
+/// P2-1 boundary: a halted payout ledger fails the exit closed ONLY when there is stray to
+/// release. With pot 1 holding no stray (fresh == owned == principal) the halted ledger is not a
+/// reason to refuse the LP's exit.
+#[test]
+fn tg_c01_halted_ledger_without_stray_does_not_block_the_exit() {
+    let o = tg_release_run(TgCfg { pot1: (1_000_000, 1_000_000), halted: true, ..TgCfg::default() });
+    eprintln!("tg halted, no stray: {:?}", o);
+    o.r77.as_ref().expect("no stray: the halted ledger does not fail the exit");
+    assert_eq!(o.snapshot_residual, 100_000, "nothing released");
+    assert_eq!(o.payout_snapshot, 100_000);
+    assert_eq!(o.rate, (100_000 * BOUND_SCALE, 500_000 * BOUND_SCALE), "halted rate untouched");
+    assert_eq!(o.residual, 100_000);
+    // Same per-pot E3 price as the need-met case: 800 for 1_000 shares, from pot 0 only.
+    assert_eq!(o.withdrawn, 800);
+    assert_eq!(o.pot0, (600_000 - 800, 1_000_000 - 800, 1_000_000 - 800));
+    assert_eq!(o.pot1, (1_000_000, 1_000_000, 1_000_000));
+    assert_eq!(o.ledger_p, (1_000_000 - 800, 1_000_000));
+}
+
+/// No open receipt (no materialized portfolio: terminal-flat WITHOUT receipts): nothing is owed to
+/// a receipt, so nothing is released into the payout snapshot. Instead the terminal absorb
+/// (`nonbound_terminal_absorb`, tag 77's "absorbs both pots first") gives the LP what no account
+/// owns: the 100_000 claim-free residual becomes sentinel fresh backing of the target pot 0, and
+/// claim-free pot 1's whole physical backing (1_400_000) becomes its ledger's principal. The exit
+/// then prices 2_100_000 over 2_000_000 shares: 1_050 for 1_000.
+#[test]
+fn tg_c01_release_noop_without_open_receipts() {
+    let o = tg_release_run(TgCfg { receipt_open: false, ..TgCfg::default() });
+    eprintln!("tg no receipts: {:?}", o);
+    o.r77.as_ref().expect("the exit pays");
+    assert_eq!(o.snapshot_residual, 100_000, "no release into the snapshot");
+    assert_eq!(o.payout_snapshot, 100_000);
+    assert_eq!(o.pot1, (1_400_000, 1_000_000, 1_000_000), "stray stays physically in pot 1");
+    assert_eq!(o.residual, 0, "claim-free residual absorbed into pot 0");
+    // Pot 0's ledger is not raised (its physical 700_000 is below its 1_000_000 principal; the
+    // absorb never lowers or over-raises) and pays the exit; pot 1's is raised to 1_400_000.
+    assert_eq!(o.ledger_p, (1_000_000 - 1_050, 1_400_000), "pot 1 ledger raised to its physical backing");
+    assert_eq!(o.withdrawn, 1_050);
+    assert_eq!(o.pot0, (700_000 - 1_050, 1_100_000 - 1_050, 1_100_000 - 1_050));
+}
+
+/// The pot-1 ledger PDA is passed but was never created (empty): its principal reads as 0, so the
+/// stray is `fresh - owned` (400_000) and is released; nothing creates or writes the ledger.
+#[test]
+fn tg_c01_release_with_never_created_sibling_ledger() {
+    let o = tg_release_run(TgCfg { ledger1_p: None, ..TgCfg::default() });
+    eprintln!("tg empty sibling ledger: {:?}", o);
+    o.r77.as_ref().expect("the exit still pays");
+    assert_eq!(o.snapshot_residual, 500_000);
+    assert_eq!(o.pot1, (1_000_000, 1_000_000, 1_000_000));
+    assert_eq!(o.ledger_p.1, 0, "the never-created ledger stays empty");
+    assert_eq!(o.residual, 500_000);
+    // With pot 1's principal read as 0, per-pot E3 prices only pot 0's 600_000: 300 for 1_000.
+    assert_eq!(o.withdrawn, 300);
+    assert_eq!(o.pot0, (600_000 - 300, 1_000_000 - 300, 1_000_000 - 300));
+    assert_eq!(o.ledger_p.0, 1_000_000 - 300);
+}
