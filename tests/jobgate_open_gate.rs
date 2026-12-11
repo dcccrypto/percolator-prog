@@ -1916,13 +1916,19 @@ fn scn(kind: Kind, shallow: u64, pin_now: bool, label: &str) -> Scn {
     scn_fee(kind, shallow, pin_now, label, SCN_FEE_BPS)
 }
 
-/// gate-840 round 4 (D10): the market base fee of every `scn` market. A pin needs the base fee net
-/// of the creator share >= the band (`ds::SPOT_GATE_BPS`), so the fixture market charges exactly the
-/// band with creator share 0 (tag 86 at setup; the D10 tests use `scn_fee` / tags 55 / 86 to vary it).
-const SCN_FEE_BPS: u64 = 30;
+/// gate-840 round 4 (D10) / round 5 (D13): the market base fee of every `scn` market. A pin needs
+/// the base fee net of the creator AND insurance shares >= the band (`ds::SPOT_GATE_BPS`). The
+/// fixture split is creator 0 / insurance 1200 (the insurance minimum, tag 86 at setup), so the
+/// cheapest pinnable base is 35 (35 x 0.88 = 30.8; 34 x 0.88 = 29.92). The D10 / D13 tests use
+/// `scn_fee` / tags 55 / 86 to vary it.
+const SCN_FEE_BPS: u64 = 35;
 
 fn scn_fee(kind: Kind, shallow: u64, pin_now: bool, label: &str, fee_bps: u64) -> Scn {
-    let mut env = Env::new(Params { fee_bps, ..growth_params() });
+    scn_params(kind, shallow, pin_now, label, Params { fee_bps, ..growth_params() })
+}
+
+fn scn_params(kind: Kind, shallow: u64, pin_now: bool, label: &str, params: Params) -> Scn {
+    let mut env = Env::new(params);
     env.set_creator_share(0).expect("tag 86: creator share 0 (setup)");
     let lp = env.bind(2_000);
     let admin = env.admin.insecure_clone();
@@ -3603,10 +3609,14 @@ impl Env {
 
     /// Tag 86 UpdateFeeSplit (marketauth = admin); LP gets the rest of 8000 above the insurance floor.
     fn set_creator_share(&mut self, creator_share_bps: u16) -> Result<(), String> {
+        self.set_fee_split(creator_share_bps, 1_200)
+    }
+
+    /// Tag 86 UpdateFeeSplit with an explicit insurance share; LP gets the rest of 8000.
+    fn set_fee_split(&mut self, creator_share_bps: u16, insurance_share_bps: u16) -> Result<(), String> {
         let admin = self.admin.insecure_clone();
         let acc = self.svm.get_account(&self.market).unwrap();
         let expected_authority_epoch = state::read_asset_control_sequences(&acc.data, 0).unwrap().authority_epoch;
-        let insurance_share_bps = 1_200u16;
         let lp_share_bps = 8_000 - insurance_share_bps - creator_share_bps;
         let accounts = vec![AccountMeta::new(admin.pubkey(), true), AccountMeta::new(self.market, false)];
         self.send(
@@ -3624,6 +3634,17 @@ impl Env {
         state::write_wrapper_config(&mut acc.data, &cfg).unwrap();
         self.svm.set_account(self.market, acc).unwrap();
     }
+
+    /// STATE POKE: write the market's fee split directly (a state tag 86 no longer allows while pinned).
+    fn poke_fee_split(&mut self, creator: u16, lp: u16, insurance: u16) {
+        let mut acc = self.svm.get_account(&self.market).unwrap();
+        let mut cfg = state::read_market_config_mode_and_capacity(&acc.data).unwrap().0;
+        cfg.creator_share_bps = creator;
+        cfg.lp_share_bps = lp;
+        cfg.insurance_share_bps = insurance;
+        state::write_wrapper_config(&mut acc.data, &cfg).unwrap();
+        self.svm.set_account(self.market, acc).unwrap();
+    }
 }
 
 fn expect_err(r: &Result<(), String>, code: &str, what: &str) {
@@ -3635,18 +3656,19 @@ fn expect_err(r: &Result<(), String>, code: &str, what: &str) {
 }
 
 /// D10, fail-first (r3 M1 "open 30 / close 0"): a market whose base fee is 0 charged opens 30 bps
-/// through the matcher's requested fee and let closes pay 0. Its pin is now refused. Base 29 too;
-/// base 30 pins. On c5de28a9 the base-0 pin succeeds.
+/// through the matcher's requested fee and let closes pay 0. Its pin is now refused. At the fixture
+/// split (creator 0 / insurance 1200, D13) base 34 nets 29.92: refused; base 35 nets 30.8: pins. On
+/// c5de28a9 the base-0 pin succeeds.
 #[test]
 fn r4_d10_pin_refused_below_net_base_fee_asym_open30_close0() {
-    for (base, ok) in [(0u64, false), (29, false), (30, true)] {
+    for (base, ok) in [(0u64, false), (34, false), (35, true)] {
         let label = format!("r4-asym-base{base}");
         let mut s = scn_fee(Kind::RaydiumColl, 1, false, &label, base);
         let pool = s.pool;
         let r = s.env.pin(&pool);
         if ok {
             println!("R4_D10 [{label}] pin result={}", err_string(&r));
-            assert!(r.is_ok(), "[{label}] base {base} net {base} >= 30: pin allowed, got {}", err_string(&r));
+            assert!(r.is_ok(), "[{label}] base {base} net {base} x 0.88 >= 30: pin allowed, got {}", err_string(&r));
         } else {
             expect_err(&r, &custom(PercolatorError::DepthSourceInvalid), &format!("{label}: pin refused"));
             assert!(s.env.record().is_none(), "[{label}] a refused pin writes nothing");
@@ -3654,20 +3676,20 @@ fn r4_d10_pin_refused_below_net_base_fee_asym_open30_close0() {
     }
 }
 
-/// D10, fail-first (r3 M1 creator rebate): base 30 with creator share 3600 (36% back to a creator who
-/// trades on their own market) nets 19.2 bps: pin refused. Base 47 at 3600 nets 30.08: pin allowed.
-/// On c5de28a9 the 19.2-net pin succeeds.
+/// D10, fail-first (r3 M1 creator rebate): base 35 with creator share 3600 (36% back to a creator who
+/// trades on their own market) and insurance 1200 nets 18.2 bps: pin refused. Base 58 at 3600 / 1200
+/// nets 30.16: pin allowed. On c5de28a9 the low-net pin succeeds.
 #[test]
 fn r4_d10_pin_refused_net_of_creator_rebate() {
-    let mut s = scn_fee(Kind::RaydiumColl, 1, false, "r4-creator", 30);
+    let mut s = scn_fee(Kind::RaydiumColl, 1, false, "r4-creator", 35);
     s.env.set_creator_share(3_600).expect("tag 86 creator 3600 on an unpinned market");
     let pool = s.pool;
     let r = s.env.pin(&pool);
-    expect_err(&r, &custom(PercolatorError::DepthSourceInvalid), "base 30 creator 3600 (net 19.2): pin refused");
-    s.env.set_base_fee(47).expect("tag 55 base 47 on an unpinned market");
+    expect_err(&r, &custom(PercolatorError::DepthSourceInvalid), "base 35 creator 3600 insurance 1200 (net 18.2): pin refused");
+    s.env.set_base_fee(58).expect("tag 55 base 58 on an unpinned market");
     let r = s.env.pin(&pool);
-    println!("R4_D10 [base 47 creator 3600 (net 30.08)] pin result={}", err_string(&r));
-    assert!(r.is_ok(), "net 30.08 >= 30: pin allowed, got {}", err_string(&r));
+    println!("R4_D10 [base 58 creator 3600 insurance 1200 (net 30.16)] pin result={}", err_string(&r));
+    assert!(r.is_ok(), "net 30.16 >= 30: pin allowed, got {}", err_string(&r));
 }
 
 /// D10, fail-first: while pinned, tag 55 may not lower the base fee below the band, and tag 86 may
@@ -3676,18 +3698,19 @@ fn r4_d10_pin_refused_net_of_creator_rebate() {
 #[test]
 fn r4_d10_fee_param_lowering_refused_while_pinned() {
     let mut s = scn(Kind::RaydiumColl, 1, true, "r4-feeparams");
-    assert_eq!((s.env.cfg().trade_fee_base_bps, s.env.cfg().creator_share_bps), (30, 0), "setup: base 30, creator share 0 (net 30)");
-    let r = s.env.set_base_fee(29);
-    expect_err(&r, &custom(PercolatorError::InvalidInstruction), "pinned: tag 55 base 30 -> 29 refused");
+    let c = s.env.cfg();
+    assert_eq!((c.trade_fee_base_bps, c.creator_share_bps, c.insurance_share_bps), (35, 0, 1_200), "setup: base 35, creator 0, insurance 1200 (net 30.8)");
+    let r = s.env.set_base_fee(34);
+    expect_err(&r, &custom(PercolatorError::InvalidInstruction), "pinned: tag 55 base 35 -> 34 (net 29.92) refused");
     let r = s.env.set_creator_share(3_600);
-    expect_err(&r, &custom(PercolatorError::FeeSplitFloorViolation), "pinned: tag 86 creator -> 3600 (net 19.2) refused");
-    assert_eq!(s.env.cfg().trade_fee_base_bps, 30, "a refused change writes nothing");
-    s.env.set_base_fee(47).expect("pinned: raising the base fee is allowed");
-    s.env.set_creator_share(3_600).expect("pinned: base 47 creator 3600 nets 30.08: allowed");
-    let r = s.env.set_base_fee(46);
-    expect_err(&r, &custom(PercolatorError::InvalidInstruction), "pinned: base 47 -> 46 at creator 3600 (net 29.44) refused");
+    expect_err(&r, &custom(PercolatorError::FeeSplitFloorViolation), "pinned: tag 86 creator -> 3600 (net 18.2) refused");
+    assert_eq!(s.env.cfg().trade_fee_base_bps, 35, "a refused change writes nothing");
+    s.env.set_base_fee(58).expect("pinned: raising the base fee is allowed");
+    s.env.set_creator_share(3_600).expect("pinned: base 58 creator 3600 insurance 1200 nets 30.16: allowed");
+    let r = s.env.set_base_fee(57);
+    expect_err(&r, &custom(PercolatorError::InvalidInstruction), "pinned: base 58 -> 57 at creator 3600 insurance 1200 (net 29.64) refused");
     s.env.set_creator_share(0).expect("pinned: lowering the creator share is allowed");
-    s.env.set_base_fee(30).expect("pinned: base 30 at creator 0 nets 30: allowed");
+    s.env.set_base_fee(35).expect("pinned: base 35 at creator 0 insurance 1200 nets 30.8: allowed");
 }
 
 /// D10 per-open check (defence in depth), fail-first. STATE POKE: base fee 0 on a pinned market (tags
@@ -3832,4 +3855,210 @@ fn r4_cu_pin_open_close_paired() {
     let r = s.env.trade_with_tail(&t, &lp, rest, &[]);
     println!("R4_CU close cu={} result={}", s.env.last_cu, err_string(&r));
     assert_eq!(s.env.position(t.portfolio), 0, "script closed the position");
+}
+
+// ---------------------------------------------------------------------------------------------------
+// gate-840 round 5 (D13): the floor nets every fee leg that can flow back to a market insider:
+// base * (10000 - creator - insurance) >= 30 * 10000 at pin (123), tag 55, tag 86 and per open. The
+// insurance leg reaches the stake pool by permissionless tag 87, and a creator can be its dominant
+// staker. Forced closes (118 / 119 / 124 op 5) on a spot-gated asset pay the base fee.
+// ---------------------------------------------------------------------------------------------------
+
+/// D13, fail-first: creator 0 / insurance 4800 at base 30 nets 15.6 bps: pin refused. Base 58 at the
+/// same split nets 30.16: pin allowed. On bc9cd4a5 (creator-only netting, net 30) the base-30 pin
+/// succeeds.
+#[test]
+fn r5_d13_pin_refused_net_of_insurance_share() {
+    let mut s = scn_fee(Kind::RaydiumColl, 1, false, "r5-ins-pin", 30);
+    s.env.set_fee_split(0, 4_800).expect("tag 86 creator 0 / insurance 4800 on an unpinned market");
+    let pool = s.pool;
+    let r = s.env.pin(&pool);
+    expect_err(&r, &custom(PercolatorError::DepthSourceInvalid), "base 30 creator 0 insurance 4800 (net 15.6): pin refused");
+    assert!(s.env.record().is_none(), "a refused pin writes nothing");
+    s.env.set_base_fee(57).expect("tag 55 base 57 on an unpinned market");
+    let r = s.env.pin(&pool);
+    expect_err(&r, &custom(PercolatorError::DepthSourceInvalid), "base 57 insurance 4800 (net 29.64): pin refused");
+    s.env.set_base_fee(58).expect("tag 55 base 58 on an unpinned market");
+    let r = s.env.pin(&pool);
+    println!("R5_D13 [base 58 creator 0 insurance 4800 (net 30.16)] pin result={}", err_string(&r));
+    assert!(r.is_ok(), "net 30.16 >= 30: pin allowed, got {}", err_string(&r));
+}
+
+/// D13, fail-first: the DEFAULT split (creator 1600 / insurance 1600) needs base 45. Base 44 nets
+/// 29.92: pin refused; base 45 nets 30.6: pin allowed. On bc9cd4a5 base 44 nets 36.96 (creator only)
+/// and pins.
+#[test]
+fn r5_d13_pin_default_split_needs_base_45() {
+    let mut s = scn_fee(Kind::RaydiumColl, 1, false, "r5-default-split", 44);
+    s.env.set_fee_split(1_600, 1_600).expect("tag 86 default split 1600 / 4800 / 1600");
+    let pool = s.pool;
+    let r = s.env.pin(&pool);
+    expect_err(&r, &custom(PercolatorError::DepthSourceInvalid), "base 44 default split (net 29.92): pin refused");
+    s.env.set_base_fee(45).expect("tag 55 base 45 on an unpinned market");
+    let r = s.env.pin(&pool);
+    println!("R5_D13 [base 45 default split (net 30.6)] pin result={}", err_string(&r));
+    assert!(r.is_ok(), "net 30.6 >= 30: pin allowed, got {}", err_string(&r));
+}
+
+/// D13, fail-first: pinned at base 58 / creator 0 / insurance 4800 (net 30.16), tag 55 may not drop
+/// the base to 30 (net 15.6) or 57 (29.64). On bc9cd4a5 base 30 nets 30 (creator only): allowed.
+#[test]
+fn r5_d13_tag55_refused_net_of_insurance_while_pinned() {
+    let mut s = scn_fee(Kind::RaydiumColl, 1, false, "r5-ins-tag55", 58);
+    s.env.set_fee_split(0, 4_800).expect("tag 86 creator 0 / insurance 4800 on an unpinned market");
+    let pool = s.pool;
+    s.env.pin(&pool).expect("pin at base 58 insurance 4800 (net 30.16)");
+    let r = s.env.set_base_fee(30);
+    expect_err(&r, &custom(PercolatorError::InvalidInstruction), "pinned: tag 55 base 58 -> 30 at insurance 4800 (net 15.6) refused");
+    let r = s.env.set_base_fee(57);
+    expect_err(&r, &custom(PercolatorError::InvalidInstruction), "pinned: tag 55 base 58 -> 57 at insurance 4800 (net 29.64) refused");
+    assert_eq!(s.env.cfg().trade_fee_base_bps, 58, "a refused change writes nothing");
+}
+
+/// D13, fail-first: pinned at base 35 / creator 0 / insurance 1200 (net 30.8), tag 86 may not raise
+/// the insurance share to 4800 (net 18.2); lowering it back stays allowed. At base 58 the same split
+/// (net 30.16) is allowed. On bc9cd4a5 creator 0 nets 35: allowed at base 35.
+#[test]
+fn r5_d13_tag86_insurance_raise_refused_while_pinned() {
+    let mut s = scn(Kind::RaydiumColl, 1, true, "r5-ins-tag86");
+    let r = s.env.set_fee_split(0, 4_800);
+    expect_err(&r, &custom(PercolatorError::FeeSplitFloorViolation), "pinned: tag 86 insurance 1200 -> 4800 at base 35 (net 18.2) refused");
+    assert_eq!(s.env.cfg().insurance_share_bps, 1_200, "a refused change writes nothing");
+    s.env.set_base_fee(58).expect("pinned: raising the base fee is allowed");
+    s.env.set_fee_split(0, 4_800).expect("pinned: base 58 insurance 4800 nets 30.16: allowed");
+    s.env.set_fee_split(0, 1_200).expect("pinned: lowering the insurance share is allowed");
+}
+
+/// D13 per-open check (defence in depth), fail-first. STATE POKE: split creator 0 / LP 3200 /
+/// insurance 4800 on a pinned base-35 market (net 18.2; tag 86 no longer allows it). A new open is
+/// refused 162; the holder's close fills (exits never refused). On bc9cd4a5 the open fills (creator
+/// 0 nets 35).
+#[test]
+fn r5_d13_open_refused_net_of_insurance() {
+    let mut s = scn(Kind::RaydiumColl, 1, true, "r5-ins-peropen");
+    let pool = s.pool;
+    let lp = lp_of(&s);
+    let holder = s.trader();
+    s.tick();
+    let q = open_q(&s.env, OPEN_USD);
+    let r = s.env.trade_with_tail(&holder, &lp, q, &s.env.proof(&pool));
+    expect_fills(&s.env, &r, &holder, 0, q, "base 35 insurance 1200 (net 30.8): open fills");
+    s.env.poke_fee_split(0, 3_200, 4_800);
+    let t = s.trader();
+    s.tick();
+    let r = s.env.trade_with_tail(&t, &lp, q, &s.env.proof(&pool));
+    expect_refused(&s.env, &r, C_REFUSED_UNAVAILABLE, &t, 0, "insurance 4800 (net 18.2 < 30): open refused 162");
+    s.tick();
+    let r = s.env.trade_with_tail(&holder, &lp, -q, &[]);
+    expect_fills(&s.env, &r, &holder, q, -q, "holder close at net 18.2 fills (exits never refused)");
+}
+
+impl Env {
+    /// Tag 119 EvictAndTradeCpi: evict `victim`'s small leg, atomic with `t`'s TradeCpi (+ tail).
+    fn evict_with_tail(&mut self, victim: Pubkey, t: &Trader, lp: &Lp, size_q: i128, extra: &[Pubkey]) -> Result<(), String> {
+        let (a_id, _, a_epoch) = self.identity(t.portfolio);
+        let (b_id, b_seq, b_epoch) = self.identity(lp.portfolio);
+        let market_id =
+            state::read_market_trade_preflight(&self.svm.get_account(&self.market).unwrap().data, 0).unwrap().3;
+        let kp = t.kp.insecure_clone();
+        let mut accounts = vec![
+            AccountMeta::new(victim, false),
+            AccountMeta::new(t.kp.pubkey(), true),
+            AccountMeta::new(self.market, false),
+            AccountMeta::new(t.portfolio, false),
+            AccountMeta::new(lp.portfolio, false),
+            AccountMeta::new_readonly(self.matcher, false),
+            AccountMeta::new(lp.ctx, false),
+            AccountMeta::new_readonly(lp.delegate, false),
+        ];
+        accounts.extend(extra.iter().map(|a| AccountMeta::new_readonly(*a, false)));
+        self.send(
+            ProgInstruction::EvictAndTradeCpi {
+                trade: Box::new(ProgInstruction::TradeCpi {
+                    account_a_portfolio_id: a_id,
+                    account_a_position_epoch: a_epoch,
+                    account_b_portfolio_id: b_id,
+                    account_b_position_epoch: b_epoch,
+                    market_id,
+                    account_b_matcher_sequence: b_seq,
+                    asset_index: 0,
+                    size_q,
+                    fee_bps: GROWTH_FEE,
+                    limit_price: 0,
+                    backing_fee_cap_bps: 10_000,
+                }),
+            },
+            accounts,
+            &[&kp],
+        )
+    }
+}
+
+/// D13, fail-first: a tag-119 eviction is a forced close of the victim's leg against the bound vault
+/// LP at `P_last`. On a spot-gated (pinned) band market it now pays the market base fee, the same as
+/// a voluntary close, so a self-eviction cannot skip the close leg of the round-trip floor. STATE
+/// POKE: `band_max_positions_per_side` = 1 so one leg fills the side. The victim's equity drop over
+/// the eviction is the close fee (price unchanged); expected ~= notional x 35 bps. On bc9cd4a5 the
+/// drop is 0 (forced closes were fee-free).
+#[test]
+fn r5_d13_forced_close_evict_pays_base_fee_on_spot_gated_asset() {
+    let mut s = scn_params(Kind::RaydiumColl, 1, true, "r5-evict", Params { fee_bps: SCN_FEE_BPS, band: Some(100), ..growth_params() });
+    {
+        let mut acc = s.env.svm.get_account(&s.env.market).unwrap();
+        {
+            let (_, g) = state::market_view_mut(&mut acc.data).unwrap();
+            g.header.config.band_max_positions_per_side = percolator::V16PodU64::new(1);
+        }
+        s.env.svm.set_account(s.env.market, acc).unwrap();
+    }
+    let pool = s.pool;
+    let lp = lp_of(&s);
+    let victim = s.trader();
+    s.tick();
+    let q = open_q(&s.env, OPEN_USD);
+    let r = s.env.trade_with_tail(&victim, &lp, q, &s.env.proof(&pool));
+    expect_fills(&s.env, &r, &victim, 0, q, "victim open (one leg fills the side)");
+    let taker = s.trader();
+    s.tick();
+    let p_before = s.env.eff_price();
+    let eq_before = s.env.equity_of(victim.portfolio);
+    let r = s.env.evict_with_tail(victim.portfolio, &taker, &lp, 2 * q, &s.env.proof(&pool));
+    println!("R5_D13 evict result={} cu={}", err_string(&r), s.env.last_cu);
+    assert!(r.is_ok(), "tag 119 eviction must succeed: {}", err_string(&r));
+    assert_eq!(s.env.position(victim.portfolio), 0, "victim leg closed");
+    assert_eq!(s.env.position(taker.portfolio), 2 * q, "taker took the slot");
+    let eq_after = s.env.equity_of(victim.portfolio);
+    let drop = eq_before - eq_after;
+    println!("R5_D13 victim equity before={eq_before} after={eq_after} drop={drop} P_last={p_before} q={q}");
+    assert!(drop > 0, "forced close on a spot-gated asset pays the base fee (drop {drop})");
+    // $10 notional (OPEN_USD) x 35 bps = 35_000 atoms, the same fee a voluntary close pays.
+    assert_eq!(drop, OPEN_USD as i128 * 1_000_000 * SCN_FEE_BPS as i128 / 10_000, "victim pays exactly the base fee on the forced close");
+}
+
+/// D13 control: the same tag-119 eviction on an UNPINNED (not spot-gated) band market stays
+/// fee-free, as before (opens need no proof there). Passes on bc9cd4a5 and head.
+#[test]
+fn r5_d13_forced_close_evict_unpinned_stays_fee_free() {
+    let mut s = scn_params(Kind::RaydiumColl, 1, false, "r5-evict-unpinned", Params { fee_bps: SCN_FEE_BPS, band: Some(100), ..growth_params() });
+    {
+        let mut acc = s.env.svm.get_account(&s.env.market).unwrap();
+        {
+            let (_, g) = state::market_view_mut(&mut acc.data).unwrap();
+            g.header.config.band_max_positions_per_side = percolator::V16PodU64::new(1);
+        }
+        s.env.svm.set_account(s.env.market, acc).unwrap();
+    }
+    let lp = lp_of(&s);
+    let victim = open_unpinned(&mut s, OPEN_USD, true);
+    let q = s.env.position(victim.portfolio);
+    let taker = s.trader();
+    s.tick();
+    let eq_before = s.env.equity_of(victim.portfolio);
+    let r = s.env.evict_with_tail(victim.portfolio, &taker, &lp, 2 * q, &[]);
+    println!("R5_D13 unpinned evict result={} cu={}", err_string(&r), s.env.last_cu);
+    assert!(r.is_ok(), "tag 119 eviction must succeed: {}", err_string(&r));
+    assert_eq!(s.env.position(victim.portfolio), 0, "victim leg closed");
+    let drop = eq_before - s.env.equity_of(victim.portfolio);
+    println!("R5_D13 unpinned victim equity drop={drop}");
+    assert_eq!(drop, 0, "off the spot gate a forced close stays fee-free");
 }

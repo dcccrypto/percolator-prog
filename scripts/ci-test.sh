@@ -210,8 +210,8 @@ grep -E "Running tests/(job1_held_mark_open|p2b_adl_wind_down)\.rs|^test (j1_d8_
 echo "::endgroup::"
 # prog#840 r4 (r3 item 3): the gate golden test's own result lines (it panics in CI when the base/head
 # binaries are missing, so "ok" here means it ran on GATE_BASE_SO vs GATE_HEAD_SO).
-echo "::group::prog#840 gate per-test results (jobgate_open_gate golden + r4_d10)"
-grep -E "Running tests/jobgate_open_gate\.rs|^test (gate_golden_|r4_d10_)" /tmp/ci_test.plain.log || true
+echo "::group::prog#840 gate per-test results (jobgate_open_gate golden + r4_d10 + r5_d13)"
+grep -E "Running tests/jobgate_open_gate\.rs|^test (gate_golden_|r4_d10_|r5_d13_)" /tmp/ci_test.plain.log || true
 echo "::endgroup::"
 
 # Bare test names, as before, for the allowlist diff.

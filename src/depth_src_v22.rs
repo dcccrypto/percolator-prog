@@ -602,14 +602,18 @@ pub fn d2_depth_e6(
 
 /// D10 (gate-840 round 4): the spot-gated fee floor is the ROUND TRIP. Every fill on every
 /// non-forced route pays the market's base fee `trade_fee_base_bps` (`hybrid_trade_fee_quote_view`
-/// refuses a signed ceiling below it), opens and closes alike, and the matcher cannot lower it. A
-/// creator trading on their own market gets `creator_share_bps` of it back (tag 90), so the floor
-/// counts the base NET of that share. The utilisation fee (open-only) and the matcher spread do
-/// not count. `net >= SPOT_GATE_BPS` on both legs means a lag trade pays >= 2 x band for a round
-/// trip whose capture is at most the band at entry. Exact integer test (no rounding):
-/// `base * (10_000 - creator) >= SPOT_GATE_BPS * 10_000`.
-pub fn spot_net_base_fee_ok(trade_fee_base_bps: u64, creator_share_bps: u16) -> bool {
-    let keep = 10_000u128.saturating_sub(creator_share_bps as u128);
+/// refuses a signed ceiling below it), opens and closes alike, and the matcher cannot lower it.
+/// D13 (gate-840 round 5): the floor nets every leg of that fee that can flow back to a market
+/// insider: the creator share (tag 90) and the insurance share (permissionless tag 87 to the stake
+/// pool, whose dominant staker can be the creator). Protocol and LP shares do not come back. The
+/// utilisation fee (open-only) and the matcher spread do not count. `net >= SPOT_GATE_BPS` on both
+/// legs means a lag trade pays >= 2 x band for a round trip whose capture is at most the band at
+/// entry. Exact integer test (no rounding):
+/// `base * (10_000 - creator - insurance) >= SPOT_GATE_BPS * 10_000`.
+pub fn spot_net_base_fee_ok(trade_fee_base_bps: u64, creator_share_bps: u16, insurance_share_bps: u16) -> bool {
+    let keep = 10_000u128
+        .saturating_sub(creator_share_bps as u128)
+        .saturating_sub(insurance_share_bps as u128);
     (trade_fee_base_bps as u128) * keep >= (SPOT_GATE_BPS as u128) * 10_000
 }
 

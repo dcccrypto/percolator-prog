@@ -19178,8 +19178,9 @@ pub mod processor {
                 return Err(PercolatorError::VaultLpNotBound.into());
             }
             let fee_quote = if roles.forced_close {
-                // A forced close charges nothing: the closed account loses only its position.
-                HybridTradeFeeQuote::base_only(0)
+                // A forced close (tags 118 / 119 / 124 op 5) charges nothing, except on a
+                // spot-gated asset where it pays the market base fee like any close (D13).
+                HybridTradeFeeQuote::base_only(forced_close_fee_bps_view(&cfg, &group, asset_index as usize)?)
             } else {
                 hybrid_trade_fee_quote_view(
                     &cfg,
@@ -26525,9 +26526,9 @@ pub mod processor {
         // bytes directly.
         let sequences = state::read_asset_control_sequences(&market_ai.try_borrow_data()?, 0)?;
         state::require_current_authority_epoch(sequences.authority_epoch, expected_authority_epoch)?;
-        // D10: while a pin is in force, the base fee net of the creator share may not drop below
-        // the spot band.
-        if !crate::depth_src_v22::spot_net_base_fee_ok(cfg.trade_fee_base_bps, creator_share_bps)
+        // D10 / D13: while a pin is in force, the base fee net of the creator and insurance shares
+        // may not drop below the spot band.
+        if !crate::depth_src_v22::spot_net_base_fee_ok(cfg.trade_fee_base_bps, creator_share_bps, insurance_share_bps)
             && market_any_dex_pinned(market_ai)?
         {
             solana_program::log::sol_log("spot_gate_fee_floor pinned: fee split change refused");
@@ -28411,7 +28412,7 @@ pub mod processor {
     }
 
     /// v2.2 band: close `victim_ai`'s WHOLE leg on `asset_index` against the asset's bound vault
-    /// LP (`lp_ai`) at `P_last`, with no fee, through the shared trade executor (so every
+    /// LP (`lp_ai`) at `P_last`, with no fee (the base fee on a spot-gated asset, D13), through the shared trade executor (so every
     /// per-fill rule and the vault-LP bookkeeping run exactly as for a matcher fill). Bilateral:
     /// open interest leaves both sides together, so `A` is untouched and nobody else's leg is
     /// scaled (round-2 re-review N-6: the old unilateral reduce pushed the asset close-only).
@@ -28537,7 +28538,7 @@ pub mod processor {
         vault_lp_post_fill(market_ai, victim_ai, lp_ai, &vault_lp_pre, max_market_slots)?;
         // v2.2 reduce event: what was closed of the victim's leg (the whole leg for 118 / 119, the
         // W1 cut for 124), against the bound vault LP at `P_last` (the booked price of a forced
-        // close), no fee.
+        // close); no fee except the base fee on a spot-gated asset (D13).
         fill_events_v22::emit_reduce(
             event_tag,
             &market_ai.key.to_bytes(),
@@ -28556,7 +28557,7 @@ pub mod processor {
     /// sweep. Accounts: `[0] caller`, `[1] market (w)`, `[2] portfolio (w)`, `[3] the asset's
     /// bound vault LP portfolio (w)`. The leg must be dust (`band_leg_is_dust`: under HALF the
     /// market's minimum leg notional at `P_last`); the asset must not lag its target (21); the
-    /// close is BILATERAL against the bound vault LP at `P_last`, no fee
+    /// close is BILATERAL against the bound vault LP at `P_last`, no fee (base fee if spot-gated, D13)
     /// (`band_forced_close_against_vault_lp`), so `A` is unchanged and the market stays open.
     #[inline(never)]
     fn handle_sweep_band_dust_leg<'a>(
@@ -28625,7 +28626,7 @@ pub mod processor {
     ///   `band_min_leg_notional` (N-8): a larger trader is never evictable, whatever the taker
     ///   brings.
     ///
-    /// Then the victim's whole leg is closed against the bound vault LP at `P_last` with no fee
+    /// Then the victim's whole leg is closed against the bound vault LP at `P_last` with no fee (base fee if spot-gated, D13)
     /// (it loses nothing but the position), the taker's `TradeCpi` runs unchanged on
     /// `accounts[1..]`, and the taker must END with a leg on that side of at least the
     /// multiple (a partial or failed fill reverts the eviction with it).
@@ -30852,7 +30853,7 @@ pub mod processor {
         // again, retiring the W11 multi-asset-bypass concern along with the
         // check it guarded.
         // D10: while a pin is in force, the net base fee may not drop below the spot band.
-        if !crate::depth_src_v22::spot_net_base_fee_ok(trade_fee_base_bps, cfg.creator_share_bps)
+        if !crate::depth_src_v22::spot_net_base_fee_ok(trade_fee_base_bps, cfg.creator_share_bps, cfg.insurance_share_bps)
             && market_any_dex_pinned(market_ai)?
         {
             solana_program::log::sol_log("spot_gate_fee_floor pinned: base fee change refused");
@@ -43044,14 +43045,14 @@ pub mod processor {
             solana_program::log::sol_log("g8_depth_source_cleared");
             return Ok(());
         }
-        // D10: no pin unless the market's base fee net of the creator share is >= the spot band
+        // D10 / D13: no pin unless the market's base fee net of the creator and insurance shares is >= the spot band
         // (every fill, open or close, pays it; tags 55 / 86 keep it there while pinned).
         {
             let (cfg, _, _, _) = state::read_market_config_mode_and_capacity(&market_ai.try_borrow_data()?)?;
-            if !crate::depth_src_v22::spot_net_base_fee_ok(cfg.trade_fee_base_bps, cfg.creator_share_bps) {
+            if !crate::depth_src_v22::spot_net_base_fee_ok(cfg.trade_fee_base_bps, cfg.creator_share_bps, cfg.insurance_share_bps) {
                 solana_program::log::sol_log(&alloc::format!(
-                    "spot_gate_fee_floor pin refused base_bps={} creator_bps={}",
-                    cfg.trade_fee_base_bps, cfg.creator_share_bps
+                    "spot_gate_fee_floor pin refused base_bps={} creator_bps={} insurance_bps={}",
+                    cfg.trade_fee_base_bps, cfg.creator_share_bps, cfg.insurance_share_bps
                 ));
                 return Err(PercolatorError::DepthSourceInvalid.into());
             }
@@ -47788,7 +47789,7 @@ pub mod processor {
         pub b_is_lp: bool,
         /// v2.2 band (round-2 re-review N-6 / N-1b): a FORCED bilateral close of account_a's
         /// whole leg against the asset's bound vault LP (account_b) at `P_last`: the dust sweep
-        /// (tag 118) and the slot eviction (tag 119). No signer, no matcher, no fee of any
+        /// (tag 118) and the slot eviction (tag 119). No signer, no matcher, no fee (base fee if spot-gated, D13) of any
         /// kind; the caller has already refused a lagged mark.
         pub forced_close: bool,
         /// jobgate: the instruction's spot proof (`SpotProof::NONE` when it carried none). Read
@@ -49336,7 +49337,7 @@ pub mod processor {
     /// ONCE per round to `floor(k·|pos|)`, `k = (U - E) / U` from the aggregate opposing book `U`
     /// and the LP's excess `E` (`w1_keep_bps_users`), so the LP reaches the target only after every
     /// opposing account is cut (the whole leg when the rest is below the band minimum
-    /// leg) by a forced bilateral reduce against the vault LP at `P_last`, no fee (tags 118 /
+    /// leg) by a forced bilateral reduce against the vault LP at `P_last`, no fee except the base fee if spot-gated (D13) (tags 118 /
     /// 119's primitive). The per-account result depends only on that account's position and `k`,
     /// so the order and grouping of the calls do not matter (rule 27). The round closes, and the
     /// NAV reference resets, once the LP's net is within the target. Refused (21) while the asset
@@ -52076,7 +52077,7 @@ pub mod processor {
 
     /// D10 (gate-840 round 4): refuse (`SpotGateUnavailable`, 162) a fill that OPENS risk for
     /// this side on a spot-gated (`Required`) asset unless the market's base fee net of the
-    /// creator share is >= the band (`depth_src_v22::spot_net_base_fee_ok`). Defence in depth: tag
+    /// creator and insurance shares (D13) is >= the band (`depth_src_v22::spot_net_base_fee_ok`). Defence in depth: tag
     /// 123 already refuses a pin below it and tags 55 / 86 refuse to drop it while pinned. The
     /// fill's own charge (mark / util fee, matcher fee) is NOT counted: the base is what every
     /// close also pays. A reduce / close returns `Ok` before anything is read.
@@ -52099,11 +52100,26 @@ pub mod processor {
         Err(PercolatorError::SpotGateUnavailable.into())
     }
 
+    /// D13 (gate-840 round 5): the fee bps of a forced close (tags 118 / 119 / 124 op 5, all at
+    /// `P_last` against the bound vault LP). On a spot-gated (`Required`, pinned) asset it is the
+    /// market base fee, the same fee a voluntary close pays, so self-forcing a close (e.g. a tag-119
+    /// self-eviction) cannot skip the second leg of the round-trip floor. Elsewhere 0 (unchanged).
+    /// Never refuses: a forced close only reduces, the engine charges `min(fee, capital)` (waived on
+    /// negative PnL, remainder from the vault LP) and checks no margin on a reduce.
+    #[inline(never)]
+    fn forced_close_fee_bps_view(
+        cfg: &WrapperConfigV16,
+        group: &state::MarketViewMutV16<'_>,
+        asset_index: usize,
+    ) -> Result<u64, ProgramError> {
+        Ok(if asset_spot_gate_view(group, asset_index)? == SpotGate::Required { cfg.trade_fee_base_bps } else { 0 })
+    }
+
     /// D10: `depth_src_v22::spot_net_base_fee_ok` on the market config (out of line, so the trade
     /// executors pass one bool and keep their SBF frames unchanged).
     #[inline(never)]
     fn cfg_spot_net_base_fee_ok(cfg: &WrapperConfigV16) -> bool {
-        crate::depth_src_v22::spot_net_base_fee_ok(cfg.trade_fee_base_bps, cfg.creator_share_bps)
+        crate::depth_src_v22::spot_net_base_fee_ok(cfg.trade_fee_base_bps, cfg.creator_share_bps, cfg.insurance_share_bps)
     }
 
     /// D10: whether any asset of this market has its depth pinned to a DEX pool (tag 123,
