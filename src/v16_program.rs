@@ -20715,7 +20715,7 @@ pub mod processor {
         ensure_portfolio_storage_for_market_slots(portfolio_ai, max_market_slots)?;
 
         let mut market_data = market_ai.try_borrow_mut_data()?;
-        let (cfg, mut group) = state::market_view_mut(&mut market_data)?;
+        let (mut cfg, mut group) = state::market_view_mut(&mut market_data)?;
         if group.header.mode != 0
             || asset_index_usize >= group.header.config.max_market_slots.get() as usize
             || asset_index_usize >= group.markets.len()
@@ -20755,6 +20755,14 @@ pub mod processor {
             .map_err(map_v16_error)?;
         // As tag 64: crystallize the accrued maintenance fee before any value debit.
         collect_maintenance_fee_before_value_debit_view(&cfg, &mut group, &mut portfolio)?;
+        // RC7: every other held asset accrued to now first (best effort, never a refusal).
+        accrue_held_assets_before_recovery_exit_view(
+            &mut cfg,
+            &mut group,
+            &portfolio,
+            asset_index_usize,
+            authenticated_slot,
+        )?;
         let before = snapshot_effective_legs_view(&group, &portfolio);
         group
             .close_recovery_leg_at_mark_not_atomic(&mut portfolio, asset_index_usize)
@@ -20779,7 +20787,8 @@ pub mod processor {
                 price,
             );
         }
-        Ok(())
+        drop(group);
+        state::write_wrapper_config(&mut market_data, &cfg)
     }
 
     /// First matcher-tail account index of TradeCpi / BatchTradeCpi when the taker is the
@@ -25876,6 +25885,113 @@ pub mod processor {
         ))
     }
 
+    /// RC7 (council rc-eng421-r2 note 2): before a Recovery-leg exit (tag 43 / tag 130), bring
+    /// every OTHER asset the portfolio holds a leg in to `now_slot` the way one crank observation
+    /// does (`adl_wind_down_refresh_asset_price_view`), so the engine's settle-every-leg step
+    /// (R2) reads current K/F and a price move on another asset that no crank has accrued yet
+    /// is not charged to the dead asset. Best effort, never a new refusal (the exit must stay
+    /// open, percolator-lean #34): an asset that is not Active / DrainOnly, already at
+    /// `now_slot`, past its stale-resolve horizon, or whose target needs an oracle account the
+    /// exit does not carry (a Hybrid feed before soft-stale) is left as it is.
+    #[inline(never)]
+    fn accrue_held_assets_before_recovery_exit_view(
+        cfg: &mut WrapperConfigV16,
+        group: &mut state::MarketViewMutV16<'_>,
+        portfolio: &percolator::PortfolioV16ViewMut<'_>,
+        dead_asset: usize,
+        now_slot: u64,
+    ) -> ProgramResult {
+        let mut slot = 0usize;
+        while slot < percolator::V16_MAX_PORTFOLIO_ASSETS_N {
+            let leg = portfolio.header.legs[slot]
+                .try_to_runtime()
+                .map_err(map_v16_error)?;
+            slot += 1;
+            let a = leg.asset_index as usize;
+            if !leg.active
+                || a == dead_asset
+                || a >= group.markets.len()
+                || a >= group.header.config.max_market_slots.get() as usize
+            {
+                continue;
+            }
+            let asset = group.markets[a].engine.asset;
+            if !matches!(
+                asset.lifecycle,
+                ASSET_LIFECYCLE_ACTIVE | ASSET_LIFECYCLE_DRAIN_ONLY
+            ) || asset.slot_last.get() >= now_slot
+            {
+                continue;
+            }
+            let profile = read_oracle_profile_from_view(group, cfg, a)?;
+            let stored_target = !oracle_v16::profile_is_hybrid(&profile)
+                || oracle_v16::profile_hybrid_soft_stale_matured(&profile, now_slot);
+            let resolve_matured = cfg.permissionless_resolve_stale_slots != 0
+                && now_slot.saturating_sub(profile.last_good_oracle_slot)
+                    >= cfg.permissionless_resolve_stale_slots;
+            if !stored_target
+                || resolve_matured
+                || reject_permissionless_resolve_matured_live_for_profile_view(cfg, &profile, group)
+                    .is_err()
+            {
+                continue;
+            }
+            adl_wind_down_refresh_asset_price_view(cfg, group, a, now_slot, &[])?;
+        }
+        Ok(())
+    }
+
+    /// Tag 43's call of `accrue_held_assets_before_recovery_exit_view`. The forfeit runs inside
+    /// `with_one_portfolio_view` (read-only config), so the accrual is its own step first, on the
+    /// same accounts (no owner check: accruing is what any crank may do).
+    #[inline(never)]
+    fn accrue_held_assets_before_forfeit<'a>(
+        program_id: &Pubkey,
+        accounts: &'a [AccountInfo<'a>],
+        dead_asset: usize,
+    ) -> ProgramResult {
+        let market_ai = account(accounts, 1)?;
+        let portfolio_ai = account(accounts, 2)?;
+        expect_writable(market_ai)?;
+        expect_writable(portfolio_ai)?;
+        expect_owner(market_ai, program_id)?;
+        expect_owner(portfolio_ai, program_id)?;
+        if market_ai.key == portfolio_ai.key {
+            return Err(PercolatorError::InvalidInstruction.into());
+        }
+        let (_, mode, max_market_slots, _) =
+            state::read_market_config_mode_and_capacity(&market_ai.try_borrow_data()?)?;
+        if mode != MarketModeV16::Live {
+            return Ok(());
+        }
+        ensure_portfolio_storage_for_market_slots(portfolio_ai, max_market_slots)?;
+        let mut market_data = market_ai.try_borrow_mut_data()?;
+        let (mut cfg, mut group) = state::market_view_mut(&mut market_data)?;
+        if group.header.mode != 0
+            || reject_permissionless_resolve_matured_live_view(&cfg, &group).is_err()
+        {
+            return Ok(());
+        }
+        let mut portfolio_data = portfolio_ai.try_borrow_mut_data()?;
+        let portfolio =
+            state::portfolio_view_mut_for_market_slots(&mut portfolio_data, max_market_slots)?;
+        expect_portfolio_view_account_key(&portfolio, portfolio_ai.key)?;
+        portfolio
+            .validate_with_market(&group.as_view())
+            .map_err(map_v16_error)?;
+        let now_slot = authenticated_market_slot_or_fallback_view(&group);
+        accrue_held_assets_before_recovery_exit_view(
+            &mut cfg,
+            &mut group,
+            &portfolio,
+            dead_asset,
+            now_slot,
+        )?;
+        group.validate_shape().map_err(map_v16_error)?;
+        drop(group);
+        state::write_wrapper_config(&mut market_data, &cfg)
+    }
+
     /// Pure episode step (unit-tested): given the stored limits, the asset's current
     /// side-reset epochs and `now`, return the limits to store and whether the episode bound
     /// has expired. A missing record or a key mismatch (a reset happened since) re-arms at
@@ -28003,6 +28119,7 @@ pub mod processor {
         if b_loss_atom_budget == 0 {
             return Err(PercolatorError::InvalidInstruction.into());
         }
+        accrue_held_assets_before_forfeit(program_id, accounts, asset_index as usize)?;
         with_one_portfolio_view(
             program_id,
             accounts,

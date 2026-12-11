@@ -991,3 +991,75 @@ fn r2_wrapper_tag130_stale_gain_on_other_asset_covers_dead_leg_shortfall() {
 fn r2_wrapper_tag43_stale_gain_on_other_asset_covers_dead_leg_shortfall() {
     stale_gain_covers_dead_leg_shortfall(true);
 }
+
+/// RC7 note 2 (council rc-eng421-r2 finding 2): an other-asset price move that no crank has
+/// accrued yet. Asset 0 rises one 5% step (cranked) and asset 1 falls seven (L's capital and the
+/// accrued asset-0 gain do not cover the asset-1 loss). In the exit's slot the oracle pushes asset 0
+/// up one more 5% step and nobody cranks it. With that step accrued, L's gain covers the deficit
+/// (the honest keeper order: crank asset 0, then exit). The exit must accrue every held asset
+/// itself, so asset 1 is charged nothing; before the fix it settled the stale asset-0 gain and
+/// booked the gap on asset 1.
+fn unaccrued_other_asset_move(owner_forfeit: bool) {
+    let mut env = Env::new(1_000, 500);
+    let (lo, s0o, s1o) = (Keypair::new(), Keypair::new(), Keypair::new());
+    let l = env.portfolio(&lo, 2_200_000);
+    let s0 = env.portfolio(&s0o, 1_000 * USDC);
+    let s1 = env.portfolio(&s1o, 1_000 * USDC);
+    env.step([PRICE, PRICE], &[]);
+    env.trade((&lo, l), (&s0o, s0), 10 * Q, 0, PRICE)
+        .expect("L long 10 on asset 0 vs S0");
+    env.trade((&lo, l), (&s1o, s1), 10 * Q, RA, PRICE)
+        .expect("L long 10 on asset 1 vs S1");
+    let (mut p0, mut p1) = (PRICE, PRICE);
+    for i in 0..7 {
+        if i < 1 {
+            p0 += p0 / 20;
+        }
+        p1 -= p1 / 20;
+        env.step([p0, p1], &[s0, s1]);
+    }
+    env.shutdown().expect("shutdown asset 1");
+    for _ in 0..12 {
+        env.step([p0, p1], &[s0]);
+    }
+    // The exit's slot: asset 0 pushed up 5%, not cranked.
+    env.warp(1);
+    let p0_new = p0 + p0 / 20;
+    env.push(0, p0_new)
+        .unwrap_or_else(|e| panic!("push asset 0: {}", code(&Err(e))));
+    assert_eq!(env.mark_of(0), p0, "the push alone does not accrue asset 0");
+
+    let before = env.asset1_charge();
+    let r = if owner_forfeit {
+        env.forfeit(&lo, l, 1_000_000_000_000)
+    } else {
+        env.tag130_on(l, RA)
+    };
+    eprintln!(
+        "[r2w-unaccrued] owner_forfeit={owner_forfeit} L asset 1 -> {}",
+        code(&r)
+    );
+    r.expect("the exit clears the dead leg in one call");
+    assert!(!env.has_leg_on(l, RA), "L's asset-1 leg closed");
+    assert!(env.has_leg_on(l, 0), "L's asset-0 leg stays open");
+    let after = env.asset1_charge();
+    eprintln!("[r2w-unaccrued] asset-1 (B long, B short, insurance) {before:?} -> {after:?}");
+    let p = state::read_portfolio(&env.svm.get_account(&l).unwrap().data).unwrap();
+    eprintln!("[r2w-unaccrued] L after: capital {} pnl {}", p.capital, p.pnl);
+    assert_eq!(
+        after, before,
+        "an unaccrued asset-0 move let the dead leg's shortfall land on asset 1"
+    );
+    assert!(p.pnl >= 0, "no deficit left on L: pnl {}", p.pnl);
+    assert_eq!(env.mark_of(0), p0_new, "the exit accrued asset 0 to the pushed mark");
+}
+
+#[test]
+fn r2_wrapper_tag130_accrues_other_held_asset_before_the_exit() {
+    unaccrued_other_asset_move(false);
+}
+
+#[test]
+fn r2_wrapper_tag43_accrues_other_held_asset_before_the_exit() {
+    unaccrued_other_asset_move(true);
+}
