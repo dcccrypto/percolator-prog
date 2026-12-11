@@ -1650,6 +1650,42 @@ mod tests {
         assert_eq!(admit_deposit(&g, Some(&e), &P1, 100, 1, 0), Err(Refusal::WalletDepositCap));
     }
 
+    /// Round 6 (RC11-1, the risk seat's PoC model): 400k random legs; the bound is never below
+    /// the engine's need now (IM at effective + adverse lag to the engine target) nor after the
+    /// next crank (IM at any eff2 between effective and the latest target + adverse lag to it +
+    /// the loss realised moving there). The fail-first pin is the LiteSVM test
+    /// `beta_r6_rescue_after_a_down_push_is_never_refused`.
+    #[test]
+    fn im_bound_covers_the_post_crank_need_randomised() {
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut r = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let ceil = |q: u128, p: u64| (q * p as u128).div_ceil(POS_SCALE);
+        for _ in 0..400_000 {
+            let q = (r() % 5_000_000_000) as u128 + 1;
+            let long = r() & 1 == 0;
+            let (eff, tgt) = (r() % 1_000_000_000 + 1, r() % 1_000_000_000 + 1);
+            let push = if r() % 3 == 0 { 0 } else { r() % 1_000_000_000 + 1 };
+            let (bps, floor) = (1_000 + r() % 9_001, (r() % 1_000) as u128);
+            let im = |p: u64| {
+                let n = ceil(q, p);
+                if n == 0 { 0 } else { core::cmp::max((n * bps as u128).div_ceil(10_000), floor) }
+            };
+            let adv = |from: u64, to: u64| if long { from.saturating_sub(to) } else { to.saturating_sub(from) };
+            let req = im_requirement_hi(&[TopUpLeg { abs_q: q, effective_price: eff, target_price: tgt, pushed_price: push }], bps, floor);
+            assert!(req >= im(eff) + ceil(q, adv(eff, tgt)), "now");
+            let latest = if push == 0 { tgt } else { push };
+            let f = r() % 101;
+            let eff2 = if latest >= eff { eff + (latest - eff) * f / 100 } else { eff - (eff - latest) * f / 100 };
+            let need = im(eff2) + ceil(q, adv(eff2, latest)) + ceil(q, adv(eff, eff2));
+            assert!(req >= need, "post-crank: q={q} long={long} eff={eff} tgt={tgt} push={push} eff2={eff2}");
+        }
+    }
+
     #[test]
     fn im_headroom_bounds_the_engine_requirement() {
         assert_eq!(POS_SCALE, percolator::POS_SCALE as u128, "pinned to the engine");
@@ -2270,41 +2306,28 @@ mod kani_proofs {
         kani::cover!(s == 0 && req > 0);
     }
 
-    /// Round 6 (council rc-prog832-r2 finding 1, RC11-1): for one leg, whichever of the
-    /// effective / engine-target / pushed prices the next crank lands on, and from whichever it
-    /// moves, the bound covers the engine's need there: the IM at the new price plus the lag to
-    /// any of the three plus the mark-to-market loss of the move (each at most `|q| * span`).
+    /// Round 6 (council rc-prog832-r2 finding 1, RC11-1): the leg's price span holds the
+    /// effective price, the engine target, the push (when any) and every post-crank price
+    /// between the effective price and the latest target; and for either side the adverse lag
+    /// to the latest target plus the loss realised moving there together fit in the span.
+    /// (`im_requirement_hi` prices at `hi` and adds `|q| * span` + 1; the ceil'd arithmetic on
+    /// top is checked by the unit test `im_bound_covers_the_post_crank_need_randomised`.)
     #[kani::proof]
-    fn kani_im_requirement_hi_covers_any_move() {
-        let l = TopUpLeg {
-            abs_q: kani::any::<u16>() as u128,
-            effective_price: kani::any::<u16>() as u64,
-            target_price: kani::any::<u16>() as u64,
-            pushed_price: kani::any::<u16>() as u64,
-        };
-        let (bps, floor) = (kani::any::<u16>() as u64, kani::any::<u8>() as u128);
-        kani::assume(bps <= 10_000);
-        let long: bool = kani::any();
-        let req = im_requirement_hi(&[l], bps, floor);
-        let im = |p: u64| {
-            let n = notional_ceil_sat(l.abs_q, p);
-            if n == 0 { 0 } else { core::cmp::max((n * bps as u128).div_ceil(10_000), floor) }
-        };
-        let adverse = |from: u64, to: u64| if long { from.saturating_sub(to) } else { to.saturating_sub(from) };
-        // Now (before any crank): IM at the effective price + adverse lag to the engine target.
+    fn kani_price_span_covers_any_move() {
+        let l = TopUpLeg { abs_q: 0, effective_price: kani::any(), target_price: kani::any(), pushed_price: kani::any() };
+        let (lo, hi) = l.price_span();
         let eff = l.effective_price;
-        assert!(req >= im(eff) + notional_ceil_sat(l.abs_q, adverse(eff, l.target_price)));
-        // After the next crank the latest target (the push if any, else the engine target) is
-        // the engine's, and the effective price has moved to any `eff2` between: IM at eff2 +
-        // adverse lag eff2 -> latest + the loss realised moving eff -> eff2.
         let latest = if l.pushed_price == 0 { l.target_price } else { l.pushed_price };
+        assert!(lo <= eff && eff <= hi && lo <= l.target_price && l.target_price <= hi);
+        assert!(lo <= latest && latest <= hi);
         let eff2: u64 = kani::any();
         kani::assume(core::cmp::min(eff, latest) <= eff2 && eff2 <= core::cmp::max(eff, latest));
-        let need = im(eff2)
-            + notional_ceil_sat(l.abs_q, adverse(eff2, latest))
-            + notional_ceil_sat(l.abs_q, adverse(eff, eff2));
-        assert!(req >= need);
-        kani::cover!(long && l.pushed_price != 0 && l.pushed_price < eff && eff == l.target_price && l.abs_q > 0 && need > im(eff));
+        assert!(lo <= eff2 && eff2 <= hi);
+        let long: bool = kani::any();
+        let adverse = |from: u64, to: u64| if long { from.saturating_sub(to) } else { to.saturating_sub(from) };
+        assert!(adverse(eff2, latest) as u128 + adverse(eff, eff2) as u128 <= (hi - lo) as u128);
+        assert!(adverse(eff, l.target_price) <= hi - lo);
+        kani::cover!(long && l.pushed_price != 0 && l.pushed_price < eff && eff == l.target_price && eff2 < eff);
     }
 
     /// Round 5 (RC5-1): insurance in any amount is never user money; anything else in the
