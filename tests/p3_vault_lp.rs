@@ -161,6 +161,9 @@ struct Params {
     /// vault LP (tag 94) must carry >= `MIN_BOUND_VAULT_REDEMPTION_COOLDOWN_SLOTS`, so the
     /// default is that minimum and `earn_execute` warps past it.
     cooldown: u64,
+    /// sync-lean-f55ecf6: asset 0 on a HYBRID (external Pyth feed) oracle profile instead of
+    /// AuthMark. Default false: every other test keeps the AuthMark world byte for byte.
+    hybrid: bool,
 }
 
 impl Default for Params {
@@ -176,6 +179,7 @@ impl Default for Params {
             growth: None,
             price: PRICE,
             cooldown: percolator_prog::constants::MIN_BOUND_VAULT_REDEMPTION_COOLDOWN_SLOTS,
+            hybrid: false,
         }
     }
 }
@@ -204,6 +208,13 @@ struct Env {
     price: u64,
     /// The created vault's `redemption_cooldown_slots`.
     cooldown: u64,
+    /// `Params::hybrid`: the Pyth PriceUpdateV2 account the crank passes as its oracle tail
+    /// (None on the AuthMark default, whose crank passes no oracle account).
+    pyth: Option<Pubkey>,
+    /// `Params::hybrid`: the feed id, the clock / publish time of the last feed write, the price.
+    pyth_feed: [u8; 32],
+    pyth_ts: i64,
+    pyth_price: u64,
 }
 
 #[allow(dead_code)]
@@ -310,6 +321,10 @@ impl Env {
             paid_out: 0,
             price: p.price,
             cooldown: p.cooldown,
+            pyth: None,
+            pyth_feed: [0x5f; 32],
+            pyth_ts: 1_000,
+            pyth_price: p.price,
         };
         env.svm.warp_to_slot(1);
         let admin = env.admin.insecure_clone();
@@ -354,6 +369,9 @@ impl Env {
             &[&admin, &market_kp],
         )
         .expect("init market");
+        if p.hybrid {
+            env.configure_hybrid(p.price);
+        } else {
         let seq = env.oracle_seq() + 1;
         env.send(
             ProgInstruction::ConfigureAuthMark {
@@ -370,6 +388,7 @@ impl Env {
             &[&admin],
         )
         .expect("configure auth mark");
+        }
         env.send(
             ProgInstruction::CreateLpVault {
                 fee_share_bps: 5_000,
@@ -1225,19 +1244,24 @@ impl Env {
 
     fn crank(&mut self, portfolio: Pubkey) -> Result<(), String> {
         let payer_key = self.payer.pubkey();
+        let mut accts = vec![
+            AccountMeta::new(payer_key, true),
+            AccountMeta::new(self.market, false),
+            AccountMeta::new(portfolio, false),
+        ];
+        // Hybrid world only: the crank reads the external feed (the AuthMark default passes none).
+        if let Some(pyth) = self.pyth {
+            accts.push(AccountMeta::new_readonly(pyth, false));
+        }
         self.send(
             ProgInstruction::PermissionlessCrank {
                 now_slot: self.slot,
                 observations: vec![CrankObservationHint {
                     asset_index: 0,
-                    oracle_accounts: 0,
+                    oracle_accounts: self.pyth.is_some() as u8,
                 }],
             },
-            vec![
-                AccountMeta::new(payer_key, true),
-                AccountMeta::new(self.market, false),
-                AccountMeta::new(portfolio, false),
-            ],
+            accts,
             &[],
         )
     }
@@ -7830,6 +7854,325 @@ fn issue749_settle_resolved_junior_payout_is_primary_mint_unless_the_junior_sign
     let stranger = run(false);
     err_has(&stranger, PercolatorError::InvalidMint);
     run(true).expect("the junior owner, signing, may name the secondary mint");
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════════════
+// sync-lean-f55ecf6 (upstream percolator-lean f55ecf6: a vault deposit needs a live mark, so
+// nobody buys vault shares at a stale NAV). Ours: tag 75 on a BOUND vault with a senior draw
+// outstanding adds the recovery the vault LP's better lag bound would restore
+// (`vault_lp_equity_lag_bounds_ro`), reading the target through
+// `asset_next_crank_raw_target_view`, which on a HYBRID profile returns the COMMITTED target.
+// ═══════════════════════════════════════════════════════════════════════════════════════
+
+/// The custom error code and the program's own log lines of a failed transaction.
+fn f55h_short(e: &str) -> String {
+    let code = e.find("Custom(").map(|i| e[i..].split(')').next().unwrap_or("").to_string() + ")").unwrap_or_default();
+    let logs: Vec<&str> = e.split("\"").filter(|l| l.starts_with("Program log:")).collect();
+    format!("{code} {logs:?}")
+}
+
+/// Pyth receiver `PriceUpdateV2` bytes (same layout as tests/v16_cu.rs `make_pyth_data`).
+fn f55h_pyth_data(feed_id: &[u8; 32], price: i64, expo: i32, conf: u64, publish_time: i64) -> Vec<u8> {
+    let mut data = vec![0u8; 134];
+    data[0..8].copy_from_slice(&[0x22, 0xf1, 0x23, 0x63, 0x9d, 0x7e, 0xf4, 0xcd]);
+    data[40] = 1;
+    data[41..73].copy_from_slice(feed_id);
+    data[73..81].copy_from_slice(&price.to_le_bytes());
+    data[81..89].copy_from_slice(&conf.to_le_bytes());
+    data[89..93].copy_from_slice(&expo.to_le_bytes());
+    data[93..101].copy_from_slice(&publish_time.to_le_bytes());
+    data
+}
+
+impl Env {
+    /// The Pyth feed publishes `price` (e6): a NEW publish time one second later, and the clock's
+    /// unix time moves with it (always fresh; `warp_to_slot` keeps the unix time). Nothing on the
+    /// market changes until a crank reads the account.
+    fn write_feed(&mut self, price: u64) {
+        let key = self.pyth.expect("hybrid world");
+        self.pyth_ts += 1;
+        let mut clock = self.svm.get_sysvar::<solana_sdk::clock::Clock>();
+        clock.unix_timestamp = self.pyth_ts;
+        self.svm.set_sysvar(&clock);
+        self.svm
+            .set_account(
+                key,
+                Account {
+                    lamports: 1_000_000_000,
+                    data: f55h_pyth_data(&self.pyth_feed, price as i64, -6, 1, self.pyth_ts),
+                    owner: percolator_prog::oracle_v16::PYTH_RECEIVER_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                },
+            )
+            .unwrap();
+        self.pyth_price = price;
+    }
+
+    /// ConfigureHybridOracle on asset 0: one Pyth leg at `price`, 60 s staleness, soft-stale
+    /// window far beyond the test so every crank stages the feed's reading.
+    fn configure_hybrid(&mut self, price: u64) {
+        self.pyth = Some(Pubkey::new_unique());
+        self.write_feed(price);
+        let admin = self.admin.insecure_clone();
+        let market_id =
+            state::read_market_trade_preflight(&self.svm.get_account(&self.market).unwrap().data, 0)
+                .unwrap()
+                .3;
+        let seq = self.oracle_seq() + 1;
+        let (m, pyth, slot, ts, feed) = (self.market, self.pyth.unwrap(), self.slot, self.pyth_ts, self.pyth_feed);
+        self.send(
+            ProgInstruction::ConfigureHybridOracle {
+                market_id,
+                asset_index: 0,
+                now_slot: slot,
+                now_unix_ts: ts,
+                oracle_leg_count: 1,
+                oracle_leg_flags: 0,
+                max_staleness_secs: 60,
+                hybrid_soft_stale_slots: 1_000_000_000,
+                mark_ewma_halflife_slots: 1,
+                mark_min_fee: 0,
+                invert: 0,
+                unit_scale: 0,
+                conf_filter_bps: 500,
+                oracle_leg_feeds: [feed, [0u8; 32], [0u8; 32]],
+                observation_sequence: seq,
+            },
+            vec![
+                AccountMeta::new(admin.pubkey(), true),
+                AccountMeta::new(m, false),
+                AccountMeta::new_readonly(pyth, false),
+            ],
+            &[&admin],
+        )
+        .expect("configure hybrid oracle");
+    }
+
+    /// Every slot the feed publishes `target` (a Hybrid refresh needs a report in its own slot,
+    /// `reject_incomplete_asset_health_observation_view`) and every listed portfolio is cranked
+    /// with it, until the effective price reaches it. Crank errors are returned per step.
+    fn hybrid_move(&mut self, target: u64, crank: &[Pubkey]) -> Vec<String> {
+        let mut errs = vec![];
+        for _ in 0..400 {
+            self.slot += 1;
+            self.svm.warp_to_slot(self.slot);
+            self.write_feed(target);
+            for p in crank {
+                if let Err(e) = self.crank(*p) {
+                    errs.push(format!("slot {} crank {}: {}", self.slot, &p.to_string()[..6], f55h_short(&e)));
+                }
+            }
+            if self.market_state().1.assets[0].effective_price == target {
+                break;
+            }
+        }
+        errs
+    }
+
+    /// Same transaction as `send`, returning the program's log lines on success.
+    fn f55h_send_logs(&mut self, ix: ProgInstruction, accounts: Vec<AccountMeta>, extra: &[&Keypair]) -> Result<Vec<String>, String> {
+        let instructions = vec![
+            ComputeBudgetInstruction::request_heap_frame(128 * 1024),
+            ComputeBudgetInstruction::set_compute_unit_limit(1_400_000),
+            Instruction { program_id: self.pid, accounts, data: ix.encode() },
+        ];
+        let mut signers = vec![&self.payer];
+        signers.extend_from_slice(extra);
+        self.svm.expire_blockhash();
+        let tx = Transaction::new_signed_with_payer(&instructions, Some(&self.payer.pubkey()), &signers, self.svm.latest_blockhash());
+        self.svm
+            .send_transaction(tx)
+            .map(|m| m.logs.into_iter().filter(|l| l.starts_with("Program log:")).collect())
+            .map_err(|e| f55h_short(&format!("{e:?}")))
+    }
+
+    /// `crank` with the feed tail, returning its logs.
+    fn f55h_crank_logs(&mut self, portfolio: Pubkey) -> Result<Vec<String>, String> {
+        let accts = vec![
+            AccountMeta::new(self.payer.pubkey(), true),
+            AccountMeta::new(self.market, false),
+            AccountMeta::new(portfolio, false),
+            AccountMeta::new_readonly(self.pyth.expect("hybrid world"), false),
+        ];
+        let slot = self.slot;
+        self.f55h_send_logs(
+            ProgInstruction::PermissionlessCrank {
+                now_slot: slot,
+                observations: vec![CrankObservationHint { asset_index: 0, oracle_accounts: 1 }],
+            },
+            accts,
+            &[],
+        )
+    }
+
+    fn f55h_dump(&self, label: &str, lp: Pubkey) {
+        let (_, g) = self.market_state();
+        let st = self.vlp();
+        let p = self.portfolio(lp);
+        let reg = self.registry_state();
+        eprintln!(
+            "F55H[{label}] slot {} feed {} committed_target {} eff {} | C {} drawn {} outstanding {} backstop {} | shares {} nav {} | lp pos {} cap {} pnl {} | vault {}",
+            self.slot,
+            self.pyth_price,
+            g.assets[0].raw_oracle_target_price,
+            g.assets[0].effective_price,
+            st.senior_claim_atoms,
+            st.senior_drawn_atoms,
+            st.senior_draw_outstanding_atoms,
+            st.backstop_outstanding_atoms,
+            reg.total_lp_shares_outstanding,
+            self.backing_nav(),
+            self.position(lp),
+            p.capital,
+            p.pnl,
+            g.vault,
+        );
+    }
+}
+
+/// First favourable reading, cranked inside the world: exactly one slot's cap (9.5%) below $2.50,
+/// so the LP crank commits AND reaches it (no lag) and the equity-0 short comes back above
+/// maintenance (1,900 x 0.2375 = 451.25 >= MM 10% x 1,900 x 2.2625 = 429.9): the LP is
+/// re-certified, not liquidated.
+const F55H_STEP_PX: u64 = 2_262_500;
+/// The reading the branches race on: within one slot's cap below `F55H_STEP_PX` (step 214,937),
+/// so a crank commits and reaches it with no lag left.
+const F55H_RECOVERY_PX: u64 = 2_050_000;
+
+/// One deterministic hybrid world, the state both branches start from: Earn seniors 10,000 (pot 0),
+/// bound vault LP with junior 2,000, a trader long 1,900 units against it at $1.00, the Pyth feed
+/// moved to $2.50 (LP loss 2,850 > junior 2,000), and the deficit (850) drawn from the seniors and
+/// booked: C cut, `senior_draw_outstanding_atoms` = 850, the LP still short 1,900. Then a first
+/// favourable reading ($2.2625) cranked into the LP, which re-certifies it: every branch starts
+/// from a CURRENT certificate, the effective price equal to the committed target, a draw
+/// outstanding.
+fn f55h_world() -> (Env, Lp, Trader) {
+    // move_bps 950 (1,000 is refused at InitMarket): one favourable slot step of 9.5% brings an
+    // equity-0 short back above 10% maintenance, so a crank re-certifies the LP instead of
+    // liquidating it flat.
+    let (mut env, lp, _d) = p2b_world(Params { hybrid: true, move_bps: 950, ..Params::default() }, 10_000, 2_000);
+    let t = env.new_trader(5_000 * U);
+    env.trade(&t, &lp, 1_000 * UQ).expect("open 1");
+    env.svm.expire_blockhash();
+    env.trade(&t, &lp, 900 * UQ).expect("open 2");
+    // Only the trader is cranked during the move (the vault LP is not refreshed), so the LP's
+    // first refresh at the top sees the whole deficit (tests/p3_senior_draw.rs shape).
+    let errs = env.hybrid_move(2_500_000, &[t.portfolio]);
+    assert!(errs.is_empty(), "adverse move: {errs:?}");
+    env.slot += 1;
+    env.svm.warp_to_slot(env.slot);
+    env.write_feed(2_500_000);
+    env.crank(t.portfolio).expect("trader crank at the top");
+    // The draw: a setup senior deposit passes the vault LP WRITABLE, so tag 75's
+    // `vault_lp_draw_then_book` refreshes it, draws its deficit from the pots and books it (C cut,
+    // outstanding set). A crank draw would be followed by the engine liquidating the equity-0 LP
+    // flat in the same instruction, leaving no position for a recovery to act on.
+    let s2 = env.new_depositor();
+    let mut accts = env.deposit_accounts(&s2, Some(lp.portfolio));
+    let n = accts.len();
+    accts[n - 1] = AccountMeta::new(lp.portfolio, false);
+    let kp = s2.kp.insecure_clone();
+    let logs = env
+        .f55h_send_logs(ProgInstruction::DepositToLpVault { amount: (100 * U) as u128, domain: DOMAIN }, accts, &[&kp])
+        .expect("setup 75 with the LP writable draws and books");
+    env.paid_in += (100 * U) as u128;
+    eprintln!("F55H setup draw logs: {logs:?}");
+    env.f55h_dump("drawn", lp.portfolio);
+    assert!(env.vlp().senior_draw_outstanding_atoms > 0, "vacuity: a senior draw is outstanding");
+    assert!(env.position(lp.portfolio) < 0, "vacuity: the vault LP still holds its short");
+    env.slot += 1;
+    env.svm.warp_to_slot(env.slot);
+    env.write_feed(F55H_STEP_PX);
+    let logs = env.f55h_crank_logs(lp.portfolio).expect("first favourable reading cranked into the LP");
+    eprintln!("F55H step crank logs: {logs:?}");
+    env.f55h_dump("stepped", lp.portfolio);
+    assert!(env.position(lp.portfolio) < 0, "vacuity: the crank re-certified the LP, did not liquidate it");
+    assert!(env.vlp().senior_draw_outstanding_atoms > 0, "vacuity: the draw is still outstanding");
+    let (_, g) = env.market_state();
+    assert_eq!(
+        (g.assets[0].raw_oracle_target_price, g.assets[0].effective_price),
+        (F55H_STEP_PX, F55H_STEP_PX),
+        "vacuity: no lag before the raced reading"
+    );
+    env.assert_conserved("f55h world");
+    (env, lp, t)
+}
+
+/// The feed publishes `F55H_RECOVERY_PX` at the next slot. A: the LP is cranked with the feed,
+/// then D is deposited (tag 75, LP read-only). B: D is deposited first, then the LP is cranked.
+/// Returns tag 75's result: the shares minted, or the refusal.
+fn f55h_branch(crank_first: bool, amount: u64) -> Result<u128, String> {
+    let tag = if crank_first { "A crank->75" } else { "B 75->crank" };
+    let (mut env, lp, _t) = f55h_world();
+    env.slot += 1;
+    env.svm.warp_to_slot(env.slot);
+    env.write_feed(F55H_RECOVERY_PX);
+    if crank_first {
+        let logs = env.f55h_crank_logs(lp.portfolio).expect("A: the LP crank with the feed");
+        eprintln!("F55H[{tag}] crank logs {logs:?}");
+        let (_, g) = env.market_state();
+        assert_eq!(
+            (g.assets[0].raw_oracle_target_price, g.assets[0].effective_price),
+            (F55H_RECOVERY_PX, F55H_RECOVERY_PX),
+            "A: the crank committed and reached the feed (no lag left)"
+        );
+        assert!(env.position(lp.portfolio) < 0, "A: the crank did not liquidate the LP");
+    } else {
+        let (_, g) = env.market_state();
+        assert_ne!(g.assets[0].raw_oracle_target_price, F55H_RECOVERY_PX, "B: the feed reading is uncommitted");
+    }
+    env.f55h_dump(&format!("{tag} before 75"), lp.portfolio);
+    let total = env.registry_state().total_lp_shares_outstanding;
+    let (c0, o0) = (env.vlp().senior_claim_atoms, env.vlp().senior_draw_outstanding_atoms);
+    let d = env.new_depositor();
+    let accts = env.deposit_accounts(&d, Some(lp.portfolio));
+    let kp = d.kp.insecure_clone();
+    let r = env.f55h_send_logs(ProgInstruction::DepositToLpVault { amount: amount as u128, domain: DOMAIN }, accts, &[&kp]);
+    eprintln!("F55H[{tag}] 75 -> {r:?}");
+    let r = r.map(|_| {
+        env.paid_in += amount as u128;
+        env.lp_shares(&d)
+    });
+    let (c1, o1) = (env.vlp().senior_claim_atoms, env.vlp().senior_draw_outstanding_atoms);
+    let (_, g) = env.market_state();
+    eprintln!(
+        "F55H[{tag}] 75 {:?} for {amount}; total shares before {total}; C {c0} -> {c1}; outstanding {o0} -> {o1}; implied c_eff {}; feed {} committed target {} eff {}",
+        r,
+        r.as_ref().map_or(0, |s| (amount as u128) * total / (*s).max(1)),
+        env.pyth_price,
+        g.assets[0].raw_oracle_target_price,
+        g.assets[0].effective_price,
+    );
+    if !crank_first {
+        let logs = env.f55h_crank_logs(lp.portfolio);
+        eprintln!("F55H[{tag}] crank after -> {logs:?}");
+        let _ = env.crank_fees(true);
+        env.f55h_dump(&format!("{tag} cranked after"), lp.portfolio);
+    }
+    env.assert_conserved(tag);
+    r
+}
+
+/// sync-lean-f55ecf6 (upstream percolator-lean f55ecf6: a vault deposit needs a live mark). On a
+/// HYBRID bound vault with a senior draw outstanding, a favourable Pyth reading restores C
+/// seniors-first once a crank commits it. The shares a tag-75 deposit mints must not depend on
+/// whether the permissionless crank ran first: B (deposit, then crank) may not mint more than A
+/// (crank, then deposit), up to rounding. A refusal of B satisfies it (nothing minted).
+#[test]
+fn sync_lean_f55ecf6_hybrid_entry_ahead_of_uncranked_recovery() {
+    let amount = 1_000 * U;
+    let shares_a = f55h_branch(true, amount).expect("A (crank first) is admitted");
+    let b = f55h_branch(false, amount);
+    eprintln!("F55H SUMMARY shares_A {shares_a} shares_B {b:?}");
+    if let Ok(shares_b) = b {
+        assert!(
+            shares_b <= shares_a + 2,
+            "a deposit ahead of the crank bought at the pre-recovery C: shares_B {shares_b} > shares_A {shares_a} \
+             (Hybrid: `asset_next_crank_raw_target_view` returns the committed target, so tag 75 does not see \
+             the uncranked feed reading)"
+        );
+    }
 }
 
 mod exit_cap_accts;
