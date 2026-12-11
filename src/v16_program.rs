@@ -9638,6 +9638,21 @@ pub mod ix {
             depth_mode: u8,
             depth_e6: u64,
         },
+        /// D8 (j1, 10 Dec 2026): tag 63 with one trailing HELD flag byte after the 35-byte body
+        /// (36 B, `depth = None`) or after the 44-byte depth form (45 B, `depth = Some`). The flag
+        /// is 0 (not held: exactly the unflagged form) or 1 (HELD); any other value is
+        /// `InvalidInstructionData`. HELD writes the mark exactly as an unflagged push but leaves
+        /// `last_good_oracle_slot` (profile and config) where it was, so the keeper can step a
+        /// clamped / held mark without re-arming opens (#831 `OracleStaleOpen`). Same signer.
+        PushAuthMarkFlagged {
+            asset_index: u16,
+            market_id: u64,
+            now_slot: u64,
+            mark_e6: u64,
+            observation_sequence: u64,
+            depth: Option<(u8, u64)>,
+            held: bool,
+        },
         ForceCloseAbandonedAsset {
             asset_index: u16,
             now_slot: u64,
@@ -10695,6 +10710,17 @@ pub mod ix {
                             mark_e6,
                             observation_sequence,
                         }
+                    } else if rest.len() == 1 {
+                        // D8: 36 B = the 35-byte body + the HELD flag byte.
+                        Self::PushAuthMarkFlagged {
+                            asset_index,
+                            market_id,
+                            now_slot,
+                            mark_e6,
+                            observation_sequence,
+                            depth: None,
+                            held: decode_held_flag(read_u8(&mut rest)?)?,
+                        }
                     } else {
                         // G8: the 44-byte form (any other length fails the reads or the
                         // trailing-bytes check below with InvalidInstructionData).
@@ -10705,14 +10731,28 @@ pub mod ix {
                         if crate::depth_src_v22::decode_depth_mode(depth_mode, depth_e6).is_none() {
                             return Err(crate::error::PercolatorError::DepthInputInvalid.into());
                         }
-                        Self::PushAuthMarkDepth {
-                            asset_index,
-                            market_id,
-                            now_slot,
-                            mark_e6,
-                            observation_sequence,
-                            depth_mode,
-                            depth_e6,
+                        if rest.is_empty() {
+                            Self::PushAuthMarkDepth {
+                                asset_index,
+                                market_id,
+                                now_slot,
+                                mark_e6,
+                                observation_sequence,
+                                depth_mode,
+                                depth_e6,
+                            }
+                        } else {
+                            // D8: 45 B = the 44-byte depth form + the HELD flag byte (a longer
+                            // tail fails the trailing-bytes check below).
+                            Self::PushAuthMarkFlagged {
+                                asset_index,
+                                market_id,
+                                now_slot,
+                                mark_e6,
+                                observation_sequence,
+                                depth: Some((depth_mode, depth_e6)),
+                                held: decode_held_flag(read_u8(&mut rest)?)?,
+                            }
                         }
                     }
                 }
@@ -11809,6 +11849,27 @@ pub mod ix {
                     out.push(depth_mode);
                     push_u64(&mut out, depth_e6);
                 }
+                Self::PushAuthMarkFlagged {
+                    asset_index,
+                    market_id,
+                    now_slot,
+                    mark_e6,
+                    observation_sequence,
+                    depth,
+                    held,
+                } => {
+                    out.push(63);
+                    push_u16(&mut out, asset_index);
+                    push_u64(&mut out, market_id);
+                    push_u64(&mut out, now_slot);
+                    push_u64(&mut out, mark_e6);
+                    push_u64(&mut out, observation_sequence);
+                    if let Some((depth_mode, depth_e6)) = depth {
+                        out.push(depth_mode);
+                        push_u64(&mut out, depth_e6);
+                    }
+                    out.push(held as u8);
+                }
                 Self::ForceCloseAbandonedAsset {
                     asset_index,
                     now_slot,
@@ -12488,6 +12549,15 @@ pub mod ix {
             .ok_or(ProgramError::InvalidInstructionData)?;
         *input = rest;
         Ok(v)
+    }
+
+    /// D8: tag 63's trailing HELD flag byte: 0 = not held, 1 = HELD, anything else refused.
+    fn decode_held_flag(v: u8) -> Result<bool, ProgramError> {
+        match v {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(ProgramError::InvalidInstructionData),
+        }
     }
 
     fn read_u64(input: &mut &[u8]) -> Result<u64, ProgramError> {
@@ -14670,6 +14740,7 @@ pub mod lag_policy {
             Instruction::ConfigureAuthMark { .. } => entry("ConfigureAuthMark", LagPolicy::MarkFree, "oracle config"),
             Instruction::PushAuthMark { .. } => entry("PushAuthMark", LagPolicy::MarkFree, "moves the TARGET, never a payout"),
             Instruction::PushAuthMarkDepth { .. } => entry("PushAuthMarkDepth", LagPolicy::MarkFree, "moves the TARGET and the G8 depth, never a payout"),
+            Instruction::PushAuthMarkFlagged { .. } => entry("PushAuthMarkFlagged", LagPolicy::MarkFree, "moves the TARGET (and the G8 depth); HELD leaves the open-freshness slot, never a payout"),
             Instruction::ForceCloseAbandonedAsset { .. } => entry("ForceCloseAbandonedAsset", LagPolicy::MarkDriven, "abandoned-asset close at P_last by design"),
             Instruction::CloseRecoveryLegAtMark { .. } => entry("CloseRecoveryLegAtMark", LagPolicy::MarkDriven, "K3'' single-leg Recovery close at the frozen P_last by design"),
             Instruction::RestartAssetOracle { .. } => entry("RestartAssetOracle", LagPolicy::MarkDriven, "re-arms the oracle (the band re-initialises at the restart price)"),
@@ -17427,6 +17498,26 @@ pub mod processor {
                 mark_e6,
                 observation_sequence,
                 None,
+                false,
+            ),
+            Instruction::PushAuthMarkFlagged {
+                asset_index,
+                market_id,
+                now_slot,
+                mark_e6,
+                observation_sequence,
+                depth,
+                held,
+            } => handle_push_auth_mark(
+                program_id,
+                accounts,
+                asset_index,
+                market_id,
+                now_slot,
+                mark_e6,
+                observation_sequence,
+                depth,
+                held,
             ),
             Instruction::PushAuthMarkDepth {
                 asset_index,
@@ -17445,6 +17536,7 @@ pub mod processor {
                 mark_e6,
                 observation_sequence,
                 Some((depth_mode, depth_e6)),
+                false,
             ),
             // K3'' tag 130: a cranker closed this portfolio's leg without its owner (AUD-S1-23).
             Instruction::CloseRecoveryLegAtMark {
@@ -31665,6 +31757,14 @@ pub mod processor {
     /// `dex_depth_e6`) BEFORE anything is written. One asset per instruction (tag 63 has no
     /// batched form): several pushes in one transaction are several instructions, each with its
     /// own four accounts.
+    ///
+    /// `held` (D8, the trailing flag byte of `PushAuthMarkFlagged`; `false` for every unflagged
+    /// form): the mark, target, funding checkpoint, `mark_ewma_last_slot`, observation sequence
+    /// and depth are written exactly as for an unflagged push, but `last_good_oracle_slot` (the
+    /// profile's and, on asset 0, the config's) is NOT advanced. So the #831 open bound
+    /// (`OracleStaleOpen`, 150 slots) counts from the last UNHELD push however many HELD pushes
+    /// follow, while exits and liquidations price at the HELD mark. Only the oracle authority
+    /// signs this instruction (unchanged), so HELD adds no caller.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn handle_push_auth_mark<'a>(
@@ -31676,6 +31776,7 @@ pub mod processor {
         mark_e6: u64,
         observation_sequence: u64,
         depth: Option<(u8, u64)>,
+        held: bool,
     ) -> ProgramResult {
         let authority = account(accounts, 0)?;
         let market_ai = account(accounts, 1)?;
@@ -31751,6 +31852,13 @@ pub mod processor {
                 ControlSequenceLane::OracleObservation,
                 observation_sequence,
             )?;
+            // Round 3 item 6 / D8: the slot of the previous push for the volatility sample. An
+            // unflagged AUTH_MARK push sets `last_good_oracle_slot` on every push and
+            // `mark_ewma_last_slot` only on a change, so without HELD pushes the max is
+            // `last_good_oracle_slot` (unchanged behaviour); after HELD pushes that moved the mark
+            // it is the last such push, so a HELD run does not stretch the sample's dt.
+            let vol_prev_slot =
+                core::cmp::max(profile.last_good_oracle_slot, profile.mark_ewma_last_slot);
             // FIX (ADOPT upstream 06192caa, adapted): same non-retroactive
             // checkpoint recording as `handle_push_ewma_mark` above.
             if mark_e6 != profile.mark_ewma_e6 {
@@ -31769,10 +31877,13 @@ pub mod processor {
                 profile.mark_ewma_last_slot = authenticated_slot;
             }
             // Round 3 item 6: the previous authenticated mark and its slot (the volatility sample).
-            let vol_prev = (profile.oracle_target_price_e6, profile.last_good_oracle_slot, mark_e6);
+            let vol_prev = (profile.oracle_target_price_e6, vol_prev_slot, mark_e6);
             profile.oracle_target_price_e6 = mark_e6;
             profile.oracle_target_publish_time = 0;
-            profile.last_good_oracle_slot = authenticated_slot;
+            // D8: a HELD push does not vouch for freshness: the open bound keeps counting.
+            if !held {
+                profile.last_good_oracle_slot = authenticated_slot;
+            }
             write_oracle_profile_to_view(&mut group, asset_index_usize, &profile)?;
             // v2.2 growth overnight §1.3 (G8): record the depth on a growth asset (a 35-byte
             // push zeroes it). Growth OFF: nothing is written (the record stays all-zero).
@@ -31781,8 +31892,11 @@ pub mod processor {
                 // #379/#501: the market-wide stale clock is the BASE asset's. Scoping this
                 // write to asset 0 keeps a non-base refresh from masking base hard-stale
                 // resolution (`permissionless_stale_matured` / `hybrid_soft_stale_matured`).
-                cfg.last_good_oracle_slot =
-                    core::cmp::max(cfg.last_good_oracle_slot, authenticated_slot);
+                // D8: a HELD push leaves the market-wide stale clock too.
+                if !held {
+                    cfg.last_good_oracle_slot =
+                        core::cmp::max(cfg.last_good_oracle_slot, authenticated_slot);
+                }
                 cfg.mark_ewma_e6 = profile.mark_ewma_e6;
                 cfg.mark_ewma_last_slot = profile.mark_ewma_last_slot;
                 cfg.mark_ewma_halflife_slots = 0;

@@ -240,6 +240,34 @@ impl Fork {
         self.push_mark(px);
     }
 
+    /// D8: tag 63 with the trailing flag byte (1 = HELD) as the live oracle authority.
+    fn push_mark_flagged(&mut self, mark: u64, flag: u8) {
+        let md = self.data(&self.slab);
+        let profile = state::read_asset_oracle_profile(&md, 0).unwrap();
+        let authority = Pubkey::new_from_array(profile.oracle_authority);
+        let market_id = state::read_market_trade_preflight(&md, 0).unwrap().3;
+        self.obs_seq += 1;
+        let mut data = ProgInstruction::PushAuthMark {
+            asset_index: 0,
+            market_id,
+            now_slot: self.clock.slot,
+            mark_e6: mark,
+            observation_sequence: self.obs_seq,
+        }
+        .encode();
+        data.push(flag);
+        let ix = Instruction {
+            program_id: WRAPPER_ID,
+            accounts: vec![AccountMeta::new(authority, true), AccountMeta::new(self.slab, false)],
+            data,
+        };
+        self.send(ix).expect("flagged PushAuthMark as the live oracle authority");
+    }
+
+    fn last_good_oracle_slot(&self) -> u64 {
+        state::read_asset_oracle_profile(&self.data(&self.slab), 0).unwrap().last_good_oracle_slot
+    }
+
     fn push_mark(&mut self, mark: u64) {
         let md = self.data(&self.slab);
         let profile = state::read_asset_oracle_profile(&md, 0).unwrap();
@@ -726,6 +754,117 @@ fn p2b_tag104_refuses_a_lagging_or_stale_mark() {
     f.push_same_mark();
     f.wind_down_settled(&target).expect("fresh mark");
     assert!(f.leg(&target).is_none(), "fresh, unmoved mark: closed at the mark");
+}
+
+/// J1 / D6: during a keeper HOLD (no push) the ADL wind-down force-close pauses once the mark is more than
+/// 150 slots old (OracleStale, 27): by design, no forced close at a stale mark. At exactly 150 it still runs, and a
+/// push (a new clamp band edge, or the K-3 snap) resumes it. Liquidation, close, reduce and withdraw are not
+/// affected (tests/job1_held_mark_open.rs).
+#[test]
+fn job1_tag104_pauses_in_a_hold_past_150_slots_and_resumes_on_a_push() {
+    // The bound is the #831 open bound's twin: literal 150 here so a drifted constant fails this test.
+    assert_eq!(state::ADL_WIND_DOWN_MAX_MARK_AGE_SLOTS, 150, "tag 104 mark-age bound");
+    let mut f = fork();
+    let target = f.side_legs(SideV16::Short)[0];
+    f.wind_down_settled(&target).expect("arm");
+    f.warp(state::ADL_WIND_DOWN_DEFAULT_MAX_EPISODE_SLOTS as u64);
+    f.push_same_mark();
+    for _ in 0..256 {
+        if f.group().assets[0].slot_last >= f.clock.slot {
+            break;
+        }
+        let _ = f.crank(&target);
+        f.push_same_mark();
+    }
+    assert_eq!(f.group().assets[0].slot_last, f.clock.slot, "asset caught up to the clock");
+    let leg0 = f.leg(&target);
+    assert!(leg0.is_some());
+
+    // (a) HOLD, exactly 150 slots since the last push: the age bound is `> 150`, so it still closes.
+    let mut edge = fork_clone_state(&f);
+    edge.warp(150);
+    edge.wind_down_settled(&target).expect("age exactly 150 is not stale");
+    assert!(edge.leg(&target).is_none(), "closed at age 150");
+
+    // (b) HOLD, 151 slots: refused with OracleStale, nothing moves.
+    let mut hold = fork_clone_state(&f);
+    hold.warp(151);
+    let r = hold.wind_down_settled(&target);
+    assert_eq!(custom(&r), Some(E_ORACLE_STALE), "hold past 150 slots: wind-down paused: {r:?}");
+    assert_eq!(hold.leg(&target), leg0, "nothing moved");
+    // A longer hold stays refused.
+    hold.warp(1_000);
+    let r = hold.wind_down_settled(&target);
+    assert_eq!(custom(&r), Some(E_ORACLE_STALE), "a longer hold stays paused: {r:?}");
+    assert_eq!(hold.leg(&target), leg0);
+
+    // (c) The keeper pushes again (a NEW clamp edge or the snap; the same mark keeps the price unmoved so the
+    // only change is the push): the wind-down resumes.
+    hold.push_same_mark();
+    for _ in 0..256 {
+        if hold.group().assets[0].slot_last >= hold.clock.slot {
+            break;
+        }
+        let _ = hold.crank(&target);
+        hold.push_same_mark();
+    }
+    hold.wind_down_settled(&target).expect("resumes after a push");
+    assert!(hold.leg(&target).is_none(), "closed after the push re-armed the mark");
+}
+
+/// D8 + D6 point 5: tag 104 during a HELD run. HELD pushes never advance `last_good_oracle_slot`,
+/// so the wind-down's mark age is decided by `mark_ewma_last_slot`, which a HELD push advances only
+/// when it MOVES the mark: (a) HELD re-pushes of an unchanged value do not keep it alive (paused
+/// past 150 slots, as in a withheld hold); (b) a HELD push of a NEW (clamp-edge) mark lets it run
+/// at that mark, like a liquidation, although the open bound is long past.
+#[test]
+fn j1_d8_tag104_during_a_held_run() {
+    let mut f = fork();
+    let target = f.side_legs(SideV16::Short)[0];
+    f.wind_down_settled(&target).expect("arm");
+    f.warp(state::ADL_WIND_DOWN_DEFAULT_MAX_EPISODE_SLOTS as u64);
+    f.push_same_mark();
+    for _ in 0..256 {
+        if f.group().assets[0].slot_last >= f.clock.slot {
+            break;
+        }
+        let _ = f.crank(&target);
+        f.push_same_mark();
+    }
+    assert_eq!(f.group().assets[0].slot_last, f.clock.slot, "asset caught up to the clock");
+    let leg0 = f.leg(&target);
+    assert!(leg0.is_some());
+    let unheld = f.last_good_oracle_slot();
+    assert_eq!(unheld, f.clock.slot);
+
+    // (a) HELD re-pushes of the unchanged mark every 50 slots: paused at age 200.
+    let mut hold = fork_clone_state(&f);
+    let px = hold.group().assets[0].effective_price;
+    for _ in 0..4 {
+        hold.warp(50);
+        hold.push_mark_flagged(px, 1);
+    }
+    assert_eq!(hold.last_good_oracle_slot(), unheld, "HELD left the slot");
+    let r = hold.wind_down_settled(&target);
+    assert_eq!(custom(&r), Some(E_ORACLE_STALE), "unchanged HELD re-pushes do not keep tag 104 alive: {r:?}");
+    assert_eq!(hold.leg(&target), leg0, "nothing moved");
+
+    // (b) HELD pushes of a NEW mark (one unit lower each time) every 50 slots: tag 104 runs.
+    let mut stair = fork_clone_state(&f);
+    for k in 1..=4u64 {
+        stair.warp(50);
+        stair.push_mark_flagged(px - k, 1);
+    }
+    assert_eq!(stair.last_good_oracle_slot(), unheld, "HELD left the slot");
+    assert!(stair.clock.slot - unheld > 150, "past the open bound");
+    for _ in 0..256 {
+        if stair.group().assets[0].slot_last >= stair.clock.slot {
+            break;
+        }
+        let _ = stair.crank(&target);
+    }
+    stair.wind_down_settled(&target).expect("tag 104 runs at a HELD new mark");
+    assert!(stair.leg(&target).is_none(), "closed at the HELD mark");
 }
 
 /// A second fork carrying the CURRENT state of `f` (accounts, clock, obs sequence).
