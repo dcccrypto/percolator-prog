@@ -24,3 +24,12 @@ RUSTC_BOOTSTRAP=1 RUSTFLAGS="-Z emit-stack-sizes" CARGO_TARGET_DIR="$TGT" \
   cargo build-sbf --tools-version "$SBF_TOOLS_VERSION" --features devnet
 python3 scripts/sbf_stack_sizes.py "$TGT/sbpf-solana-solana/release/percolator_prog.so" \
   ci/sbf-frame-baseline.txt --print 12
+# v22dev item 5 (dev-gate): the devnet beta RC is the `beta-gate` build, so its frames are gated too
+# (same baseline: the gate adds code at the instruction boundary, never inside a pinned executor).
+# SBF_FRAME_SKIP_BETA_GATE=1 skips it for a quick local run.
+if [ "${SBF_FRAME_SKIP_BETA_GATE:-0}" != "1" ]; then
+  RUSTC_BOOTSTRAP=1 RUSTFLAGS="-Z emit-stack-sizes" CARGO_TARGET_DIR="${TGT}-beta-gate" \
+    cargo build-sbf --tools-version "$SBF_TOOLS_VERSION" --features devnet,beta-gate
+  python3 scripts/sbf_stack_sizes.py "${TGT}-beta-gate/sbpf-solana-solana/release/percolator_prog.so" \
+    ci/sbf-frame-baseline.txt --print 12
+fi

@@ -27315,6 +27315,15 @@ fn cw02_basis_clamp_site_enumeration_is_reads_only() {
     assert_eq!(effective.len(), 1, "exactly one raw-basis read inside raw_and_effective_signed_position_for_asset_view");
     assert!(effective[0].1.contains("let raw_abs = leg.basis_pos_q.unsigned_abs();"), "it feeds adl_effective_abs_q");
     assert!(src.contains("risk_limits_v17::adl_effective_abs_q(raw_abs, leg.a_basis, current_a)"), "raw_abs is the conversion input");
+    // Beta gate round 5 (RC5-2): `beta_topup_exempt` (beta-gate build only) reads the raw basis
+    // once as a conservative UPPER bound on the ADL-effective quantity when it bounds a positioned
+    // portfolio's initial-margin requirement (the never-refused rescue headroom). A READ, not a
+    // size clamp; allowed only inside that function, exactly once.
+    let topup_fn_start = src.lines().position(|l| l.contains("fn beta_topup_exempt(")).expect("beta top-up exempt fn") + 1;
+    let topup_fn_end = src.lines().enumerate().skip(topup_fn_start).find(|(_, l)| l.starts_with("    fn ") || l.starts_with("    pub fn ") || l.trim_start().starts_with("/// ")).map(|(i, _)| i + 1).unwrap();
+    let (topup, hits): (Vec<_>, Vec<_>) = hits.into_iter().partition(|(line, _)| *line > topup_fn_start && *line < topup_fn_end);
+    assert_eq!(topup.len(), 1, "exactly one raw-basis read inside beta_topup_exempt");
+    assert!(topup[0].1.contains("abs_q: leg.basis_pos_q.unsigned_abs(),"), "it feeds the IM upper bound");
     // v2.2 QA item P-1 (security review F-2, 2026-10-13): `ensure_position_cap_view` reads the raw
     // basis ONCE, straight from the zero-copy leg record (`basis_pos_q.get().unsigned_abs()`, a
     // different spelling from the decoded-leg reads counted above), for the same exact-close test
