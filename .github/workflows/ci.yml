@@ -81,6 +81,66 @@ jobs:
         run: ./scripts/sbf-frame-gate.sh
 
   # =========================================================================================
+  # fix832 round 4 (councils prog832 / r2 / r3, prover + operator: "CI runs no Kani proof of the
+  # beta gate"): PROVE the pure beta-gate kernels on every PR — every harness in
+  # src/beta_gate_v22.rs `kani_proofs` (each verifies in about a second; the build dominates).
+  # Same Kani version and cache as kani-nightly.yml. Local: the r4-frame-kani script in the PR.
+  # =========================================================================================
+  beta-gate-kani:
+    name: Kani proofs of the beta-gate kernels
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      KANI_VERSION: "0.67.0"
+    steps:
+      - name: checkout percolator-prog
+        uses: actions/checkout@v4
+        with: { path: percolator-prog }
+      - name: load canonical deployed refs
+        id: refs
+        run: grep -E '^[A-Z_]+=' percolator-prog/ci/deployed-refs.env >> "$GITHUB_OUTPUT"
+      - name: checkout engine (path dependency, pinned to ENGINE_CI_SIBLING)
+        uses: actions/checkout@v4
+        with: { repository: dcccrypto/percolator, path: percolator, ref: '${{ steps.refs.outputs.ENGINE_CI_SIBLING }}', token: '${{ secrets.GITHUB_TOKEN }}' }
+      - uses: dtolnay/rust-toolchain@stable
+      - name: cache kani
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+            ~/.kani
+          key: kani-${{ env.KANI_VERSION }}-${{ runner.os }}-v1
+      - name: install kani ${{ env.KANI_VERSION }}
+        run: |
+          if ! cargo kani --version 2>/dev/null | grep -q "$KANI_VERSION"; then
+            cargo install --locked kani-verifier --version "$KANI_VERSION"
+          fi
+          cargo kani setup
+          cargo kani --version
+      - name: prove every beta_gate_v22::kani_proofs harness
+        working-directory: percolator-prog
+        run: |
+          cargo kani --lib --features devnet,beta-gate -Z stubbing \
+            --harness beta_gate_v22::kani_proofs:: 2>&1 | tee /tmp/beta-kani.log | grep -E 'Checking harness|VERIFICATION|Complete -'
+          n_ok=$(grep -c 'VERIFICATION:- SUCCESSFUL' /tmp/beta-kani.log || true)
+          n_harness=$(grep -c '#\[kani::proof\]' src/beta_gate_v22.rs)
+          echo "beta-gate Kani: $n_ok / $n_harness SUCCESSFUL"
+          if grep -q 'VERIFICATION:- FAILED' /tmp/beta-kani.log || [ "$n_ok" != "$n_harness" ]; then
+            echo "::error::beta-gate Kani: $n_ok / $n_harness proved"; exit 1
+          fi
+          # fix832 round 5 (council rc-prog832-fresh prover LOW, lead call RC5-7): a harness whose
+          # cover is unsatisfiable proves nothing (a vacuous pass). Every harness must report
+          # its covers, and every cover must be SATISFIED.
+          grep -E '\*\* [0-9]+ of [0-9]+ cover properties satisfied' /tmp/beta-kani.log | sort | uniq -c
+          n_cov=$(grep -cE '\*\* [0-9]+ of [0-9]+ cover properties satisfied' /tmp/beta-kani.log || true)
+          n_bad=$(grep -E '\*\* [0-9]+ of [0-9]+ cover properties satisfied' /tmp/beta-kani.log | awk '$2 != $4' | wc -l | tr -d ' ')
+          echo "beta-gate Kani covers: $n_cov harness reports, $n_bad with an unsatisfied cover"
+          if [ "$n_cov" != "$n_harness" ] || [ "$n_bad" != "0" ]; then
+            echo "::error::beta-gate Kani: vacuous harness ($n_cov / $n_harness cover reports, $n_bad unsatisfied)"; exit 1
+          fi
+
+  # =========================================================================================
   # Kani contracts must not change the program (security review rev 6, Q2.3). The growth-v19
   # contracts live in src/ as `#[cfg_attr(kani, kani::requires/ensures(..))]`; this job builds
   # the .so with the DEPLOY toolchain twice -- as committed, and with every such line blanked
@@ -90,7 +150,7 @@ jobs:
   kani-contracts-bytecheck:
     name: Kani contracts leave the .so byte-identical
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 70
     steps:
       - name: checkout percolator-prog
         uses: actions/checkout@v4
@@ -110,6 +170,13 @@ jobs:
           echo "$HOME/.local/share/solana/install/active_release/bin" >> "$GITHUB_PATH"
       - name: byte-diff the .so with and without the Kani contracts
         working-directory: percolator-prog
+        run: ./scripts/kani-contracts-bytecheck.sh
+      # fix832 (council prog832 finding 4): the devnet beta RC is the `beta-gate` image; the same
+      # byte-identity must hold for it.
+      - name: byte-diff the BETA-GATE .so with and without the Kani contracts
+        working-directory: percolator-prog
+        env:
+          BUILD_FEATURES: "--features devnet,beta-gate"
         run: ./scripts/kani-contracts-bytecheck.sh
       # Day1 2026-10-28 (decision 1): the vol profile is wired TIGHTEN-ONLY and OFF; OFF must be the unwired .so.
       - name: byte-diff the .so with the vol profile wired-but-OFF vs unwired
@@ -379,6 +446,16 @@ jobs:
       - name: checkout growth base engine (its path dependency)
         uses: actions/checkout@v4
         with: { repository: dcccrypto/percolator, path: growth-base/percolator, ref: '${{ steps.refs.outputs.GROWTH_BASE_ENGINE }}', token: '${{ secrets.GITHUB_TOKEN }}' }
+      # prog#840 round 4: the gate golden test (tests/jobgate_open_gate.rs gate_golden_*) compares this
+      # base wrapper with the head, step by step. It shares the head's engine pin (ENGINE_CI_SIBLING),
+      # so its `../percolator` path dependency is a symlink to the head's engine checkout. ci-test.sh
+      # builds it with the suite toolchain and exports GATE_BASE_SO / GATE_HEAD_SO; the test fails
+      # (does not skip) in CI when either is missing.
+      - name: checkout gate base wrapper (tests only; prog#840 golden test base)
+        uses: actions/checkout@v4
+        with: { repository: dcccrypto/percolator-prog, path: gate-base/percolator-prog, ref: '${{ steps.refs.outputs.GATE_BASE_WRAPPER }}', token: '${{ secrets.GITHUB_TOKEN }}' }
+      - name: link the gate base's engine to the head's engine checkout (same pin)
+        run: ln -s "$GITHUB_WORKSPACE/percolator" "$GITHUB_WORKSPACE/gate-base/percolator"
       # STAKE_CI_SIBLING, not STAKE_DEPLOYED, for the 083a0d08 header flag day (engine header 806 -> 790):
       # the deployed stake reads the old offsets. Revert to STAKE_DEPLOYED once they deploy together.
       # 2026-12-06: the pin is now the stake that reads the whole 4107-byte market (790-byte header + 2725-byte
@@ -437,4 +514,5 @@ jobs:
           INDEP_P2_MATCHER_SO: /tmp/ci-test-so/p2-matcher.so
           P2_MATCHER_SO: ${{ github.workspace }}/percolator-match/target/deploy/percolator_match.so
           CI_TEST_ARTIFACTS_REQUIRED: "1"
+          GATE_BASE_DIR: ${{ github.workspace }}/gate-base/percolator-prog
         run: ./scripts/ci-test.sh

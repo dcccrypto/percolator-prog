@@ -21,7 +21,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 python3 - "$SO" <<'PY'
 import sys
 data = open(sys.argv[1], "rb").read()
-dev = b"PERCOLATOR_BUILD_FLAVOR=devnet.." in data
+dev = b"PERCOLATOR_BUILD_FLAVOR=devnet.." in data or b"PERCOLATOR_BUILD_FLAVOR=devbeta." in data
 main = b"PERCOLATOR_BUILD_FLAVOR=mainnet." in data
 if dev or not main:
     print(f"check-mainnet-sbf: FAIL: build flavor marker devnet={dev} mainnet={main} (built with --features devnet, or an old image)")

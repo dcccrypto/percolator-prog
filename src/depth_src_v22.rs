@@ -586,6 +586,37 @@ pub fn reserve_value_e6(
     }
 }
 
+/// D2: the +2% depth of a pinned pool from its trading reserves, `plus2pct_depth_e6` of
+/// `reserve_value_e6`. The ONE formula for both the stored PushAuthMark mode-2 reading and the
+/// live reading a spot proof carries (gate-840 round 3, D9 part 1). `None` = no reading.
+pub fn d2_depth_e6(
+    path: ValuePath,
+    base_atoms: u64,
+    quote_atoms: u64,
+    mark_e6: u64,
+    base_decimals: u8,
+    lot_exp: u8,
+) -> Option<u64> {
+    reserve_value_e6(path, base_atoms, quote_atoms, mark_e6, base_decimals, lot_exp).map(plus2pct_depth_e6)
+}
+
+/// D10 (gate-840 round 4): the spot-gated fee floor is the ROUND TRIP. Every fill on every
+/// non-forced route pays the market's base fee `trade_fee_base_bps` (`hybrid_trade_fee_quote_view`
+/// refuses a signed ceiling below it), opens and closes alike, and the matcher cannot lower it.
+/// D13 (gate-840 round 5): the floor nets every leg of that fee that can flow back to a market
+/// insider: the creator share (tag 90) and the insurance share (permissionless tag 87 to the stake
+/// pool, whose dominant staker can be the creator). Protocol and LP shares do not come back. The
+/// utilisation fee (open-only) and the matcher spread do not count. `net >= SPOT_GATE_BPS` on both
+/// legs means a lag trade pays >= 2 x band for a round trip whose capture is at most the band at
+/// entry. Exact integer test (no rounding):
+/// `base * (10_000 - creator - insurance) >= SPOT_GATE_BPS * 10_000`.
+pub fn spot_net_base_fee_ok(trade_fee_base_bps: u64, creator_share_bps: u16, insurance_share_bps: u16) -> bool {
+    let keep = 10_000u128
+        .saturating_sub(creator_share_bps as u128)
+        .saturating_sub(insurance_share_bps as u128);
+    (trade_fee_base_bps as u128) * keep >= (SPOT_GATE_BPS as u128) * 10_000
+}
+
 // ── PushAuthMark depth-mode decode ─────────────────────────────────────────────────────────
 
 /// The decoded 44-byte depth tail of PushAuthMark (tag 63).

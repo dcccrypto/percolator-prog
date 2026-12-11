@@ -124,7 +124,10 @@ fn variant_name(ix: &Instruction) -> &'static str {
         Instruction::PushEwmaMark { .. } => "PushEwmaMark",
         Instruction::ConfigureAuthMark { .. } => "ConfigureAuthMark",
         // G8: the 44-byte depth form is the same tag 63, same name.
-        Instruction::PushAuthMark { .. } | Instruction::PushAuthMarkDepth { .. } => "PushAuthMark",
+        // D8: the trailing HELD flag byte is the same tag 63, same name.
+        Instruction::PushAuthMark { .. }
+        | Instruction::PushAuthMarkDepth { .. }
+        | Instruction::PushAuthMarkFlagged { .. } => "PushAuthMark",
         Instruction::ForceCloseAbandonedAsset { .. } => "ForceCloseAbandonedAsset",
         Instruction::CloseRecoveryLegAtMark { .. } => "CloseRecoveryLegAtMark",
         Instruction::RestartAssetOracle { .. } => "RestartAssetOracle",
@@ -205,6 +208,14 @@ fn variant_name(ix: &Instruction) -> &'static str {
         // v2.2 growth round 2 (R2.1 item 4), tag 123.
         Instruction::SetDepthSource { .. } => "SetDepthSource",
         Instruction::LevGuard { .. } => "LevGuard",
+        // fix832: tag 127 ops 4 (SET_LAUNCH), 5 (SYNC), 6 (RELEASE, round 3), 7 (EVICT, round 4) are the same
+        // tag and name.
+        Instruction::BetaGate { .. }
+        | Instruction::BetaGateSetLaunch { .. }
+        | Instruction::BetaGateSync
+        | Instruction::BetaGateRelease
+        | Instruction::BetaGateEvict => "BetaGate",
+        Instruction::BetaAllowlist { .. } => "BetaAllowlist",
     }
 }
 
