@@ -191,9 +191,9 @@ cargo build-sbf --features devnet || exit 1
 # script on the base wrapper (GATE_BASE_WRAPPER, checked out by ci.yml) and on this head, with the
 # same toolchain. In CI the test FAILS when either binary is missing (it skips only locally).
 if [ -n "${GATE_BASE_DIR:-}" ]; then
-  # The base shares the head's engine checkout (ci.yml symlink), so its own build.rs pin (GH#503,
-  # the base's ENGINE_CI_SIBLING) cannot match whenever the head moves the pin (#828 r7: base pin
-  # 56ba9256, head 0b9fb343). Unpin the BASE build only; the head build above keeps the pin check.
+  # The base is built against THIS head's engine (ci.yml links gate-base/percolator to it), whose pin
+  # the head build above already enforced; the base's own older ENGINE_CI_SIBLING cannot match once the
+  # head moves the pin (prog#837 r5), so its build.rs pin check is skipped for this build only.
   ( cd "$GATE_BASE_DIR" && PERCOLATOR_ENGINE_UNPINNED=1 cargo build-sbf --features devnet ) || { echo "FATAL: gate base BPF build failed"; exit 1; }
   export GATE_BASE_SO="$GATE_BASE_DIR/target/deploy/percolator_prog.so"
   export GATE_HEAD_SO="$PWD/target/deploy/percolator_prog.so"
@@ -233,6 +233,10 @@ echo "::endgroup::"
 echo "::group::RC15-3 Recovery-exit accrual results and CU (r2_tag130_cross_margin_litesvm, r4_exit_accrual_hybrid_cu_litesvm)"
 grep -E "Running tests/(r2_tag130_cross_margin_litesvm|r4_exit_accrual_hybrid_cu_litesvm)\.rs|^test r(2|4|7)_wrapper_" /tmp/ci_test.plain.log || true
 cargo test --features devnet --test r2_tag130_cross_margin_litesvm --test r4_exit_accrual_hybrid_cu_litesvm -- --nocapture --test-threads=1 2>&1 | grep -F "[r4-cu]" || true
+echo "::endgroup::"
+# A1-04 (#837 RC14, council rc-port74d-r3 Skeptic LOW): per-test lines of the S1(a) suites on the exact head.
+echo "::group::A1-04 S1(a) per-test results (rc9_, rc14_, f2_tag5_, d24_)"
+grep -E "^test (rc9_|rc14_|f2_tag5_|d24_|adl_shallow_)" /tmp/ci_test.plain.log || true
 echo "::endgroup::"
 # prog#840 r4 (r3 item 3): the gate golden test's own result lines (it panics in CI when the base/head
 # binaries are missing, so "ok" here means it ran on GATE_BASE_SO vs GATE_HEAD_SO).

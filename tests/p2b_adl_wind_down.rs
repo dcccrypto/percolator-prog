@@ -881,17 +881,16 @@ fn fork_clone_state(f: &Fork) -> Fork {
 }
 
 /// Review I-1: the dust bound is one whole unit of the market's collateral mint.
-/// D24 / #554: the pure threshold predicate. Strict, on the WORSE side, at exactly 99% of ADL_ONE.
+/// D24 / #554: the pure threshold predicate, on the WORSE side, strict.
+/// RC9 1 (engine #431 S1(a)): the threshold is ADL_ONE itself: any A below unit (only a bankruptcy
+/// gets there after #431) arms the episode. Was 99% (one step below ADL_ONE was "shallow").
 #[test]
 fn d24_wind_down_threshold_predicate_is_strict_on_the_worse_side() {
-    let t = ADL_ONE / 100 * 99;
-    assert_eq!(state::ADL_WIND_DOWN_A_THRESHOLD_BPS, 9_900);
+    assert_eq!(state::ADL_WIND_DOWN_A_THRESHOLD_BPS, 10_000);
     assert!(!state::adl_wind_down_a_below_threshold(ADL_ONE, ADL_ONE), "a healthy market is never below");
-    assert!(!state::adl_wind_down_a_below_threshold(ADL_ONE, ADL_ONE - 1), "one step below ADL_ONE is shallow");
-    assert!(!state::adl_wind_down_a_below_threshold(t, ADL_ONE), "exactly 99% is not below (strict)");
-    assert!(!state::adl_wind_down_a_below_threshold(ADL_ONE, t), "either side");
-    assert!(state::adl_wind_down_a_below_threshold(t - 1, ADL_ONE), "one below 99% on the long side");
-    assert!(state::adl_wind_down_a_below_threshold(ADL_ONE, t - 1), "one below 99% on the short side");
+    assert!(state::adl_wind_down_a_below_threshold(ADL_ONE - 1, ADL_ONE), "RC9 1: one step below ADL_ONE arms (long side)");
+    assert!(state::adl_wind_down_a_below_threshold(ADL_ONE, ADL_ONE - 1), "RC9 1: one step below ADL_ONE arms (short side)");
+    assert!(state::adl_wind_down_a_below_threshold(ADL_ONE / 100 * 99, ADL_ONE), "99% arms");
     assert!(state::adl_wind_down_a_below_threshold(percolator::MIN_A_SIDE, ADL_ONE), "the engine floor is far below");
 }
 

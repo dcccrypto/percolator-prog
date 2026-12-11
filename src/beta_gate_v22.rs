@@ -2291,8 +2291,10 @@ mod kani_proofs {
         e
     }
 
-    /// The properties both deposit harnesses prove: (a) a margin rescue (`amount <= exempt`) is
-    /// never refused, (b) the wallet's NEW money stays within its cap (upper bound), (c) a counted
+    /// The properties both deposit harnesses prove, INSIDE this model (`exempt` is a free input
+    /// here; on chain it is the IM shortfall at the program's last-seen price, see the module
+    /// docs, so a fresh uncranked price move can still make a larger top-up refused whole):
+    /// (a) a margin rescue (`amount <= exempt`) is never refused by `admit_deposit`, (b) the wallet's NEW money stays within its cap (upper bound), (c) a counted
     /// deposit counts EXACTLY `amount` more than the synced counter (lower bound: it never
     /// under-counts), (d) `deposited == sum(slots)`, (e) only a rescue passes uncounted.
     fn check_admit_deposit(e: AllowEntry, g: BetaGate, portfolio: [u8; 32], capital: u128, amount: u128, exempt: u128) -> (bool, bool) {
@@ -2302,7 +2304,7 @@ mod kani_proofs {
         }
         let r = admit_deposit(&g, Some(&e), &portfolio, capital, amount, exempt);
         if amount <= exempt {
-            assert!(r.is_ok(), "a margin rescue is never refused");
+            assert!(r.is_ok(), "a margin rescue (amount <= exempt) is never refused by admit_deposit");
         }
         match r {
             Ok(Some(after)) => {
@@ -2358,7 +2360,7 @@ mod kani_proofs {
         let exempt = kani::any::<u16>() as u128;
         let r = admit_deposit(&g, Some(&e), &[which + 1; 32], capital, amount, exempt);
         if amount <= exempt {
-            assert!(r.is_ok(), "a margin rescue is never refused");
+            assert!(r.is_ok(), "a margin rescue (amount <= exempt) is never refused by admit_deposit");
         }
         if which >= ENTRY_SLOTS as u8 {
             match r {

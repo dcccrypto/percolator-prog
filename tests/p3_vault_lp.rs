@@ -161,6 +161,8 @@ struct Params {
     /// vault LP (tag 94) must carry >= `MIN_BOUND_VAULT_REDEMPTION_COOLDOWN_SLOTS`, so the
     /// default is that minimum and `earn_execute` warps past it.
     cooldown: u64,
+    /// Liquidation fee (bps of the closed notional). 0 (default) => no fee; nonzero => cap 10^6 atoms.
+    liq_fee_bps: u64,
 }
 
 impl Default for Params {
@@ -176,6 +178,7 @@ impl Default for Params {
             growth: None,
             price: PRICE,
             cooldown: percolator_prog::constants::MIN_BOUND_VAULT_REDEMPTION_COOLDOWN_SLOTS,
+            liq_fee_bps: 0,
         }
     }
 }
@@ -323,14 +326,16 @@ impl Env {
                 h_min: 0,
                 h_max: 10,
                 initial_price: p.price,
-                min_nonzero_mm_req: 1,
-                min_nonzero_im_req: 2,
+                // a nonzero liquidation fee needs a real per-account minimum (the engine's exact
+                // solvency envelope rounds the fee and the loss up at tiny notionals)
+                min_nonzero_mm_req: if p.liq_fee_bps == 0 { 1 } else { 10_000 },
+                min_nonzero_im_req: if p.liq_fee_bps == 0 { 2 } else { 20_000 },
                 maintenance_margin_bps: p.mm_bps,
                 initial_margin_bps: p.im_bps,
                 max_trading_fee_bps: 10_000,
                 trade_fee_base_bps: p.fee_bps,
-                liquidation_fee_bps: 0,
-                liquidation_fee_cap: 0,
+                liquidation_fee_bps: p.liq_fee_bps,
+                liquidation_fee_cap: if p.liq_fee_bps == 0 { 0 } else { 1_000_000 },
                 min_liquidation_abs: 0,
                 max_price_move_bps_per_slot: p.move_bps,
                 max_accrual_dt_slots: 1,
@@ -1606,10 +1611,20 @@ fn p3_s2_skew_snapshot_is_the_adl_effective_position() {
     env.approve_matcher();
     let admin = env.admin.insecure_clone();
     let lp = env.vault_lp_set_matcher_as(&admin, lp_key).expect("set matcher");
-    env.junior_deposit_as(&admin, lp.portfolio, 10_000_000).expect("junior");
+    // engine #431 S1(a): 16 (not 10): the 1x exposure cap must also fit the thin 5-long below.
+    env.junior_deposit_as(&admin, lp.portfolio, 16_000_000).expect("junior");
     let t = env.new_trader(5_000_000);
     env.trade(&t, &lp, 10 * POS).expect("open long against the vault lp");
     assert_eq!(env.asset_rec().lp_net_q, -10 * POS);
+
+    // engine #431 S1(a): a partial tag 44 at unit A is refused, so the ADL episode is created first by a
+    // BANKRUPT liquidation (a thin 5-long, walked below zero equity); tag 44 then runs inside the episode.
+    let b = env.new_trader(550_000);
+    env.svm.expire_blockhash();
+    env.trade(&b, &lp, 5 * POS).expect("open thin long against the vault lp");
+    env.move_price(870_000, &[t.portfolio, lp.portfolio]);
+    f2_liquidate(&mut env, &b, None);
+    assert!(env.a_factors().1 < percolator::ADL_ONE, "fixture: the bankrupt close latched an ADL episode");
 
     // The long exits 3 units unilaterally (tag 44): the short side (the vault LP) is ADL-scaled.
     let (pid, _, pep) = env.identity(t.portfolio);
@@ -1634,7 +1649,8 @@ fn p3_s2_skew_snapshot_is_the_adl_effective_position() {
     assert!(g.assets[0].a_short < percolator::ADL_ONE, "short side ADL-scaled");
     let oi_short = g.assets[0].oi_eff_short_q as i128;
     assert_eq!(oi_short, 7 * POS, "engine: the LP's effective short is 7");
-    assert_eq!(env.position(lp.portfolio), -10 * POS, "raw basis is untouched by the ADL");
+    // engine #431 S1(a): raw basis -15 (t 10 + b 5), untouched by the ADL (b's close scaled A, not the basis)
+    assert_eq!(env.position(lp.portfolio), -15 * POS, "raw basis is untouched by the ADL");
 
     // (a) crank refresh of the vault LP. A crank needs progress (else EngineNonProgress 22):
     // move the price one step, cranking only the trader, then crank the vault LP.
@@ -7328,7 +7344,16 @@ impl Env {
 /// A trader 10 units long against the bound vault LP, walked down to $0.87: below maintenance
 /// (equity ~$0.70 < MM ~$0.87), NOT bankrupt. Only the LP is cranked on the way down.
 fn f2_world() -> (Env, Lp, Trader) {
-    let mut env = Env::new(Params::default());
+    f2_world_with(Params::default())
+}
+
+/// RC9 2: `f2_world` on a market with a NONZERO liquidation fee (100 bps).
+fn f2_world_fee() -> (Env, Lp, Trader) {
+    f2_world_with(Params { liq_fee_bps: 100, ..Params::default() })
+}
+
+fn f2_world_with(params: Params) -> (Env, Lp, Trader) {
+    let mut env = Env::new(params);
     let lp = env.bind(1_000);
     let admin = env.admin.insecure_clone();
     env.junior_deposit_as(&admin, lp.portfolio, 20_000_000).expect("junior");
@@ -7356,32 +7381,84 @@ fn f2_liquidate(env: &mut Env, t: &Trader, with_lp: Option<Pubkey>) {
     panic!("the trader was never liquidated");
 }
 
+/// engine #431 S1(a): a SOLVENT liquidation at unit A with no vault LP appended is REFUSED (it would
+/// take the asset off unit A by a unilateral ADL close): no position, A, insurance or capital moves.
+/// The refusal still COMMITS the account's refresh (S1a-6: before it, tag 5 reverted that refresh, so
+/// the trader stayed K/F-stale, the asset loss-stale, and the next open was refused with
+/// EngineLossStale 121 for as long as the trader stayed liquidatable: A1-04 again).
+/// RC9 2: on a market with a NONZERO liquidation fee (100 bps); the matched control below charges it.
 #[test]
-fn f2_tag5_without_the_vault_lp_latches_the_asset_reduce_only() {
-    let (mut env, lp, t) = f2_world();
-    f2_liquidate(&mut env, &t, None);
-    let p = env.position(t.portfolio);
-    assert!(p > 0 && p < 10 * POS, "a partial, non-bankrupt close: {p}");
-    let (a_long, a_short) = env.a_factors();
-    assert_eq!(a_long, percolator::ADL_ONE);
-    assert!(a_short < percolator::ADL_ONE, "the close was booked by scaling the LP's short");
+fn f2_tag5_without_the_vault_lp_is_refused_and_the_asset_stays_open() {
+    let (mut env, lp, t) = f2_world_fee();
+    let (p0, lp0) = (env.position(t.portfolio), env.position(lp.portfolio));
+    let ins0 = env.market_state().1.insurance;
+    // The first crank is the trader's Refresh (it settles the walk's loss against principal: real
+    // progress) and its F1 follow-on Liquidate is refused. From then on every crank is the refused
+    // plan alone, and nothing may move: market money, insurance, the trader's capital and pnl.
+    env.svm.expire_blockhash();
+    let r = env.crank(t.portfolio);
+    if let Err(e) = r {
+        assert!(e.contains(&code(PercolatorError::EngineNonProgress)), "expected EngineNonProgress, got {e}");
+    }
+    let (_, g0) = env.market_state();
+    let money0 = (g0.vault, g0.c_tot, g0.insurance);
+    let tp0 = env.portfolio(t.portfolio);
+    for _ in 0..3 {
+        env.svm.expire_blockhash();
+        let r = env.crank(t.portfolio);
+        if let Err(e) = r {
+            assert!(e.contains(&code(PercolatorError::EngineNonProgress)), "expected EngineNonProgress, got {e}");
+        }
+        assert_eq!(env.position(t.portfolio), p0, "the refused liquidation moved nothing");
+        let (_, g) = env.market_state();
+        assert_eq!((g.vault, g.c_tot, g.insurance), money0, "no market money moved");
+        let tp = env.portfolio(t.portfolio);
+        assert_eq!((tp.capital, tp.pnl), (tp0.capital, tp0.pnl), "no fee left the trader");
+    }
+    assert_eq!(env.position(lp.portfolio), lp0);
+    assert_eq!(env.a_factors(), (percolator::ADL_ONE, percolator::ADL_ONE), "A stays at unit");
+    assert_eq!(env.market_state().1.insurance, ins0, "no liquidation fee reached insurance at all");
+    env.svm.expire_blockhash();
+    err_has(&env.crank(t.portfolio), PercolatorError::EngineNonProgress);
     let t2 = env.new_trader(5_000_000);
     env.svm.expire_blockhash();
-    err_has(&env.trade(&t2, &lp, POS), PercolatorError::EngineAdlReduceOnly);
+    env.trade(&t2, &lp, POS).expect("no ADL latch and loss-current: the asset stays open");
 }
 
+/// RC9 7 (council rc-port74d-r2 finding 7): the trader's money assertion against a control, restored
+/// at equal strength. The old control (the same liquidation WITHOUT the LP) is refused now, so the
+/// control is the same world whose refused crank committed only the trader's refresh (S1a-6). The
+/// matched close then costs the trader exactly the liquidation fee: equity (capital + pnl) equals the
+/// control's minus the fee, the fee is exactly what insurance gained, it is nonzero (100 bps market),
+/// and the LP's equity equals the control LP's (a matched close at the mark moves no value to it).
 #[test]
 fn f2_tag5_with_the_vault_lp_matches_the_close_and_the_asset_stays_open() {
-    let (mut env, lp, t) = f2_world();
-    let (mut ctl, ctl_lp, ctl_t) = f2_world();
+    let (mut env, lp, t) = f2_world_fee();
+    let (mut ctl, ctl_lp, ctl_t) = f2_world_fee();
+    for _ in 0..3 {
+        ctl.svm.expire_blockhash();
+        let _ = ctl.crank(ctl_t.portfolio);
+    }
+    assert_eq!(ctl.position(ctl_t.portfolio), 10 * POS, "control: refused, refreshed only");
     let lp_pos0 = env.position(lp.portfolio);
+    let ins0 = env.market_state().1.insurance;
     f2_liquidate(&mut env, &t, Some(lp.portfolio));
-    f2_liquidate(&mut ctl, &ctl_t, None);
     let p = env.position(t.portfolio);
-    // Same liquidation for the trader: same remaining size, same capital and PnL.
-    assert_eq!(p, ctl.position(ctl_t.portfolio), "engine-sized close is identical");
+    assert!(p > 0 && p < 10 * POS, "a partial, non-bankrupt close: {p}");
+    let fee = env.market_state().1.insurance - ins0;
+    assert!(fee > 0, "vacuity: the 100 bps market charged a liquidation fee");
+    assert_eq!(ctl.market_state().1.insurance, ins0, "control: no fee");
+    let equity = |a: &state::PortfolioAccountV16| a.capital as i128 + a.pnl;
     let (tp, cp) = (env.portfolio(t.portfolio), ctl.portfolio(ctl_t.portfolio));
-    assert_eq!((tp.capital, tp.pnl), (cp.capital, cp.pnl));
+    assert_eq!(equity(&tp), equity(&cp) - fee as i128, "the trader paid exactly the fee: {tp:?} vs {cp:?}");
+    assert_eq!(
+        equity(&env.portfolio(lp.portfolio)),
+        equity(&ctl.portfolio(ctl_lp.portfolio)),
+        "the LP gained nothing but the position"
+    );
+    env.svm.expire_blockhash();
+    let _ = env.crank_with_lp(t.portfolio, lp.portfolio);
+    assert_eq!(env.position(t.portfolio), p, "engine-sized close: the account is healthy after it");
     // No A factor moved; the LP's raw short shrank by exactly the closed size.
     assert_eq!(env.a_factors(), (percolator::ADL_ONE, percolator::ADL_ONE));
     let closed = 10 * POS - p;
@@ -7394,7 +7471,6 @@ fn f2_tag5_with_the_vault_lp_matches_the_close_and_the_asset_stays_open() {
     let t2 = env.new_trader(5_000_000);
     env.svm.expire_blockhash();
     env.trade(&t2, &lp, POS).expect("no ADL latch after a matched liquidation");
-    let _ = ctl_lp;
 }
 
 /// The trailing account is identified by the MARKET: another program-owned portfolio in that
@@ -7411,6 +7487,45 @@ fn f2_tag5_a_caller_cannot_name_an_arbitrary_counterparty() {
     let other1 = env.portfolio(other.portfolio);
     assert_eq!((other1.capital, other1.pnl), (other0.capital, other0.pnl));
     assert_eq!(env.a_factors(), (percolator::ADL_ONE, percolator::ADL_ONE));
+}
+
+/// RC24 2 (council rc-port74d-f finding 2, Attacker): reachability on the production path. The
+/// finding's shape is a target that is liquidatable while the bound vault LP, on the opposite side
+/// of the target's leg, carries an unsettled LOSS (the engine PoC needs two assets). Here:
+/// - a vault LP binds only on a single-asset market (`p3_q2_bind_refused_on_a_multi_asset_market`);
+/// - on that asset every position is opened against the vault LP (`VaultLpExclusiveCounterparty`,
+///   77, for a trade between two traders), so the target's loss on it is the LP's gain;
+/// - while the LP's loss IS pending (T1 long 10 against it at $1.00, mark $1.50, LP never cranked),
+///   a trade that does not touch the LP cannot open (`EngineLossStale`, 121), and a trade against
+///   the LP refreshes it first, realizing that loss in the same instruction.
+/// So tag 5 cannot meet that shape; the wrapper's LP refresh before its snapshots (RC24 2) is
+/// defence in depth, and its normal path is driven by the `f2_tag5_*` tests (the LP refreshed,
+/// then matched).
+#[test]
+fn rc24_tag5_stale_vault_lp_loss_shape_is_unreachable_on_a_bound_market() {
+    let mut env = Env::new(Params { liq_fee_bps: 100, ..Params::default() });
+    let lp = env.bind(1_000);
+    let admin = env.admin.insecure_clone();
+    env.junior_deposit_as(&admin, lp.portfolio, 10_500_000).expect("junior");
+    let t1 = env.new_trader(20_000_000);
+    env.trade(&t1, &lp, 10 * POS).expect("T1 long 10 vs the vault LP");
+    env.move_price(1_500_000, &[t1.portfolio]);
+    let equity = |a: &state::PortfolioAccountV16| a.capital as i128 + a.pnl;
+    let lp0 = env.portfolio(lp.portfolio);
+    println!("stale LP committed: capital {} pnl {} equity {}", lp0.capital, lp0.pnl, equity(&lp0));
+    let t2 = env.new_trader(1_600_000);
+    let t3 = env.new_trader(20_000_000);
+    // While the LP's loss is pending, a trade that does not touch the LP cannot open.
+    err_has(&env.trade_nocpi(&t2, &t3, 10 * POS), PercolatorError::EngineLossStale);
+    // A trade against the LP refreshes it in the same instruction: its loss is realized first.
+    env.svm.expire_blockhash();
+    env.trade(&t2, &lp, -POS).expect("an open against the LP");
+    let lp1 = env.portfolio(lp.portfolio);
+    println!("LP after the open: capital {} pnl {} equity {}", lp1.capital, lp1.pnl, equity(&lp1));
+    assert!(lp1.capital < lp0.capital, "the open realized the LP's pending loss");
+    // Only the LP may be the counterparty on a bound market.
+    err_has(&env.trade_nocpi(&t2, &t3, POS), PercolatorError::VaultLpExclusiveCounterparty);
+    env.assert_conserved("rc24 reachability");
 }
 
 /// A keeper may append the vault LP to EVERY crank of the market, including the LP's own.
@@ -7442,6 +7557,13 @@ fn f2_tag5_crank_of_the_vault_lp_itself_accepts_the_appended_lp() {
 /// Regression (mirrors tests/f2_local_validator.rs): two thin traders 5 long ($1 each) and a healthy holder vs the
 /// bound vault LP, walked to $0.87 (thin ones liquidatable, not bankrupt).
 fn f2_world2() -> (Env, Lp, Vec<Trader>, Trader) {
+    let (env, lp, ts, h, _) = f2_world2_thin(false);
+    (env, lp, ts, h)
+}
+
+/// `f2_world2`, optionally with a thin 5-long (capital 0.55 at $1, IM 0.5) opened before the walk: at $0.87 its loss
+/// (0.65) exceeds its capital, so it is BANKRUPT (the only liquidation of a unit-A market S1(a) admits unmatched).
+fn f2_world2_thin(thin: bool) -> (Env, Lp, Vec<Trader>, Trader, Option<Trader>) {
     let mut env = Env::new(Params::default());
     let lp = env.bind(1_000);
     let admin = env.admin.insecure_clone();
@@ -7453,8 +7575,16 @@ fn f2_world2() -> (Env, Lp, Vec<Trader>, Trader) {
     }
     let h = env.new_trader(5_000_000);
     env.trade(&h, &lp, 3 * POS).expect("holder opens 3 long");
+    let b = if thin {
+        let b = env.new_trader(550_000);
+        env.svm.expire_blockhash();
+        env.trade(&b, &lp, 5 * POS).expect("thin long opens");
+        Some(b)
+    } else {
+        None
+    };
     env.move_price(870_000, &[lp.portfolio]);
-    (env, lp, ts, h)
+    (env, lp, ts, h, b)
 }
 
 /// A matched liquidation (tag 5 with the bound vault LP appended) reshapes the vault LP outside
@@ -7543,8 +7673,15 @@ fn f2_regression_tag5_sequential_matched_liquidations_then_opens_both_ways() {
 
 #[test]
 fn f2_regression_tag5_matched_close_on_a_latched_market_neither_deepens_nor_lifts() {
-    let (mut env, lp, ts, h) = f2_world2();
-    f2_liquidate(&mut env, &ts[0], None);
+    // engine #431 S1(a): the latch can no longer come from a SOLVENT unmatched liquidation (refused at unit A),
+    // so it is created by a BANKRUPT thin long (mode 0 ADL, still admitted); the subject is unchanged.
+    let (mut env, lp, ts, h, b) = f2_world2_thin(true);
+    let b = b.unwrap();
+    f2_liquidate(&mut env, &b, None);
+    // b's deficit beyond its capital may be booked to the LP side's B: refresh the vault LP so it is not
+    // B-stale (a B-stale counterparty is not eligible to match, and the close would go unilateral).
+    env.svm.expire_blockhash();
+    let _ = env.crank(lp.portfolio);
     let a0 = env.a_factors();
     assert!(a0.1 < percolator::ADL_ONE);
     f2_liquidate(&mut env, &ts[1], Some(lp.portfolio));
