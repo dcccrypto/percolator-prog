@@ -1045,13 +1045,20 @@ fn unaccrued_other_asset_move(owner_forfeit: bool) {
     let after = env.asset1_charge();
     eprintln!("[r2w-unaccrued] asset-1 (B long, B short, insurance) {before:?} -> {after:?}");
     let p = state::read_portfolio(&env.svm.get_account(&l).unwrap().data).unwrap();
-    eprintln!("[r2w-unaccrued] L after: capital {} pnl {}", p.capital, p.pnl);
+    eprintln!(
+        "[r2w-unaccrued] L after: capital {} pnl {}",
+        p.capital, p.pnl
+    );
     assert_eq!(
         after, before,
         "an unaccrued asset-0 move let the dead leg's shortfall land on asset 1"
     );
     assert!(p.pnl >= 0, "no deficit left on L: pnl {}", p.pnl);
-    assert_eq!(env.mark_of(0), p0_new, "the exit accrued asset 0 to the pushed mark");
+    assert_eq!(
+        env.mark_of(0),
+        p0_new,
+        "the exit accrued asset 0 to the pushed mark"
+    );
 }
 
 #[test]
