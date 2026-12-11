@@ -191,7 +191,10 @@ cargo build-sbf --features devnet || exit 1
 # script on the base wrapper (GATE_BASE_WRAPPER, checked out by ci.yml) and on this head, with the
 # same toolchain. In CI the test FAILS when either binary is missing (it skips only locally).
 if [ -n "${GATE_BASE_DIR:-}" ]; then
-  ( cd "$GATE_BASE_DIR" && cargo build-sbf --features devnet ) || { echo "FATAL: gate base BPF build failed"; exit 1; }
+  # The base shares the head's engine checkout (ci.yml symlink), so its own build.rs pin (GH#503,
+  # the base's ENGINE_CI_SIBLING) cannot match whenever the head moves the pin (#828 r7: base pin
+  # 56ba9256, head 0b9fb343). Unpin the BASE build only; the head build above keeps the pin check.
+  ( cd "$GATE_BASE_DIR" && PERCOLATOR_ENGINE_UNPINNED=1 cargo build-sbf --features devnet ) || { echo "FATAL: gate base BPF build failed"; exit 1; }
   export GATE_BASE_SO="$GATE_BASE_DIR/target/deploy/percolator_prog.so"
   export GATE_HEAD_SO="$PWD/target/deploy/percolator_prog.so"
   echo "gate golden: base $(git -C "$GATE_BASE_DIR" rev-parse HEAD) $(shasum -a 256 "$GATE_BASE_SO" | cut -d' ' -f1)"
