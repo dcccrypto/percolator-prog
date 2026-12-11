@@ -58,15 +58,28 @@ fn engine_liquidate_body() -> String {
     // bigtest F2 (engine fix/v22-eng-liq-adl-latch): `liquidate_account_not_atomic` is now a one-line delegate to
     // `liquidate_account_inner_not_atomic` (shared with the vault-LP-counterparty entry), which holds the body and
     // every refusal. Census that body when it exists; an older engine still has the body in the public fn.
+    let body_of = |start: usize| {
+        let end = (start + 1..lines.len())
+            .find(|&i| lines[i] == "    }")
+            .expect("function end");
+        lines[start..=end].join("\n")
+    };
     let start = lines
         .iter()
         .position(|l| l.contains("fn liquidate_account_inner_not_atomic("))
         .or_else(|| lines.iter().position(|l| l.contains("pub fn liquidate_account_not_atomic(")))
         .expect("engine liquidate_account_not_atomic (or its inner body) must exist");
-    let end = (start + 1..lines.len())
-        .find(|&i| lines[i] == "    }")
-        .expect("function end");
-    lines[start..=end].join("\n")
+    let mut body = body_of(start);
+    // engine #431 RC14 7 (9460c40b): the close half of the inner body moved unchanged into
+    // `liquidate_account_close_not_atomic`, wrapped by the refused-plan fingerprint. Census both.
+    if let Some(close) = lines
+        .iter()
+        .position(|l| l.contains("fn liquidate_account_close_not_atomic("))
+    {
+        body.push('\n');
+        body.push_str(&body_of(close));
+    }
+    body
 }
 
 fn tokens_after(body: &str, prefix: &str, then: Option<char>) -> Vec<String> {
@@ -94,7 +107,9 @@ fn q8_engine_liquidation_refusal_surface_is_pinned() {
     // (see `f1_refresh_liq_v22::F1Inputs`):
     //   BStale / Stale          -> b_stale + the certified-refresh precondition
     //   NonProgress             -> certified_liq_deficit != 0, shortfall_material, legs_reducible
-    //                              (zero effective size / empty side = no unilateral close capacity)
+    //                              (zero effective size / empty side = no unilateral close capacity);
+    //                              engine #431 S1(a) adds a second source: a solvent (no own-leg shortfall)
+    //                              unilateral close at unit A with no admitting matched close
     //   LockActive              -> live, legs_reducible (pending domain-loss barrier), mode != 0
     //   RecoveryRequired        -> declares Recovery (the intended Q3 valve; the instruction
     //                              commits it, it is not a reverting refusal)
@@ -158,21 +173,51 @@ fn q8_engine_liquidation_refusal_surface_is_pinned() {
             "declare_permissionless_recovery",
             "domain_asset_side",
             "insurance_domain_index",
+            // engine #431 RC14 7 (9460c40b), reviewed against `f1_follow_on_wanted` 2026-12-11: the close
+            // half of the inner body moved unchanged into `liquidate_account_close_not_atomic` (censused
+            // above, explicit-error set unchanged). `s1a_refusal_fingerprint` is READ-ONLY and refuses only
+            // InvalidLeg (structural leg decode, pinned above); a refusal that moved money now answers
+            // InvalidLeg instead of NonProgress, which reverts, so the follow-on screen needs no new input.
+            "liquidate_account_close_not_atomic",
+            // engine #431 r5 (RC24 1): the close sizing (`liquidation_engine_close_request_q`, then
+            // `unilateral_close_capacity`, then `kernel_reduce_position_delta`) moved unchanged into
+            // `liquidation_close_size`, shared with the crank's leg selector. Reviewed against
+            // `f1_follow_on_wanted` 2026-12-11: same calls and order, a zero budget is still the
+            // NonProgress refusal (now `None` -> NonProgress in the caller), no new error class.
+            "liquidation_close_size",
             "liquidation_residual_exceeds_single_step_capacity",
             "mark_bankruptcy_hlock_event",
+            // engine #431 S1(a): read-only predicate shared with `try_reduce_position_matched`; never errors.
+            "matched_close_possible",
             "position_delta_touches_pending_domain_loss_barrier",
             "preflight_liquidation_residual_durability",
             "reduce_position",
             "refresh_account_and_certify_not_atomic",
             "require_active_leg_slot_for_asset",
             "require_asset_live_reducible",
+            // engine #431 S1(a) (Lean 74d0e1b): a SOLVENT unilateral close may not take the asset off unit A.
+            // Reviewed against `f1_follow_on_wanted`: the helper's only new refusal is NonProgress (already in the
+            // pinned error set above), raised when the account has no own-leg shortfall after principal and no
+            // matched close is possible at unit A. The wrapper screen `f1_follow_on_wanted` already returns false
+            // for a non-bankrupt (no material shortfall) account, and the S1(a) refusal surfaces as the existing
+            // NonProgress class (Custom(22)): a crank whose only work is a refused Liquidate returns it, a crank that
+            // also accrued commits the accrual only if the refused plan left the account unmoved (else
+            // EngineNonProgress, nothing committed).
+            "require_s1a_unilateral_close_admitted",
+            // engine #431 r3 (RC9 2): the late S1(a) check after the fee. Reviewed against
+            // `f1_follow_on_wanted` 2026-12-11: same predicate as the preflight, refuses only
+            // InvalidLeg (pinned above), never NonProgress, so the follow-on never keeps it.
+            "require_s1a_unilateral_close_admitted_late",
             "risk_score_unchecked",
+            // engine #431 S1(a): read-only per-leg shortfall predicate (pre-fee state); refuses only on a
+            // corrupt lock/provenance byte (structural).
+            "s1a_closed_leg_own_shortfall",
+            "s1a_refusal_fingerprint",
             "set_account_pnl",
             "settle_negative_pnl_from_principal_core_not_atomic",
             "try_clear_bankruptcy_hlock_if_healthy",
             // bigtest F2: the matched close; refuses only InvalidLeg / ArithmeticOverflow (both already pinned above)
             "try_reduce_position_matched",
-            "unilateral_close_capacity",
             "validate_account_audit_scan",
             "validate_account_scalar_preflight",
             "validate_liquidation_progress_from_score",

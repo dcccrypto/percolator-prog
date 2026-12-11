@@ -18221,7 +18221,9 @@ fn v16_wrapper_rebalance_reduce_is_owner_signed_and_strictly_reduces_risk() {
     assert_err_and_market_unchanged(unauthorized, &market, &before_market);
     assert_eq!(long_account.data, before_account);
 
-    run_ix(
+    // engine #431 S1(a): a PARTIAL owner reduce at unit A is refused (EngineNonProgress =
+    // Custom(22)) and writes nothing; only a full drain of the opposite side is admitted.
+    let partial = run_ix(
         Instruction::RebalanceReduce {
             portfolio_id: portfolio_identity(&long_account).0,
             position_epoch: portfolio_identity(&long_account).2,
@@ -18232,12 +18234,30 @@ fn v16_wrapper_rebalance_reduce_is_owner_signed_and_strictly_reduces_risk() {
             &mut long_owner,
             &mut market,
             &mut long_account],
+    );
+    assert_eq!(partial, Err(ProgramError::Custom(22)));
+    assert_eq!(market.data, before_market);
+    assert_eq!(long_account.data, before_account);
+
+    // engine #431 S1(a): the owner-signed strict reduce is tested as a FULL drain (admitted).
+    run_ix(
+        Instruction::RebalanceReduce {
+            portfolio_id: portfolio_identity(&long_account).0,
+            position_epoch: portfolio_identity(&long_account).2,
+            asset_index: 0,
+            reduce_q: 2 * POS_SCALE,
+        },
+        &mut [
+            &mut long_owner,
+            &mut market,
+            &mut long_account],
     )
     .unwrap();
     let (_, group) = state::read_market(&market.data).unwrap();
     let long = state::read_portfolio(&long_account.data).unwrap();
-    assert_eq!(long.legs[0].basis_pos_q, POS_SCALE as i128);
-    assert_eq!(group.assets[0].oi_eff_long_q, POS_SCALE);
+    assert_eq!(long.legs[0].basis_pos_q, 0);
+    assert_eq!(group.assets[0].oi_eff_long_q, 0);
+    assert_eq!(group.assets[0].oi_eff_short_q, 0);
 }
 
 #[test]
@@ -26302,6 +26322,9 @@ fn cw02_effective_ceil(raw_abs_q: u128, a_basis: u128, current_a: u128) -> u128 
 /// sides (`a_long`/`a_short` < ADL_ONE), with `force_close_delay_slots` elapsed.
 /// Returns `(market, long_account, short_account, cranker, long_owner, wrapper_clamped_q,
 /// engine_clamped_q)`.
+/// Slot the cw02 fixture shuts asset 1 down at (the bankrupt liquidation lands then).
+const CW02_SHUTDOWN_SLOT: u64 = 5;
+
 fn cw02_adl_recovery_pair() -> (
     TestAccount,
     TestAccount,
@@ -26312,13 +26335,39 @@ fn cw02_adl_recovery_pair() -> (
     u128,
 ) {
     let mut admin = signer();
-    let cranker = signer();
+    let mut cranker = signer();
     let mut long_owner = signer();
     let mut short_owner = signer();
     let mut market = market_account_with_capacity(2);
     let mut long_account = portfolio_account_for_market_slots(2);
     let mut short_account = portfolio_account_for_market_slots(2);
-    let _mint = init_market(&mut admin, &mut market);
+    let mut victim_owner = signer();
+    let mut victim = portfolio_account_for_market_slots(2);
+    // engine #431 S1(a): a partial tag 44 at unit A is refused, so the ADL episode is opened by a
+    // bankrupt liquidation (admitted) of a thinly-margined third long; that needs 10% margins.
+    let _mint = init_market_with_ix(
+        &mut admin,
+        &mut market,
+        init_market_ix_with(|ix| {
+            if let Instruction::InitMarket {
+                maintenance_margin_bps,
+                initial_margin_bps,
+                ..
+            } = ix
+            {
+                *maintenance_margin_bps = 1_000;
+                *initial_margin_bps = 1_000;
+            }
+            if let Instruction::InitMarket {
+                max_price_move_bps_per_slot,
+                ..
+            } = ix
+            {
+                // the solvency envelope needs the per-slot move budget inside MM (as k1: 5%).
+                *max_price_move_bps_per_slot = 500;
+            }
+        }),
+    );
 
     run_ix(
         Instruction::ConfigurePermissionlessResolve {
@@ -26340,6 +26389,22 @@ fn cw02_adl_recovery_pair() -> (
         1,
         1,
         150,
+    )
+    .unwrap();
+
+    // engine #431 S1(a): the auth mark (moved below to make V bankrupt) is configured before any position.
+    run_ix(
+        Instruction::ConfigureAuthMark {
+            market_id: state::read_market_trade_preflight(&market.data, 1).map(|t| t.3).unwrap_or(0),
+            asset_index: 1,
+            now_slot: 1,
+            initial_mark_e6: 150,
+            observation_sequence: state::read_asset_control_sequences(&market.data, 1)
+                .unwrap()
+                .oracle_observation
+                + 1,
+        },
+        &mut [&mut admin, &mut market],
     )
     .unwrap();
 
@@ -26370,8 +26435,81 @@ fn cw02_adl_recovery_pair() -> (
     )
     .unwrap();
 
+    // engine #431 S1(a): open the ADL episode with a BANKRUPT liquidation (admitted at unit A).
+    // V is a thin 1-unit long against the same short; the mark falls 150 -> 100 and V's loss (50)
+    // exceeds its 20 of capital, so the crank closes it in ADL mode and A_short drops below ONE.
+    init_portfolio(&mut victim_owner, &mut market, &mut victim);
+    deposit(&mut victim_owner, &mut market, &mut victim, 20);
+    let asset1_market_id = state::read_market_trade_preflight(&market.data, 1)
+        .map(|t| t.3)
+        .unwrap_or(0);
+    run_ix(
+        Instruction::TradeNoCpi {
+            account_a_portfolio_id: portfolio_identity(&victim).0,
+            account_a_position_epoch: portfolio_identity(&victim).2,
+            account_b_portfolio_id: portfolio_identity(&short_account).0,
+            account_b_position_epoch: portfolio_identity(&short_account).2,
+            market_id: asset1_market_id,
+            asset_index: 1,
+            size_q: POS_SCALE as i128,
+            exec_price: 150,
+            fee_bps: 0,
+            backing_fee_cap_bps: 10_000,
+        },
+        &mut [
+            &mut victim_owner,
+            &mut short_owner,
+            &mut market,
+            &mut victim,
+            &mut short_account,
+        ],
+    )
+    .unwrap();
+    run_ix(
+        Instruction::PushAuthMark {
+            market_id: asset1_market_id,
+            asset_index: 1,
+            now_slot: 2,
+            mark_e6: 100,
+            observation_sequence: state::read_asset_control_sequences(&market.data, 1)
+                .unwrap()
+                .oracle_observation
+                + 1,
+        },
+        &mut [&mut admin, &mut market],
+    )
+    .unwrap();
+    let mut last_slot = 2;
+    for i in 0..12 {
+        last_slot = 2 + i;
+        let _ = run_ix(
+            Instruction::PermissionlessCrank {
+                now_slot: last_slot,
+                observations: vec![CrankObservationHint {
+                    asset_index: 1,
+                    oracle_accounts: 0,
+                }],
+            },
+            &mut [&mut cranker, &mut market, &mut victim],
+        );
+        let v = state::read_portfolio(&victim.data).unwrap();
+        if !has_active_leg_for_asset(&v, 1) {
+            break;
+        }
+    }
+    {
+        let v = state::read_portfolio(&victim.data).unwrap();
+        assert!(!has_active_leg_for_asset(&v, 1), "the bankrupt victim was liquidated");
+        assert_eq!(last_slot, CW02_SHUTDOWN_SLOT, "the bankrupt close slot");
+        let (_, g) = state::read_market(&market.data).unwrap();
+        assert!(
+            g.assets[1].a_long < percolator::ADL_ONE || g.assets[1].a_short < percolator::ADL_ONE,
+            "the bankrupt liquidation opened an ADL episode"
+        );
+    }
+
     // The A-scaling event: an owner-signed partial risk reduction on each side,
-    // i.e. the engine's own ADL/A-scaling path (`rebalance_reduce_position_not_atomic`),
+    // (now inside the episode, so admitted) i.e. the engine's own ADL/A-scaling path (`rebalance_reduce_position_not_atomic`),
     // the same one the engine spec test
     // `v16_recovery_pair_close_clamps_stale_work_to_dual_adl_effective_oi`
     // (2c38570a:tests/v16_spec_tests.rs:2509) uses to make raw > effective.
@@ -26402,7 +26540,7 @@ fn cw02_adl_recovery_pair() -> (
         &mut market,
         processor::ASSET_ACTION_SHUTDOWN,
         1,
-        2,
+        CW02_SHUTDOWN_SLOT,
         0,
     )
     .unwrap();
@@ -26488,7 +26626,7 @@ fn cw02_tag64_full_size_closes_the_adl_pair_exactly() {
         &mut long_account,
         &mut short_account,
         1,
-        7,
+        CW02_SHUTDOWN_SLOT + 5,
         u128::MAX,
     );
     println!("(cw02) tag 64, close_q=u128::MAX (full size) -> {r:?}");
@@ -26521,7 +26659,7 @@ fn cw02_tag64_raw_basis_budget_is_clamped_not_refused() {
         &mut long_account,
         &mut short_account,
         1,
-        7,
+        CW02_SHUTDOWN_SLOT + 5,
         raw_q,
     );
     println!("(cw02) tag 64, close_q=old_wrapper_clamp(min raw basis)={raw_q} -> {r:?}");
@@ -26537,7 +26675,7 @@ fn cw02_tag64_raw_basis_budget_is_clamped_not_refused() {
         &mut long_account,
         &mut short_account,
         1,
-        7,
+        CW02_SHUTDOWN_SLOT + 5,
         eff_q,
     );
     println!("(cw02) tag 64 again on the closed pair -> {again:?}");
@@ -26560,7 +26698,7 @@ fn cw02_old_defect_tag64_refuses_the_full_size_close() {
         &mut long_account,
         &mut short_account,
         1,
-        7,
+        CW02_SHUTDOWN_SLOT + 5,
         u128::MAX,
     );
     println!("(cw02-old) tag 64, close_q=u128::MAX -> {r:?}");
@@ -27043,6 +27181,33 @@ fn k1_book_after_shutdown(force_close_delay_slots: u64) -> (K1Book, u64) {
     b.trade(0, 0, 1);
     b.trade(1, 0, 2);
     b.trade(0, 3, 4);
+    // engine #431 S1(a): L's later deficit spans two loss domains (locked, Unattributable), so
+    // its unilateral close is admitted only inside an ADL episode. Z, a thin single-leg long on
+    // asset 0 (exactly 10% IM), goes bankrupt in the fall; its admitted bankrupt close opens the
+    // episode on asset 0 before the keeper reaches L.
+    let mut z_owner = signer();
+    let mut z = portfolio_account_for_market_slots(2);
+    init_portfolio(&mut z_owner, &mut b.market, &mut z);
+    deposit(&mut z_owner, &mut b.market, &mut z, 100_000);
+    {
+        let market_id = b.market_id(0);
+        run_ix(
+            Instruction::TradeNoCpi {
+                account_a_portfolio_id: portfolio_identity(&z).0,
+                account_a_position_epoch: portfolio_identity(&z).2,
+                account_b_portfolio_id: portfolio_identity(&b.y).0,
+                account_b_position_epoch: portfolio_identity(&b.y).2,
+                market_id,
+                asset_index: 0,
+                size_q: POS_SCALE as i128,
+                exec_price: K1_P,
+                fee_bps: 0,
+                backing_fee_cap_bps: 10_000,
+            },
+            &mut [&mut z_owner, &mut b.y_owner, &mut b.market, &mut z, &mut b.y],
+        )
+        .unwrap_or_else(|e| panic!("trade Z: {e:?}"));
+    }
     b.describe("opened");
 
     // Both assets fall (asset 0 by 15%, asset 1 by 20%) at 5%/slot. Only the bystander X is
@@ -27059,6 +27224,26 @@ fn k1_book_after_shutdown(force_close_delay_slots: u64) -> (K1Book, u64) {
     let g = b.group();
     assert_eq!(g.assets[0].effective_price, K1_P * 85 / 100, "asset 0 fell 15%");
     assert_eq!(g.assets[1].effective_price, K1_P * 80 / 100, "asset 1 fell 20%");
+    for _ in 0..3 {
+        let _ = run_ix(
+            Instruction::PermissionlessCrank {
+                now_slot: b.slot,
+                observations: vec![CrankObservationHint {
+                    asset_index: 0,
+                    oracle_accounts: 0,
+                }],
+            },
+            &mut [&mut b.cranker, &mut b.market, &mut z],
+        );
+    }
+    let zp = state::read_portfolio(&z.data).unwrap();
+    assert!(!has_active_leg_for_asset(&zp, 0), "Z's bankrupt close landed");
+    assert_eq!(zp.capital, 0, "Z holds no capital (conservation sums the other five)");
+    let g = b.group();
+    assert!(
+        g.assets[0].a_short < percolator::ADL_ONE,
+        "Z's bankrupt close opened an ADL episode on asset 0"
+    );
     b.describe("fallen");
 
     // Asset 1 is shut down: Recovery, frozen at its fallen mark.
@@ -27401,7 +27586,7 @@ fn cw02_engine_primitive_leaves_no_one_sided_residue_for_a_cranker_to_forfeit() 
         &mut long_account,
         &mut short_account,
         1,
-        7,
+        CW02_SHUTDOWN_SLOT + 5,
         u128::MAX,
     )
     .expect("the pair closes");
@@ -27442,7 +27627,7 @@ long_leg_active={long_active} short_leg_active={short_active} oi_eff_long={} oi_
         &mut long_account,
         &mut short_account,
         1,
-        7,
+        CW02_SHUTDOWN_SLOT + 5,
         u128::MAX,
     );
     println!("(cw02-1s) tag 64 again -> {residual_call:?}");
@@ -27471,7 +27656,7 @@ fn cw02_forfeit_is_not_the_same_outcome_as_a_close_for_the_holder() {
         &mut long_c,
         &mut short_c,
         1,
-        7,
+        CW02_SHUTDOWN_SLOT + 5,
         u128::MAX,
     )
     .expect("the pair closes");
@@ -32300,4 +32485,256 @@ fn inv046_small_close_on_a_busy_ewma_market_exits_at_the_market_max() {
         );
         let _ = &env.admin;
     }
+}
+
+// =============================================================================================
+// RC14 7 (council rc-port74d-r3 note 7): the tag-5 refused-plan guard's revert arm, end to end.
+// The engine is falsified with its test-only `s1a_fault_injection` switches into the r1 bug shape
+// (preflight skipped, late S1(a) check returns `NonProgress` after the liquidation fee moved, the
+// engine's own refused-plan fingerprint off), so the wrapper guard is the only layer left.
+// =============================================================================================
+
+/// A solvent account below maintenance at unit A whose unilateral close is NOT a full drain
+/// (two long holders), on a 100 bps liquidation-fee market with no vault LP.
+fn rc14_refused_plan_world() -> (
+    TestAccount,
+    TestAccount,
+    TestAccount,
+    TestAccount,
+) {
+    let mut admin = signer();
+    let mut market = market_account();
+    let mut mint = mint_account();
+    run_ix(
+        init_market_ix_with(|ix| {
+            if let Instruction::InitMarket {
+                maintenance_margin_bps,
+                initial_margin_bps,
+                min_nonzero_mm_req,
+                min_nonzero_im_req,
+                liquidation_fee_bps,
+                liquidation_fee_cap,
+                max_price_move_bps_per_slot,
+                max_accrual_dt_slots,
+                max_abs_funding_e9_per_slot,
+                min_funding_lifetime_slots,
+                ..
+            } = ix
+            {
+                *maintenance_margin_bps = 500;
+                *initial_margin_bps = 600;
+                *min_nonzero_mm_req = 100;
+                *min_nonzero_im_req = 101;
+                *liquidation_fee_bps = 100;
+                *liquidation_fee_cap = percolator::MAX_PROTOCOL_FEE_ABS;
+                *max_price_move_bps_per_slot = 3;
+                *max_accrual_dt_slots = 100;
+                *max_abs_funding_e9_per_slot = 10_000;
+                *min_funding_lifetime_slots = 100;
+            }
+        }),
+        &mut [&mut admin, &mut market, &mut mint],
+    )
+    .unwrap();
+    let mut owners: Vec<TestAccount> = (0..4).map(|_| signer()).collect();
+    let mut accts: Vec<TestAccount> = (0..4).map(|_| portfolio_account()).collect();
+    for i in 0..4 {
+        init_portfolio(&mut owners[i], &mut market, &mut accts[i]);
+        let amt = if i == 1 { 101 } else { 1_000_000 };
+        deposit(&mut owners[i], &mut market, &mut accts[i], amt);
+    }
+    // 0 long vs 1 short (the target), 2 long vs 3 short: long OI 2 units, the target closes 1.
+    for (l, s) in [(0usize, 1usize), (2, 3)] {
+        let (lo, so) = {
+            let (a, b) = owners.split_at_mut(s);
+            (&mut a[l], &mut b[0])
+        };
+        let (la, sa) = {
+            let (a, b) = accts.split_at_mut(s);
+            (&mut a[l], &mut b[0])
+        };
+        run_ix(
+            Instruction::TradeNoCpi {
+                account_a_portfolio_id: portfolio_identity(la).0,
+                account_a_position_epoch: portfolio_identity(la).2,
+                account_b_portfolio_id: portfolio_identity(sa).0,
+                account_b_position_epoch: portfolio_identity(sa).2,
+                market_id: 1,
+                asset_index: 0,
+                size_q: POS_SCALE as i128,
+                exec_price: 100,
+                fee_bps: 0,
+                backing_fee_cap_bps: 10_000,
+            },
+            &mut [lo, so, &mut market, la, sa],
+        )
+        .unwrap();
+    }
+    {
+        let (cfg, mut group) = state::read_market(&market.data).unwrap();
+        let mut short = state::read_portfolio(&accts[1].data).unwrap();
+        short.capital = 99;
+        short.health_cert.valid = false;
+        group.c_tot -= 2;
+        group.vault -= 2;
+        state::write_market(&mut market.data, &cfg, &group).unwrap();
+        state::write_portfolio(&mut accts[1].data, &short).unwrap();
+    }
+    let target = accts.swap_remove(1);
+    (admin, market, target, mint)
+}
+
+fn rc14_crank(
+    admin: &mut TestAccount,
+    market: &mut TestAccount,
+    target: &mut TestAccount,
+) -> Result<(), ProgramError> {
+    rc14_crank_at(admin, market, target, 1)
+}
+
+fn rc14_crank_at(
+    admin: &mut TestAccount,
+    market: &mut TestAccount,
+    target: &mut TestAccount,
+    now_slot: u64,
+) -> Result<(), ProgramError> {
+    run_ix(
+        Instruction::PermissionlessCrank {
+            now_slot,
+            observations: vec![CrankObservationHint {
+                asset_index: 0,
+                oracle_accounts: 0,
+            }],
+        },
+        &mut [admin, market, target],
+    )
+}
+
+/// Control (no switch): the solvent unilateral close is refused by S1(a) and the tag-5 crank
+/// keeps only the refresh: no fee, the position and A unchanged.
+#[test]
+fn rc14_tag5_control_refused_plan_commits_only_the_refresh() {
+    let (mut admin, mut market, mut target, _mint) = rc14_refused_plan_world();
+    let ins0 = state::read_market(&market.data).unwrap().1.insurance;
+    let q0 = state::read_portfolio(&target.data).unwrap().legs[0].basis_pos_q;
+    let r = rc14_crank(&mut admin, &mut market, &mut target);
+    let (_, group) = state::read_market(&market.data).unwrap();
+    let t = state::read_portfolio(&target.data).unwrap();
+    println!(
+        "control: {r:?}; insurance {ins0}->{} capital {} q {q0}->{}",
+        group.insurance, t.capital, t.legs[0].basis_pos_q
+    );
+    assert_eq!(group.insurance, ins0, "no liquidation fee on a refused plan");
+    assert_eq!(t.legs[0].basis_pos_q, q0, "the position is unchanged");
+    assert_eq!(
+        (group.assets[0].a_long, group.assets[0].a_short),
+        (percolator::ADL_ONE, percolator::ADL_ONE)
+    );
+}
+
+/// The revert arm: the falsified engine charges the fee and returns `NonProgress`; the wrapper's
+/// guard sees insurance move without rent and reverts the crank with `EngineInvalidLeg`. Under a
+/// guard that always passes (mutant), the fee would be committed. Vacuity: with the same
+/// switches, the bare engine call on a copy does move the fee and return `NonProgress`.
+#[test]
+fn rc14_tag5_guard_reverts_a_fee_moving_refusal_end_to_end() {
+    use percolator::s1a_fault_injection as fault;
+    let (mut admin, mut market, mut target, _mint) = rc14_refused_plan_world();
+    let market0 = market.data.clone();
+    let target0 = target.data.clone();
+    fault::set(
+        fault::SKIP_PREFLIGHT | fault::LATE_CHECK_AS_NONPROGRESS | fault::NO_REFUSAL_FINGERPRINT,
+    );
+    let r = rc14_crank(&mut admin, &mut market, &mut target);
+    fault::clear();
+    println!("falsified engine, tag 5: {r:?}");
+    assert_eq!(
+        r,
+        Err(percolator_prog::error::PercolatorError::EngineInvalidLeg.into()),
+        "the wrapper guard must revert a refusal that moved the fee"
+    );
+    assert!(
+        market.data == market0 && target.data == target0,
+        "the reverted crank left no state behind"
+    );
+    // Vacuity: under the same switches the engine really moves the fee and says NonProgress.
+    let mut m = market.data.clone();
+    let mut t = target.data.clone();
+    let (_, mut g) = state::market_view_mut(&mut m).unwrap();
+    let mut p = state::portfolio_view_mut_for_market_slots(
+        &mut t,
+        g.header.config.max_market_slots.get() as usize,
+    )
+    .unwrap();
+    let ins0 = g.header.insurance.get();
+    let _ = g.full_account_refresh_not_atomic(&mut p);
+    fault::set(
+        fault::SKIP_PREFLIGHT | fault::LATE_CHECK_AS_NONPROGRESS | fault::NO_REFUSAL_FINGERPRINT,
+    );
+    let e = g.liquidate_account_not_atomic(&mut p, percolator::LiquidationRequestV16 { asset_index: 0 });
+    fault::clear();
+    println!(
+        "vacuity engine call: {:?}; insurance {ins0}->{}",
+        e.as_ref().map(|o| o.closed_q),
+        g.header.insurance.get()
+    );
+    assert_eq!(e.map(|_| ()), Err(percolator::V16Error::NonProgress));
+    assert!(g.header.insurance.get() > ins0, "vacuity: the fee moved");
+}
+
+/// The accrual arm (the crank accrues the market in the same call, so a refused plan's refresh is
+/// COMMITTED): with the engine falsified as above, tag 5 must still revert with `EngineInvalidLeg`.
+/// Here a guard that always passes would commit the fee (control: without switches the same crank
+/// succeeds and commits the refresh and the accrual, with no fee).
+#[test]
+fn rc14_tag5_guard_reverts_a_fee_moving_refusal_on_the_accrual_arm() {
+    use percolator::s1a_fault_injection as fault;
+    let (mut admin, mut market, mut target, _mint) = rc14_refused_plan_world();
+    // First crank (no switch): certifies the account and commits the refused plan's refresh, so the
+    // next crank plans Liquidate directly on a current certificate (no F1 follow-on).
+    rc14_crank_at(&mut admin, &mut market, &mut target, 1).expect("first crank: refresh committed");
+    {
+        let (mut a2, mut m2, mut t2) = (signer_clone(&admin), market_clone(&market), market_clone(&target));
+        let ins0 = state::read_market(&m2.data).unwrap().1.insurance;
+        let slot0 = state::read_market(&m2.data).unwrap().1.assets[0].slot_last;
+        let r = rc14_crank_at(&mut a2, &mut m2, &mut t2, 2);
+        let (_, g) = state::read_market(&m2.data).unwrap();
+        println!(
+            "control at slot 2: {r:?}; insurance {ins0}->{} asset slot_last {slot0}->{}",
+            g.insurance, g.assets[0].slot_last
+        );
+        assert_eq!(r, Ok(()), "control: the refused plan's crank commits");
+        assert_eq!(g.insurance, ins0, "control: no fee");
+        assert!(g.assets[0].slot_last > slot0, "vacuity: the crank accrued the market");
+    }
+    let market0 = market.data.clone();
+    let target0 = target.data.clone();
+    fault::set(
+        fault::SKIP_PREFLIGHT | fault::LATE_CHECK_AS_NONPROGRESS | fault::NO_REFUSAL_FINGERPRINT,
+    );
+    let r = rc14_crank_at(&mut admin, &mut market, &mut target, 2);
+    fault::clear();
+    println!("falsified engine, tag 5 at slot 2: {r:?}");
+    assert_eq!(
+        r,
+        Err(percolator_prog::error::PercolatorError::EngineInvalidLeg.into()),
+        "the wrapper guard must revert a fee-moving refusal on the accrual arm"
+    );
+    assert!(market.data == market0 && target.data == target0);
+}
+
+fn market_clone(a: &TestAccount) -> TestAccount {
+    TestAccount {
+        key: a.key,
+        owner: a.owner,
+        lamports: a.lamports,
+        data: a.data.clone(),
+        is_signer: a.is_signer,
+        is_writable: a.is_writable,
+        executable: a.executable,
+    }
+}
+
+fn signer_clone(a: &TestAccount) -> TestAccount {
+    market_clone(a)
 }

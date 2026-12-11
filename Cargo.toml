@@ -88,6 +88,9 @@ anchor-lang-v2 = { git = "https://github.com/solana-foundation/anchor", rev = "e
 percolator = { path = "../percolator", features = ["fork-facade", "audit-scan"] }
 
 [dev-dependencies]
+# engine #431 (A1-04 S1(a)): host tests only. Exposes the engine's `*_s1a_exempt_not_atomic` fixture
+# entries (compile_error on target_os = "solana"); dev-dependencies never reach the SBF build.
+percolator = { path = "../percolator", features = ["fork-facade", "audit-scan", "s1a-exempt-test-support"] }
 bincode = "1"
 solana-sdk = "1.18"
 solana-client = "1.18"
