@@ -1605,6 +1605,9 @@ fn d24_episode_after_reduce(reduce_q: u128) -> (Env, Pubkey, Pubkey) {
     env.trade_cpi(&part, part_account, &lp, reduce_q as i128).expect("open the part");
     env.set_adl_max_slots(5);
     env.bankrupt_close(part_account);
+    // The close's 1-atom residual is booked to the short side's B: refresh the LP (B-stale) first.
+    env.svm.expire_blockhash();
+    let _ = env.crank(lp.account);
     // Arm the episode (first observation), let the bound elapse, then call again.
     let _ = env.adl_wind_down(lp.account);
     env.warp_by(6);

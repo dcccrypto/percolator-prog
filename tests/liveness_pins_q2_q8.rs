@@ -162,6 +162,8 @@ fn q8_engine_liquidation_refusal_surface_is_pinned() {
             "insurance_domain_index",
             "liquidation_residual_exceeds_single_step_capacity",
             "mark_bankruptcy_hlock_event",
+            // engine #431 S1(a): read-only predicate shared with `try_reduce_position_matched`; never errors.
+            "matched_close_possible",
             "position_delta_touches_pending_domain_loss_barrier",
             "preflight_liquidation_residual_durability",
             "reduce_position",
@@ -174,10 +176,13 @@ fn q8_engine_liquidation_refusal_surface_is_pinned() {
             // matched close is possible at unit A. The wrapper screen `f1_follow_on_wanted` already returns false
             // for a non-bankrupt (no material shortfall) account, and the S1(a) refusal surfaces as the existing
             // NonProgress class (Custom(22)): a crank whose only work is a refused Liquidate returns it, a crank that
-            // also accrued succeeds and leaves the account untouched. The engine's own predicates
-            // (`s1a_closed_leg_own_shortfall`, `matched_close_possible`) are read-only and sit inside this helper.
+            // also accrued commits the accrual only if the refused plan left the account unmoved (else
+            // EngineNonProgress, nothing committed).
             "require_s1a_unilateral_close_admitted",
             "risk_score_unchecked",
+            // engine #431 S1(a): read-only per-leg shortfall predicate (pre-fee state); refuses only on a
+            // corrupt lock/provenance byte (structural).
+            "s1a_closed_leg_own_shortfall",
             "set_account_pnl",
             "settle_negative_pnl_from_principal_core_not_atomic",
             "try_clear_bankruptcy_hlock_if_healthy",

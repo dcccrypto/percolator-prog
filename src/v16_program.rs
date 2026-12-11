@@ -32515,16 +32515,6 @@ pub mod processor {
             // after that collection so the reward calculation below sees liquidation proceeds,
             // never the old maintenance obligation.
             let insurance_before = group.header.insurance.get();
-            // A1-04 r2 (council port74d r1 HIGH 1): the account's money scalars before a Liquidate
-            // plan, so an S1(a)-refused liquidation committed below (accrual case) is checked to
-            // have moved nothing of the account.
-            let liq_scalars_before = liq_legs_before.as_ref().map(|_| {
-                (
-                    portfolio.header.capital.get(),
-                    portfolio.header.pnl.get(),
-                    portfolio.header.fee_credits.get(),
-                )
-            });
             // v2.2: rent charged inside this action is the vault LP's claim, not a fee.
             let rent_unrouted_before = group.rent_unrouted_total().map_err(map_v16_error)?;
             // bigtest-2026-11-05 finding 2: a liquidation is matched against the market's bound
@@ -32594,26 +32584,27 @@ pub mod processor {
                     }
                 }
                 Ok(result) => Some(result),
-                Err(V16Error::NonProgress) if market_accrual_performed => {
-                    // A1-04 r2 (council port74d r1 HIGH 1, Lean: a refused step moves nothing): the
-                    // crank's own accrual is committed, so a Liquidate plan the engine refused (S1(a):
-                    // solvent, no counterparty took it) must have left the account and insurance as
-                    // they were. The engine decides S1(a) before any mutation; if anything moved
-                    // anyway, revert the whole instruction instead of committing it.
-                    if let (Some(legs), Some((capital, pnl, fee_credits))) =
-                        (liq_legs_before.as_ref(), liq_scalars_before)
+                // A1-04 r2 (engine #431 S1(a), Lean 74d0e1b): a Liquidate plan the engine REFUSED
+                // (solvent, no own-leg shortfall, no counterparty took it) leaves exactly the account's
+                // refresh: the engine decides S1(a) before any value mutation of the close (no fee, no
+                // principal, insurance, B or position move; spec 11.2, `a104_prop_*`). That refresh is
+                // COMMITTED, also when this crank accrued nothing: in Lean a refused step reverts, but
+                // refresh is a separate permissionless step there, while here this crank is the only
+                // keeper refresh of a liquidatable account. Reverting it would leave the account K/F-stale
+                // and the asset loss-stale, refusing every open (EngineLossStale): A1-04 again.
+                // Defence in depth: a refused plan must not have closed any position.
+                Err(V16Error::NonProgress)
+                    if liq_legs_before.is_some() && (market_accrual_performed || summary.stale) =>
+                {
+                    if liq_legs_before
+                        .as_ref()
+                        .map_or(false, |legs| *legs != snapshot_effective_legs_view(&group, &portfolio))
                     {
-                        if group.header.insurance.get() != insurance_before
-                            || portfolio.header.capital.get() != capital
-                            || portfolio.header.pnl.get() != pnl
-                            || portfolio.header.fee_credits.get() != fee_credits
-                            || *legs != snapshot_effective_legs_view(&group, &portfolio)
-                        {
-                            return Err(PercolatorError::EngineNonProgress.into());
-                        }
+                        return Err(PercolatorError::EngineNonProgress.into());
                     }
                     None
                 }
+                Err(V16Error::NonProgress) if market_accrual_performed => None,
                 Err(V16Error::NonProgress)
                     if maintenance_collected
                         && group.header.insurance.get() == insurance_before
@@ -33194,7 +33185,14 @@ pub mod processor {
                 } else {
                     &[]
                 };
-                handle_permissionless_crank_zero_copy(
+                // A1-04 r2 (engine #431 S1(a)): the follow-on's liquidation may be REFUSED (solvent,
+                // no own-leg shortfall, no counterparty took it: NonProgress). It is optional; its
+                // refusal must not revert the certified refresh above, or a refused-liquidatable
+                // account stays K/F-stale and the asset loss-stale, refusing every open
+                // (EngineLossStale): A1-04 again. Kept only if the refused follow-on left the
+                // portfolio byte-identical; anything else reverts the instruction as before.
+                let portfolio_before = solana_program::hash::hash(&portfolio_ai.try_borrow_data()?);
+                match handle_permissionless_crank_zero_copy(
                     program_id,
                     owner,
                     market_ai,
@@ -33206,7 +33204,14 @@ pub mod processor {
                     true,
                     // the follow-on is the liquidation step: it is the one that matches
                     vault_lp_counterparty_ai,
-                )?;
+                ) {
+                    Ok(_) => {}
+                    Err(e)
+                        if e == ProgramError::from(PercolatorError::EngineNonProgress)
+                            && solana_program::hash::hash(&portfolio_ai.try_borrow_data()?)
+                                == portfolio_before => {}
+                    Err(e) => return Err(e),
+                }
             }
         }
         // Round 3 item 7 (GAP-15): every successful crank step on the bound vault LP (a refresh,

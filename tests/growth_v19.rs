@@ -929,30 +929,6 @@ impl Env {
         )
     }
 
-    /// engine #431 S1(a): tag 5 with the bound vault LP appended as the optional trailing counterparty,
-    /// so a solvent liquidation is a matched close (no A change) and is admitted.
-    fn crank_with_lp(&mut self, portfolio: Pubkey, lp: Pubkey) -> Result<u64, String> {
-        let slot = self.svm.get_sysvar::<Clock>().slot + 1;
-        self.svm.warp_to_slot(slot);
-        let (payer, m) = (self.payer.pubkey(), self.market);
-        self.send(
-            ProgInstruction::PermissionlessCrank {
-                now_slot: slot,
-                observations: vec![CrankObservationHint {
-                    asset_index: 0,
-                    oracle_accounts: 0,
-                }],
-            },
-            vec![
-                AccountMeta::new(payer, true),
-                AccountMeta::new(m, false),
-                AccountMeta::new(portfolio, false),
-                AccountMeta::new(lp, false),
-            ],
-            &[],
-        )
-    }
-
     /// Tag 93 with the growth-v19 dial trailer, signed by `signer`.
     fn set_growth_dials(
         &mut self,
@@ -1029,6 +1005,23 @@ impl Env {
         }
         portfolio.capital = new_capital;
         portfolio.health_cert.valid = false;
+        state::write_market(&mut market_account.data, &cfg, &group).unwrap();
+        state::write_portfolio(&mut portfolio_data.data, &portfolio).unwrap();
+        self.svm.set_account(self.market, market_account).unwrap();
+        self.svm.set_account(portfolio_key, portfolio_data).unwrap();
+    }
+
+    /// engine #431 S1(a): a BANKRUPT account (capital 0, pnl -1: a shortfall after principal) is still
+    /// closed unilaterally by the crank at unit A; a solvent one needs a matched close or an episode.
+    fn force_bankrupt(&mut self, portfolio_key: Pubkey) {
+        self.force_capital(portfolio_key, 0);
+        let mut market_account = self.svm.get_account(&self.market).unwrap();
+        let mut portfolio_data = self.svm.get_account(&portfolio_key).unwrap();
+        let (cfg, mut group) = state::read_market(&market_account.data).unwrap();
+        let mut portfolio = state::read_portfolio(&portfolio_data.data).unwrap();
+        assert_eq!(portfolio.pnl, 0, "force_bankrupt expects neutral starting pnl");
+        portfolio.pnl = -1;
+        group.negative_pnl_account_count += 1;
         state::write_market(&mut market_account.data, &cfg, &group).unwrap();
         state::write_portfolio(&mut portfolio_data.data, &portfolio).unwrap();
         self.svm.set_account(self.market, market_account).unwrap();
@@ -1381,12 +1374,13 @@ fn growth_over_imr_dyn_position_is_not_liquidated_and_can_close() {
     // the same crank.
     let (v, vp) = env.trader(1_000 * USD);
     assert_ok(&env.trade_cpi(&v, vp, &lp, -units(100)), "V thin short");
-    env.force_capital(vp, 4 * USD); // MMR 5% of 100 = 5 USD > 4 USD
-                                    // (the first crank re-certifies the seeded state; liquidation follows within a few cranks)
+    // engine #431 S1(a): a SOLVENT maintenance-unhealthy V (the old 4 USD < 5 USD MMR seed) is refused
+    // a unilateral close at unit A with no bound vault LP to match; the control uses a BANKRUPT V.
+    env.force_bankrupt(vp);
+    // (the first crank re-certifies the seeded state; liquidation follows within a few cranks)
     let mut liquidated = false;
     for i in 0..3 {
-        // engine #431 S1(a): a solvent liquidation is admitted only as a matched close against the vault LP
-        let r = env.crank_with_lp(vp, lp.account);
+        let r = env.crank(vp);
         eprintln!(
             "NC crank V #{i}: {:?} pos {}",
             r.as_ref()

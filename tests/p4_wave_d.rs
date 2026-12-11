@@ -4048,9 +4048,11 @@ fn gh_654_liquidation_penalty_with_no_units_is_paid_to_the_creator() {
     let (lo, la) = w.trader(10_000_000);
     let (so, sa) = w.trader(150_000);
     w.env.trade_with_cu(&lo, la, &so, sa, U, PRICE, 0);
-    // engine #431 S1(a): a solvent plain-crank liquidation at unit A is refused (no vault LP here), so the
-    // mark moves far enough that the short is BANKRUPT (loss 20% > 15% capital): mode 0 still runs.
-    MARK.with(|c| c.set(PRICE * 120 / 100));
+    // engine #431 S1(a): a solvent PARTIAL liquidation at unit A is refused (no vault LP here). The mark
+    // stops at +14.7%: equity 3,000 is below the 50 bps fee, so no healthy partial exists and the engine
+    // closes the short in full, which drains the whole long side (admitted); the fee still has capital
+    // to come from (a bankrupt short would pay no penalty).
+    MARK.with(|c| c.set(PRICE * 1_147 / 1_000));
     for _ in 0..20 {
         w.catch_up(&[sa], 5);
         if budget(&w) > 0 { break; }

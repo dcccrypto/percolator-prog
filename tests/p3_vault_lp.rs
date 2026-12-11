@@ -1606,7 +1606,8 @@ fn p3_s2_skew_snapshot_is_the_adl_effective_position() {
     env.approve_matcher();
     let admin = env.admin.insecure_clone();
     let lp = env.vault_lp_set_matcher_as(&admin, lp_key).expect("set matcher");
-    env.junior_deposit_as(&admin, lp.portfolio, 10_000_000).expect("junior");
+    // engine #431 S1(a): 16 (not 10): the 1x exposure cap must also fit the thin 5-long below.
+    env.junior_deposit_as(&admin, lp.portfolio, 16_000_000).expect("junior");
     let t = env.new_trader(5_000_000);
     env.trade(&t, &lp, 10 * POS).expect("open long against the vault lp");
     assert_eq!(env.asset_rec().lp_net_q, -10 * POS);
@@ -7366,34 +7367,32 @@ fn f2_liquidate(env: &mut Env, t: &Trader, with_lp: Option<Pubkey>) {
     panic!("the trader was never liquidated");
 }
 
+/// engine #431 S1(a): a SOLVENT liquidation at unit A with no vault LP appended is REFUSED (it would
+/// take the asset off unit A by a unilateral ADL close): no position, A or insurance moves. The
+/// refusal still COMMITS the account's refresh (a104 r2: before it, tag 5 reverted that refresh, so
+/// the trader stayed K/F-stale, the asset loss-stale, and the next open was refused with
+/// EngineLossStale 121 for as long as the trader stayed liquidatable: A1-04 again).
 #[test]
-fn f2_tag5_without_the_vault_lp_latches_the_asset_reduce_only() {
-    // engine #431 S1(a): a SOLVENT liquidation at unit A with no vault LP appended is REFUSED (it would take
-    // the asset off unit A by a unilateral ADL close), so nothing latches: Custom(22), A stays at unit,
-    // the trader's leg/capital/pnl and the LP's leg are unchanged, and the market stays open.
+fn f2_tag5_without_the_vault_lp_is_refused_and_the_asset_stays_open() {
     let (mut env, lp, t) = f2_world();
     let (p0, lp0) = (env.position(t.portfolio), env.position(lp.portfolio));
-    let (c0, pnl0) = {
-        let tp = env.portfolio(t.portfolio);
-        (tp.capital, tp.pnl)
-    };
+    let ins0 = env.market_state().1.insurance;
     for _ in 0..3 {
         env.svm.expire_blockhash();
-        // a crank with no other work is Custom(22); one that also accrued would succeed untouched
-        if let Err(e) = env.crank(t.portfolio) {
+        let r = env.crank(t.portfolio);
+        if let Err(e) = r {
             assert!(e.contains(&code(PercolatorError::EngineNonProgress)), "expected EngineNonProgress, got {e}");
         }
         assert_eq!(env.position(t.portfolio), p0, "the refused liquidation moved nothing");
     }
     assert_eq!(env.position(lp.portfolio), lp0);
-    let tp = env.portfolio(t.portfolio);
-    assert_eq!((tp.capital, tp.pnl), (c0, pnl0));
     assert_eq!(env.a_factors(), (percolator::ADL_ONE, percolator::ADL_ONE), "A stays at unit");
+    assert_eq!(env.market_state().1.insurance, ins0, "no liquidation fee reached insurance");
     env.svm.expire_blockhash();
     err_has(&env.crank(t.portfolio), PercolatorError::EngineNonProgress);
     let t2 = env.new_trader(5_000_000);
     env.svm.expire_blockhash();
-    env.trade(&t2, &lp, POS).expect("no ADL latch: the asset stays open");
+    env.trade(&t2, &lp, POS).expect("no ADL latch and loss-current: the asset stays open");
 }
 
 #[test]
@@ -7588,6 +7587,10 @@ fn f2_regression_tag5_matched_close_on_a_latched_market_neither_deepens_nor_lift
     let (mut env, lp, ts, h, b) = f2_world2_thin(true);
     let b = b.unwrap();
     f2_liquidate(&mut env, &b, None);
+    // b's deficit beyond its capital may be booked to the LP side's B: refresh the vault LP so it is not
+    // B-stale (a B-stale counterparty is not eligible to match, and the close would go unilateral).
+    env.svm.expire_blockhash();
+    let _ = env.crank(lp.portfolio);
     let a0 = env.a_factors();
     assert!(a0.1 < percolator::ADL_ONE);
     f2_liquidate(&mut env, &ts[1], Some(lp.portfolio));

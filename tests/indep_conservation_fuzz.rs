@@ -2470,6 +2470,38 @@ impl World {
     }
 }
 
+impl World {
+    /// engine #431 S1(a): a SOLVENT liquidation no longer ADLs at unit A, so an ADL episode (the F-3
+    /// reduce-only state) is opened by an admitted path: a fresh 1-unit long Z vs the LP, closed BANKRUPT.
+    /// No-op if the market is already in the episode.
+    fn open_adl_episode_via_bankrupt_z(&mut self) {
+        if self.in_adl_reduce_only() {
+            return;
+        }
+        let z = self.add_user();
+        self.do_deposit(z, 5_000_000).unwrap();
+        self.do_trade_cpi(z, POS_SCALE as i128).expect("Z opens 1 unit long vs the LP");
+        let zp = self.ports[z];
+        // the security hook also lowers the engine vault by Z's capital; put it back so the SPL vault
+        // and the engine vault stay in sync (the capital becomes vault surplus, V >= C + I holds).
+        let z_cap = self.env.portfolio_state(zp).capital;
+        self.env.force_portfolio_bankruptcy_for_security_test(zp, 1);
+        {
+            let mut acct = self.env.svm.get_account(&self.env.market).unwrap();
+            let (cfg, mut g) = state::read_market(&acct.data).unwrap();
+            g.vault += z_cap;
+            state::write_market(&mut acct.data, &cfg, &g).unwrap();
+            self.env.svm.set_account(self.env.market, acct).unwrap();
+        }
+        for _ in 0..4 {
+            let _ = self.do_crank(z);
+            if self.pos0(z) == 0 {
+                break;
+            }
+        }
+    }
+}
+
 fn f3_frozen_world(stale_slots: u64) -> World {
     let mut w = World::new(0);
     w.do_configure_stale_resolve(stale_slots, 100).expect("configure permissionless stale resolve (seed policy)");
@@ -2483,6 +2515,8 @@ fn f3_frozen_world(stale_slots: u64) -> World {
         w.check().unwrap();
     }
     let _ = w.permissionless_repair(400);
+    // engine #431 S1(a): the solvent liquidations no longer open the ADL episode; open it by an admitted path.
+    w.open_adl_episode_via_bankrupt_z();
     let r = w.probe_recovered();
     assert!(r.is_err(), "vacuity: the F-3 freeze must reproduce before testing its escape");
     w
@@ -2880,15 +2914,13 @@ fn indep_f3_adl_reduce_only_then_owner_exits_reopen_market() {
         Op::TradeNoCpi { a: 7, b: 90, size_tenths: -214, off_bps: -1908 },
         Op::Push { delta_bps: -2157 },
         Op::Push { delta_bps: -1266 },
-        // engine #431 S1(a): a SOLVENT liquidation no longer ADLs at unit A; drop further so the
-        // long is bankrupt and its liquidation (mode 0) puts the asset in ADL reduce-only.
-        Op::Push { delta_bps: -2500 },
-        Op::Push { delta_bps: -2500 },
     ] {
         let _ = w.apply(&op);
         w.check().unwrap();
     }
     let _ = w.permissionless_repair(400);
+    // engine #431 S1(a): a SOLVENT liquidation no longer ADLs at unit A; open the episode by an admitted path.
+    w.open_adl_episode_via_bankrupt_z();
     assert!(w.in_adl_reduce_only(), "vacuity: scenario must reach the ADL reduce-only state");
     let a = w.add_user();
     let b = w.add_user();

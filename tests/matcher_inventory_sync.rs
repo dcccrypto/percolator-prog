@@ -633,6 +633,14 @@ impl Env {
         panic!("fixture: the bankrupt close did not liquidate the leg");
     }
 
+    /// The bankrupt close books its 1-atom residual to the opposite side's B index, so the accounts
+    /// on that side are B-stale until refreshed; a permissionless crank settles each (no position move).
+    fn settle_b(&mut self, portfolios: &[Pubkey]) {
+        for p in portfolios {
+            let _ = self.crank(*p);
+        }
+    }
+
     fn finalize_resets(&mut self) {
         let m = self.market;
         for side in 0..2u8 {
@@ -839,6 +847,7 @@ fn sync_adl_partial_drift_heals_on_the_next_reducing_fill() {
     env.trade_cpi(&half.0, half.1, &lp, CAP / 2)
         .expect("second long opens");
     env.bankrupt_close(half.1);
+    env.settle_b(&[lp.account, short.1, long.1]);
     let lp_real = env.eff(lp.account);
     assert!(
         lp_real > -CAP && lp_real < 0,
@@ -971,6 +980,7 @@ fn sec_v2_value_matches_engine_oi_after_adl() {
         env.trade_cpi(&long.0, long.1, &lp, CAP - k).expect("long opens");
         env.trade_cpi(&part.0, part.1, &lp, k).expect("second long opens");
         env.bankrupt_close(part.1);
+        env.settle_b(&[lp.account, long.1]);
         let (ol, os, al, ash) = sec_oi(&env);
         eprintln!("frac {frac}: oi_long {ol} oi_short {os} a_long {al} a_short {ash} eff_lp {} counter {}", env.eff(lp.account), env.counter(&lp));
         assert!(ash < percolator::ADL_ONE, "short side ADL'd");
@@ -1051,6 +1061,7 @@ fn taker_reducing_flag_uses_adl_effective_position_on_legacy_asset() {
         "tag 44 at unit A (opposite side not drained) is refused",
     );
     env.bankrupt_close(x.1);
+    env.settle_b(&[t, y.1, lp1.account, lp2.account]);
     let (_, _, a_long, a_short) = sec_oi(&env);
     assert_eq!(a_long, percolator::ADL_ONE, "long side untouched");
     assert!(a_short < percolator::ADL_ONE, "short side ADL'd");

@@ -26322,6 +26322,9 @@ fn cw02_effective_ceil(raw_abs_q: u128, a_basis: u128, current_a: u128) -> u128 
 /// sides (`a_long`/`a_short` < ADL_ONE), with `force_close_delay_slots` elapsed.
 /// Returns `(market, long_account, short_account, cranker, long_owner, wrapper_clamped_q,
 /// engine_clamped_q)`.
+/// Slot the cw02 fixture shuts asset 1 down at (the bankrupt liquidation lands then).
+const CW02_SHUTDOWN_SLOT: u64 = 5;
+
 fn cw02_adl_recovery_pair() -> (
     TestAccount,
     TestAccount,
@@ -26332,7 +26335,7 @@ fn cw02_adl_recovery_pair() -> (
     u128,
 ) {
     let mut admin = signer();
-    let cranker = signer();
+    let mut cranker = signer();
     let mut long_owner = signer();
     let mut short_owner = signer();
     let mut market = market_account_with_capacity(2);
@@ -26354,6 +26357,14 @@ fn cw02_adl_recovery_pair() -> (
             {
                 *maintenance_margin_bps = 1_000;
                 *initial_margin_bps = 1_000;
+            }
+            if let Instruction::InitMarket {
+                max_price_move_bps_per_slot,
+                ..
+            } = ix
+            {
+                // the solvency envelope needs the per-slot move budget inside MM (as k1: 5%).
+                *max_price_move_bps_per_slot = 500;
             }
         }),
     );
@@ -26378,6 +26389,22 @@ fn cw02_adl_recovery_pair() -> (
         1,
         1,
         150,
+    )
+    .unwrap();
+
+    // engine #431 S1(a): the auth mark (moved below to make V bankrupt) is configured before any position.
+    run_ix(
+        Instruction::ConfigureAuthMark {
+            market_id: state::read_market_trade_preflight(&market.data, 1).map(|t| t.3).unwrap_or(0),
+            asset_index: 1,
+            now_slot: 1,
+            initial_mark_e6: 150,
+            observation_sequence: state::read_asset_control_sequences(&market.data, 1)
+                .unwrap()
+                .oracle_observation
+                + 1,
+        },
+        &mut [&mut admin, &mut market],
     )
     .unwrap();
 
@@ -26439,20 +26466,6 @@ fn cw02_adl_recovery_pair() -> (
     )
     .unwrap();
     run_ix(
-        Instruction::ConfigureAuthMark {
-            market_id: asset1_market_id,
-            asset_index: 1,
-            now_slot: 1,
-            initial_mark_e6: 150,
-            observation_sequence: state::read_asset_control_sequences(&market.data, 1)
-                .unwrap()
-                .oracle_observation
-                + 1,
-        },
-        &mut [&mut admin, &mut market],
-    )
-    .unwrap();
-    run_ix(
         Instruction::PushAuthMark {
             market_id: asset1_market_id,
             asset_index: 1,
@@ -26466,10 +26479,12 @@ fn cw02_adl_recovery_pair() -> (
         &mut [&mut admin, &mut market],
     )
     .unwrap();
-    for _ in 0..4 {
+    let mut last_slot = 2;
+    for i in 0..12 {
+        last_slot = 2 + i;
         let _ = run_ix(
             Instruction::PermissionlessCrank {
-                now_slot: 2,
+                now_slot: last_slot,
                 observations: vec![CrankObservationHint {
                     asset_index: 1,
                     oracle_accounts: 0,
@@ -26485,6 +26500,7 @@ fn cw02_adl_recovery_pair() -> (
     {
         let v = state::read_portfolio(&victim.data).unwrap();
         assert!(!has_active_leg_for_asset(&v, 1), "the bankrupt victim was liquidated");
+        assert_eq!(last_slot, CW02_SHUTDOWN_SLOT, "the bankrupt close slot");
         let (_, g) = state::read_market(&market.data).unwrap();
         assert!(
             g.assets[1].a_long < percolator::ADL_ONE || g.assets[1].a_short < percolator::ADL_ONE,
@@ -26524,7 +26540,7 @@ fn cw02_adl_recovery_pair() -> (
         &mut market,
         processor::ASSET_ACTION_SHUTDOWN,
         1,
-        2,
+        CW02_SHUTDOWN_SLOT,
         0,
     )
     .unwrap();
@@ -26610,7 +26626,7 @@ fn cw02_tag64_full_size_closes_the_adl_pair_exactly() {
         &mut long_account,
         &mut short_account,
         1,
-        7,
+        CW02_SHUTDOWN_SLOT + 5,
         u128::MAX,
     );
     println!("(cw02) tag 64, close_q=u128::MAX (full size) -> {r:?}");
@@ -26643,7 +26659,7 @@ fn cw02_tag64_raw_basis_budget_is_clamped_not_refused() {
         &mut long_account,
         &mut short_account,
         1,
-        7,
+        CW02_SHUTDOWN_SLOT + 5,
         raw_q,
     );
     println!("(cw02) tag 64, close_q=old_wrapper_clamp(min raw basis)={raw_q} -> {r:?}");
@@ -26659,7 +26675,7 @@ fn cw02_tag64_raw_basis_budget_is_clamped_not_refused() {
         &mut long_account,
         &mut short_account,
         1,
-        7,
+        CW02_SHUTDOWN_SLOT + 5,
         eff_q,
     );
     println!("(cw02) tag 64 again on the closed pair -> {again:?}");
@@ -26682,7 +26698,7 @@ fn cw02_old_defect_tag64_refuses_the_full_size_close() {
         &mut long_account,
         &mut short_account,
         1,
-        7,
+        CW02_SHUTDOWN_SLOT + 5,
         u128::MAX,
     );
     println!("(cw02-old) tag 64, close_q=u128::MAX -> {r:?}");
@@ -27165,6 +27181,33 @@ fn k1_book_after_shutdown(force_close_delay_slots: u64) -> (K1Book, u64) {
     b.trade(0, 0, 1);
     b.trade(1, 0, 2);
     b.trade(0, 3, 4);
+    // engine #431 S1(a): L's later deficit spans two loss domains (locked, Unattributable), so
+    // its unilateral close is admitted only inside an ADL episode. Z, a thin single-leg long on
+    // asset 0 (exactly 10% IM), goes bankrupt in the fall; its admitted bankrupt close opens the
+    // episode on asset 0 before the keeper reaches L.
+    let mut z_owner = signer();
+    let mut z = portfolio_account_for_market_slots(2);
+    init_portfolio(&mut z_owner, &mut b.market, &mut z);
+    deposit(&mut z_owner, &mut b.market, &mut z, 100_000);
+    {
+        let market_id = b.market_id(0);
+        run_ix(
+            Instruction::TradeNoCpi {
+                account_a_portfolio_id: portfolio_identity(&z).0,
+                account_a_position_epoch: portfolio_identity(&z).2,
+                account_b_portfolio_id: portfolio_identity(&b.y).0,
+                account_b_position_epoch: portfolio_identity(&b.y).2,
+                market_id,
+                asset_index: 0,
+                size_q: POS_SCALE as i128,
+                exec_price: K1_P,
+                fee_bps: 0,
+                backing_fee_cap_bps: 10_000,
+            },
+            &mut [&mut z_owner, &mut b.y_owner, &mut b.market, &mut z, &mut b.y],
+        )
+        .unwrap_or_else(|e| panic!("trade Z: {e:?}"));
+    }
     b.describe("opened");
 
     // Both assets fall (asset 0 by 15%, asset 1 by 20%) at 5%/slot. Only the bystander X is
@@ -27181,6 +27224,26 @@ fn k1_book_after_shutdown(force_close_delay_slots: u64) -> (K1Book, u64) {
     let g = b.group();
     assert_eq!(g.assets[0].effective_price, K1_P * 85 / 100, "asset 0 fell 15%");
     assert_eq!(g.assets[1].effective_price, K1_P * 80 / 100, "asset 1 fell 20%");
+    for _ in 0..3 {
+        let _ = run_ix(
+            Instruction::PermissionlessCrank {
+                now_slot: b.slot,
+                observations: vec![CrankObservationHint {
+                    asset_index: 0,
+                    oracle_accounts: 0,
+                }],
+            },
+            &mut [&mut b.cranker, &mut b.market, &mut z],
+        );
+    }
+    let zp = state::read_portfolio(&z.data).unwrap();
+    assert!(!has_active_leg_for_asset(&zp, 0), "Z's bankrupt close landed");
+    assert_eq!(zp.capital, 0, "Z holds no capital (conservation sums the other five)");
+    let g = b.group();
+    assert!(
+        g.assets[0].a_short < percolator::ADL_ONE,
+        "Z's bankrupt close opened an ADL episode on asset 0"
+    );
     b.describe("fallen");
 
     // Asset 1 is shut down: Recovery, frozen at its fallen mark.
@@ -27514,7 +27577,7 @@ fn cw02_engine_primitive_leaves_no_one_sided_residue_for_a_cranker_to_forfeit() 
         &mut long_account,
         &mut short_account,
         1,
-        7,
+        CW02_SHUTDOWN_SLOT + 5,
         u128::MAX,
     )
     .expect("the pair closes");
@@ -27555,7 +27618,7 @@ long_leg_active={long_active} short_leg_active={short_active} oi_eff_long={} oi_
         &mut long_account,
         &mut short_account,
         1,
-        7,
+        CW02_SHUTDOWN_SLOT + 5,
         u128::MAX,
     );
     println!("(cw02-1s) tag 64 again -> {residual_call:?}");
@@ -27584,7 +27647,7 @@ fn cw02_forfeit_is_not_the_same_outcome_as_a_close_for_the_holder() {
         &mut long_c,
         &mut short_c,
         1,
-        7,
+        CW02_SHUTDOWN_SLOT + 5,
         u128::MAX,
     )
     .expect("the pair closes");

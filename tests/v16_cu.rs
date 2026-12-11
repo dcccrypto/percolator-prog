@@ -28469,8 +28469,19 @@ fn x1h_shape(n: u16, adl: bool, liens: bool, extra: u16, trade_instead_of_crank:
             println!("X1H {tag}: target domains with a lien = {liened}, effective reserved = {reserved}, capital = {}", t.header.capital.get());
         }
         if adl {
+            // engine #431 S1(a): every asset needs its ADL event (else the target's last leg is a solvent
+            // close at unit A, refused). V's capital is cut to 1 so it stays unhealthy for all nn closes.
+            let old = v.header.capital.get();
+            v.header.capital = percolator::V16PodU128::new(1);
+            let c_tot = group.header.c_tot.get();
+            group.header.c_tot = percolator::V16PodU128::new(c_tot - old + 1);
+            let vault = group.header.vault.get();
+            group.header.vault = percolator::V16PodU128::new(vault - old + 1);
             for a in 0..nn {
-                let r = group.liquidate_account_not_atomic(v, percolator::LiquidationRequestV16 { asset_index: a });
+                // engine #431 S1(a): V is solvent per leg (multi-domain deficit), so its unmatched close is
+                // refused at unit A; the ADL event is fixture setup here (the CU measured is T's), so it
+                // uses the engine's test-only S1(a)-exempt entry.
+                let r = group.liquidate_account_s1a_exempt_not_atomic(v, percolator::LiquidationRequestV16 { asset_index: a });
                 let asset = group.markets[a].engine.asset.try_to_runtime().unwrap();
                 println!("X1H {tag}: liquidate victim asset {a}: {:?} a_long={} a_short={} (ADL_ONE={})", r.map(|o| o.closed_q), asset.a_long, asset.a_short, percolator::ADL_ONE);
             }
@@ -30007,12 +30018,6 @@ fn issue406_liquidated_lp(env: &mut V16CuEnv, matcher_program: Pubkey) -> Issue4
         .unsigned_abs();
     env.svm.expire_blockhash();
     env.rebalance_reduce_with_cu(&taker_owner, taker, 0, taker_raw);
-    // engine #431 S1(a): drain the latch pair's short too (admitted: the long side is empty), so both sides reset.
-    let y_raw = active_leg_for_asset(&env.portfolio_state(y), 0)
-        .basis_pos_q
-        .unsigned_abs();
-    env.svm.expire_blockhash();
-    env.rebalance_reduce_with_cu(&y_owner, y, 0, y_raw);
     for side in 0..2u8 {
         env.svm.expire_blockhash();
         let _ = env.send(
@@ -30026,6 +30031,8 @@ fn issue406_liquidated_lp(env: &mut V16CuEnv, matcher_program: Pubkey) -> Issue4
     }
     env.deposit(&lp_owner, lp, 5_000_000);
     env.issue406_crank_steps(lp, 30, 4);
+    // engine #431 S1(a): the latch pair's short is settled by the side reset (its epoch is stale).
+    env.issue406_crank_steps(y, 30, 4);
     for side in 0..2u8 {
         env.svm.expire_blockhash();
         let _ = env.send(
@@ -32359,6 +32366,9 @@ fn v16_bpf_831_hybrid_stale_publish_forced_close_is_never_refused() {
         open.as_ref().is_err_and(|e| e.contains(&format!("Custom({code})"))),
         "publish age 1,000 s: an OPEN must be refused with OracleStaleOpen, got {open:?}"
     );
+    // engine #431 S1(a): a SOLVENT short's unmatched close at unit A is refused (not a staleness refusal);
+    // the subject here is the stale-price forced close, so the short is made BANKRUPT (admitted).
+    env.force_portfolio_bankruptcy_for_security_test(short_account, 1);
     let short_before = env.portfolio_state(short_account);
     let (_, market_before) = env.market_state();
     for _ in 0..6 {
@@ -32389,8 +32399,7 @@ fn v16_bpf_831_hybrid_stale_publish_forced_close_is_never_refused() {
     let short_after = env.portfolio_state(short_account);
     assert!(
         !percolator::active_bitmap_is_empty(short_before.active_bitmap)
-            && (percolator::active_bitmap_is_empty(short_after.active_bitmap)
-                || short_after.capital < short_before.capital),
+            && percolator::active_bitmap_is_empty(short_after.active_bitmap),
         "the stale-price forced close must actually liquidate the short"
     );
     // The healthy long's exact close (both sides reduce) is never refused by the stale-open
