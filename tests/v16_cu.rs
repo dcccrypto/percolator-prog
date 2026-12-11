@@ -32923,7 +32923,9 @@ fn v16_bpf_hybrid_matured_omitted_refresh_rejects_trade_moved_mark() {
         long2,
         POS_SCALE as i128,
         ROW762_MOVED_PRICE_E6 * 150 / 100,
-        0,
+        // After #836 the signed fee is a ceiling and the mark moves only as far as the fee it
+        // pays: sign the market max (10_000 bps) so the over-index print moves the mark.
+        10_000,
     )
     .expect("matured risk-reducing after-hours trade above the index");
 
