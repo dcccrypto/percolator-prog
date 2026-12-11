@@ -165,3 +165,218 @@ fn zero_oi_haircut_side_with_legs_is_refused_on_real_bytes() {
         assert!(migrate_market_account_bytes(&load(name)).is_ok(), "{name}");
     }
 }
+
+// ---- testgaps-1207 (#808): zero-OI haircut-side guard, gaps left by the PR's own tests ----
+//
+// The PR pinned the LONG side of slot 0 only, and for the empty-haircut case only the output
+// length. Below: the SHORT side, the exact error, `expected_raw_and_floors` agreeing with the
+// rewrite, the four counter offsets the guard reads (pinned against the 514e416d view, so a wrong
+// offset cannot silently disable the guard), the empty-haircut output (raw 0, A preserved), one
+// bad side failing the whole account, A boundaries, and a guard on a slot other than slot 0.
+
+use percolator_prog::migrate_market_4107::{MigrateError, ADL_ONE};
+
+const OLD_ENG: usize = MARKET_GROUP_OFF + OLD_HEADER_LEN + WRAPPER_SLOT_LEN;
+const NEW_ENG: usize = MARKET_GROUP_OFF + 790 + WRAPPER_SLOT_LEN;
+
+fn tg_put128(d: &mut [u8], o: usize, v: u128) {
+    d[o..o + 16].copy_from_slice(&v.to_le_bytes());
+}
+fn tg_put64(d: &mut [u8], o: usize, v: u64) {
+    d[o..o + 8].copy_from_slice(&v.to_le_bytes());
+}
+fn tg_u64(d: &[u8], o: usize) -> u64 {
+    u64::from_le_bytes(d[o..o + 8].try_into().unwrap())
+}
+
+/// `(a, oi, stored, pending)` old-layout offsets of one side, relative to an engine slot.
+fn tg_side(long: bool) -> (usize, usize, usize, usize) {
+    if long {
+        (49, 289, 321, 353)
+    } else {
+        (65, 305, 329, 361)
+    }
+}
+
+fn tg_haircut_side(d: &mut [u8], eng: usize, long: bool, a: u128, stored: u64, pending: u64) {
+    let (oa, oo, os, op) = tg_side(long);
+    tg_put128(d, eng + oa, a);
+    tg_put128(d, eng + oo, 0);
+    tg_put64(d, eng + os, stored);
+    tg_put64(d, eng + op, pending);
+}
+
+#[test]
+fn tg_short_side_zero_oi_haircut_with_legs_is_refused() {
+    for (stored, pending) in [(1u64, 0u64), (0, 1), (3, 2), (u64::MAX, 0), (0, u64::MAX)] {
+        let mut d = load("sol");
+        tg_haircut_side(&mut d, OLD_ENG, false, ADL_ONE / 2, stored, pending);
+        assert_eq!(
+            migrate_market_account_bytes(&d),
+            Err(MigrateError::CannotPreserveAdlIndex),
+            "short stored={stored} pending={pending}"
+        );
+        assert_eq!(
+            expected_raw_and_floors(&d),
+            Err(MigrateError::CannotPreserveAdlIndex),
+            "expected_raw_and_floors agrees (short stored={stored} pending={pending})"
+        );
+    }
+    // Long side through `expected_raw_and_floors` too (the PR checked the rewrite only).
+    let mut d = load("sol");
+    tg_haircut_side(&mut d, OLD_ENG, true, ADL_ONE / 2, 1, 0);
+    assert_eq!(expected_raw_and_floors(&d), Err(MigrateError::CannotPreserveAdlIndex));
+}
+
+/// A boundaries: one below ADL_ONE, A = 1, A = 0 and A above ADL_ONE (corrupt) all refuse with
+/// legs; exactly ADL_ONE migrates with legs (zero OI, raw 0).
+#[test]
+fn tg_zero_oi_side_a_boundaries() {
+    for long in [true, false] {
+        for a in [ADL_ONE - 1, 1, 0, ADL_ONE + 1, u128::MAX] {
+            let mut d = load("sol");
+            tg_haircut_side(&mut d, OLD_ENG, long, a, 1, 1);
+            assert_eq!(
+                migrate_market_account_bytes(&d),
+                Err(MigrateError::CannotPreserveAdlIndex),
+                "long={long} a={a}"
+            );
+        }
+        let mut d = load("sol");
+        tg_haircut_side(&mut d, OLD_ENG, long, ADL_ONE, 4, 2);
+        let new = migrate_market_account_bytes(&d).expect("unit index with legs migrates");
+        let ((rl, rs), _) = new_slot0_raw_and_floors(&new).unwrap();
+        assert_eq!(if long { rl } else { rs }, 0, "long={long}: zero OI -> raw 0");
+    }
+}
+
+/// The empty haircut side (no stored legs, no pending obligation) migrates with raw = 0 and its
+/// A preserved byte-for-byte, on both sides, and the kernel then reproduces that A.
+#[test]
+fn tg_empty_haircut_side_migrates_raw_zero_a_preserved() {
+    let a = 800_000_000_000_000u128;
+    for long in [true, false] {
+        let mut d = load("sol");
+        tg_haircut_side(&mut d, OLD_ENG, long, a, 0, 0);
+        let new = migrate_market_account_bytes(&d).expect("empty haircut side migrates");
+        assert_eq!(new_slot0_raw_and_floors(&new).unwrap(), expected_raw_and_floors(&d).unwrap());
+        let ((rl, rs), _) = new_slot0_raw_and_floors(&new).unwrap();
+        let (oa, _, _, _) = tg_side(long);
+        assert_eq!(if long { rl } else { rs }, 0, "long={long}: raw 0");
+        assert_eq!(u128_at(&new[NEW_ENG..], oa), Some(a), "long={long}: A preserved");
+        assert_eq!(kernel_side_adl_index(0, 0, a), Some(a), "kernel keeps the stored A at raw 0");
+        let mut parsed = new.clone();
+        let (_, g) = state::market_view_mut(&mut parsed).expect("514e416d view accepts it");
+        let got = if long { g.markets[0].engine.asset.a_long.get() } else { g.markets[0].engine.asset.a_short.get() };
+        assert_eq!(got, a, "long={long}: view A");
+    }
+}
+
+/// The copy layout of the four leg counters: with A = ADL_ONE (guard passes), write distinct values
+/// at old 321/329/353/361 and read them back from the migrated account through the 514e416d view
+/// as stored_pos_count_{long,short} / pending_obligation_count_{long,short}. This pins where the
+/// rewrite PUTS them; `tg_guard_reads_exactly_the_leg_counters` below pins what the guard READS.
+#[test]
+fn tg_guard_counter_offsets_match_the_engine_fields() {
+    let mut d = load("sol");
+    let (sl, ss, pl, ps) = (0x11u64, 0x22u64, 0x33u64, 0x44u64);
+    tg_put64(&mut d, OLD_ENG + 321, sl);
+    tg_put64(&mut d, OLD_ENG + 329, ss);
+    tg_put64(&mut d, OLD_ENG + 353, pl);
+    tg_put64(&mut d, OLD_ENG + 361, ps);
+    let new = migrate_market_account_bytes(&d).expect("unit-index fixture migrates");
+    // Raw: each counter moved by the 32 B raw-basis insert.
+    assert_eq!(
+        (tg_u64(&new, NEW_ENG + 353), tg_u64(&new, NEW_ENG + 361), tg_u64(&new, NEW_ENG + 385), tg_u64(&new, NEW_ENG + 393)),
+        (sl, ss, pl, ps)
+    );
+    // Field positions in the 514e416d asset struct (new layout = old + 32 B raw-basis insert).
+    use percolator::AssetStateV16Account as A;
+    assert_eq!(core::mem::offset_of!(A, stored_pos_count_long), 321 + 32);
+    assert_eq!(core::mem::offset_of!(A, stored_pos_count_short), 329 + 32);
+    assert_eq!(core::mem::offset_of!(A, pending_obligation_count_long), 353 + 32);
+    assert_eq!(core::mem::offset_of!(A, pending_obligation_count_short), 361 + 32);
+    // And through the view the program itself uses.
+    let mut parsed = new.clone();
+    let (_, g) = state::market_view_mut(&mut parsed).expect("514e416d view accepts the rewrite");
+    let a = &g.markets[0].engine.asset;
+    assert_eq!(
+        (
+            a.stored_pos_count_long.get(),
+            a.stored_pos_count_short.get(),
+            a.pending_obligation_count_long.get(),
+            a.pending_obligation_count_short.get()
+        ),
+        (sl, ss, pl, ps),
+        "guard offsets are the engine's stored/pending counters"
+    );
+}
+
+/// One bad side refuses the WHOLE account: a clean long side does not let a stranded short side
+/// through (and vice versa); no partial output exists to write.
+#[test]
+fn tg_one_bad_side_refuses_the_whole_account() {
+    let mut d = load("pump");
+    tg_haircut_side(&mut d, OLD_ENG, true, ADL_ONE / 3, 0, 0); // clean empty haircut long
+    tg_haircut_side(&mut d, OLD_ENG, false, ADL_ONE / 3, 0, 1); // short still has a pending obligation
+    assert_eq!(migrate_market_account_bytes(&d), Err(MigrateError::CannotPreserveAdlIndex));
+}
+
+/// The guard runs on EVERY engine slot, not only slot 0: a two-slot old account whose slot 1 holds
+/// a zero-OI haircut side with legs is refused; with slot 1 clean it migrates to two new slots.
+#[test]
+fn tg_guard_applies_to_every_slot_not_just_slot0() {
+    use percolator_prog::migrate_market_4107::{new_len_for_slots, OLD_SLOT_LEN};
+    let one = load("sol");
+    let mut two = one.clone();
+    two.extend_from_slice(&one[one.len() - OLD_SLOT_LEN..]);
+    let clean = migrate_market_account_bytes(&two).expect("two clean slots migrate");
+    assert_eq!(clean.len(), new_len_for_slots(2));
+
+    let eng1 = OLD_ENG + OLD_SLOT_LEN;
+    for long in [true, false] {
+        let mut bad = two.clone();
+        tg_haircut_side(&mut bad, eng1, long, ADL_ONE / 2, 1, 0);
+        assert_eq!(
+            migrate_market_account_bytes(&bad),
+            Err(MigrateError::CannotPreserveAdlIndex),
+            "slot 1 long={long}"
+        );
+        // slot 0 is untouched, so the slot-0-only helper still reads it as fine: the refusal
+        // comes from the per-slot loop.
+        assert!(expected_raw_and_floors(&bad).is_ok());
+    }
+}
+
+/// What the guard READS: on a zero-OI haircut side (A = ADL_ONE / 2) each of that side's two leg
+/// counters, set ALONE to 1, must refuse; and with both of them 0, non-zero values in the
+/// neighbouring old fields (stale_account_count_{long,short} at 337/345, the other side's
+/// counters) must NOT refuse. A guard reading a wrong offset fails one half or the other.
+#[test]
+fn tg_guard_reads_exactly_the_leg_counters() {
+    const STALE_LONG: usize = 337;
+    const STALE_SHORT: usize = 345;
+    for long in [true, false] {
+        let (_, _, own_stored, own_pending) = tg_side(long);
+        let (_, _, other_stored, other_pending) = tg_side(!long);
+        for (off, label) in [(own_stored, "stored"), (own_pending, "pending")] {
+            let mut d = load("sol");
+            tg_haircut_side(&mut d, OLD_ENG, long, ADL_ONE / 2, 0, 0);
+            tg_put64(&mut d, OLD_ENG + off, 1);
+            assert_eq!(
+                migrate_market_account_bytes(&d),
+                Err(MigrateError::CannotPreserveAdlIndex),
+                "long={long}: {label} counter alone must trip the guard"
+            );
+        }
+        let mut d = load("sol");
+        tg_haircut_side(&mut d, OLD_ENG, long, ADL_ONE / 2, 0, 0);
+        for decoy in [STALE_LONG, STALE_SHORT, other_stored, other_pending] {
+            tg_put64(&mut d, OLD_ENG + decoy, 7);
+        }
+        assert!(
+            migrate_market_account_bytes(&d).is_ok(),
+            "long={long}: neighbouring / other-side counters must not trip this side's guard"
+        );
+    }
+}
