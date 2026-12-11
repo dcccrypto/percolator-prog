@@ -3781,6 +3781,43 @@ fn beta_r7_rescue_bound_counts_the_pending_maintenance_fee() {
     assert!(close_canceled(&env, &a.portfolio), "cured");
 }
 
+/// Round 7 (base merge of #838): the HELD-flag form of tag 63 (`PushAuthMarkFlagged`) is
+/// classified like PushAuthMark (the exhaustive classifier refused to compile until it was), so
+/// the keeper's HELD pushes land on the gated build, with and without depth.
+#[test]
+fn beta_r7_held_auth_mark_push_passes_the_gate() {
+    let mut env = Env::gated();
+    env.push_auth_mark();
+    for (held, depth) in [(true, None), (false, None), (true, Some((0u8, 1_000_000u64)))] {
+        let (now_slot, observation_sequence, market_id) =
+            (env.slot(), env.seqs().oracle_observation + 1, env.market_id());
+        let (k, m) = (env.keeper.insecure_clone(), env.market);
+        let r = env.send(
+            ProgInstruction::PushAuthMarkFlagged {
+                asset_index: 0,
+                market_id,
+                now_slot,
+                mark_e6: PRICE,
+                observation_sequence,
+                depth,
+                held,
+            },
+            vec![AccountMeta::new(k.pubkey(), true), AccountMeta::new(m, false)],
+            &[&k],
+        );
+        if depth.is_none() {
+            r.expect("HELD-flag push on the gated build");
+        } else {
+            // The depth form needs a depth source set (tag 63 depth rules, not the gate's).
+            if let Err(e) = r {
+                for code in 141..=153 {
+                    assert!(!e.contains(&format!("Custom({code})")), "never a gate refusal: {e}");
+                }
+            }
+        }
+    }
+}
+
 /// Round 7 (council rc-prog832-r3 LOW 2, RC13): on a staged-mark market (EWMA_MARK; AUTH_MARK
 /// and Hybrid take the same crank path) a trade moves `mark_ewma_e6` without touching the pushed
 /// target, and the next crank stages it. The seed sets the mark to 0.5 as such a trade print

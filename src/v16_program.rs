@@ -54866,6 +54866,8 @@ pub mod processor {
             | I::ConfigureAuthMark { .. }
             | I::PushAuthMark { .. }
             | I::PushAuthMarkDepth { .. }
+            // #838 (D8): the HELD-flag form of tag 63; same signer, moves the same mark.
+            | I::PushAuthMarkFlagged { .. }
             | I::SetDepthSource { .. }
             | I::SetG9FeedAllowlist { .. }
             | I::ProposeG9FeedAllowlist { .. }
