@@ -54416,15 +54416,20 @@ pub mod processor {
 
     /// Round 5 (council rc-prog832-fresh finding 2, lead call RC5-2): the portfolio's capital and
     /// the MARGIN-RESCUE part a Deposit into it may carry: its initial-margin shortfall
-    /// (`beta_gate_v22::im_shortfall` over `im_requirement_hi`) when it holds a position, else 0.
-    /// Read from the pre-body state (the engine's deposit settles nothing first, so this is the
-    /// state the deposit lands on). A portfolio or market that does not read: 145.
+    /// (`beta_gate_v22::im_shortfall` over `im_requirement_hi` + `pending_charges_hi`) when it
+    /// holds a position, else 0. For a CureAndCancelClose (`cure`, round 7, council
+    /// rc-prog832-r3 LOW 1 / lead call RC13) the same shortfall is computed ALSO when the
+    /// portfolio is flat: the engine's cure check is `equity + deposit >= IM requirement`, and
+    /// the shortfall already counts `|min(pnl, 0)|` (>= the close residual) and the fee debt,
+    /// so the residual is not added again. Read from the pre-body state. A portfolio or market
+    /// that does not read: 145.
     #[cfg(feature = "beta-gate")]
     #[inline(never)]
     fn beta_topup_exempt(
         program_id: &Pubkey,
         market_ai: &AccountInfo<'_>,
         portfolio_ai: &AccountInfo<'_>,
+        cure: bool,
     ) -> Result<(u128, u128), ProgramError> {
         use crate::beta_gate_v22 as bg;
         if portfolio_ai.owner != program_id || market_ai.owner != program_id {
@@ -54433,23 +54438,37 @@ pub mod processor {
         let (capital, positioned) =
             state::portfolio_capital_and_positioned(&portfolio_ai.try_borrow_data()?)
                 .ok_or_else(beta_invalid)?;
-        if !positioned {
+        if !positioned && !cure {
             return Ok((capital, 0));
         }
-        // The latest PUSHED target of each asset (the wrapper's oracle profile: a keeper push
-        // lands there at once, the engine's target only at the next crank). The bound prices
-        // each leg at the highest of the engine's effective and target prices and this one, and
-        // adds the lag over the whole span highest - lowest (round 6, RC11-1).
-        let (pushed, max_market_slots) = {
+        // Per asset: the latest PUSHED target (the wrapper's oracle profile: a keeper push lands
+        // there at once, the engine's target only at the next crank) and, when the crank stages
+        // it as the next target (EWMA_MARK / AUTH_MARK / Hybrid), the trade-moved mark average
+        // (round 7, RC13 LOW 2). The bound prices each leg at the highest of these and the
+        // engine's effective and target prices, and adds the lag over the whole span.
+        let (marks, max_market_slots, fee_per_slot) = {
             let data = market_ai.try_borrow_data()?;
-            let (_, _, slots, _) = state::read_market_config_mode_and_capacity(&data)?;
-            let pushed: Vec<u64> = (0..slots)
-                .map(|i| state::read_asset_oracle_profile(&data, i).map_or(0, |p| p.oracle_target_price_e6))
+            let (cfg, _, slots, _) = state::read_market_config_mode_and_capacity(&data)?;
+            let mut prev_rate = 0u128;
+            let marks: Vec<(u64, u64)> = (0..slots)
+                .map(|i| match state::read_asset_oracle_profile(&data, i) {
+                    Ok(p) => {
+                        if i == 0 {
+                            prev_rate = p.maintenance_fee_previous_rate;
+                        }
+                        let staged = oracle_v16::profile_is_ewma_mark(&p)
+                            || oracle_v16::profile_is_auth_mark(&p)
+                            || oracle_v16::profile_is_hybrid(&p);
+                        (p.oracle_target_price_e6, if staged { p.mark_ewma_e6 } else { 0 })
+                    }
+                    Err(_) => (0, 0),
+                })
                 .collect();
-            (pushed, slots)
+            (marks, slots, core::cmp::max(cfg.maintenance_fee_per_slot, prev_rate))
         };
         let mut market_data = market_ai.try_borrow_mut_data()?;
         let (_, group) = state::market_view_mut(&mut market_data)?;
+        let now_slot = authenticated_market_slot_or_fallback_view(&group);
         let config = group
             .header
             .config
@@ -54472,17 +54491,30 @@ pub mod processor {
                 .ok_or_else(beta_invalid)?
                 .engine
                 .asset;
+            let (pushed, mark) = marks.get(leg.asset_index as usize).copied().unwrap_or((0, 0));
             legs.push(bg::TopUpLeg {
                 abs_q: leg.basis_pos_q.unsigned_abs(),
                 effective_price: a.effective_price.get(),
                 target_price: a.raw_oracle_target_price.get(),
                 // Round 6 (RC11-1): the push enters the span in either direction, so a push
                 // BELOW the engine target (adverse for a long) is no longer dropped.
-                pushed_price: pushed.get(leg.asset_index as usize).copied().unwrap_or(0),
+                pushed_price: pushed,
+                mark_price: mark,
+                // Round 7 (RC13 note 3): one accrual segment of funding + rent.
+                accrual_slots: now_slot
+                    .saturating_sub(a.slot_last.get())
+                    .min(config.max_accrual_dt_slots),
             });
         }
-        let req = bg::im_requirement_hi(&legs, config.initial_margin_bps, config.min_nonzero_im_req);
         let h = &portfolio.header;
+        let req = bg::im_requirement_hi(&legs, config.initial_margin_bps, config.min_nonzero_im_req)
+            .saturating_add(bg::pending_charges_hi(
+                &legs,
+                (config.max_abs_funding_e9_per_slot as u128)
+                    .saturating_add(config.rent_max_e9_per_slot as u128),
+                fee_per_slot,
+                now_slot.saturating_sub(h.last_fee_slot.get()),
+            ));
         Ok((
             capital,
             bg::im_shortfall(req, h.capital.get(), h.pnl.get(), h.fee_credits.get()),
@@ -54490,9 +54522,8 @@ pub mod processor {
     }
 
     /// The never-refused part of a money-in to `portfolio_ai`: a Deposit's IM shortfall
-    /// (`beta_topup_exempt`), or for a CureAndCancelClose (`cure`, round 6, council
-    /// rc-prog832-r2 finding 2 / RC11-2) the active close ledger's `residual_remaining` plus that
-    /// shortfall (`beta_gate_v22::cure_exempt`). A portfolio that does not read: 145.
+    /// (`beta_topup_exempt`), or for a CureAndCancelClose (`cure`) the same shortfall computed
+    /// also on a flat portfolio (round 7, RC13). A portfolio that does not read: 145.
     #[cfg(feature = "beta-gate")]
     #[inline(never)]
     fn beta_money_in_exempt(
@@ -54501,21 +54532,7 @@ pub mod processor {
         portfolio_ai: &AccountInfo<'_>,
         cure: bool,
     ) -> Result<(u128, u128), ProgramError> {
-        let (capital, im) = beta_topup_exempt(program_id, market_ai, portfolio_ai)?;
-        if !cure {
-            return Ok((capital, im));
-        }
-        let (_, _, slots, _) =
-            state::read_market_config_mode_and_capacity(&market_ai.try_borrow_data()?)?;
-        let mut data = portfolio_ai.try_borrow_mut_data()?;
-        let portfolio = state::portfolio_view_mut_for_market_slots(&mut data, slots)?;
-        let ledger = portfolio
-            .header
-            .close_progress
-            .try_to_runtime()
-            .map_err(|_| beta_invalid())?;
-        let residual = if ledger.active { ledger.residual_remaining } else { 0 };
-        Ok((capital, crate::beta_gate_v22::cure_exempt(residual, im)))
+        beta_topup_exempt(program_id, market_ai, portfolio_ai, cure)
     }
 
     /// Trader Deposit on a gated build: sync the target portfolio's slot, count the deposit

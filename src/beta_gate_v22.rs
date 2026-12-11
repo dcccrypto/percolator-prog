@@ -71,8 +71,11 @@
 //!   cannot be filled without parking real money. Round 3: a backing top-up (tag 24) buys a
 //!   withdrawable claim too, so it is allowlisted and market-capped the same way.
 //!   RescueDeposit (112) and insurance top-ups are exempt by decision (they add safety).
-//!   CureAndCancelClose (round 6, RC11-2) is a rescue only up to the close residual plus the
-//!   IM shortfall (`cure_exempt`); beyond it, judged like a Deposit.
+//!   CureAndCancelClose (round 6, RC11-2; round 7, RC13) is a rescue only up to the IM
+//!   shortfall the engine's cure check needs (`im_shortfall` over `im_requirement_hi` plus
+//!   `pending_charges_hi`), computed also when the portfolio is flat; beyond it, judged like a
+//!   Deposit. The close residual is NOT added: `im_shortfall` already counts `|min(pnl, 0)|`,
+//!   which the engine keeps at or above the residual.
 //! * **Margin rescue (round 5, council rc-prog832-fresh finding 2, lead call RC5-2).** Only the
 //!   part of a Deposit that brings a POSITIONED portfolio up to its initial margin
 //!   (`im_shortfall` of `im_requirement_hi`, an upper bound on the engine's requirement) is a
@@ -81,13 +84,16 @@
 //!   beyond it is new money, judged like any deposit (141 / 142 / 143 / 145). So the money in a
 //!   market is at most `market_tvl_cap_atoms` of non-rescue money plus rescue money that only
 //!   ever lifts positioned accounts to the gate's bound on their IM requirement: per leg
-//!   `|q| × (highest × IM + (highest − lowest))` over the effective / engine-target / pushed
-//!   prices, plus the settled losses and fee debt it covers, summed over the side OI the OI cap
+//!   `|q| × (highest × IM + (highest − lowest))` over the effective / engine-target / pushed /
+//!   EWMA-mark prices, plus one accrual segment of funding + band rent at the highest price and
+//!   the pending maintenance fee (`pending_charges_hi`, round 7), plus the settled losses and
+//!   fee debt it covers, summed over the side OI the OI cap
 //!   allows. The bound counts both directions of the span, so a rescue (counted with the
 //!   suffix, UNCOUNTED without it) can exceed the engine's real need by up to `|q| × span` plus
-//!   the IM on the span (residual R5-C13, round 6 wording). Residual: a loss not yet settled into
-//!   the account (no crank touched it since the move) is not seen; that trader can crank first,
-//!   or reduce / close (never refused).
+//!   the IM on the span (residual R5-C13, round 6 wording), plus favourable funding counted as
+//!   adverse. Residual: a loss, funding or rent beyond one accrual segment not yet settled into
+//!   the account (no crank touched it since) is not seen; that trader can crank first, or
+//!   reduce / close (never refused).
 //! * **Protocol reduce-only switch.** Gate flag `FLAG_REDUCE_ONLY`: every opening fill is
 //!   refused (144). The `admin` sets and clears it; the `guardian` can only SET it.
 //! * **Per-side OI cap (no admin step).** An opening fill may not grow an asset side's open
@@ -1111,19 +1117,29 @@ pub struct TopUpLeg {
     /// The latest keeper-pushed target in the wrapper's oracle profile (0 = none pushed). It
     /// lands at once; the engine's target only at the next crank, in EITHER direction.
     pub pushed_price: u64,
+    /// Round 7 (council rc-prog832-r3 LOW 2, lead call RC13): the profile's trade-driven mark
+    /// average `mark_ewma_e6` when the crank stages it as the next target (EWMA_MARK, AUTH_MARK,
+    /// Hybrid); 0 = none. A trade moves it without touching the pushed target.
+    pub mark_price: u64,
+    /// Round 7 (RC13 note 3): the asset's slots not yet accrued (`now - slot_last`), capped by
+    /// the caller at the engine's `max_accrual_dt_slots` (one accrual segment).
+    pub accrual_slots: u64,
 }
 
 impl TopUpLeg {
-    /// (lowest, highest) of the leg's effective, engine-target and pushed prices; a 0 push is
-    /// "none" and takes no part (round 6, council rc-prog832-r2 finding 1).
+    /// (lowest, highest) of the leg's effective, engine-target, pushed and (round 7) EWMA-mark
+    /// prices; a 0 push or mark is "none" and takes no part (round 6, council rc-prog832-r2
+    /// finding 1; round 7, rc-prog832-r3 LOW 2).
     pub fn price_span(&self) -> (u64, u64) {
         let (mut lo, mut hi) = (
             core::cmp::min(self.effective_price, self.target_price),
             core::cmp::max(self.effective_price, self.target_price),
         );
-        if self.pushed_price != 0 {
-            lo = core::cmp::min(lo, self.pushed_price);
-            hi = core::cmp::max(hi, self.pushed_price);
+        for p in [self.pushed_price, self.mark_price] {
+            if p != 0 {
+                lo = core::cmp::min(lo, p);
+                hi = core::cmp::max(hi, p);
+            }
         }
         (lo, hi)
     }
@@ -1187,12 +1203,37 @@ pub fn im_shortfall(im_req: u128, capital: u128, pnl: i128, fee_credits: i128) -
         .saturating_sub(capital)
 }
 
-/// The never-refused part of a CureAndCancelClose deposit (round 6, council rc-prog832-r2
-/// finding 2 / lead call RC11-2): the close ledger's `residual_remaining` (the loss the cure
-/// must cover) plus the portfolio's IM shortfall. Any deposit beyond it is new money, judged
-/// like any Deposit (141 / 142 / 143). Saturating.
-pub fn cure_exempt(residual_remaining: u128, im_shortfall: u128) -> u128 {
-    residual_remaining.saturating_add(im_shortfall)
+/// Round 7 (council rc-prog832-r3 note 3, lead call RC13): an UPPER bound on the charges the
+/// next refresh books before the engine judges the account: the maintenance fee for
+/// `fee_slots` (now − `last_fee_slot`) at `fee_per_slot` (the higher of the current and the
+/// checkpointed previous rate), plus per leg the funding and band rent of one accrual segment,
+/// `ceil(notional_hi × per_slot_e9 × accrual_slots / 1e9)` with `per_slot_e9` the engine's
+/// `max_abs_funding_e9_per_slot + rent_max_e9_per_slot` and `notional_hi` at the leg's highest
+/// span price. Saturating. Residual (documented): accrual beyond one segment
+/// (`max_accrual_dt_slots`) on an asset nobody cranked is not in the bound; crank first.
+pub fn pending_charges_hi(legs: &[TopUpLeg], per_slot_e9: u128, fee_per_slot: u128, fee_slots: u64) -> u128 {
+    let mut total = fee_per_slot.saturating_mul(fee_slots as u128);
+    for l in legs {
+        total = total.saturating_add(segment_charge_hi(l, per_slot_e9));
+    }
+    total
+}
+
+/// One leg's funding + rent over its unaccrued segment at the leg's highest span price, ceil'd;
+/// 0 when nothing accrues. Saturating.
+fn segment_charge_hi(l: &TopUpLeg, per_slot_e9: u128) -> u128 {
+    if l.abs_q == 0 || l.accrual_slots == 0 || per_slot_e9 == 0 {
+        return 0;
+    }
+    let (_, hi) = l.price_span();
+    let n = notional_ceil_sat(l.abs_q, hi);
+    match n
+        .checked_mul(per_slot_e9)
+        .and_then(|x| x.checked_mul(l.accrual_slots as u128))
+    {
+        Some(x) => x / 1_000_000_000 + u128::from(x % 1_000_000_000 != 0),
+        None => u128::MAX,
+    }
 }
 
 /// Admission of a trader Deposit of `amount` into `portfolio`, whose capital BEFORE the deposit
@@ -1670,15 +1711,22 @@ mod tests {
             let long = r() & 1 == 0;
             let (eff, tgt) = (r() % 1_000_000_000 + 1, r() % 1_000_000_000 + 1);
             let push = if r() % 3 == 0 { 0 } else { r() % 1_000_000_000 + 1 };
+            // Round 7 (RC13): an EWMA/AUTH/Hybrid leg also carries the trade-moved mark.
+            let mark = if r() % 2 == 0 { 0 } else { r() % 1_000_000_000 + 1 };
             let (bps, floor) = (1_000 + r() % 9_001, (r() % 1_000) as u128);
             let im = |p: u64| {
                 let n = ceil(q, p);
                 if n == 0 { 0 } else { core::cmp::max((n * bps as u128).div_ceil(10_000), floor) }
             };
             let adv = |from: u64, to: u64| if long { from.saturating_sub(to) } else { to.saturating_sub(from) };
-            let req = im_requirement_hi(&[TopUpLeg { abs_q: q, effective_price: eff, target_price: tgt, pushed_price: push }], bps, floor);
+            let req = im_requirement_hi(&[TopUpLeg { abs_q: q, effective_price: eff, target_price: tgt, pushed_price: push, mark_price: mark, accrual_slots: 0 }], bps, floor);
             assert!(req >= im(eff) + ceil(q, adv(eff, tgt)), "now");
-            let latest = if push == 0 { tgt } else { push };
+            // The next crank's target: the engine target, the push, or the staged mark.
+            let latest = match r() % 3 {
+                0 if push != 0 => push,
+                1 if mark != 0 => mark,
+                _ => tgt,
+            };
             let f = r() % 101;
             let eff2 = if latest >= eff { eff + (latest - eff) * f / 100 } else { eff - (eff - latest) * f / 100 };
             let need = im(eff2) + ceil(q, adv(eff2, latest)) + ceil(q, adv(eff, eff2));
@@ -1686,11 +1734,47 @@ mod tests {
         }
     }
 
+    /// Round 7 (RC13 note 3): 400k random legs; the pending-charge bound is at least the exact
+    /// (unrounded) fee for the window plus funding + rent over the segment at ANY price in the
+    /// leg's span (the price the next accrual can use), and exactly the fee when nothing accrues.
+    #[test]
+    fn pending_charges_cover_the_segment_randomised() {
+        let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut r = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for _ in 0..400_000 {
+            let l = TopUpLeg {
+                abs_q: (r() % 5_000_000_000) as u128,
+                effective_price: r() % 1_000_000_000 + 1,
+                target_price: r() % 1_000_000_000 + 1,
+                pushed_price: if r() % 3 == 0 { 0 } else { r() % 1_000_000_000 + 1 },
+                mark_price: if r() % 2 == 0 { 0 } else { r() % 1_000_000_000 + 1 },
+                accrual_slots: r() % 10_000,
+            };
+            let rate = (r() % 2_000_000) as u128;
+            let (fee, fee_slots) = ((r() % 11) as u128, r() % 10_000_000);
+            let c = pending_charges_hi(&[l], rate, fee, fee_slots);
+            let (lo, hi) = l.price_span();
+            let p = lo + (hi - lo) * (r() % 101) / 100;
+            let exact_e15 = l.abs_q * p as u128 * rate * l.accrual_slots as u128;
+            let fee_total = fee * fee_slots as u128;
+            assert!(c >= fee_total);
+            assert!((c - fee_total) * 1_000_000_000_000_000 >= exact_e15, "leg {l:?} rate {rate} p {p}");
+            if rate == 0 || l.accrual_slots == 0 || l.abs_q == 0 {
+                assert_eq!(c, fee_total);
+            }
+        }
+    }
+
     #[test]
     fn im_headroom_bounds_the_engine_requirement() {
         assert_eq!(POS_SCALE, percolator::POS_SCALE as u128, "pinned to the engine");
         // 5 base units at 1.0 (1e6), IM 10%: notional 5e6, requirement 5e5.
-        let l = TopUpLeg { abs_q: 5 * POS_SCALE, effective_price: 1_000_000, target_price: 1_000_000, pushed_price: 0 };
+        let l = TopUpLeg { abs_q: 5 * POS_SCALE, effective_price: 1_000_000, target_price: 1_000_000, ..Default::default() };
         assert_eq!(im_requirement_hi(&[l], 1_000, 0), 500_000);
         assert_eq!(im_requirement_hi(&[l], 1_000, 600_000), 600_000, "min_nonzero_im_req floor");
         assert_eq!(im_requirement_hi(&[TopUpLeg { abs_q: 0, ..l }], 1_000, 600_000), 0, "flat leg");
@@ -1708,14 +1792,27 @@ mod tests {
         assert_eq!(im_requirement_hi(&[hi], 1_000, 0), 1_500_000 + 10_000_000 + 1, "up push");
         // No push (0) takes no part.
         assert_eq!(im_requirement_hi(&[TopUpLeg { pushed_price: 0, ..up }], 1_000, 0), 1_000_000 + 5_000_000 + 1);
-        // Cure: residual plus the IM shortfall, saturating.
-        assert_eq!(cure_exempt(40, 2), 42);
-        assert_eq!(cure_exempt(u128::MAX, 1), u128::MAX);
+        // Round 7 (RC13 LOW 2): a trade-moved EWMA mark below effective = target (adverse for a
+        // long) is in the span. Red at bb66f112 (no mark field: the span was a point).
+        let ewma = TopUpLeg { mark_price: 400_000, ..l };
+        assert_eq!(ewma.price_span(), (400_000, 1_000_000));
+        assert_eq!(im_requirement_hi(&[ewma], 1_000, 0), 500_000 + 3_000_000 + 1, "ewma mark");
+        // Round 7 (RC13 note 3): pending charges. Fee 3/slot for 10 slots; 5 units at 1.0 with
+        // funding+rent 1e6 e9/slot (0.1%/slot) for 4 slots = 5e6 * 4e-3 = 20_000.
+        assert_eq!(pending_charges_hi(&[], 1_000_000, 3, 10), 30, "flat: the fee only");
+        let acc = TopUpLeg { accrual_slots: 4, ..l };
+        assert_eq!(pending_charges_hi(&[acc], 1_000_000, 3, 10), 30 + 20_000);
+        assert_eq!(pending_charges_hi(&[acc], 0, 0, 10), 0, "no rate, no fee");
+        assert_eq!(pending_charges_hi(&[TopUpLeg { accrual_slots: 0, ..acc }], 1_000_000, 0, 0), 0);
+        // Priced at the highest span price (the up push), ceil'd.
+        assert_eq!(pending_charges_hi(&[TopUpLeg { pushed_price: 2_000_000, ..acc }], 1_000_000, 0, 0), 40_000);
+        assert_eq!(pending_charges_hi(&[TopUpLeg { abs_q: 1, effective_price: 1, target_price: 1, accrual_slots: 1, ..Default::default() }], 1, 0, 0), 1);
         // Ceil, never floor.
-        assert_eq!(im_requirement_hi(&[TopUpLeg { abs_q: 1, effective_price: 1, target_price: 1, pushed_price: 0 }], 1, 0), 1);
+        assert_eq!(im_requirement_hi(&[TopUpLeg { abs_q: 1, effective_price: 1, target_price: 1, ..Default::default() }], 1, 0), 1);
         // Saturates instead of wrapping.
-        let big = TopUpLeg { abs_q: u128::MAX, effective_price: u64::MAX, target_price: 0, pushed_price: 0 };
+        let big = TopUpLeg { abs_q: u128::MAX, effective_price: u64::MAX, ..Default::default() };
         assert_eq!(im_requirement_hi(&[big, big], 10_000, 0), u128::MAX);
+        assert_eq!(pending_charges_hi(&[TopUpLeg { accrual_slots: u64::MAX, ..big }], u128::MAX, u128::MAX, u64::MAX), u128::MAX);
         // Shortfall: capital + min(pnl, 0) - |fee_credits| up to the requirement.
         assert_eq!(im_shortfall(500, 1_000, 0, 0), 0, "above IM");
         assert_eq!(im_shortfall(500, 1_000, 200, 0), 0);
@@ -2314,10 +2411,24 @@ mod kani_proofs {
     /// top is checked by the unit test `im_bound_covers_the_post_crank_need_randomised`.)
     #[kani::proof]
     fn kani_price_span_covers_any_move() {
-        let l = TopUpLeg { abs_q: 0, effective_price: kani::any(), target_price: kani::any(), pushed_price: kani::any() };
+        let l = TopUpLeg {
+            abs_q: 0,
+            effective_price: kani::any(),
+            target_price: kani::any(),
+            pushed_price: kani::any(),
+            mark_price: kani::any(),
+            accrual_slots: 0,
+        };
         let (lo, hi) = l.price_span();
         let eff = l.effective_price;
-        let latest = if l.pushed_price == 0 { l.target_price } else { l.pushed_price };
+        // Round 7 (RC13 LOW 2): the next crank stages the engine target, the push or the
+        // EWMA mark; each (when nonzero) is inside the span.
+        let pick: u8 = kani::any();
+        let latest = match pick {
+            0 if l.pushed_price != 0 => l.pushed_price,
+            1 if l.mark_price != 0 => l.mark_price,
+            _ => l.target_price,
+        };
         assert!(lo <= eff && eff <= hi && lo <= l.target_price && l.target_price <= hi);
         assert!(lo <= latest && latest <= hi);
         let eff2: u64 = kani::any();
@@ -2328,6 +2439,34 @@ mod kani_proofs {
         assert!(adverse(eff2, latest) as u128 + adverse(eff, eff2) as u128 <= (hi - lo) as u128);
         assert!(adverse(eff, l.target_price) <= hi - lo);
         kani::cover!(long && l.pushed_price != 0 && l.pushed_price < eff && eff == l.target_price && eff2 < eff);
+        kani::cover!(long && pick == 1 && l.mark_price != 0 && l.mark_price < eff && eff == l.target_price && eff2 < eff);
+    }
+
+    /// Kani stub for the ceil'd per-leg segment charge: any value (the division is checked by
+    /// the unit test `pending_charges_cover_the_segment_randomised`).
+    #[allow(dead_code)]
+    fn any_segment_charge(_l: &TopUpLeg, _per_slot_e9: u128) -> u128 {
+        kani::any()
+    }
+
+    /// Round 7 (council rc-prog832-r3 note 3, RC13), division-free part: the pending-charge
+    /// bound is the maintenance fee for the window (exactly, when no leg is priced) plus every
+    /// leg's segment charge, saturating: never below the fee, never below any one leg's charge.
+    /// The per-leg ceil'd funding + rent at the highest span price is stubbed here and checked
+    /// by the unit test `pending_charges_cover_the_segment_randomised` (a symbolic 128-bit
+    /// division does not finish in Kani, as in round 6).
+    #[kani::proof]
+    #[kani::stub(segment_charge_hi, any_segment_charge)]
+    fn kani_pending_charges_cover_the_fee() {
+        // A concrete window (a symbolic 128-bit product does not finish either); the rate is
+        // symbolic.
+        let (fee, fee_slots): (u64, u32) = (kani::any(), 1_000);
+        let fee_total = fee as u128 * fee_slots as u128;
+        assert!(pending_charges_hi(&[], kani::any(), fee as u128, fee_slots as u64) == fee_total);
+        let l = TopUpLeg::default();
+        let c = pending_charges_hi(&[l, l], kani::any(), fee as u128, fee_slots as u64);
+        assert!(c >= fee_total);
+        kani::cover!(fee_total > 0 && c > fee_total);
     }
 
     /// Round 5 (RC5-1): insurance in any amount is never user money; anything else in the

@@ -3435,13 +3435,17 @@ fn beta_r5_positioned_top_up_beyond_im_is_capped_like_any_deposit() {
 }
 
 /// The gate's IM shortfall of `portfolio` on the current market, recomputed from chain state
-/// with the same pure kernel the program uses.
+/// with the same pure kernels the program uses (round 7: the staged EWMA mark in the span and
+/// the pending fee / funding / rent; computed also for a flat portfolio, as a cure does).
 fn im_shortfall_of(env: &Env, portfolio: &Pubkey) -> u128 {
     let mut md = env.svm.get_account(&env.market).unwrap().data;
-    let pushed = |i: usize| state::read_asset_oracle_profile(&md, i).map_or(0, |p| p.oracle_target_price_e6);
-    let pushed: Vec<u64> = (0..4).map(pushed).collect();
+    let (wcfg, _, _, _) = state::read_market_config_mode_and_capacity(&md).unwrap();
+    let profiles: Vec<Option<state::AssetOracleProfileV16>> =
+        (0..4).map(|i| state::read_asset_oracle_profile(&md, i).ok()).collect();
+    let prev_rate = profiles[0].map_or(0, |p| p.maintenance_fee_previous_rate);
     let (_, g) = state::market_view_mut(&mut md).unwrap();
     let cfg = g.header.config.try_to_runtime_shape().unwrap();
+    let now = core::cmp::max(env.svm.get_sysvar::<Clock>().slot, g.header.current_slot.get());
     let p = state::read_portfolio(&env.svm.get_account(portfolio).unwrap().data).unwrap();
     let legs: Vec<bg::TopUpLeg> = p
         .legs
@@ -3449,15 +3453,30 @@ fn im_shortfall_of(env: &Env, portfolio: &Pubkey) -> u128 {
         .filter(|l| l.active)
         .map(|l| {
             let a = &g.markets[l.asset_index as usize].engine.asset;
+            let prof = profiles[l.asset_index as usize];
+            let staged = prof.map_or(false, |p| {
+                percolator_prog::oracle_v16::profile_is_ewma_mark(&p)
+                    || percolator_prog::oracle_v16::profile_is_auth_mark(&p)
+                    || percolator_prog::oracle_v16::profile_is_hybrid(&p)
+            });
             bg::TopUpLeg {
                 abs_q: l.basis_pos_q.unsigned_abs(),
                 effective_price: a.effective_price.get(),
                 target_price: a.raw_oracle_target_price.get(),
-                pushed_price: pushed[l.asset_index as usize],
+                pushed_price: prof.map_or(0, |p| p.oracle_target_price_e6),
+                mark_price: if staged { prof.unwrap().mark_ewma_e6 } else { 0 },
+                accrual_slots: now.saturating_sub(a.slot_last.get()).min(cfg.max_accrual_dt_slots),
             }
         })
         .collect();
-    let req = bg::im_requirement_hi(&legs, cfg.initial_margin_bps, cfg.min_nonzero_im_req);
+    let req = bg::im_requirement_hi(&legs, cfg.initial_margin_bps, cfg.min_nonzero_im_req).saturating_add(
+        bg::pending_charges_hi(
+            &legs,
+            cfg.max_abs_funding_e9_per_slot as u128 + cfg.rent_max_e9_per_slot as u128,
+            core::cmp::max(wcfg.maintenance_fee_per_slot, prev_rate),
+            now.saturating_sub(p.last_fee_slot),
+        ),
+    );
     bg::im_shortfall(req, p.capital, p.pnl, p.fee_credits)
 }
 
@@ -3543,6 +3562,12 @@ fn beta_r6_rescue_after_a_down_push_is_never_refused() {
 /// its market barrier — the state the engine's close machinery leaves before any progress (the
 /// same seed as `v16_wrapper_cure_and_cancel_close_uses_owner_deposit_before_support_is_consumed`).
 fn seed_cancellable_close(env: &mut Env, portfolio: &Pubkey, residual: u128) {
+    seed_cancellable_close_on(env, portfolio, residual, SideV16::Long)
+}
+
+/// `seed_cancellable_close` on the `domain_side` domain of asset 0 (an open leg on asset 0 must be
+/// on the OTHER side, as the engine's ledger check requires).
+fn seed_cancellable_close_on(env: &mut Env, portfolio: &Pubkey, residual: u128, domain_side: SideV16) {
     let m = env.market;
     let mut ma = env.svm.get_account(&m).unwrap();
     let mut pa = env.svm.get_account(portfolio).unwrap();
@@ -3555,14 +3580,14 @@ fn seed_cancellable_close(env: &mut Env, portfolio: &Pubkey, residual: u128) {
         close_id: 1,
         asset_index: 0,
         market_id: group.assets[0].market_id,
-        domain_side: SideV16::Long,
+        domain_side,
         gross_loss_at_close_start: residual,
         drift_reference_slot: 0,
         max_close_slot: u64::MAX,
         residual_remaining: residual,
         ..percolator::CloseProgressLedgerV16::EMPTY
     };
-    group.pending_domain_loss_barriers[0] = 1;
+    group.pending_domain_loss_barriers[if domain_side == SideV16::Long { 0 } else { 1 }] = 1;
     state::write_market(&mut ma.data, &cfg, &group).unwrap();
     state::write_portfolio(&mut pa.data, &acct).unwrap();
     env.svm.set_account(m, ma).unwrap();
@@ -3606,10 +3631,14 @@ fn close_canceled(env: &Env, portfolio: &Pubkey) -> bool {
 fn beta_r6_cure_deposit_beyond_residual_is_capped_like_any_deposit() {
     const R: u128 = 1_000;
     let mut env = Env::gated();
-    let a = env.trader();
-    env.allow(&a.kp.pubkey(), 1, DEPOSIT); // wallet cap full
+    let a = env.trader_without_deposit();
+    env.allow(&a.kp.pubkey(), 1, 1); // one atom of wallet room
+    // Round 7 (RC13): a real bankrupt close: capital 0, pnl = -R, a close for R. Flat, so the
+    // engine's cure needs exactly R (IM 0, no fee).
+    seed_loss(&mut env, &a.portfolio, 0, -(R as i128), 0);
     seed_cancellable_close(&mut env, &a.portfolio, R);
-    assert_err(&cure(&mut env, &a, R + 1), E_WALLET_CAP, "one atom beyond the residual, cap full");
+    assert_eq!(im_shortfall_of(&env, &a.portfolio), R, "flat, no fee: exempt = R");
+    assert_err(&cure(&mut env, &a, R + 2), E_WALLET_CAP, "two atoms beyond the residual, one of room");
     assert_err(&cure_with(&mut env, &a, R + 1, vec![]), E_GATE_INVALID, "beyond, no suffix");
     env.allow(&a.kp.pubkey(), 0, DEPOSIT);
     assert_err(&cure(&mut env, &a, R + 1), E_NOT_ALLOWLISTED, "beyond, delisted");
@@ -3620,24 +3649,172 @@ fn beta_r6_cure_deposit_beyond_residual_is_capped_like_any_deposit() {
     assert_err(&cure(&mut env, &a, R + 1), E_MARKET_CAP, "beyond, market full");
     assert!(!close_canceled(&env, &a.portfolio), "nothing landed");
     // The residual itself: delisted, wallet cap full, market cap full, no suffix: admitted.
-    env.allow(&a.kp.pubkey(), 0, DEPOSIT);
+    env.allow(&a.kp.pubkey(), 0, 1);
     let g = env.guardian.insecure_clone();
     env.reduce_only_on_as(&g).unwrap();
     cure_with(&mut env, &a, R, vec![]).expect("cure of the residual, every gate shut, no suffix");
     assert!(close_canceled(&env, &a.portfolio));
-    // The same with the suffix (the SDK's normal form).
+    // The same with the suffix (the SDK's normal form), after the same loss again.
+    seed_loss(&mut env, &a.portfolio, 0, -(R as i128), 0);
     seed_cancellable_close(&mut env, &a.portfolio, R);
     cure(&mut env, &a, R).expect("cure of the residual, every gate shut, with the suffix");
     assert!(close_canceled(&env, &a.portfolio));
     // With room, a cure beyond the residual is an ordinary counted deposit.
+    seed_loss(&mut env, &a.portfolio, 0, -(R as i128), 0);
     seed_cancellable_close(&mut env, &a.portfolio, R);
     env.allow(&a.kp.pubkey(), 1, 2 * DEPOSIT);
     l.market_cap += 10 * R;
     env.set_limits(l);
-    let before = env.entry(&a.kp.pubkey()).unwrap().deposited_atoms;
     let cu = cure(&mut env, &a, R + 5).expect("within both caps");
     println!("R6 CU gated cure = {cu}");
-    assert_eq!(env.entry(&a.kp.pubkey()).unwrap().deposited_atoms, before + R + 5, "counted");
+    // The slot was synced down to the portfolio's capital (0) first, then the whole cure counted.
+    assert_eq!(env.entry(&a.kp.pubkey()).unwrap().deposited_atoms, R + 5, "counted");
+}
+
+/// The state a bankrupt close leaves on `portfolio`: `capital` (the loss already took the rest),
+/// `pnl` and `fee_credits`. The market's `c_tot` and negative-pnl count follow, so the market
+/// stays consistent (the vault keeps the tokens: a surplus, as after a socialised loss).
+fn seed_loss(env: &mut Env, portfolio: &Pubkey, capital: u128, pnl: i128, fee_credits: i128) {
+    let m = env.market;
+    let mut ma = env.svm.get_account(&m).unwrap();
+    let mut pa = env.svm.get_account(portfolio).unwrap();
+    let (cfg, mut group) = state::read_market(&ma.data).unwrap();
+    let mut acct = state::read_portfolio(&pa.data).unwrap();
+    group.c_tot = group.c_tot - acct.capital + capital;
+    if acct.pnl >= 0 && pnl < 0 {
+        group.negative_pnl_account_count += 1;
+    } else if acct.pnl < 0 && pnl >= 0 {
+        group.negative_pnl_account_count -= 1;
+    }
+    acct.capital = capital;
+    acct.pnl = pnl;
+    acct.fee_credits = fee_credits;
+    state::write_market(&mut ma.data, &cfg, &group).unwrap();
+    state::write_portfolio(&mut pa.data, &acct).unwrap();
+    env.svm.set_account(m, ma).unwrap();
+    env.svm.set_account(*portfolio, pa).unwrap();
+}
+
+/// Delisted, wallet / market cap full, reduce-only on: every gate shut.
+fn shut_every_gate(env: &mut Env, t: &Trader) {
+    let vault_now = env.token(&env.vault.clone()) as u128;
+    let mut l = env.current_limits();
+    l.market_cap = vault_now;
+    env.set_limits(l);
+    env.allow(&t.kp.pubkey(), 0, 1);
+    let g = env.guardian.insecure_clone();
+    env.reduce_only_on_as(&g).unwrap();
+}
+
+/// Round 7 (council rc-prog832-r3 LOW 1, lead call RC13): on a POSITIONED account the cure's
+/// exempt part is the IM shortfall only; the close residual is not added on top (the shortfall
+/// already counts |pnl| >= residual). Long 50 at 1.0, then capital 0 and pnl = -R (R = 3.0)
+/// with a close for R: the engine needs R + IM = 8.0 (+ bound extras), not 2R + IM. One atom past it is new money (141 when
+/// delisted); exactly it is admitted with every gate shut and cures the close.
+/// Red on bb66f112 (exempt = R + shortfall: the shortfall + 1 cure passed the gate).
+#[test]
+fn beta_r7_cure_on_an_open_leg_is_exempt_only_to_the_im_shortfall() {
+    const R: u128 = 3_000_000;
+    let mut env = Env::gated();
+    let lp = env.lp();
+    let a = env.trader_without_deposit();
+    env.deposit(&a.kp, a.portfolio, 6_000_000).expect("A funds 6.0");
+    env.push_auth_mark();
+    env.open(&a, &lp, 50 * Q).expect("A long 50 at 1.0 (IM 5.0)");
+    // The bankrupt close of another leg took the capital: capital 0, pnl = -R, a close for R
+    // on the short domain (the open long stays).
+    seed_loss(&mut env, &a.portfolio, 0, -(R as i128), 0);
+    seed_cancellable_close_on(&mut env, &a.portfolio, R, SideV16::Short);
+    let short = im_shortfall_of(&env, &a.portfolio);
+    println!("R7 open-leg cure shortfall = {short} (residual {R})");
+    assert!(short >= 8_000_000 && short < 8_000_000 + R, "IM 5.0 + loss 3.0 (+ extras), not + R again: {short}");
+    shut_every_gate(&mut env, &a);
+    assert_err(&cure(&mut env, &a, short + 1), E_NOT_ALLOWLISTED, "one atom past the shortfall");
+    assert_err(&cure(&mut env, &a, short + R), E_NOT_ALLOWLISTED, "the old residual + shortfall");
+    assert!(!close_canceled(&env, &a.portfolio), "nothing landed");
+    let cu = cure(&mut env, &a, short).expect("the cure the engine needs, every gate shut");
+    println!("R7 CU open-leg cure = {cu}");
+    assert!(close_canceled(&env, &a.portfolio), "cured");
+}
+
+/// Round 7 (council rc-prog832-r3 LOW 1 reverse edge, RC13): a FLAT bankrupt account with fee
+/// debt F needs R + F to cure; all of it is exempt (the shortfall is computed also when flat).
+/// Red on bb66f112 (flat: exempt = R only, the F part refused 141 at a delisted wallet).
+#[test]
+fn beta_r7_flat_cure_with_fee_debt_is_never_refused() {
+    const R: u128 = 1_000;
+    const F: u128 = 300;
+    let mut env = Env::gated();
+    let a = env.trader_without_deposit();
+    seed_loss(&mut env, &a.portfolio, 0, -(R as i128), -(F as i128));
+    seed_cancellable_close(&mut env, &a.portfolio, R);
+    let need = im_shortfall_of(&env, &a.portfolio);
+    println!("R7 flat fee-debt cure shortfall = {need}");
+    assert!(need >= R + F, "loss + fee debt: {need}");
+    shut_every_gate(&mut env, &a);
+    assert_err(&cure(&mut env, &a, need + 1), E_NOT_ALLOWLISTED, "one atom past it");
+    cure_with(&mut env, &a, need, vec![]).expect("R + F, every gate shut, no suffix");
+    assert!(close_canceled(&env, &a.portfolio), "cured");
+}
+
+/// Round 7 (council rc-prog832-r3 note 3, RC13): the rescue bound carries the maintenance fee
+/// pending since the account's last fee slot (and one accrual segment of funding + rent on its
+/// legs). Fee 10/slot, 1,000 slots unbilled: a flat bankrupt account's cure of R + 10,000 is
+/// never refused with every gate shut; one atom more is new money.
+/// Red on bb66f112 (exempt = R: the fee part refused 141).
+#[test]
+fn beta_r7_rescue_bound_counts_the_pending_maintenance_fee() {
+    const R: u128 = 1_000;
+    let mut env = Env::gated();
+    env.set_maintenance_fee(bg::BUILD_MAX_MAINTENANCE_FEE_PER_SLOT).expect("10/slot before any trade");
+    let a = env.trader_without_deposit();
+    seed_loss(&mut env, &a.portfolio, 0, -(R as i128), 0);
+    seed_cancellable_close(&mut env, &a.portfolio, R);
+    let s0 = env.slot();
+    env.warp(s0 + 1_000);
+    let need = im_shortfall_of(&env, &a.portfolio);
+    println!("R7 pending-fee cure shortfall = {need}");
+    assert!(need >= R + 10 * 1_000, "loss + 1,000 slots of fee: {need}");
+    shut_every_gate(&mut env, &a);
+    assert_err(&cure(&mut env, &a, need + 1), E_NOT_ALLOWLISTED, "one atom past it");
+    cure_with(&mut env, &a, need, vec![]).expect("R + the pending fee, every gate shut, no suffix");
+    assert!(close_canceled(&env, &a.portfolio), "cured");
+}
+
+/// Round 7 (council rc-prog832-r3 LOW 2, RC13): on a staged-mark market (EWMA_MARK; AUTH_MARK
+/// and Hybrid take the same crank path) a trade moves `mark_ewma_e6` without touching the pushed
+/// target, and the next crank stages it. The seed sets the mark to 0.5 as such a trade print
+/// would: long 50 at 1.0 with 6.0 then needs loss 25.0 + IM 2.5 = 27.5 of equity, a 21.5 rescue,
+/// never refused with every gate shut. Red on bb66f112 (the span ignored the mark: 141).
+#[test]
+fn beta_r7_rescue_after_an_ewma_mark_move_is_never_refused() {
+    let mut env = Env::gated();
+    let lp = env.lp();
+    let a = env.trader_without_deposit();
+    env.deposit(&a.kp, a.portfolio, 6_000_000).expect("A funds 6.0");
+    env.push_auth_mark();
+    env.open(&a, &lp, 50 * Q).expect("A long 50 at 1.0 (IM 5.0)");
+    assert_eq!(im_shortfall_of(&env, &a.portfolio), 0, "A is above IM");
+    let m = env.market;
+    let mut ma = env.svm.get_account(&m).unwrap();
+    let mut prof = state::read_asset_oracle_profile(&ma.data, 0).unwrap();
+    assert_ne!(prof.oracle_target_price_e6, PRICE / 2);
+    // The asset as an EWMA_MARK market (mode 2) whose trade-moved average sits at 0.5 while
+    // the pushed / engine target stays 1.0 (AUTH_MARK keeps the two equal by construction).
+    prof.oracle_mode = 2;
+    prof.mark_ewma_halflife_slots = 1;
+    prof.mark_ewma_e6 = PRICE / 2;
+    state::write_asset_oracle_profile(&mut ma.data, 0, &prof).unwrap();
+    env.svm.set_account(m, ma).unwrap();
+    let short = im_shortfall_of(&env, &a.portfolio);
+    println!("R7 IM shortfall after an EWMA mark move = {short}");
+    assert!(short >= 21_500_000, "the bound covers the staged mark: {short}");
+    shut_every_gate(&mut env, &a);
+    assert_err(&env.deposit(&a.kp, a.portfolio, short + 1), E_NOT_ALLOWLISTED, "beyond the shortfall");
+    let cu = env
+        .deposit(&a.kp, a.portfolio, 21_500_000)
+        .expect("the post-crank rescue, every gate shut");
+    println!("R7 CU rescue after an EWMA mark move = {cu}");
 }
 
 fn fee_split_ix(env: &Env, creator: u16, lp: u16, ins: u16) -> (ProgInstruction, Vec<AccountMeta>) {

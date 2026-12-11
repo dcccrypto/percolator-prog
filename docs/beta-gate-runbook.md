@@ -31,11 +31,16 @@ top; round 5 moved it in from the out-of-repo `dev-gate-abi.md`). Written by sea
   brings a positioned account up to its initial margin) is never refused either; any amount
   beyond that is new money and needs the suffix, the allowlist and room under both caps.
   Round 6: the margin bound prices each leg over the whole span of effective / engine-target /
-  keeper-pushed prices, so a keeper push in EITHER direction is covered. A CureAndCancelClose
-  deposit is a rescue up to the close residual plus the IM shortfall, and new money beyond it.
+  keeper-pushed prices, so a keeper push in EITHER direction is covered. Round 7: the span also
+  takes the staged EWMA mark (a trade moves it), and the bound adds the pending maintenance fee
+  and one accrual segment of funding + rent. A CureAndCancelClose deposit is a rescue up to the
+  account's IM shortfall (computed also when flat; the close residual is inside it, not added
+  again), and new money beyond it.
 - Known residuals (accepted for the beta, RC11-3): a rescue sent without the suffix is not
   counted in the wallet's entry and can exceed the engine's real need by up to the price span
-  times the position; one atom of user capital keeps a market out of EVICT (its bond stays held
+  times the position plus one accrual segment of funding + rent counted as adverse; a loss or
+  accrual beyond one segment on an asset nobody cranked is not in the bound (crank first); one
+  atom of user capital keeps a market out of EVICT (its bond stays held
   and RELEASE still applies once it resolves).
 
 ## 1. Bootstrap (fresh program ID)
