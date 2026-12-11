@@ -1792,10 +1792,12 @@ fn job1_d6_liquidation_during_a_hold_is_allowed() {
     assert_eq!(w.env.pos(w.b_short), -10 * Q, "fixture: B is short 10");
     assert_eq!(w.env.pos(w.a), 5 * Q, "fixture: A is long 5");
     // The keeper pushes the pump's first band edge ONCE (D6), then withholds. maintenance_margin_bps is
-    // 100%, so B (short 10, deposit 1e9) is unhealthy once the mark passes ~50.5x.
+    // 100%, so B (short 10, deposit 1e9) is unhealthy once the mark passes ~50.5x and bankrupt past
+    // ~100x. S1(a) (engine 74d0e1b port): with no bound vault LP to match, a solvent B at unit A is no
+    // longer liquidated (22), so the edge is 150x and the hold liquidates a bankrupt B.
     let s = w.env.slot() + 20;
     w.env.warp(s);
-    w.env.push_auth_mark(60 * PRICE).expect("the pushed clamp edge");
+    w.env.push_auth_mark(150 * PRICE).expect("the pushed clamp edge");
     let last = w.env.last_good_oracle_slot();
     // The hold: no push for 400 slots, well past the 150-slot open bound.
     w.env.warp(last + 400);
@@ -2195,9 +2197,10 @@ fn j1_d8_liquidation_runs_during_a_held_run() {
     w.env.warp(s0);
     w.env.push_auth_mark(PRICE).expect("last unheld push");
     let unheld = w.env.last_good_oracle_slot();
-    // HELD edges climbing 1x -> 60x, one every 11 slots (each a NEW edge), well past the bound.
+    // HELD edges climbing 1x -> 151x, one every 11 slots (each a NEW edge), well past the bound. The
+    // top edges make B bankrupt: S1(a) refuses a solvent liquidation at unit A with no bound vault LP.
     let mut s = s0;
-    for k in 1..=30u64 {
+    for k in 1..=75u64 {
         s += 11;
         w.env.warp(s);
         w.env.push_auth_mark_held(PRICE * (1 + 2 * k)).expect("HELD edge");

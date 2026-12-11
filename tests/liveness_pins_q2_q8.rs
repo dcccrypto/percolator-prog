@@ -58,15 +58,28 @@ fn engine_liquidate_body() -> String {
     // bigtest F2 (engine fix/v22-eng-liq-adl-latch): `liquidate_account_not_atomic` is now a one-line delegate to
     // `liquidate_account_inner_not_atomic` (shared with the vault-LP-counterparty entry), which holds the body and
     // every refusal. Census that body when it exists; an older engine still has the body in the public fn.
+    let body_of = |start: usize| {
+        let end = (start + 1..lines.len())
+            .find(|&i| lines[i] == "    }")
+            .expect("function end");
+        lines[start..=end].join("\n")
+    };
     let start = lines
         .iter()
         .position(|l| l.contains("fn liquidate_account_inner_not_atomic("))
         .or_else(|| lines.iter().position(|l| l.contains("pub fn liquidate_account_not_atomic(")))
         .expect("engine liquidate_account_not_atomic (or its inner body) must exist");
-    let end = (start + 1..lines.len())
-        .find(|&i| lines[i] == "    }")
-        .expect("function end");
-    lines[start..=end].join("\n")
+    let mut body = body_of(start);
+    // engine #431 RC14 7 (9460c40b): the close half of the inner body moved unchanged into
+    // `liquidate_account_close_not_atomic`, wrapped by the refused-plan fingerprint. Census both.
+    if let Some(close) = lines
+        .iter()
+        .position(|l| l.contains("fn liquidate_account_close_not_atomic("))
+    {
+        body.push('\n');
+        body.push_str(&body_of(close));
+    }
+    body
 }
 
 fn tokens_after(body: &str, prefix: &str, then: Option<char>) -> Vec<String> {
@@ -160,6 +173,12 @@ fn q8_engine_liquidation_refusal_surface_is_pinned() {
             "declare_permissionless_recovery",
             "domain_asset_side",
             "insurance_domain_index",
+            // engine #431 RC14 7 (9460c40b), reviewed against `f1_follow_on_wanted` 2026-12-11: the close
+            // half of the inner body moved unchanged into `liquidate_account_close_not_atomic` (censused
+            // above, explicit-error set unchanged). `s1a_refusal_fingerprint` is READ-ONLY and refuses only
+            // InvalidLeg (structural leg decode, pinned above); a refusal that moved money now answers
+            // InvalidLeg instead of NonProgress, which reverts, so the follow-on screen needs no new input.
+            "liquidate_account_close_not_atomic",
             "liquidation_residual_exceeds_single_step_capacity",
             "mark_bankruptcy_hlock_event",
             // engine #431 S1(a): read-only predicate shared with `try_reduce_position_matched`; never errors.
@@ -187,6 +206,7 @@ fn q8_engine_liquidation_refusal_surface_is_pinned() {
             // engine #431 S1(a): read-only per-leg shortfall predicate (pre-fee state); refuses only on a
             // corrupt lock/provenance byte (structural).
             "s1a_closed_leg_own_shortfall",
+            "s1a_refusal_fingerprint",
             "set_account_pnl",
             "settle_negative_pnl_from_principal_core_not_atomic",
             "try_clear_bankruptcy_hlock_if_healthy",
