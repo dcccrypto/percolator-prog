@@ -8179,4 +8179,66 @@ fn sync_lean_f55ecf6_hybrid_entry_ahead_of_uncranked_recovery() {
     }
 }
 
+/// U11 variant (Fable verifier, 19:33 11 Dec): no prior draw needed. The vault LP is in deficit at
+/// the committed price and the Pyth feed has already moved back favourably, uncranked. A deposit
+/// that passes the LP WRITABLE draws the deficit at the stale committed price and buys at the cut C
+/// in the same instruction. Returns (tag 75 result of that first deposit, the original senior's
+/// value after a later crank and a booking deposit).
+fn u11v_world(crank_first: bool) -> (Result<Vec<String>, String>, u128) {
+    let (mut env, lp, d0) = p2b_world(Params { hybrid: true, move_bps: 950, ..Params::default() }, 10_000, 2_000);
+    let t = env.new_trader(5_000 * U);
+    env.trade(&t, &lp, 1_000 * UQ).expect("open 1");
+    env.svm.expire_blockhash();
+    env.trade(&t, &lp, 900 * UQ).expect("open 2");
+    let errs = env.hybrid_move(2_500_000, &[t.portfolio]);
+    assert!(errs.is_empty(), "adverse move: {errs:?}");
+    env.slot += 1;
+    env.svm.warp_to_slot(env.slot);
+    env.write_feed(2_500_000);
+    env.crank(t.portfolio).expect("trader crank at the top");
+    assert_eq!(env.vlp().senior_draw_outstanding_atoms, 0, "vacuity: no draw before the raced deposit");
+    // the feed moves back favourably; nobody has cranked it
+    env.slot += 1;
+    env.svm.warp_to_slot(env.slot);
+    env.write_feed(F55H_STEP_PX);
+    let dep = |env: &mut Env, d: &Depositor| {
+        let mut accts = env.deposit_accounts(d, Some(lp.portfolio));
+        let n = accts.len();
+        accts[n - 1] = AccountMeta::new(lp.portfolio, false);
+        let kp = d.kp.insecure_clone();
+        let r = env.f55h_send_logs(ProgInstruction::DepositToLpVault { amount: (100 * U) as u128, domain: DOMAIN }, accts, &[&kp]);
+        if r.is_ok() {
+            env.paid_in += (100 * U) as u128;
+        }
+        r
+    };
+    if crank_first {
+        env.f55h_crank_logs(lp.portfolio).expect("LP crank with the feed");
+    }
+    let s2 = env.new_depositor();
+    let first = dep(&mut env, &s2);
+    if !crank_first {
+        env.f55h_crank_logs(lp.portfolio).expect("LP crank after the raced deposit");
+    }
+    let s3 = env.new_depositor();
+    dep(&mut env, &s3).expect("booking deposit after the crank");
+    env.assert_conserved("u11v");
+    let (c, s) = (env.vlp().senior_claim_atoms, env.registry_state().total_lp_shares_outstanding);
+    (first, env.lp_shares(&d0) * c / s)
+}
+
+#[test]
+fn sync_lean_f55ecf6_hybrid_writable_draw_and_deposit_ahead_of_crank_refused() {
+    let (a, senior_a) = u11v_world(true);
+    assert!(a.is_ok(), "crank-first writable deposit is accepted: {a:?}");
+    let (b, senior_b) = u11v_world(false);
+    eprintln!("U11V crank-first senior value {senior_a}; ahead-of-crank result {b:?} senior value {senior_b}");
+    assert!(
+        matches!(&b, Err(e) if e.starts_with("Custom(85)")),
+        "a deposit passing the LP writable ahead of the crank must be refused 85 (it draws at the stale \
+         committed price and buys at the cut C): {b:?}"
+    );
+    assert_eq!(senior_b, senior_a, "the original senior loses nothing to deposit-before-crank ordering");
+}
+
 mod exit_cap_accts;
