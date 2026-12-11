@@ -33,6 +33,15 @@ medium = []
 # percolator-stake has NO mainnet deployment, so a default (non-devnet) build has
 # no pinned id and tag 87 fails closed with `StakeProgramNotPinned`.
 devnet = []
+# v22dev item 5 (dev-gate, 2026-12-08; fix832 rework): the BETA GATE build
+# (`src/beta_gate_v22.rs`). Market creation stays PERMISSIONLESS (no admin check on any
+# InitMarket form); the launch rules bound what a creator can set (fronting off, leverage,
+# collateral mint, market counts, allowed oracle at the first open, per-side OI). Trader
+# deposits need an allowlist entry and fit the per-wallet cap; every money-in that buys a claim
+# fits the per-market TVL cap; every OPENING fill needs an allowlist entry; the protocol
+# reduce-only switch refuses every opening fill. Exits are never gated. DEVNET ONLY: built
+# `--features devnet,beta-gate` (a compile_error refuses `beta-gate` without `devnet`).
+beta-gate = []
 # v2.2 item 4: the MAINNET program-id pin. Pins the mainnet stake id and the mainnet wrapper id
 # TOGETHER (src/mainnet_ids.rs; a build-time assertion refuses placeholders), un-fail-closes tags 87
 # and 116, and makes the entrypoint refuse any other program id. Mutually exclusive with `devnet`.
