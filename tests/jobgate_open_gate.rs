@@ -3592,7 +3592,8 @@ fn lp_withdraw_sandwich(pool_fee_bps: u64, phi_bps: u128, use_live_cap: bool) ->
     }
     assert_eq!(s.env.eff_price(), target, "[{label}] mark caught up");
     s.tick();
-    let r = s.env.trade_with_tail(&att, &lp, -filled, &[]);
+    // longtail LT-1: the close carries the spot proof
+    let r = s.env.trade_with_tail(&att, &lp, -filled, &s.env.proof(&pool));
     assert!(r.is_ok(), "[{label}] close: {}", err_string(&r));
     s.tick();
     let perp_delta = s.env.equity_of(att.portfolio) - before;
@@ -3803,7 +3804,8 @@ fn r4_d10_open_refused_net_base_below_band_matcher_and_util_fee_ignored() {
     let r = s.env.trade_with_tail(&t, &lp, q, &s.env.proof(&pool));
     expect_refused(&s.env, &r, C_REFUSED_UNAVAILABLE, &t, 0, "net base 0 < 30: open refused 162 (matcher + util charge not counted)");
     s.tick();
-    let r = s.env.trade_with_tail(&holder, &lp, -q, &[]);
+    // longtail LT-1: a user close on a pinned asset carries the spot proof
+    let r = s.env.trade_with_tail(&holder, &lp, -q, &s.env.proof(&pool));
     expect_fills(&s.env, &r, &holder, q, -q, "holder close at net base 0 fills (exits never refused)");
 }
 
@@ -3883,7 +3885,9 @@ fn r3_matcher_exit_fills_with_zero_offband_caps() {
     let r = s.env.trade_with_tail(&t, &lp, q, &s.env.proof(&pool));
     println!("R3_ZEROCAPS open at caps (0,0): {} position {}", err_string(&r), s.env.position(t.portfolio));
     assert_eq!(s.env.position(t.portfolio), q, "an open at a 0 depth cap does not grow the position (refused or a 0 fill)");
-    let r = s.env.trade_with_tail(&t, &lp, -q, &[]);
+    // longtail LT-1: an exit on the pinned asset carries the spot proof (162 without it); the proof, not the
+    // matcher caps, is what this exit adds, and the pool is at the mark so the exit fills.
+    let r = s.env.trade_with_tail(&t, &lp, -q, &s.env.proof(&pool));
     expect_fills(&s.env, &r, &t, q, -q, "matcher exit at off-band caps (0, 0)");
 }
 
@@ -3916,11 +3920,13 @@ fn r4_cu_pin_open_close_paired() {
     };
     println!("R4_CU open cu={} result={} ({how})", s.env.last_cu, err_string(&r));
     s.tick();
-    let r = s.env.trade_with_tail(&t, &lp, -q / 2, &[]);
+    // longtail LT-1: reduces / closes carry the proof when the binary has the gate
+    let tail = if how == "with proof" { s.env.proof(&pool) } else { Vec::new() };
+    let r = s.env.trade_with_tail(&t, &lp, -q / 2, &tail);
     println!("R4_CU reduce cu={} result={}", s.env.last_cu, err_string(&r));
     s.tick();
     let rest = -s.env.position(t.portfolio);
-    let r = s.env.trade_with_tail(&t, &lp, rest, &[]);
+    let r = s.env.trade_with_tail(&t, &lp, rest, &tail);
     println!("R4_CU close cu={} result={}", s.env.last_cu, err_string(&r));
     assert_eq!(s.env.position(t.portfolio), 0, "script closed the position");
 }
@@ -4017,7 +4023,8 @@ fn r5_d13_open_refused_net_of_insurance() {
     let r = s.env.trade_with_tail(&t, &lp, q, &s.env.proof(&pool));
     expect_refused(&s.env, &r, C_REFUSED_UNAVAILABLE, &t, 0, "insurance 4800 (net 18.2 < 30): open refused 162");
     s.tick();
-    let r = s.env.trade_with_tail(&holder, &lp, -q, &[]);
+    // longtail LT-1: a user close on a pinned asset carries the spot proof
+    let r = s.env.trade_with_tail(&holder, &lp, -q, &s.env.proof(&pool));
     expect_fills(&s.env, &r, &holder, q, -q, "holder close at net 18.2 fills (exits never refused)");
 }
 
@@ -4167,11 +4174,13 @@ fn r5_cu_exit_breakdown_unpinned_vs_pinned() {
         };
         println!("R5_CU {label} open cu={} result={}", s.env.last_cu, err_string(&r));
         s.tick();
-        let r = s.env.trade_with_tail(&t, &lp, -q / 2, &[]);
+        // longtail LT-1: reduces / closes on a pinned asset carry the spot proof
+        let tail = if pinned { s.env.proof(&pool) } else { Vec::new() };
+        let r = s.env.trade_with_tail(&t, &lp, -q / 2, &tail);
         println!("R5_CU {label} reduce cu={} result={}", s.env.last_cu, err_string(&r));
         s.tick();
         let rest = -s.env.position(t.portfolio);
-        let r = s.env.trade_with_tail(&t, &lp, rest, &[]);
+        let r = s.env.trade_with_tail(&t, &lp, rest, &tail);
         println!("R5_CU {label} close cu={} result={}", s.env.last_cu, err_string(&r));
         assert_eq!(s.env.position(t.portfolio), 0, "[{label}] script closed the position");
     }

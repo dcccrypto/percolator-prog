@@ -1739,7 +1739,21 @@ impl Env {
     }
 
     /// Pin the pool and take two mode-2 readings (DEPTH_EVER, DEX source).
+    /// rc23 D10: tag 123 refuses a pin whose base fee net of the creator + insurance shares is under the
+    /// 30 bps band. STATE POKE (setup only): creator 0, insurance 1200, LP the rest, over a 35 bps base fee.
+    fn poke_pin_fee_floor(&mut self) {
+        let mut acc = self.svm.get_account(&self.market).unwrap();
+        let mut cfg = state::read_market_config_mode_and_capacity(&acc.data).unwrap().0;
+        cfg.trade_fee_base_bps = cfg.trade_fee_base_bps.max(35);
+        cfg.creator_share_bps = 0;
+        cfg.lp_share_bps = 6_800;
+        cfg.insurance_share_bps = 1_200;
+        state::write_wrapper_config(&mut acc.data, &cfg).unwrap();
+        self.svm.set_account(self.market, acc).unwrap();
+    }
+
     fn pin_with_depth(&mut self, p: &Pool, label: &str) {
+        self.poke_pin_fee_floor();
         self.pin(p).expect("tag 123 SetDepthSource op 1 (setup)");
         for _ in 0..2 {
             self.next_slot();
