@@ -2470,6 +2470,38 @@ impl World {
     }
 }
 
+impl World {
+    /// engine #431 S1(a): a SOLVENT liquidation no longer ADLs at unit A, so an ADL episode (the F-3
+    /// reduce-only state) is opened by an admitted path: a fresh 1-unit long Z vs the LP, closed BANKRUPT.
+    /// No-op if the market is already in the episode.
+    fn open_adl_episode_via_bankrupt_z(&mut self) {
+        if self.in_adl_reduce_only() {
+            return;
+        }
+        let z = self.add_user();
+        self.do_deposit(z, 5_000_000).unwrap();
+        self.do_trade_cpi(z, POS_SCALE as i128).expect("Z opens 1 unit long vs the LP");
+        let zp = self.ports[z];
+        // the security hook also lowers the engine vault by Z's capital; put it back so the SPL vault
+        // and the engine vault stay in sync (the capital becomes vault surplus, V >= C + I holds).
+        let z_cap = self.env.portfolio_state(zp).capital;
+        self.env.force_portfolio_bankruptcy_for_security_test(zp, 1);
+        {
+            let mut acct = self.env.svm.get_account(&self.env.market).unwrap();
+            let (cfg, mut g) = state::read_market(&acct.data).unwrap();
+            g.vault += z_cap;
+            state::write_market(&mut acct.data, &cfg, &g).unwrap();
+            self.env.svm.set_account(self.env.market, acct).unwrap();
+        }
+        for _ in 0..4 {
+            let _ = self.do_crank(z);
+            if self.pos0(z) == 0 {
+                break;
+            }
+        }
+    }
+}
+
 fn f3_frozen_world(stale_slots: u64) -> World {
     let mut w = World::new(0);
     w.do_configure_stale_resolve(stale_slots, 100).expect("configure permissionless stale resolve (seed policy)");
@@ -2483,6 +2515,8 @@ fn f3_frozen_world(stale_slots: u64) -> World {
         w.check().unwrap();
     }
     let _ = w.permissionless_repair(400);
+    // engine #431 S1(a): the solvent liquidations no longer open the ADL episode; open it by an admitted path.
+    w.open_adl_episode_via_bankrupt_z();
     let r = w.probe_recovered();
     assert!(r.is_err(), "vacuity: the F-3 freeze must reproduce before testing its escape");
     w
@@ -2839,6 +2873,30 @@ impl World {
                 for a in 0..self.nassets as u16 {
                     let _ = self.do_rebalance_reduce(u, a, u128::MAX / 4);
                 }
+                // engine #431 S1(a): at unit A a tag 44 that does not drain the opposite side is
+                // refused; the owner's exit there is a trade: the matcher (vs the LP) or a mutual
+                // close with an opposite holder (both owners sign). Inside an episode tag 44 runs.
+                let p = self.pos0(u);
+                if p != 0 && !self.in_adl_reduce_only() {
+                    if u != N_USERS {
+                        let _ = self.do_trade_cpi(u, -p);
+                    }
+                    let p = self.pos0(u);
+                    if p != 0 {
+                        let opp: Vec<usize> = (0..self.ports.len())
+                            .filter(|&v| v != u && !self.closed[v] && self.pos0(v).signum() == -p.signum())
+                            .collect();
+                        for v in opp {
+                            let p = self.pos0(u);
+                            if p == 0 {
+                                break;
+                            }
+                            let q = p.unsigned_abs().min(self.pos0(v).unsigned_abs()) as i128;
+                            let mark = self.mark;
+                            let _ = self.do_trade_nocpi(u, v, -p.signum() * q, mark);
+                        }
+                    }
+                }
             }
             let _ = self.permissionless_repair(3);
         }
@@ -2861,6 +2919,8 @@ fn indep_f3_adl_reduce_only_then_owner_exits_reopen_market() {
         w.check().unwrap();
     }
     let _ = w.permissionless_repair(400);
+    // engine #431 S1(a): a SOLVENT liquidation no longer ADLs at unit A; open the episode by an admitted path.
+    w.open_adl_episode_via_bankrupt_z();
     assert!(w.in_adl_reduce_only(), "vacuity: scenario must reach the ADL reduce-only state");
     let a = w.add_user();
     let b = w.add_user();
@@ -2870,7 +2930,7 @@ fn indep_f3_adl_reduce_only_then_owner_exits_reopen_market() {
     let _ = w.do_crank(b);
     assert_eq!(w.do_trade_nocpi(a, b, POS_SCALE as i128, w.mark).map_err(|e| custom_code(&e)), Err(Some(120)), "spec: no fresh attach while A != ADL_ONE (P2b E7: the DISTINCT close-only code EngineAdlReduceOnly=120, not the generic EngineLockActive=21 this test was written against)");
     let left = w.owner_exits(6);
-    assert_eq!(left, 0, "every holder must exit on its own signature (tag 44)");
+    assert_eq!(left, 0, "every holder must exit on its own signature (tag 44 in the episode, else a trade)");
     assert!(!w.in_adl_reduce_only(), "zero-OI reset must restore A = ADL_ONE");
     w.check().unwrap();
     w.probe_recovered().expect("market reopens after owner exits");
@@ -2910,7 +2970,7 @@ fn indep_liveness_fuzz_owner_exits_then_reopen() {
                     adl.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 let left = w.owner_exits(6);
-                let r = if left != 0 { Err(format!("{left} holder(s) could not exit via tag 44")) } else { w.probe_recovered() };
+                let r = if left != 0 { Err(format!("{left} holder(s) could not exit on their own signature")) } else { w.probe_recovered() };
                 if let Err(e) = r {
                     let (_, g) = w.env.market_state();
                     fails.lock().unwrap().push(format!("seed={seed:#x} fee={fee_bps}: L3 {e} | a {}/{} oi {}/{} sides {:?}/{:?}",

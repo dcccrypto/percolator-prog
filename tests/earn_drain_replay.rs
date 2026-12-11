@@ -4222,6 +4222,47 @@ fn a6_liquidating_refreshes_cu(legs: &[u16]) -> u64 {
     // v2.2 F1: cross maintenance with a DUST shortfall (see `walk_to_dust_crossing`): the refreshes stay
     // refresh-only, so the 77's inline refreshes still meet a current, liquidatable certificate.
     walk_to_dust_crossing(&mut r, &tr, lp);
+    // engine #431 S1(a): the tag-77 inline refreshes carry no vault LP, so a SOLVENT liquidation at unit
+    // A is refused there. Open an ADL episode on asset 0 first through an admitted path: Z, a 1-unit
+    // long vs the LP, closed BANKRUPT (mode 0) by a crank, its 1-atom deficit absorbed by insurance. Inside the episode the traders' inline liquidations are admitted as before.
+    let (zk, zp) = r.new_trader(17_000_000);
+    r.trade(&zk, zp, percolator::POS_SCALE as i128).expect("Z opens 1 unit long vs the LP");
+    r.env.top_up_insurance(1_000_000);
+    // Z bankrupt (capital 0, pnl -1). Written through the zero-copy market view: the security hook's
+    // read_market/write_market round trip does not preserve the asset's backing-bucket authority,
+    // which the 77's withdraw then refuses (LpVaultAuthorityMismatch).
+    {
+        let mut pacct = r.env.svm.get_account(&zp).unwrap();
+        let mut pf = state::read_portfolio(&pacct.data).unwrap();
+        let cap = pf.capital;
+        assert_eq!(pf.pnl, 0);
+        pf.capital = 0;
+        pf.pnl = -1;
+        pf.health_cert.valid = false;
+        state::write_portfolio(&mut pacct.data, &pf).unwrap();
+        r.env.svm.set_account(zp, pacct).unwrap();
+        let mut macct = r.env.svm.get_account(&r.env.market).unwrap();
+        {
+            let (_, mut g) = state::market_view_mut(&mut macct.data).unwrap();
+            let c_tot = g.header.c_tot.get();
+            g.header.c_tot = percolator::V16PodU128::new(c_tot - cap);
+            let vault = g.header.vault.get();
+            g.header.vault = percolator::V16PodU128::new(vault - cap);
+            let neg = g.header.negative_pnl_account_count.get();
+            g.header.negative_pnl_account_count = percolator::V16PodU64::new(neg + 1);
+        }
+        r.env.svm.set_account(r.env.market, macct).unwrap();
+    }
+    for _ in 0..4 {
+        r.crank_pf(zp);
+        if r.env.portfolio_state(zp).legs.iter().all(|l| l.basis_pos_q == 0) {
+            break;
+        }
+    }
+    assert!(
+        r.env.market_state().1.assets[0].a_short < percolator::ADL_ONE,
+        "fixture: Z's bankrupt close opened an ADL episode on asset 0"
+    );
     r.request_76(&h, h_ata, Some((1, 1))).expect("H 76 keeper_ok");
     r.env.svm.warp_to_slot(r.now() + r.lm.earn_cooldown + 1);
     crank_all(&mut r);

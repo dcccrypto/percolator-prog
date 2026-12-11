@@ -4150,6 +4150,15 @@ fn f1_off_band_cfg() -> Cfg {
     Cfg { slots: 1, phase4: Some(phase4(0, 0)), r_gap: 400 }
 }
 
+/// `f1_crank_ix` with the bound vault LP appended as the trailing counterparty account.
+// engine #431 S1(a): a solvent liquidation at unit A is only admitted as a matched close, so the
+// keeper appends the bound vault LP to every refresh crank.
+fn f1_crank_ix_lp(env: &Env, portfolio: Pubkey, lp: Pubkey, observe: bool) -> Instruction {
+    let mut ix = f1_crank_ix(env, portfolio, observe);
+    ix.accounts.push(AccountMeta::new(lp, false));
+    ix
+}
+
 fn f1_crank_ix(env: &Env, portfolio: Pubkey, observe: bool) -> Instruction {
     Instruction {
         program_id: env.program_id,
@@ -4241,7 +4250,8 @@ fn f1_sweep_counted(env: &mut Env, lp: Pubkey, traders: &[Pubkey]) -> Result<(u6
     let mut deferred = 0usize;
     loop {
         let mut ixs = vec![f1_crank_ix(env, lp, true)];
-        ixs.extend(targets.iter().map(|t| f1_crank_ix(env, *t, false)));
+        // engine #431 S1(a): the keeper appends the bound vault LP to each trader refresh.
+        ixs.extend(targets.iter().map(|t| f1_crank_ix_lp(env, *t, lp, false)));
         match f1_send(env, &ixs, 1_400_000) {
             Ok(cu) => return Ok((cu, deferred)),
             Err(e) => {
@@ -4806,7 +4816,8 @@ fn v22_f1_dust_shortfall_waits_for_material_progress() {
     f1_sweep(&mut env, lp.account, &[long.1]).expect("sweep");
     if f1_cert(&env, long.1).2 != 0 {
         let p0 = env.pos(long.1);
-        let ix = f1_crank_ix(&env, long.1, false);
+        // engine #431 S1(a): the second crank also carries the vault LP (matched close).
+        let ix = f1_crank_ix_lp(&env, long.1, lp.account, false);
         f1_send(&mut env, &[ix], 1_400_000).expect("legacy second crank");
         assert!(env.pos(long.1).unsigned_abs() < p0.unsigned_abs());
     }

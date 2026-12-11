@@ -1241,6 +1241,16 @@ fn reduce_event_rebalance_reduce_full_and_clipped() {
     let taker_account = env.portfolio(&taker, 1_000_000);
     let lp = env.lp(1_000_000);
     env.trade_cpi(&taker, taker_account, &lp, 10 * Q).expect("open");
+    // engine #431 S1(a): a partial tag 44 at unit A is refused and emits nothing.
+    let e = env.reduce(&taker, taker_account, 4 * Q as u128).expect_err("partial tag 44 at unit A");
+    assert!(e.contains("Custom(22)"), "EngineNonProgress: {e}");
+    assert_eq!(env.pos(taker_account), 10 * Q);
+    // Inside an ADL episode tag 44 runs: a 2-unit long closed bankrupt scales the short side
+    // (the LP, raw 12) by 10/12, after which the LP's effective short is 10 again.
+    let part = Keypair::new();
+    let part_account = env.portfolio(&part, 1_000_000);
+    env.trade_cpi(&part, part_account, &lp, 2 * Q).expect("open part");
+    env.bankrupt_close(part_account);
 
     // Request 4 of 10: executed exactly 4, the long is reduced (negative signed size).
     let cu = env.reduce(&taker, taker_account, 4 * Q as u128).expect("reduce 4");
@@ -1467,6 +1477,56 @@ fn attribution_rule_is_frame_based() {
 
 impl Env {
     /// Tag 105 SetAdlWindDownMaxSlots (tighten-only), signed by the mocked upgrade authority.
+    /// Tag 5 on `portfolio` (no vault LP appended).
+    fn crank(&mut self, portfolio: Pubkey) -> Result<u64, String> {
+        let now_slot = self.clock_slot();
+        let (payer, m) = (self.payer.pubkey(), self.market);
+        self.send(
+            ProgInstruction::PermissionlessCrank {
+                now_slot,
+                observations: vec![percolator_prog::ix::CrankObservationHint {
+                    asset_index: 0,
+                    oracle_accounts: 0,
+                }],
+            },
+            vec![
+                AccountMeta::new(payer, true),
+                AccountMeta::new(m, false),
+                AccountMeta::new(portfolio, false),
+            ],
+            &[],
+        )
+    }
+
+    /// engine #431 S1(a): a partial tag 44 at unit A is refused, so an ADL episode of a chosen depth
+    /// comes from a BANKRUPT close (mode 0, still admitted): zero `portfolio`'s capital, pnl -1, and
+    /// crank it; its whole leg leaves its side and the opposite side is ADL-scaled by that size.
+    fn bankrupt_close(&mut self, portfolio: Pubkey) {
+        let mut market_account = self.svm.get_account(&self.market).unwrap();
+        let mut pdata = self.svm.get_account(&portfolio).unwrap();
+        let (cfg, mut group) = state::read_market(&market_account.data).unwrap();
+        let mut p = state::read_portfolio(&pdata.data).unwrap();
+        group.c_tot -= p.capital;
+        group.vault -= p.capital;
+        p.capital = 0;
+        assert_eq!(p.pnl, 0, "bankrupt_close expects neutral starting pnl");
+        p.pnl = -1;
+        group.negative_pnl_account_count += 1;
+        p.health_cert.valid = false;
+        state::write_market(&mut market_account.data, &cfg, &group).unwrap();
+        state::write_portfolio(&mut pdata.data, &p).unwrap();
+        self.svm.set_account(self.market, market_account).unwrap();
+        self.svm.set_account(portfolio, pdata).unwrap();
+        for _ in 0..4 {
+            self.svm.expire_blockhash();
+            let _ = self.crank(portfolio);
+            if self.pos(portfolio) == 0 {
+                return;
+            }
+        }
+        panic!("fixture: the bankrupt close did not liquidate the leg");
+    }
+
     fn set_adl_max_slots(&mut self, max_episode_slots: u32) {
         let ua = self.upgrade_authority.insecure_clone();
         let (pd, market) = (self.program_data, self.market);
@@ -1534,33 +1594,55 @@ fn d24_episode_after_reduce(reduce_q: u128) -> (Env, Pubkey, Pubkey) {
     let mut env = Env::new();
     let taker = Keypair::new();
     let taker_account = env.portfolio(&taker, 1_000_000);
+    // engine #431 S1(a): tag 44 at unit A is refused (pinned in d24_one_unit_tag44_...), so the
+    // `reduce_q` that left the long side through tag 44 is now a second long of that size closed
+    // BANKRUPT (mode 0): the same A_short = (1,000 - reduce_q) / 1,000 on the same 1,000-unit book.
+    let part = Keypair::new();
+    let part_account = env.portfolio(&part, 1_000_000);
     let lp = env.lp(1_000_000);
-    env.trade_cpi(&taker, taker_account, &lp, 1_000 * Q).expect("open 1,000 units");
+    let rest = 1_000 * Q - reduce_q as i128;
+    env.trade_cpi(&taker, taker_account, &lp, rest).expect("open the rest");
+    env.trade_cpi(&part, part_account, &lp, reduce_q as i128).expect("open the part");
     env.set_adl_max_slots(5);
-    env.reduce(&taker, taker_account, reduce_q).expect("tag 44 exit");
+    env.bankrupt_close(part_account);
+    // The close's 1-atom residual is booked to the short side's B: refresh the LP (B-stale) first.
+    env.svm.expire_blockhash();
+    let _ = env.crank(lp.account);
     // Arm the episode (first observation), let the bound elapse, then call again.
     let _ = env.adl_wind_down(lp.account);
     env.warp_by(6);
     (env, lp.account, taker_account)
 }
 
-/// #554 attack: ONE unit (0.1% of the open interest) through tag 44 scales the opposite side's A just below ADL_ONE
-/// (reduce-only for everyone). Before D24 the episode bound alone then made the LP's healthy leg
-/// force-closable by anyone through tag 104. D24: a side's A must be below 99% of ADL_ONE for
-/// tag 104 to wind a healthy leg down, so a one-unit trigger buys nothing: the leg stays open and
-/// no episode is even armed.
+/// #554 attack: ONE unit (0.1% of the open interest) through tag 44 scaled the opposite side's A just
+/// below ADL_ONE (reduce-only for everyone), and the episode bound then made the LP's healthy leg
+/// force-closable by anyone through tag 104. Engine #431 S1(a): that trigger is gone (a one-unit tag 44
+/// at unit A is refused and moves nothing). RC9 1: a one-unit BANKRUPT close (the only way left below
+/// unit A) now ARMS the episode (D24's 99% threshold left it reduce-only with no clock), so after the
+/// bound the LP's leg winds down instead of the asset staying reduce-only indefinitely.
 #[test]
-fn d24_one_unit_tag44_does_not_make_healthy_legs_force_closable() {
+fn d24_one_unit_tag44_is_refused_and_a_one_unit_bankruptcy_arms_the_episode() {
+    {
+        let mut env = Env::new();
+        let taker = Keypair::new();
+        let taker_account = env.portfolio(&taker, 1_000_000);
+        let lp = env.lp(1_000_000);
+        env.trade_cpi(&taker, taker_account, &lp, 1_000 * Q).expect("open 1,000 units");
+        let e = env.reduce(&taker, taker_account, Q as u128).expect_err("one-unit tag 44 at unit A");
+        assert!(e.contains("Custom(22)"), "EngineNonProgress: {e}");
+        let a = env.group().assets[0].clone();
+        assert_eq!((a.a_long, a.a_short), (ADL_ONE, ADL_ONE), "A untouched");
+        assert_eq!(env.pos(taker_account), 1_000 * Q, "nothing moved");
+    }
     let (mut env, lp_account, _taker_account) = d24_episode_after_reduce(Q as u128);
     let a = env.group().assets[0].clone();
-    assert!(a.a_short < ADL_ONE || a.a_long < ADL_ONE, "vacuity: the one-unit exit DID put the asset in ADL reduce-only (A {}/{})", a.a_long, a.a_short);
+    assert!(a.a_short < ADL_ONE || a.a_long < ADL_ONE, "vacuity: the one-unit bankruptcy put the asset in ADL reduce-only (A {}/{})", a.a_long, a.a_short);
     let degradation_bps = (ADL_ONE - a.a_long.min(a.a_short)) * 10_000 / ADL_ONE;
     assert!(degradation_bps < 100, "vacuity: the degradation is shallow ({degradation_bps} bps)");
-    let leg_before = env.pos(lp_account);
-    assert_ne!(leg_before, 0, "vacuity: the LP leg is open");
-    let _ = env.adl_wind_down(lp_account);
-    assert_eq!(env.pos(lp_account), leg_before, "D24: a shallow A must not make a healthy leg force-closable");
-    assert_eq!(env.adl_limits().adl_episode_since_slot, 0, "D24: a shallow A does not even arm the episode clock");
+    assert_ne!(env.adl_limits().adl_episode_since_slot, 0, "RC9 1: a shallow bankrupt cut arms the episode clock");
+    assert_ne!(env.pos(lp_account), 0, "vacuity: the LP leg is open");
+    env.adl_wind_down(lp_account).expect("RC9 1: past the bound, tag 104 runs");
+    assert_eq!(env.pos(lp_account), 0, "RC9 1: the episode bound applies to a shallow bankrupt cut too");
 }
 
 /// The positive control: a genuinely deep ADL episode (the exit removes 20% of the open interest,
@@ -1577,23 +1659,96 @@ fn d24_deep_adl_episode_still_winds_down_after_the_bound() {
     assert_ne!(env.adl_limits().adl_episode_since_slot, 0, "the episode was armed");
 }
 
-/// The threshold is exactly 99% of ADL_ONE (9,900 bps), strict: an exit that leaves A at exactly
-/// 99% is still refused, one raw unit more is admitted. Removing 10 of 1,000 units scales A to
-/// floor(ADL_ONE * 990 / 1000) = 0.99 * ADL_ONE exactly.
+/// RC9 1 PoC (council rc-port74d-r2 finding 1, Attacker shape). The bound vault LP holds one net leg
+/// per asset, so a MINIMUM-size leg on the LP's own side has no solvent liquidation (no opposite LP
+/// leg to match). Left to go bankrupt, its close cuts the other side's A by 0.1%, under D24's 99%
+/// threshold: before RC9 1 that never armed the episode and opens stayed `AdlReduceOnly` (120) until a
+/// side happened to go flat. Now the bankruptcy arms the episode, and after the bound (tightened to 5
+/// slots by tag 105 so the test does not accrue 9,000 slots one by one; the default is
+/// `ADL_WIND_DOWN_DEFAULT_MAX_EPISODE_SLOTS`) tag 104 winds the legs down, the sides reset and a fresh
+/// open fills.
 #[test]
-fn d24_threshold_is_exactly_99_percent_of_adl_one() {
-    let threshold = ADL_ONE / 10_000 * percolator_prog::state::ADL_WIND_DOWN_A_THRESHOLD_BPS as u128;
-    assert_eq!(threshold, ADL_ONE / 100 * 99);
-    let (mut env, lp_account, _) = d24_episode_after_reduce(10 * Q as u128);
+fn rc9_min_leg_on_the_lp_side_bankrupt_close_arms_the_episode_and_opens_resume() {
+    assert_eq!(percolator_prog::state::ADL_WIND_DOWN_DEFAULT_MAX_EPISODE_SLOTS, 9_000);
+    let mut env = Env::new();
+    let taker = Keypair::new();
+    let taker_account = env.portfolio(&taker, 1_000_000);
+    let part = Keypair::new();
+    let part_account = env.portfolio(&part, 1_000_000);
+    let lp = env.lp(1_000_000);
+    env.trade_cpi(&taker, taker_account, &lp, 1_000 * Q).expect("taker opens 1,000 long (LP short)");
+    env.trade_cpi(&part, part_account, &lp, -Q).expect("a 1-unit short on the LP's side");
+    assert!(env.pos(part_account) < 0 && env.pos(lp.account) < 0, "vacuity: the min leg is on the LP's side");
+    env.set_adl_max_slots(5);
+    env.bankrupt_close(part_account);
     let a = env.group().assets[0].clone();
-    assert_eq!(a.a_long.min(a.a_short), threshold, "vacuity: A sits exactly at the threshold");
-    let leg = env.pos(lp_account);
-    let _ = env.adl_wind_down(lp_account);
-    assert_eq!(env.pos(lp_account), leg, "A == 99% is not below the threshold: refused");
+    let worst = a.a_long.min(a.a_short);
+    assert!(worst < ADL_ONE, "vacuity: the bankrupt close cut A");
+    assert!((ADL_ONE - worst) * 10_000 / ADL_ONE < 100, "vacuity: a shallow (< 1%) cut ({} bps)", (ADL_ONE - worst) * 10_000 / ADL_ONE);
+    // Opens are refused (ADL reduce-only).
+    let fresh = Keypair::new();
+    let fresh_account = env.portfolio(&fresh, 1_000_000);
+    env.svm.expire_blockhash();
+    let e = env.trade_cpi(&fresh, fresh_account, &lp, Q).expect_err("open while A < ADL_ONE");
+    assert!(e.contains("Custom(120)"), "EngineAdlReduceOnly: {e}");
+    // The keeper refreshes the LP (B-stale after the residual), then tag 104 arms the episode.
+    env.svm.expire_blockhash();
+    let _ = env.crank(lp.account);
+    let _ = env.adl_wind_down(lp.account);
+    assert_ne!(env.adl_limits().adl_episode_since_slot, 0, "RC9 1: the shallow bankrupt cut armed the episode");
+    assert_ne!(env.pos(lp.account), 0, "not before the bound");
+    env.warp_by(6);
+    // Past the bound the keeper winds the LP's leg down at the mark: both sides' effective OI reach
+    // zero, A is back at unit and the long side's reset is pending (the taker's leg is a reset
+    // obligation the keeper's refresh clears).
+    env.svm.expire_blockhash();
+    env.adl_wind_down(lp.account).expect("past the bound: tag 104 winds the LP's leg down");
+    assert_eq!(env.pos(lp.account), 0, "wound down");
+    let a = env.group().assets[0].clone();
+    assert_eq!((a.a_long, a.a_short), (ADL_ONE, ADL_ONE), "the episode ended");
+    assert_eq!((a.oi_eff_long_q, a.oi_eff_short_q), (0, 0), "both sides flat");
+    // The keeper refreshes the reset obligations and finalises the side resets (tag 45,
+    // permissionless); a fresh open fills (against a freshly configured LP: the first LP's matcher
+    // grant is a test-harness capability this test does not renew across the warps).
+    let market = env.market;
+    let lp2 = env.lp(1_000_000);
+    let mut opened = Err(String::new());
+    for _ in 0..4 {
+        env.svm.expire_blockhash();
+        for portfolio in [lp.account, taker_account, part_account] {
+            let _ = env.crank(portfolio);
+        }
+        for side in 0..2u8 {
+            let _ = env.send(
+                ProgInstruction::FinalizeResetSide { asset_index: 0, side },
+                vec![AccountMeta::new(market, false)],
+                &[],
+            );
+        }
+        env.svm.expire_blockhash();
+        opened = env.trade_cpi(&fresh, fresh_account, &lp2, Q);
+        if opened.is_ok() {
+            break;
+        }
+        env.warp_by(1);
+    }
+    opened.expect("RC9 1: opens resume after the bounded episode");
+    let a = env.group().assets[0].clone();
+    assert_eq!((a.a_long, a.a_short), (ADL_ONE, ADL_ONE), "back at unit A");
+}
 
-    let (mut env, lp_account, _) = d24_episode_after_reduce(10 * Q as u128 + 1);
-    let a = env.group().assets[0].clone();
-    assert!(a.a_long.min(a.a_short) < threshold, "vacuity: A is one step below the threshold");
-    env.adl_wind_down(lp_account).expect("below the threshold: tag 104 runs");
-    assert_eq!(env.pos(lp_account), 0, "A just below 99%: force-close admitted after the bound");
+/// RC9 1: the threshold is ADL_ONE (10,000 bps). An episode leaving A at exactly 99% (removing 10 of
+/// 1,000 units, A = 0.99 * ADL_ONE) is armed and winds down after the bound (was refused under D24's
+/// 99% rule), as does one raw unit more.
+#[test]
+fn d24_rc9_any_bankrupt_cut_below_unit_arms_the_episode() {
+    assert_eq!(percolator_prog::state::ADL_WIND_DOWN_A_THRESHOLD_BPS, 10_000);
+    for reduce in [10 * Q as u128, 10 * Q as u128 + 1] {
+        let (mut env, lp_account, _) = d24_episode_after_reduce(reduce);
+        let a = env.group().assets[0].clone();
+        assert!(a.a_long.min(a.a_short) <= ADL_ONE / 100 * 99, "vacuity: A at or below 99%");
+        assert_ne!(env.pos(lp_account), 0);
+        env.adl_wind_down(lp_account).expect("below unit: tag 104 runs after the bound");
+        assert_eq!(env.pos(lp_account), 0, "force-close admitted after the bound");
+    }
 }
