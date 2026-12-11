@@ -321,3 +321,72 @@ fn v16_attack_fresh_reading_after_idle_slots_catches_up_at_most_one_window() {
         mark = after.effective_price;
     }
 }
+
+/// U3 port follow-up (found 11 Dec by growth_off_is_byte_for_byte_legacy): an authority push
+/// made while the asset is within one window, followed by more than one window of idle slots
+/// before the next crank. The crank holds the changed target back (INV-045) and must still
+/// succeed: an AuthMark profile requires `oracle_target_price_e6 == mark_ewma_e6`
+/// (validate_asset_oracle_profile), so overwriting the recorded target with the staged one made
+/// every crank on the asset fail InvalidAccountData until the authority re-pushed the old mark.
+/// The held reading stays recorded and is applied once the asset is within one window.
+#[test]
+fn v16_attack_authority_push_then_idle_crank_holds_back_without_bricking() {
+    let p0: u64 = 1_000_000;
+    let cap_bps: u64 = 24;
+    let window: u64 = 6;
+    let step = p0 * cap_bps / 10_000;
+    let mut env = V16CuEnv::new_with_init_params(V16CuMarketParams {
+        initial_price: p0,
+        max_price_move_bps_per_slot: cap_bps,
+        max_accrual_dt_slots: window,
+        min_funding_lifetime_slots: 6,
+        maintenance_margin_bps: 500,
+        initial_margin_bps: 1_000,
+        ..V16CuMarketParams::default()
+    });
+    env.svm.warp_to_slot(0);
+    env.configure_auth_mark_with_cu(0, p0);
+    let owners = [Keypair::new(), Keypair::new()];
+    let long = funded_actor(&mut env, &owners[0], 1_000_000_000_000);
+    let short = funded_actor(&mut env, &owners[1], 1_000_000_000_000);
+    env.trade_with_cu(&owners[0], long, &owners[1], short, POS_SCALE as i128, p0, 0);
+    let s0 = env.market_state().1.assets[0].slot_last + 1;
+    env.svm.warp_to_slot(s0);
+    crank_to(&mut env, long, s0);
+    // Push at exactly one window behind: admitted (lag == window).
+    let push_slot = s0 + window;
+    env.svm.warp_to_slot(push_slot);
+    env.push_auth_mark_with_cu(push_slot, 2 * p0);
+    let after_push = env.market_state().1.assets[0];
+    assert_eq!(after_push.slot_last, s0, "the push does not accrue");
+    // Idle past the window, then one crank call: the changed target is held back.
+    let now = push_slot + 3;
+    env.svm.warp_to_slot(now);
+    env.svm.expire_blockhash();
+    let first = env.send(
+        ProgInstruction::PermissionlessCrank {
+            now_slot: now,
+            observations: crank_observations(0),
+        },
+        vec![
+            AccountMeta::new(env.payer.pubkey(), true),
+            AccountMeta::new(env.market, false),
+            AccountMeta::new(long, false),
+        ],
+        &[],
+    );
+    println!("held crank at slot {now} (slot_last {s0}, window {window}): {first:?}");
+    let first_cu = first.expect("a crank more than one window behind after a push must not fail");
+    let held = env.market_state().1.assets[0];
+    println!("after held crank: slot_last={} effective_price={} raw_target={} cu={first_cu}", held.slot_last, held.effective_price, held.raw_oracle_target_price);
+    assert!(held.slot_last > s0, "the held crank accrues the older slots");
+    assert_eq!(held.raw_oracle_target_price, p0, "the older slots accrue toward the target in force");
+    assert_eq!(held.effective_price, p0, "no movement toward the held target in the older slots");
+    // Catch up: once within one window, the recorded reading is applied, bounded by one window.
+    crank_to(&mut env, long, now);
+    let caught = env.market_state().1.assets[0];
+    println!("caught up: slot_last={} effective_price={} raw_target={}", caught.slot_last, caught.effective_price, caught.raw_oracle_target_price);
+    assert_eq!(caught.raw_oracle_target_price, 2 * p0, "the pushed reading stayed recorded and is applied");
+    assert!(caught.effective_price > p0, "the mark moves toward the pushed target");
+    assert!(caught.effective_price - p0 <= window * step, "by at most one window of capped steps");
+}
