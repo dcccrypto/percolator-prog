@@ -1,5 +1,12 @@
 # dev-gate ABI — beta gate + open-staleness (v22dev items 3 and 5)
 
+## CHANGELOG round 8 (832r5 round 8, 2026-12-11, after fresh council rc-prog832-f2 PASS WITH NOTES 8.00) — doc / comment only
+
+Lead call RC16-1 and RC16-3. No logic, ABI, error code or image change.
+1. **Hybrid rescue scope (RC16-1).** The rescue price span covers any move the stored mark / engine target / keeper push can reach. A fresh, not-yet-cranked Hybrid (Pyth) feed read is outside it: a rescue sized to the bound can fall short by that move. Residual; crank in the same tx (the SDK prepends the permissionless crank to rescue and cure deposits on Hybrid markets).
+2. **Unsettled K/F (RC16-3).** The bound and the cure exemption read the account's stored pnl and fee credits; K/F not yet settled into the account is not counted (same residual class: crank first).
+3. The stale `BetaClass::Cure` comment ("close residual plus the IM shortfall") now says IM shortfall only.
+
 ## CHANGELOG round 7 (read first — 832r5 round 7, 2026-12-11, after council rc-prog832-r3 PASS WITH NOTES 8.00) — CURRENT ABI
 
 Beta-gate build only. Lead call RC13 (rc1210). No new error code, no new account, no wire change.

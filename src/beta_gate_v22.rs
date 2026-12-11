@@ -94,6 +94,12 @@
 //!   adverse. Residual: a loss, funding or rent beyond one accrual segment not yet settled into
 //!   the account (no crank touched it since) is not seen; that trader can crank first, or
 //!   reduce / close (never refused).
+//!   Scope (round 8, RC16-1 / RC16-3). The span covers any move the STORED mark / engine target /
+//!   keeper push can reach. It does NOT cover a fresh, not-yet-cranked Hybrid feed read: a Pyth
+//!   move that only the next crank reads is outside it, so a rescue sized to the bound can come
+//!   up short by that move. Crank the market in the same tx first (the SDK prepends the
+//!   permissionless crank on Hybrid markets). The loss side is the account's STORED pnl and fee
+//!   credits only: K/F (funding / mark) not yet settled into the account is not seen either.
 //! * **Protocol reduce-only switch.** Gate flag `FLAG_REDUCE_ONLY`: every opening fill is
 //!   refused (144). The `admin` sets and clears it; the `guardian` can only SET it.
 //! * **Per-side OI cap (no admin step).** An opening fill may not grow an asset side's open
@@ -2409,6 +2415,9 @@ mod kani_proofs {
     /// to the latest target plus the loss realised moving there together fit in the span.
     /// (`im_requirement_hi` prices at `hi` and adds `|q| * span` + 1; the ceil'd arithmetic on
     /// top is checked by the unit test `im_bound_covers_the_post_crank_need_randomised`.)
+    /// Scope (round 8, RC16-1): any move the stored mark / target / push can reach. A fresh,
+    /// not-yet-cranked Hybrid feed read is NOT modelled here (nor covered on chain): crank in
+    /// the same tx.
     #[kani::proof]
     fn kani_price_span_covers_any_move() {
         let l = TopUpLeg {

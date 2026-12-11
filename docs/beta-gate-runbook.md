@@ -39,7 +39,9 @@ top; round 5 moved it in from the out-of-repo `dev-gate-abi.md`). Written by sea
 - Known residuals (accepted for the beta, RC11-3): a rescue sent without the suffix is not
   counted in the wallet's entry and can exceed the engine's real need by up to the price span
   times the position plus one accrual segment of funding + rent counted as adverse; a loss or
-  accrual beyond one segment on an asset nobody cranked is not in the bound (crank first); one
+  accrual beyond one segment on an asset nobody cranked is not in the bound (crank first); a fresh,
+  not-yet-cranked Hybrid feed move is outside the price span (crank in the same tx; the SDK prepends
+  the crank); K/F not yet settled into the account is not counted (stored pnl only); one
   atom of user capital keeps a market out of EVICT (its bond stays held
   and RELEASE still applies once it resolves).
 

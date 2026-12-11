@@ -54754,8 +54754,11 @@ pub mod processor {
         BaseUnitMints,
         /// Trader Deposit: allowlist, wallet cap, market cap; a margin rescue never refused.
         Deposit,
-        /// CureAndCancelClose (round 6, RC11-2): its optional deposit is a never-refused rescue
-        /// up to the close residual plus the IM shortfall; the excess is judged like a Deposit.
+        /// CureAndCancelClose (round 6, RC11-2; round 7, RC13): its optional deposit is a
+        /// never-refused rescue up to the IM shortfall only (computed also when flat; the close
+        /// residual is inside it, not added); the excess is judged like a Deposit. Round 8
+        /// (RC16-3): the shortfall reads STORED pnl / fee credits, so K/F not yet settled into the
+        /// account is not counted.
         Cure,
         /// Withdraw: never refused; best-effort counter sync.
         Withdraw,
