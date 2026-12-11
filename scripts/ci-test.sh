@@ -194,6 +194,10 @@ cargo_rc=${PIPESTATUS[0]}
 # CI colours cargo's status lines (ESC[1mESC[92m   Running ...): strip the escapes before counting.
 sed $'s/\x1b\\[[0-9;]*m//g' /tmp/ci_test.log > /tmp/ci_test.plain.log
 echo "::endgroup::"
+# J1 (#838 r3 LOW): per-test result lines of the J1 / D8 suites, so the CI log of the exact head carries them.
+echo "::group::J1 per-test results (job1_held_mark_open, p2b_adl_wind_down)"
+grep -E "Running tests/(job1_held_mark_open|p2b_adl_wind_down)\.rs|^test (j1_d8_|job1_)" /tmp/ci_test.plain.log || true
+echo "::endgroup::"
 
 # Bare test names, as before, for the allowlist diff.
 # #581: any `test <name> ... FAILED` line, including doc-tests (`test src/x.rs - item (line N) ... FAILED`).

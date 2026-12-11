@@ -790,3 +790,79 @@ fn c01_nonbound_77_netting_skipped_while_receipts_open() {
     r77.expect("the exit itself (per-pot E3, sibling top-up) still pays");
     assert!(withdrawn > 0);
 }
+
+// ---- testgaps-1207 (#809): boundaries the PR's tests left open ----
+
+/// C-03 exact boundary: the sibling's OWNED atoms fund up to 600_000 (100_000 free at pot 0 +
+/// 500_000 owned at pot 1, the control above). One atom more must refuse with the C-03 cap error
+/// itself (`EarnExitWouldUnderBackClaims`, Custom 122), not some earlier or unrelated refusal: the
+/// cap is `min(free, owned)`, not "owned + a little stray".
+///
+/// No "nothing moved" assert here: the handler writes its partial top-up and THEN fails, and a
+/// failed Solana instruction is rolled back by the runtime (this harness's `run_ix` mirrors that).
+/// A post-state check through `run_ix` could never fail, so it would be decoration, not a test.
+#[test]
+fn tg_c03_one_atom_past_owned_refuses_with_the_cap_error() {
+    let (r, pre, post) = c03_run(600_001);
+    eprintln!("tg C-03 600_001 tag77={:?} pre={:?} post={:?}", r, pre, post);
+    assert_eq!(
+        r,
+        Err(ProgramError::Custom(122)),
+        "600_001 needs 1 unowned atom from pot 1: EarnExitWouldUnderBackClaims"
+    );
+    // The exact boundary: the same world one atom lower pays (mirrors the control above, so a cap
+    // that is off by one in either direction fails one of the two halves).
+    let (ok, pre_ok, post_ok) = c03_run(600_000);
+    ok.expect("600_000 is exactly fundable from owned atoms");
+    assert_eq!(pre_ok.2 - post_ok.2, 600_000, "the boundary redemption pays exactly 600_000");
+}
+
+/// C-04 authority gate: the non-bound re-stamp is ONLY for pots whose backing authority is this
+/// market's LP-vault registry PDA. The same pot (vault-owned atoms, Fresh, engine horizon not yet
+/// lapsed) under a foreign backing authority keeps its horizon: the normalisation never rewrites
+/// a pot the vault does not control.
+#[test]
+fn tg_c04_foreign_authority_pot_is_not_restamped() {
+    let mut market = c04_market(1_500);
+    set_asset0_backing_auth(&mut market.data, Pubkey::new_unique());
+    let r = run_ix(Instruction::ExpireBackingBucket { domain: 1 }, &mut [&mut market]);
+    eprintln!("tg C-04 foreign auth tag89(domain 1)={:?} pot0={:?}", r, pot_status(&mut market.data, 0));
+    r.expect("tag 89 on the lapsed pot 1 still runs (so the re-stamp hook ran)");
+    assert_eq!(
+        pot_status(&mut market.data, 0),
+        (BackingBucketStatusV16::Fresh, 1_500),
+        "foreign-authority pot keeps its engine horizon"
+    );
+}
+
+/// C-04 repeat: once re-stamped, a later SUCCESSFUL instruction on the same market runs the
+/// re-stamp hook again and must leave the sentinel pot exactly as it is (no drift, no second
+/// write), with its principal in place. Pot 1 is re-armed as a lapsed loss-only pot between the
+/// two calls so the second tag 89 succeeds (the hook only persists on success; a refused call
+/// would be rolled back and prove nothing).
+#[test]
+fn tg_c04_restamp_is_idempotent() {
+    let mut market = c04_market(1_500);
+    run_ix(Instruction::ExpireBackingBucket { domain: 1 }, &mut [&mut market]).expect("first instruction");
+    assert_eq!(pot_status(&mut market.data, 0), (BackingBucketStatusV16::Fresh, LP_VAULT_BACKING_EXPIRY_SLOT));
+    let state0 = read_pot_state(&mut market.data, 0);
+    assert_eq!(state0, (1_000_000, 1_000_000, 1_000_000));
+
+    // Re-arm pot 1 (registry authority, no vault-owned atoms, lapsed at 500) and run tag 89 on it
+    // again: a second instruction that SUCCEEDS with pot 0 already at the sentinel.
+    set_pot_fresh(&mut market.data, 1, 200_000, 0, 500);
+    {
+        let (_, mut g) = state::market_view_mut(&mut market.data).unwrap();
+        g.header.vault = V16PodU128::new(g.header.vault.get() + 200_000);
+        g.validate_shape().expect("valid shape after re-arming pot 1");
+    }
+    run_ix(Instruction::ExpireBackingBucket { domain: 1 }, &mut [&mut market])
+        .expect("second tag 89 (on the re-armed pot 1) succeeds, so the hook's writes persist");
+    assert_ne!(pot_status(&mut market.data, 1).0, BackingBucketStatusV16::Fresh, "vacuity: pot 1 expired again");
+    assert_eq!(
+        pot_status(&mut market.data, 0),
+        (BackingBucketStatusV16::Fresh, LP_VAULT_BACKING_EXPIRY_SLOT),
+        "an already re-stamped pot is left exactly at the sentinel"
+    );
+    assert_eq!(read_pot_state(&mut market.data, 0), state0, "pot 0 principal untouched by the repeat");
+}
