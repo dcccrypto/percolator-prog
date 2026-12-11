@@ -198,6 +198,13 @@ echo "::endgroup::"
 echo "::group::J1 per-test results (job1_held_mark_open, p2b_adl_wind_down)"
 grep -E "Running tests/(job1_held_mark_open|p2b_adl_wind_down)\.rs|^test (j1_d8_|job1_)" /tmp/ci_test.plain.log || true
 echo "::endgroup::"
+# RC15-3 (#828): per-test results of the Recovery-exit accrual suites and the exit CU they measure
+# (tag 43 / tag 130, worst case at max held assets), printed on the exact head. Re-runs the two
+# already-built binaries with output shown; their pass/fail is still judged by the main run above.
+echo "::group::RC15-3 Recovery-exit accrual results and CU (r2_tag130_cross_margin_litesvm, r4_exit_accrual_hybrid_cu_litesvm)"
+grep -E "Running tests/(r2_tag130_cross_margin_litesvm|r4_exit_accrual_hybrid_cu_litesvm)\.rs|^test r(2|4)_wrapper_" /tmp/ci_test.plain.log || true
+cargo test --features devnet --test r2_tag130_cross_margin_litesvm --test r4_exit_accrual_hybrid_cu_litesvm -- --nocapture --test-threads=1 2>&1 | grep -F "[r4-cu]" || true
+echo "::endgroup::"
 
 # Bare test names, as before, for the allowlist diff.
 # #581: any `test <name> ... FAILED` line, including doc-tests (`test src/x.rs - item (line N) ... FAILED`).
