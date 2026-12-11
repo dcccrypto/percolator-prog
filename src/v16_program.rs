@@ -52325,7 +52325,7 @@ pub mod processor {
         if !ds::spot_proof_keys_match(&pin, &keys[..accs.len()]) {
             return None;
         }
-        Some(SpotProof { asset_index: pin.asset_index, lo: 0, hi: 0, keys_ok: true })
+        Some(SpotProof { asset_index: pin.asset_index, lo: 0, hi: 0, keys_ok: true, live_depth_e6: 0 })
     }
 
     /// The checks, all-or-nothing (`None` on the first failure):
