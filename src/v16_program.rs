@@ -15547,7 +15547,39 @@ pub mod processor {
         if dt == 0 {
             return Ok(());
         }
-        let target = profile.mark_ewma_e6;
+        // #461 fix (port of upstream 07b95084): the omitted-observation guard must measure against
+        // the SAME target the accrual would feed (`hybrid_target_for_crank_view`), not a reference a
+        // bounded catch-up crank can drag out from under it.
+        //
+        // - HYBRID (live): the committed oracle target is the engine's `raw_oracle_target_price`
+        //   (fallback to the effective price when none is staged), as in upstream 07b95084. A bounded
+        //   catch-up crank stamps `last_good_oracle_slot = now` AND overwrites `mark_ewma_e6` with
+        //   the partial effective price it reached, while `raw_oracle_target_price` still carries the
+        //   full committed move. Measuring against the mark would make a mid-catch-up omission look
+        //   like "no movement", so a hint-less follow-up crank in the same slot would refresh an
+        //   exposed account at the partial price.
+        //
+        // - DEPARTURE from upstream 07b95084: upstream's `profile_is_price_managed` also admits
+        //   EWMA_MARK and AUTH_MARK and measures them against `raw_oracle_target_price` too, because
+        //   its push and trade handlers stage that field. This fork's `push_ewma_mark` /
+        //   `push_auth_mark` write only `mark_ewma_e6` (raw is set only when an accrual commits), so
+        //   raw lags a fresh push. We therefore measure EWMA_MARK, AUTH_MARK and soft-stale-MATURED
+        //   Hybrid (where an after-hours trade moves the mark via
+        //   `update_hybrid_mark_after_trade_view` without touching raw) against `mark_ewma_e6`,
+        //   the same split `stored_mark_target_for_zero_move_accrual_view` makes. Using raw there
+        //   would blind the multi-leg gate to a just-pushed mark move on an un-observed leg.
+        let target = if oracle_v16::profile_is_hybrid(&profile)
+            && !oracle_v16::profile_hybrid_soft_stale_matured(&profile, now_slot)
+        {
+            let stored = asset.raw_oracle_target_price.get();
+            if stored == 0 {
+                asset.effective_price.get()
+            } else {
+                stored
+            }
+        } else {
+            profile.mark_ewma_e6
+        };
         if target == 0 {
             return Err(PercolatorError::OracleInvalid.into());
         }
