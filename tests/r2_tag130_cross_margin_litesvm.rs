@@ -1190,3 +1190,69 @@ fn r4_wrapper_tag130_accrual_error_on_other_asset_is_skipped() {
 fn r4_wrapper_tag43_accrual_error_on_other_asset_is_skipped() {
     accrual_error_is_skipped(true);
 }
+
+/// RC25-1/4 (council rc-eng421-fc, attacker veto): the r2 shape (L long on assets 0 and 1, asset 1
+/// dead with a loss beyond L's capital, asset 0 holding an unsettled gain), then the market is
+/// stale-resolved. Tag 43 on the dead leg is refused with Custom 164
+/// (`ResolvedForfeitOtherLegsOpen`) and changes nothing: before RC25 it forfeited the dead leg
+/// alone and asset 1's insurance / short side paid the shortfall while CloseResolved paid L's
+/// asset-0 gain in full. CloseResolved (tag 30) stays the exit: it closes L's portfolio.
+#[test]
+fn r7_wrapper_tag43_resolved_with_other_leg_refused_164() {
+    let mut env = Env::new(1_000, 500);
+    let (lo, s0o, s1o) = (Keypair::new(), Keypair::new(), Keypair::new());
+    let l = env.portfolio(&lo, 2_200_000);
+    let s0 = env.portfolio(&s0o, 1_000 * USDC);
+    let s1 = env.portfolio(&s1o, 1_000 * USDC);
+    env.step([PRICE, PRICE], &[]);
+    env.trade((&lo, l), (&s0o, s0), 10 * Q, 0, PRICE)
+        .expect("L long 10 on asset 0 vs S0");
+    env.trade((&lo, l), (&s1o, s1), 10 * Q, RA, PRICE)
+        .expect("L long 10 on asset 1 vs S1");
+    let (mut p0, mut p1) = (PRICE, PRICE);
+    for i in 0..6 {
+        if i < 2 {
+            p0 += p0 / 20;
+        }
+        p1 -= p1 / 20;
+        env.step([p0, p1], &[s0, s1]);
+    }
+    env.shutdown().expect("shutdown asset 1");
+    env.warp(STALE_SLOTS + 1);
+    let r = env.stale_resolve();
+    eprintln!("[r7] stale resolve -> {}", code(&r));
+    r.expect("stale resolve");
+    assert_eq!(env.mode(), MarketModeV16::Resolved, "market Resolved");
+    assert!(env.has_leg_on(l, 0) && env.has_leg_on(l, RA), "L holds both legs");
+
+    let (m0, p0d) = (env.mdata(), env.svm.get_account(&l).unwrap().data);
+    let r = env.forfeit(&lo, l, 1_000_000_000_000);
+    eprintln!("[r7] tag 43 in Resolved with another leg -> {}", code(&r));
+    assert!(
+        code(&r).contains("Custom(164)"),
+        "tag 43 in Resolved with another open leg must be refused with 164, got {}",
+        code(&r)
+    );
+    assert_eq!(env.mdata(), m0, "refused tag 43 changed the market");
+    assert_eq!(
+        env.svm.get_account(&l).unwrap().data,
+        p0d,
+        "refused tag 43 changed L"
+    );
+
+    // CloseResolved is the exit: it settles both legs together and closes L.
+    let dest = env.token_account(lo.pubkey());
+    let r = env.close_until_paid("r7", lo.pubkey(), Some(&lo), l, s1, dest);
+    eprintln!(
+        "[r7] CloseResolved -> {} paid {} legs (0: {}, 1: {})",
+        code(&r),
+        env.token_amount(dest),
+        env.has_leg_on(l, 0),
+        env.has_leg_on(l, RA)
+    );
+    r.expect("CloseResolved");
+    assert!(
+        !env.has_leg_on(l, 0) && !env.has_leg_on(l, RA),
+        "CloseResolved settled both legs"
+    );
+}

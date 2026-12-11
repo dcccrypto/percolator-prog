@@ -2256,6 +2256,12 @@ VaultLpMultiAssetMarket,
         /// from the price the opening fill books at (`effective_price`). Exits are never refused.
         /// Custom(163). SDK: `SpotMarkDivergence = 163`.
         SpotMarkDivergence = 163,
+        /// RC25-1 (council rc-eng421-fc): tag 43 `ForfeitRecoveryLeg` in a Resolved market on a
+        /// portfolio that holds another active leg. Resolved legs settle only together, through
+        /// `CloseResolved` (tag 30); use that instead (it settles every leg and pays the net). A
+        /// portfolio with only the dead leg can still forfeit it. Custom(164), ops ledger
+        /// v22-allocations.md 2026-12-11. SDK: `ResolvedForfeitOtherLegsOpen = 164`.
+        ResolvedForfeitOtherLegsOpen = 164,
     }
     const _: () = assert!(PercolatorError::SpotGateUnavailable as u32 == 162);
     const _: () = assert!(PercolatorError::SpotMarkDivergence as u32 == 163);
@@ -2376,6 +2382,7 @@ VaultLpMultiAssetMarket,
     const _: () = assert!(PercolatorError::PriceBandPositionCap as u32 == 111);
     const _: () = assert!(PercolatorError::PriceBandTooNarrow as u32 == 112);
     const _: () = assert!(PercolatorError::PriceBandLegBelowMinNotional as u32 == 113);
+    const _: () = assert!(PercolatorError::ResolvedForfeitOtherLegsOpen as u32 == 164);
 
     impl From<PercolatorError> for ProgramError {
         fn from(value: PercolatorError) -> Self {
@@ -28824,7 +28831,10 @@ pub mod processor {
             return Err(PercolatorError::InvalidInstruction.into());
         }
         accrue_held_assets_before_forfeit(program_id, accounts, asset_index as usize)?;
-        with_one_portfolio_view(
+        // RC25-1 (council rc-eng421-fc): set when the engine refused tag 43 because the market is
+        // Resolved and the account holds another active leg; surfaced as Custom 164 below.
+        let mut resolved_other_legs_open = false;
+        let result = with_one_portfolio_view(
             program_id,
             accounts,
             true,
@@ -28851,14 +28861,37 @@ pub mod processor {
                 asset_index as usize,
                 true,
             )?;
-            group
-                .forfeit_recovery_leg_not_atomic(
-                    portfolio,
-                    asset_index as usize,
-                    b_loss_atom_budget,
-                )
-                .map(|_| ())
-        })
+            let r = group.forfeit_recovery_leg_not_atomic(
+                portfolio,
+                asset_index as usize,
+                b_loss_atom_budget,
+            );
+            // The engine returns `V16_RESOLVED_FORFEIT_OTHER_LEGS_OPEN` (an existing variant,
+            // InvalidLeg) for this refusal. Its other InvalidLeg paths need a bad index, a zero
+            // budget or no active leg on the asset, so "Resolved + active leg on this asset +
+            // another active leg" identifies the refusal exactly.
+            if r.as_ref().err() == Some(&percolator::V16_RESOLVED_FORFEIT_OTHER_LEGS_OPEN)
+                && group.header.mode == 1
+            {
+                let (mut own, mut other) = (false, false);
+                for leg in portfolio.header.legs.iter() {
+                    let leg = leg.try_to_runtime()?;
+                    if leg.active {
+                        if leg.asset_index == asset_index as u32 {
+                            own = true;
+                        } else {
+                            other = true;
+                        }
+                    }
+                }
+                resolved_other_legs_open = own && other;
+            }
+            r.map(|_| ())
+        });
+        if resolved_other_legs_open {
+            return Err(PercolatorError::ResolvedForfeitOtherLegsOpen.into());
+        }
+        result
     }
 
     #[inline(never)]
