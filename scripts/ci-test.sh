@@ -187,6 +187,16 @@ cargo build-sbf --features devnet,beta-gate || exit 1
 cp target/deploy/percolator_prog.so target/deploy/percolator_prog_beta_gate.so || exit 1
 echo "  built beta-gate wrapper: target/deploy/percolator_prog_beta_gate.so ($(wc -c < target/deploy/percolator_prog_beta_gate.so | tr -d ' ') B)"
 cargo build-sbf --features devnet || exit 1
+# prog#840 round 4: the gate golden test (tests/jobgate_open_gate.rs gate_golden_*) runs the same
+# script on the base wrapper (GATE_BASE_WRAPPER, checked out by ci.yml) and on this head, with the
+# same toolchain. In CI the test FAILS when either binary is missing (it skips only locally).
+if [ -n "${GATE_BASE_DIR:-}" ]; then
+  ( cd "$GATE_BASE_DIR" && cargo build-sbf --features devnet ) || { echo "FATAL: gate base BPF build failed"; exit 1; }
+  export GATE_BASE_SO="$GATE_BASE_DIR/target/deploy/percolator_prog.so"
+  export GATE_HEAD_SO="$PWD/target/deploy/percolator_prog.so"
+  echo "gate golden: base $(git -C "$GATE_BASE_DIR" rev-parse HEAD) $(shasum -a 256 "$GATE_BASE_SO" | cut -d' ' -f1)"
+  echo "gate golden: head $(git rev-parse HEAD) $(shasum -a 256 "$GATE_HEAD_SO" | cut -d' ' -f1)"
+fi
 # fix832: the two images must be told apart by their flavor marker (council prog832 finding 5).
 ./scripts/check-beta-sbf.sh gated target/deploy/percolator_prog_beta_gate.so || exit 1
 ./scripts/check-beta-sbf.sh plain target/deploy/percolator_prog.so || exit 1
@@ -213,6 +223,11 @@ echo "::endgroup::"
 # J1 (#838 r3 LOW): per-test result lines of the J1 / D8 suites, so the CI log of the exact head carries them.
 echo "::group::J1 per-test results (job1_held_mark_open, p2b_adl_wind_down)"
 grep -E "Running tests/(job1_held_mark_open|p2b_adl_wind_down)\.rs|^test (j1_d8_|job1_)" /tmp/ci_test.plain.log || true
+echo "::endgroup::"
+# prog#840 r4 (r3 item 3): the gate golden test's own result lines (it panics in CI when the base/head
+# binaries are missing, so "ok" here means it ran on GATE_BASE_SO vs GATE_HEAD_SO).
+echo "::group::prog#840 gate per-test results (jobgate_open_gate golden + r4_d10 + r5_d13)"
+grep -E "Running tests/jobgate_open_gate\.rs|^test (gate_golden_|r4_d10_|r5_d13_)" /tmp/ci_test.plain.log || true
 echo "::endgroup::"
 
 # Bare test names, as before, for the allowlist diff.

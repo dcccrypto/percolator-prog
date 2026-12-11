@@ -238,6 +238,73 @@ jobs:
           fi
           grep -q "VERIFICATION:- SUCCESSFUL" "$RUNNER_TEMP/kani831.log"
 
+  # =========================================================================================
+  # #840 spot-gate Kani harnesses, one runner per harness (council gate-840 r1 item 1: verdicts
+  # named by the head SHA, not a loaded laptop). 15 min CBMC cap each. Red unless every harness
+  # prints VERIFICATION:- SUCCESSFUL. Only the harnesses that finish in 15 min on this runner;
+  # kani_spot_range_rounds_outward_{m2,m1,0,p1,p2,p3} and kani_g8_off_band_identity had no
+  # verdict at 15 min (runs 48649990554, 48656589915) and are rows of ci/kani-nightly-harnesses.tsv. Local: cargo kani --lib --features devnet -Z stubbing
+  # -Z function-contracts -Z unstable-options --harness-timeout 15m --exact --harness <path>
+  # =========================================================================================
+  kani-840:
+    name: "Kani #840 ${{ matrix.harness }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { harness: kani_spot_band_sound_and_tight, n: 1, args: "--exact --harness depth_src_v22::kani_proofs::kani_spot_band_sound_and_tight" }
+          - { harness: kani_spot_band_widening_never_passes, n: 1, args: "--exact --harness depth_src_v22::kani_proofs::kani_spot_band_widening_never_passes" }
+          - { harness: kani_spot_band_any_g_u16, n: 1, args: "--exact --harness depth_src_v22::kani_proofs::kani_spot_band_any_g_u16" }
+          - { harness: kani_spot_range_rounds_outward_m3, n: 1, args: "--exact --harness depth_src_v22::kani_proofs::kani_spot_range_rounds_outward_m3" }
+    env:
+      KANI_VERSION: "0.67.0"
+    steps:
+      - name: checkout percolator-prog
+        uses: actions/checkout@v4
+        with: { path: percolator-prog }
+      - name: load canonical deployed refs
+        id: refs
+        run: grep -E '^[A-Z_]+=' percolator-prog/ci/deployed-refs.env >> "$GITHUB_OUTPUT"
+      - name: checkout engine (path dependency, pinned to ENGINE_CI_SIBLING)
+        uses: actions/checkout@v4
+        with: { repository: dcccrypto/percolator, path: percolator, ref: '${{ steps.refs.outputs.ENGINE_CI_SIBLING }}', token: '${{ secrets.GITHUB_TOKEN }}' }
+      - uses: dtolnay/rust-toolchain@stable
+      - name: cache kani
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+            ~/.kani
+          key: kani-${{ env.KANI_VERSION }}-${{ runner.os }}-v1
+      - name: install kani ${{ env.KANI_VERSION }}
+        run: |
+          if ! cargo kani --version 2>/dev/null | grep -q "$KANI_VERSION"; then
+            cargo install --locked kani-verifier --version "$KANI_VERSION"
+          fi
+          cargo kani setup
+          cargo kani --version
+      - name: run ${{ matrix.harness }}
+        working-directory: percolator-prog
+        env:
+          ARGS: ${{ matrix.args }}
+          N: ${{ matrix.n }}
+        run: |
+          echo "prog HEAD: $(git rev-parse HEAD)"
+          echo "engine HEAD: $(git -C ../percolator rev-parse HEAD)"
+          set +e
+          # shellcheck disable=SC2086
+          cargo kani --lib --features devnet -Z stubbing -Z function-contracts -Z unstable-options \
+            --harness-timeout 15m -j 4 --output-format terse $ARGS 2>&1 | tee "$RUNNER_TEMP/kani840.log"
+          grep -E "Checking harness|Verification Time|cover properties|VERIFICATION:-|Complete -" "$RUNNER_TEMP/kani840.log"
+          ok=$(grep -c 'VERIFICATION:- SUCCESSFUL' "$RUNNER_TEMP/kani840.log")
+          if [ "$ok" != "$N" ] || grep -q 'VERIFICATION:- FAILED' "$RUNNER_TEMP/kani840.log"; then
+            echo "::error::${{ matrix.harness }}: $ok of $N SUCCESSFUL"
+            exit 1
+          fi
+
   test:
     name: build + test
     runs-on: ubuntu-latest
@@ -379,6 +446,16 @@ jobs:
       - name: checkout growth base engine (its path dependency)
         uses: actions/checkout@v4
         with: { repository: dcccrypto/percolator, path: growth-base/percolator, ref: '${{ steps.refs.outputs.GROWTH_BASE_ENGINE }}', token: '${{ secrets.GITHUB_TOKEN }}' }
+      # prog#840 round 4: the gate golden test (tests/jobgate_open_gate.rs gate_golden_*) compares this
+      # base wrapper with the head, step by step. It shares the head's engine pin (ENGINE_CI_SIBLING),
+      # so its `../percolator` path dependency is a symlink to the head's engine checkout. ci-test.sh
+      # builds it with the suite toolchain and exports GATE_BASE_SO / GATE_HEAD_SO; the test fails
+      # (does not skip) in CI when either is missing.
+      - name: checkout gate base wrapper (tests only; prog#840 golden test base)
+        uses: actions/checkout@v4
+        with: { repository: dcccrypto/percolator-prog, path: gate-base/percolator-prog, ref: '${{ steps.refs.outputs.GATE_BASE_WRAPPER }}', token: '${{ secrets.GITHUB_TOKEN }}' }
+      - name: link the gate base's engine to the head's engine checkout (same pin)
+        run: ln -s "$GITHUB_WORKSPACE/percolator" "$GITHUB_WORKSPACE/gate-base/percolator"
       # STAKE_CI_SIBLING, not STAKE_DEPLOYED, for the 083a0d08 header flag day (engine header 806 -> 790):
       # the deployed stake reads the old offsets. Revert to STAKE_DEPLOYED once they deploy together.
       # 2026-12-06: the pin is now the stake that reads the whole 4107-byte market (790-byte header + 2725-byte
@@ -437,4 +514,5 @@ jobs:
           INDEP_P2_MATCHER_SO: /tmp/ci-test-so/p2-matcher.so
           P2_MATCHER_SO: ${{ github.workspace }}/percolator-match/target/deploy/percolator_match.so
           CI_TEST_ARTIFACTS_REQUIRED: "1"
+          GATE_BASE_DIR: ${{ github.workspace }}/gate-base/percolator-prog
         run: ./scripts/ci-test.sh

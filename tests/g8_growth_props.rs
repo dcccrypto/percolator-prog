@@ -128,7 +128,18 @@ proptest! {
                 if d == 0 { prop_assert_eq!(n, 0); }
             },
         }
-        prop_assert_eq!(n_cap_g8_q(false, cm, lam, tier, depth, price, ps), n_cap_q(cm, lam, price, ps));
+        // jobgate (j45 restated): off the clamp, NO cap depth is growth-1 exactly; WITH a cap depth
+        // (an off-band market with a depth source) N_cap is min(growth-1, κ·depth/P) -- never
+        // above growth-1. The old line asserted growth-1 whatever the depth (the rule j45 removes).
+        let off = n_cap_g8_q(false, cm, lam, tier, depth, price, ps);
+        let g1 = n_cap_q(cm, lam, price, ps);
+        match depth {
+            None => prop_assert_eq!(off, g1),
+            Some(_) => {
+                prop_assert_eq!(off, g1.map(|n| n.min(depth_cap_q(tier, depth, price, ps))));
+                if let (Some(o), Some(b)) = (off, g1) { prop_assert!(o <= b); }
+            }
+        }
     }
 
     /// W-M1 (R2.1 §1): once DEPTH_EVER is set the cap depth is ALWAYS Some (never uncapped), it
