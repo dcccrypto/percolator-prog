@@ -1355,6 +1355,25 @@ impl Env {
         )
     }
 
+    /// `crank` with the bound vault LP appended as the trailing counterparty (what the keeper sends):
+    /// engine #431 S1(a) admits a solvent liquidation at unit A only as a matched close.
+    fn crank_lp(&mut self, portfolio: Pubkey, lp: Pubkey) -> Result<(), String> {
+        let payer_key = self.payer.pubkey();
+        self.send(
+            ProgInstruction::PermissionlessCrank {
+                now_slot: self.slot,
+                observations: vec![CrankObservationHint { asset_index: 0, oracle_accounts: 0 }],
+            },
+            vec![
+                AccountMeta::new(payer_key, true),
+                AccountMeta::new(self.market, false),
+                AccountMeta::new(portfolio, false),
+                AccountMeta::new(lp, false),
+            ],
+            &[],
+        )
+    }
+
     fn position(&self, portfolio: Pubkey) -> i128 {
         let p = self.portfolio(portfolio);
         for leg in p.legs.iter() {
@@ -2003,6 +2022,8 @@ fn expect_fills(env: &Env, r: &Result<(), String>, t: &Trader, pos_before: i128,
 // =====================================================================================================
 const C104: &str = "Custom(104)"; // PriceBandPinned
 const C150: &str = "Custom(162)"; // SpotGateUnavailable (was 150 before the #840 renumber)
+/// EngineNonProgress: engine #431 S1(a) (Lean 74d0e1b) refuses a SOLVENT unilateral partial close at unit A.
+const C22: &str = "Custom(22)";
 
 fn stair(s: &mut Scn, target: u64) {
     s.tick_mark(Some(target));
@@ -2371,14 +2392,18 @@ fn lt1_rebalance_reduce_bound() {
     c.s.env.set_spot(&c.pool, low);
     let r = c.s.env.rebalance_with_tail(&t, rq, &[]);
     expect_refused(&c.s.env, &r, C150, &t, q, "tag 44 long reduce, no tail");
-    // adverse (spot +2%) fills
+    // adverse (spot +2%): LT-1 lets it through. Engine #431 S1(a) then refuses the SOLVENT partial
+    // unilateral close at unit A (22, not 104/162); the full close (drains the LP's whole opposite OI) fills.
     c.s.tick();
     c.s.env.set_spot(&c.pool, pct(p, 102));
     let r = c.s.env.rebalance_with_tail(&t, rq, &proof);
-    println!("GATE_OUT [tag 44 adverse] result={}", err_string(&r));
-    assert!(r.is_ok(), "adverse tag 44 reduce must fill: {}", err_string(&r));
-    let after = c.s.env.position(t.portfolio);
-    assert!(after > 0 && after < q, "tag 44 adverse reduce moved the position {q} -> {after}");
+    expect_refused(&c.s.env, &r, C22, &t, q, "tag 44 adverse partial reduce: past LT-1, S1(a) refuses");
+    c.s.tick();
+    c.s.env.set_spot(&c.pool, pct(p, 102));
+    let r = c.s.env.rebalance_with_tail(&t, q as u128, &proof);
+    println!("GATE_OUT [tag 44 adverse full] result={}", err_string(&r));
+    assert!(r.is_ok(), "adverse full tag 44 reduce must fill: {}", err_string(&r));
+    assert_eq!(c.s.env.position(t.portfolio), 0, "tag 44 adverse full reduce closed the position");
 }
 
 // =====================================================================================================
@@ -2451,7 +2476,11 @@ fn lt1_liquidation_not_gated() {
         s.env.next_slot();
         s.env.push_mark_only(target).expect("keeper mark push");
         s.env.set_spot(&pool, pct(p, 90));
-        s.crank_all();
+        // engine #431 S1(a): the trader's refresh crank carries the bound vault LP (keeper behaviour, as
+        // v22_band_rent f1_crank_ix_lp), so a solvent under-margined account is liquidated as a matched close.
+        let lpp = s.lp.portfolio;
+        let _ = s.env.crank(lpp);
+        let _ = s.env.crank_lp(t.portfolio, lpp);
         let pos = s.env.position(t.portfolio);
         if pos != q {
             liquidated_at = Some((i, pos, s.env.eff_price()));
@@ -2839,14 +2868,18 @@ fn lt1_band_pinned_rebalance_reduce_bound() {
     c.s.env.set_spot(&c.pool, low);
     let r = c.s.env.rebalance_with_tail(&t, rq, &[]);
     expect_refused(&c.s.env, &r, C150, &t, q, "band market, tag 44 long reduce, no tail");
-    // control: adverse (spot +2%) fills
+    // control: adverse (spot +2%) passes LT-1; engine #431 S1(a) refuses the solvent partial (22), the
+    // full close (drains the whole opposite OI) fills.
     c.s.tick();
     c.s.env.set_spot(&c.pool, pct(p, 102));
     let r = c.s.env.rebalance_with_tail(&t, rq, &proof);
-    println!("GATE_OUT [band tag 44 adverse] result={}", err_string(&r));
-    assert!(r.is_ok(), "adverse tag 44 reduce on the band market must fill: {}", err_string(&r));
-    let after = c.s.env.position(t.portfolio);
-    assert!(after > 0 && after < q, "tag 44 adverse reduce moved the position {q} -> {after}");
+    expect_refused(&c.s.env, &r, C22, &t, q, "band market, tag 44 adverse partial: past LT-1, S1(a) refuses");
+    c.s.tick();
+    c.s.env.set_spot(&c.pool, pct(p, 102));
+    let r = c.s.env.rebalance_with_tail(&t, q as u128, &proof);
+    println!("GATE_OUT [band tag 44 adverse full] result={}", err_string(&r));
+    assert!(r.is_ok(), "adverse full tag 44 reduce on the band market must fill: {}", err_string(&r));
+    assert_eq!(c.s.env.position(t.portfolio), 0, "band tag 44 adverse full reduce closed the position");
 }
 
 // =====================================================================================================
