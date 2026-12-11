@@ -1027,3 +1027,98 @@ fn adl_shallow_a_live_oracle_winner_can_close_and_withdraw() {
         "withdrawn == capital + backed pnl (no unbacked haircut expected: loser is solvent)"
     );
 }
+
+impl Env {
+    /// Injected bankruptcy (same fixture as `v22_fill_events::bankrupt_close`): the portfolio's
+    /// capital is zeroed and its pnl set to -1, so its next crank is a bankrupt liquidation (own
+    /// shortfall: S1(a) admits the unilateral cut). Cranks until the leg is gone.
+    fn bankrupt_close(&mut self, portfolio: Pubkey) {
+        let mut market_account = self.svm.get_account(&self.market).unwrap();
+        let mut pdata = self.svm.get_account(&portfolio).unwrap();
+        let (cfg, mut group) = state::read_market(&market_account.data).unwrap();
+        let mut p = state::read_portfolio(&pdata.data).unwrap();
+        group.c_tot -= p.capital;
+        group.vault -= p.capital;
+        p.capital = 0;
+        assert_eq!(p.pnl, 0, "bankrupt_close expects neutral starting pnl");
+        p.pnl = -1;
+        group.negative_pnl_account_count += 1;
+        p.health_cert.valid = false;
+        state::write_market(&mut market_account.data, &cfg, &group).unwrap();
+        state::write_portfolio(&mut pdata.data, &p).unwrap();
+        self.svm.set_account(self.market, market_account).unwrap();
+        self.svm.set_account(portfolio, pdata).unwrap();
+        for _ in 0..4 {
+            self.svm.expire_blockhash();
+            let _ = self.crank(portfolio);
+            if self.eff(portfolio) == 0 {
+                return;
+            }
+        }
+        panic!("fixture: the bankrupt close did not liquidate the leg");
+    }
+}
+
+/// RC14 3 (council rc-port74d-r3 note 3): the shallow-ADL winner payout, reached the only way it
+/// can be after engine #431 S1(a): a dust bankruptcy. D (0.1Q long) goes bankrupt, its unilateral
+/// close cuts `A_short` just below unit (shallow ADL, the episode arms since RC9 1). W (short, ON
+/// the ADL'd side) then wins on a live-oracle price fall, closes through the matcher LP inside the
+/// episode, and withdraws capital plus its whole pnl.
+#[test]
+fn rc14_dust_bankruptcy_shallow_a_oracle_winner_can_close_and_withdraw() {
+    let mut env = canonical_env();
+    env.svm.warp_to_slot(1);
+    env.configure_auth_mark(PRICE).expect("configure auth mark (oracle authority)");
+    let lp_a = env.lp(CAP); // short against L and D
+    let lp_b = env.lp(CAP); // long against W
+    let long = env.trader(); // L: 10Q long
+    let w = env.trader(); // W: the winner, 5Q short, on the ADL'd side
+    let dust = env.trader(); // D: 0.1Q long, goes bankrupt
+    let all = [lp_a.account, lp_b.account, long.1, w.1, dust.1];
+
+    env.trade_cpi(&long.0, long.1, &lp_a, 10 * Q).expect("L buys 10Q from LP_a");
+    env.trade_cpi(&w.0, w.1, &lp_b, -5 * Q).expect("W sells 5Q to LP_b");
+    env.trade_cpi(&dust.0, dust.1, &lp_a, Q / 10).expect("D buys 0.1Q from LP_a");
+    assert!(env.adl_one());
+
+    env.bankrupt_close(dust.1);
+    let (a_long, a_short) = env.a_sides();
+    eprintln!("A after the dust bankruptcy: long {a_long} short {a_short} (ADL_ONE {})", percolator::ADL_ONE);
+    assert_eq!(env.eff(dust.1), 0, "D's leg is gone");
+    assert_eq!(a_long, percolator::ADL_ONE);
+    assert!(
+        a_short < percolator::ADL_ONE && a_short * 100 > percolator::ADL_ONE * 99,
+        "shallow ADL on the short side: {a_short}"
+    );
+    let w_eff = env.eff(w.1);
+    assert!(w_eff > -5 * Q && w_eff < 0, "W's short is haircut by A: {w_eff}");
+
+    // live oracle: price halves -> W (short) wins, L loses (solvent: large deposit).
+    let low = PRICE / 2;
+    for _ in 0..3 {
+        env.tick(low, lp_b.account);
+    }
+    for p in all {
+        let _ = env.crank(p);
+    }
+    // the keeper's tag 104 arms the episode (RC9 1: any A below unit); before the bound it closes nothing.
+    let w_eff_before = env.eff(w.1);
+    let r104 = env.wind_down(w.1);
+    eprintln!("tag 104 -> {:?}; episode since slot {}", r104.as_ref().map_err(|e| code(e)), env.episode_since());
+    assert_ne!(env.episode_since(), 0, "RC9 1: a shallow bankrupt cut arms the episode");
+    assert_eq!(env.eff(w.1), w_eff_before, "not before the bound: W is not wound down");
+    let ws = env.portfolio_state(w.1);
+    eprintln!("W after price move: capital {} pnl {} reserved {}", ws.capital, ws.pnl, ws.reserved_pnl);
+    assert!(ws.pnl > 0, "W is in profit: {}", ws.pnl);
+    assert!(!env.adl_one(), "still shallow ADL when W exits");
+
+    let o = close_and_withdraw(&mut env, &w, &lp_b, &all, low, "W short/ADL'd side after dust bankruptcy");
+    assert!(o.capital_before > DEPOSIT - 100_000_000, "capital intact (less trade fees)");
+    assert!(o.pnl_before > 0, "vacuity: W had a profit to pay out");
+    assert_eq!(o.pnl_after, 0, "profit fully paid out");
+    assert_eq!(
+        o.withdrawn as u128,
+        o.capital_before + o.pnl_before as u128,
+        "withdrawn == capital + backed pnl (the loser L is solvent; D's 1-atom deficit is not W's)"
+    );
+}

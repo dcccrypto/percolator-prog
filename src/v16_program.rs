@@ -1568,6 +1568,8 @@ pub mod error {
         EngineStale,
         EngineBStale,
         EngineLockActive,
+        /// Custom 22. Also the S1(a) refusal (engine spec 11.2 S1a-4/S1a-5): on a tag-44 close at
+        /// unit `A` the app says "close via the market maker" (docs/errors.md, RC14 5).
         EngineNonProgress,
         EngineRecoveryRequired,
         EngineCounterOverflow,
@@ -32712,6 +32714,8 @@ pub mod processor {
                 None => None,
             };
             let mut cp_positions_moved = false;
+            // RC14 7: the offered counterparty's (capital, fee credits) before and after the call.
+            let mut cp_money: Option<((u128, i128), (u128, i128))> = None;
             let engine_result = match lp_counterparty {
                 Some((cp_ai, bound_asset)) => {
                     let mut cp_data = cp_ai.try_borrow_mut_data()?;
@@ -32721,6 +32725,8 @@ pub mod processor {
                     let cp_legs_before = refused_money_before
                         .as_ref()
                         .map(|_| snapshot_effective_legs_view(&group, &cp_view));
+                    let cp_money_before =
+                        (cp_view.header.capital.get(), cp_view.header.fee_credits.get());
                     let r = group.permissionless_auto_crank_s10_with_counterparty_not_atomic(
                         &mut portfolio,
                         &mut cp_view,
@@ -32730,6 +32736,10 @@ pub mod processor {
                     );
                     if let Some(before) = cp_legs_before {
                         cp_positions_moved = before != snapshot_effective_legs_view(&group, &cp_view);
+                        cp_money = Some((
+                            cp_money_before,
+                            (cp_view.header.capital.get(), cp_view.header.fee_credits.get()),
+                        ));
                     }
                     r
                 }
@@ -32768,6 +32778,7 @@ pub mod processor {
                         liq_legs_before.as_ref(),
                         refused_money_before.as_ref(),
                         cp_positions_moved,
+                        cp_money,
                     )? {
                         return Err(PercolatorError::EngineInvalidLeg.into());
                     }
@@ -32795,6 +32806,7 @@ pub mod processor {
                             liq_legs_before.as_ref(),
                             refused_money_before.as_ref(),
                             cp_positions_moved,
+                            cp_money,
                         )?
                     {
                         return Err(PercolatorError::EngineInvalidLeg.into());
@@ -33054,8 +33066,12 @@ pub mod processor {
 
     /// RC9 2 (council rc-port74d-r2 finding 3): the state a REFUSED Liquidate plan must leave as it
     /// was, apart from the refresh the engine runs before it decides S1(a) (engine spec 11.2
-    /// S1a-6): market vault, insurance, `c_tot`, unrouted rent, the target's capital, and a hash of
-    /// every asset's A, effective OI, B indices and booked-loss fields.
+    /// S1a-6): market vault, insurance, `c_tot`, unrouted rent, the target's and the offered
+    /// counterparty's capital and fee credits (RC14 7; zero when no counterparty is offered), and a
+    /// hash of every asset's A, effective OI, B indices, epochs, side modes (RC14 7) and
+    /// booked-loss fields. Pnl is not here: from outside the engine the refresh's K/F settlement
+    /// cannot be told apart from another pnl move; the engine's own refused-plan fingerprint
+    /// covers it (engine spec 11.2 S1a-6).
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct RefusedPlanMoneyV22 {
         pub vault: u128,
@@ -33063,6 +33079,9 @@ pub mod processor {
         pub c_tot: u128,
         pub rent_unrouted: u128,
         pub capital: u128,
+        pub fee_credits: i128,
+        pub cp_capital: u128,
+        pub cp_fee_credits: i128,
         pub assets: [u8; 32],
     }
 
@@ -33090,6 +33109,11 @@ pub mod processor {
                     ] {
                         bytes.extend_from_slice(&v.to_le_bytes());
                     }
+                    // RC14 7: epochs and side modes (spec 11.2 S1a-6 lists them).
+                    bytes.extend_from_slice(&a.epoch_long.to_le_bytes());
+                    bytes.extend_from_slice(&a.epoch_short.to_le_bytes());
+                    bytes.push(m.engine.asset.mode_long);
+                    bytes.push(m.engine.asset.mode_short);
                 }
                 Err(_) => bytes.push(0),
             }
@@ -33100,31 +33124,44 @@ pub mod processor {
             c_tot: group.header.c_tot.get(),
             rent_unrouted: group.rent_unrouted_total().map_err(map_v16_error)?,
             capital: portfolio.header.capital.get(),
+            fee_credits: portfolio.header.fee_credits.get(),
+            cp_capital: 0,
+            cp_fee_credits: 0,
             assets: solana_program::hash::hash(&bytes).to_bytes(),
         })
     }
 
-    /// RC9 2, pure: did a refused plan move only what the refresh may move? The vault and every
-    /// asset's A/OI/B/booked loss are unchanged, and insurance, `c_tot` and the target's capital
-    /// moved only by the rent the refresh settled (rent moves capital to insurance and is booked
-    /// as unrouted LP rent; a liquidation fee would credit insurance without it).
+    /// RC9 2, pure: did a refused plan move only what the refresh may move? The vault, every
+    /// asset's A/OI/B/epochs/modes/booked loss and both fee-credit balances are unchanged, and
+    /// insurance, `c_tot` and the two capitals moved only by the rent the refreshes settled (rent
+    /// moves capital to insurance and is booked as unrouted LP rent; a liquidation fee would credit
+    /// insurance without it): target drop + counterparty drop = insurance gain = rent = `c_tot`
+    /// drop (RC14 7: exact, and the counterparty's capital is covered).
     pub fn refused_plan_money_unchanged_but_rent(
         before: &RefusedPlanMoneyV22,
         after: &RefusedPlanMoneyV22,
     ) -> bool {
-        if before.vault != after.vault || before.assets != after.assets {
+        if before.vault != after.vault
+            || before.assets != after.assets
+            || before.fee_credits != after.fee_credits
+            || before.cp_fee_credits != after.cp_fee_credits
+        {
             return false;
         }
         let rent = match after.rent_unrouted.checked_sub(before.rent_unrouted) {
             Some(r) => r,
             None => return false,
         };
+        let capital_drop = match (
+            before.capital.checked_sub(after.capital),
+            before.cp_capital.checked_sub(after.cp_capital),
+        ) {
+            (Some(t), Some(c)) => t.checked_add(c),
+            _ => None,
+        };
         after.insurance.checked_sub(before.insurance) == Some(rent)
             && before.c_tot.checked_sub(after.c_tot) == Some(rent)
-            && before
-                .capital
-                .checked_sub(after.capital)
-                .map_or(false, |d| d <= rent)
+            && capital_drop == Some(rent)
     }
 
     /// RC9 2: positions of the target and of the offered counterparty unchanged, and
@@ -33135,6 +33172,7 @@ pub mod processor {
         legs_before: Option<&Vec<(u16, i128)>>,
         money_before: Option<&RefusedPlanMoneyV22>,
         cp_positions_moved: bool,
+        cp_money: Option<((u128, i128), (u128, i128))>,
     ) -> Result<bool, ProgramError> {
         let (Some(legs), Some(money)) = (legs_before, money_before) else {
             return Ok(false);
@@ -33142,10 +33180,15 @@ pub mod processor {
         if cp_positions_moved || *legs != snapshot_effective_legs_view(group, portfolio) {
             return Ok(false);
         }
-        Ok(refused_plan_money_unchanged_but_rent(
-            money,
-            &refused_plan_money_view(group, portfolio)?,
-        ))
+        let mut before = *money;
+        let mut after = refused_plan_money_view(group, portfolio)?;
+        if let Some(((cap0, fc0), (cap1, fc1))) = cp_money {
+            before.cp_capital = cap0;
+            before.cp_fee_credits = fc0;
+            after.cp_capital = cap1;
+            after.cp_fee_credits = fc1;
+        }
+        Ok(refused_plan_money_unchanged_but_rent(&before, &after))
     }
 
     /// v2.2 fill events: the ADL-effective signed size of every active leg, in one pass over the

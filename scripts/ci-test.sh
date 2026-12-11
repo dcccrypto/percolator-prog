@@ -198,6 +198,10 @@ echo "::endgroup::"
 echo "::group::J1 per-test results (job1_held_mark_open, p2b_adl_wind_down)"
 grep -E "Running tests/(job1_held_mark_open|p2b_adl_wind_down)\.rs|^test (j1_d8_|job1_)" /tmp/ci_test.plain.log || true
 echo "::endgroup::"
+# A1-04 (#837 RC14, council rc-port74d-r3 Skeptic LOW): per-test lines of the S1(a) suites on the exact head.
+echo "::group::A1-04 S1(a) per-test results (rc9_, rc14_, f2_tag5_, d24_)"
+grep -E "^test (rc9_|rc14_|f2_tag5_|d24_|adl_shallow_)" /tmp/ci_test.plain.log || true
+echo "::endgroup::"
 
 # Bare test names, as before, for the allowlist diff.
 # #581: any `test <name> ... FAILED` line, including doc-tests (`test src/x.rs - item (line N) ... FAILED`).

@@ -32477,3 +32477,255 @@ fn inv046_small_close_on_a_busy_ewma_market_exits_at_the_market_max() {
         let _ = &env.admin;
     }
 }
+
+// =============================================================================================
+// RC14 7 (council rc-port74d-r3 note 7): the tag-5 refused-plan guard's revert arm, end to end.
+// The engine is falsified with its test-only `s1a_fault_injection` switches into the r1 bug shape
+// (preflight skipped, late S1(a) check returns `NonProgress` after the liquidation fee moved, the
+// engine's own refused-plan fingerprint off), so the wrapper guard is the only layer left.
+// =============================================================================================
+
+/// A solvent account below maintenance at unit A whose unilateral close is NOT a full drain
+/// (two long holders), on a 100 bps liquidation-fee market with no vault LP.
+fn rc14_refused_plan_world() -> (
+    TestAccount,
+    TestAccount,
+    TestAccount,
+    TestAccount,
+) {
+    let mut admin = signer();
+    let mut market = market_account();
+    let mut mint = mint_account();
+    run_ix(
+        init_market_ix_with(|ix| {
+            if let Instruction::InitMarket {
+                maintenance_margin_bps,
+                initial_margin_bps,
+                min_nonzero_mm_req,
+                min_nonzero_im_req,
+                liquidation_fee_bps,
+                liquidation_fee_cap,
+                max_price_move_bps_per_slot,
+                max_accrual_dt_slots,
+                max_abs_funding_e9_per_slot,
+                min_funding_lifetime_slots,
+                ..
+            } = ix
+            {
+                *maintenance_margin_bps = 500;
+                *initial_margin_bps = 600;
+                *min_nonzero_mm_req = 100;
+                *min_nonzero_im_req = 101;
+                *liquidation_fee_bps = 100;
+                *liquidation_fee_cap = percolator::MAX_PROTOCOL_FEE_ABS;
+                *max_price_move_bps_per_slot = 3;
+                *max_accrual_dt_slots = 100;
+                *max_abs_funding_e9_per_slot = 10_000;
+                *min_funding_lifetime_slots = 100;
+            }
+        }),
+        &mut [&mut admin, &mut market, &mut mint],
+    )
+    .unwrap();
+    let mut owners: Vec<TestAccount> = (0..4).map(|_| signer()).collect();
+    let mut accts: Vec<TestAccount> = (0..4).map(|_| portfolio_account()).collect();
+    for i in 0..4 {
+        init_portfolio(&mut owners[i], &mut market, &mut accts[i]);
+        let amt = if i == 1 { 101 } else { 1_000_000 };
+        deposit(&mut owners[i], &mut market, &mut accts[i], amt);
+    }
+    // 0 long vs 1 short (the target), 2 long vs 3 short: long OI 2 units, the target closes 1.
+    for (l, s) in [(0usize, 1usize), (2, 3)] {
+        let (lo, so) = {
+            let (a, b) = owners.split_at_mut(s);
+            (&mut a[l], &mut b[0])
+        };
+        let (la, sa) = {
+            let (a, b) = accts.split_at_mut(s);
+            (&mut a[l], &mut b[0])
+        };
+        run_ix(
+            Instruction::TradeNoCpi {
+                account_a_portfolio_id: portfolio_identity(la).0,
+                account_a_position_epoch: portfolio_identity(la).2,
+                account_b_portfolio_id: portfolio_identity(sa).0,
+                account_b_position_epoch: portfolio_identity(sa).2,
+                market_id: 1,
+                asset_index: 0,
+                size_q: POS_SCALE as i128,
+                exec_price: 100,
+                fee_bps: 0,
+                backing_fee_cap_bps: 10_000,
+            },
+            &mut [lo, so, &mut market, la, sa],
+        )
+        .unwrap();
+    }
+    {
+        let (cfg, mut group) = state::read_market(&market.data).unwrap();
+        let mut short = state::read_portfolio(&accts[1].data).unwrap();
+        short.capital = 99;
+        short.health_cert.valid = false;
+        group.c_tot -= 2;
+        group.vault -= 2;
+        state::write_market(&mut market.data, &cfg, &group).unwrap();
+        state::write_portfolio(&mut accts[1].data, &short).unwrap();
+    }
+    let target = accts.swap_remove(1);
+    (admin, market, target, mint)
+}
+
+fn rc14_crank(
+    admin: &mut TestAccount,
+    market: &mut TestAccount,
+    target: &mut TestAccount,
+) -> Result<(), ProgramError> {
+    rc14_crank_at(admin, market, target, 1)
+}
+
+fn rc14_crank_at(
+    admin: &mut TestAccount,
+    market: &mut TestAccount,
+    target: &mut TestAccount,
+    now_slot: u64,
+) -> Result<(), ProgramError> {
+    run_ix(
+        Instruction::PermissionlessCrank {
+            now_slot,
+            observations: vec![CrankObservationHint {
+                asset_index: 0,
+                oracle_accounts: 0,
+            }],
+        },
+        &mut [admin, market, target],
+    )
+}
+
+/// Control (no switch): the solvent unilateral close is refused by S1(a) and the tag-5 crank
+/// keeps only the refresh: no fee, the position and A unchanged.
+#[test]
+fn rc14_tag5_control_refused_plan_commits_only_the_refresh() {
+    let (mut admin, mut market, mut target, _mint) = rc14_refused_plan_world();
+    let ins0 = state::read_market(&market.data).unwrap().1.insurance;
+    let q0 = state::read_portfolio(&target.data).unwrap().legs[0].basis_pos_q;
+    let r = rc14_crank(&mut admin, &mut market, &mut target);
+    let (_, group) = state::read_market(&market.data).unwrap();
+    let t = state::read_portfolio(&target.data).unwrap();
+    println!(
+        "control: {r:?}; insurance {ins0}->{} capital {} q {q0}->{}",
+        group.insurance, t.capital, t.legs[0].basis_pos_q
+    );
+    assert_eq!(group.insurance, ins0, "no liquidation fee on a refused plan");
+    assert_eq!(t.legs[0].basis_pos_q, q0, "the position is unchanged");
+    assert_eq!(
+        (group.assets[0].a_long, group.assets[0].a_short),
+        (percolator::ADL_ONE, percolator::ADL_ONE)
+    );
+}
+
+/// The revert arm: the falsified engine charges the fee and returns `NonProgress`; the wrapper's
+/// guard sees insurance move without rent and reverts the crank with `EngineInvalidLeg`. Under a
+/// guard that always passes (mutant), the fee would be committed. Vacuity: with the same
+/// switches, the bare engine call on a copy does move the fee and return `NonProgress`.
+#[test]
+fn rc14_tag5_guard_reverts_a_fee_moving_refusal_end_to_end() {
+    use percolator::s1a_fault_injection as fault;
+    let (mut admin, mut market, mut target, _mint) = rc14_refused_plan_world();
+    let market0 = market.data.clone();
+    let target0 = target.data.clone();
+    fault::set(
+        fault::SKIP_PREFLIGHT | fault::LATE_CHECK_AS_NONPROGRESS | fault::NO_REFUSAL_FINGERPRINT,
+    );
+    let r = rc14_crank(&mut admin, &mut market, &mut target);
+    fault::clear();
+    println!("falsified engine, tag 5: {r:?}");
+    assert_eq!(
+        r,
+        Err(percolator_prog::error::PercolatorError::EngineInvalidLeg.into()),
+        "the wrapper guard must revert a refusal that moved the fee"
+    );
+    assert!(
+        market.data == market0 && target.data == target0,
+        "the reverted crank left no state behind"
+    );
+    // Vacuity: under the same switches the engine really moves the fee and says NonProgress.
+    let mut m = market.data.clone();
+    let mut t = target.data.clone();
+    let (_, mut g) = state::market_view_mut(&mut m).unwrap();
+    let mut p = state::portfolio_view_mut_for_market_slots(
+        &mut t,
+        g.header.config.max_market_slots.get() as usize,
+    )
+    .unwrap();
+    let ins0 = g.header.insurance.get();
+    let _ = g.full_account_refresh_not_atomic(&mut p);
+    fault::set(
+        fault::SKIP_PREFLIGHT | fault::LATE_CHECK_AS_NONPROGRESS | fault::NO_REFUSAL_FINGERPRINT,
+    );
+    let e = g.liquidate_account_not_atomic(&mut p, percolator::LiquidationRequestV16 { asset_index: 0 });
+    fault::clear();
+    println!(
+        "vacuity engine call: {:?}; insurance {ins0}->{}",
+        e.as_ref().map(|o| o.closed_q),
+        g.header.insurance.get()
+    );
+    assert_eq!(e.map(|_| ()), Err(percolator::V16Error::NonProgress));
+    assert!(g.header.insurance.get() > ins0, "vacuity: the fee moved");
+}
+
+/// The accrual arm (the crank accrues the market in the same call, so a refused plan's refresh is
+/// COMMITTED): with the engine falsified as above, tag 5 must still revert with `EngineInvalidLeg`.
+/// Here a guard that always passes would commit the fee (control: without switches the same crank
+/// succeeds and commits the refresh and the accrual, with no fee).
+#[test]
+fn rc14_tag5_guard_reverts_a_fee_moving_refusal_on_the_accrual_arm() {
+    use percolator::s1a_fault_injection as fault;
+    let (mut admin, mut market, mut target, _mint) = rc14_refused_plan_world();
+    // First crank (no switch): certifies the account and commits the refused plan's refresh, so the
+    // next crank plans Liquidate directly on a current certificate (no F1 follow-on).
+    rc14_crank_at(&mut admin, &mut market, &mut target, 1).expect("first crank: refresh committed");
+    {
+        let (mut a2, mut m2, mut t2) = (signer_clone(&admin), market_clone(&market), market_clone(&target));
+        let ins0 = state::read_market(&m2.data).unwrap().1.insurance;
+        let slot0 = state::read_market(&m2.data).unwrap().1.assets[0].slot_last;
+        let r = rc14_crank_at(&mut a2, &mut m2, &mut t2, 2);
+        let (_, g) = state::read_market(&m2.data).unwrap();
+        println!(
+            "control at slot 2: {r:?}; insurance {ins0}->{} asset slot_last {slot0}->{}",
+            g.insurance, g.assets[0].slot_last
+        );
+        assert_eq!(r, Ok(()), "control: the refused plan's crank commits");
+        assert_eq!(g.insurance, ins0, "control: no fee");
+        assert!(g.assets[0].slot_last > slot0, "vacuity: the crank accrued the market");
+    }
+    let market0 = market.data.clone();
+    let target0 = target.data.clone();
+    fault::set(
+        fault::SKIP_PREFLIGHT | fault::LATE_CHECK_AS_NONPROGRESS | fault::NO_REFUSAL_FINGERPRINT,
+    );
+    let r = rc14_crank_at(&mut admin, &mut market, &mut target, 2);
+    fault::clear();
+    println!("falsified engine, tag 5 at slot 2: {r:?}");
+    assert_eq!(
+        r,
+        Err(percolator_prog::error::PercolatorError::EngineInvalidLeg.into()),
+        "the wrapper guard must revert a fee-moving refusal on the accrual arm"
+    );
+    assert!(market.data == market0 && target.data == target0);
+}
+
+fn market_clone(a: &TestAccount) -> TestAccount {
+    TestAccount {
+        key: a.key,
+        owner: a.owner,
+        lamports: a.lamports,
+        data: a.data.clone(),
+        is_signer: a.is_signer,
+        is_writable: a.is_writable,
+        executable: a.executable,
+    }
+}
+
+fn signer_clone(a: &TestAccount) -> TestAccount {
+    market_clone(a)
+}
