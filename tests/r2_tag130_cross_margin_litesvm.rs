@@ -1070,3 +1070,123 @@ fn r2_wrapper_tag130_accrues_other_held_asset_before_the_exit() {
 fn r2_wrapper_tag43_accrues_other_held_asset_before_the_exit() {
     unaccrued_other_asset_move(true);
 }
+
+/// RC15-3 (council rc-eng421-r3c finding 3, "drops caught_up"): asset 0 is pushed up three 5%
+/// steps in one go (`max_accrual_dt_slots = 1`, so one accrual pass moves it one capped step) and
+/// nobody cranks it for three slots. The exit must catch the other held asset all the way up
+/// (bounded passes), not stop after one pass. RED on 8a87e45d (one pass: mark 1.05x, not 1.157x).
+fn multi_slot_gap(owner_forfeit: bool) {
+    let mut env = Env::new(1_000, 500);
+    let (lo, s0o, s1o) = (Keypair::new(), Keypair::new(), Keypair::new());
+    let l = env.portfolio(&lo, 2_200_000);
+    let s0 = env.portfolio(&s0o, 1_000 * USDC);
+    let s1 = env.portfolio(&s1o, 1_000 * USDC);
+    env.step([PRICE, PRICE], &[]);
+    env.trade((&lo, l), (&s0o, s0), 10 * Q, 0, PRICE)
+        .expect("L long 10 on asset 0 vs S0");
+    env.trade((&lo, l), (&s1o, s1), 10 * Q, RA, PRICE)
+        .expect("L long 10 on asset 1 vs S1");
+    let (p0, mut p1) = (PRICE, PRICE);
+    for _ in 0..7 {
+        p1 -= p1 / 20;
+        env.step([p0, p1], &[s0, s1]);
+    }
+    env.shutdown().expect("shutdown asset 1");
+    for _ in 0..12 {
+        env.step([p0, p1], &[s0]);
+    }
+    // Three slots without a crank; asset 0's pushed mark is three capped steps away.
+    let target = p0 + p0 / 20 + (p0 + p0 / 20) / 20 + (p0 + p0 / 20 + (p0 + p0 / 20) / 20) / 20;
+    env.warp(3);
+    env.push(0, target)
+        .unwrap_or_else(|e| panic!("push asset 0: {}", code(&Err(e))));
+    assert_eq!(env.mark_of(0), p0, "the push alone does not accrue asset 0");
+    let r = if owner_forfeit {
+        env.forfeit(&lo, l, 1_000_000_000_000)
+    } else {
+        env.tag130_on(l, RA)
+    };
+    eprintln!(
+        "[r4-gap] owner_forfeit={owner_forfeit} exit -> {} mark0 {} target {target}",
+        code(&r),
+        env.mark_of(0)
+    );
+    let cu = r.expect("the exit clears the dead leg in one call");
+    eprintln!("[r4-cu] multi_slot_gap owner_forfeit={owner_forfeit} CU={cu}");
+    assert_eq!(
+        env.mark_of(0),
+        target,
+        "the exit caught asset 0 all the way up to the pushed mark"
+    );
+}
+
+#[test]
+fn r4_wrapper_tag130_catches_other_asset_up_over_a_multi_slot_gap() {
+    multi_slot_gap(false);
+}
+
+#[test]
+fn r4_wrapper_tag43_catches_other_asset_up_over_a_multi_slot_gap() {
+    multi_slot_gap(true);
+}
+
+/// RC15-3 ("never refuses"): fault injection. Asset 0's oracle profile is given an EWMA/auth mark
+/// of 0 (its crank target then fails `OracleInvalid`), so its accrual errors. The exit must skip
+/// that asset (its bytes unchanged) and still clear the dead leg. RED on 8a87e45d (the accrual
+/// error was propagated and the exit refused).
+fn accrual_error_is_skipped(owner_forfeit: bool) {
+    let mut env = Env::new(1_000, 500);
+    let (lo, s0o, s1o) = (Keypair::new(), Keypair::new(), Keypair::new());
+    let l = env.portfolio(&lo, 1_000 * USDC);
+    let s0 = env.portfolio(&s0o, 1_000 * USDC);
+    let s1 = env.portfolio(&s1o, 1_000 * USDC);
+    env.step([PRICE, PRICE], &[]);
+    env.trade((&lo, l), (&s0o, s0), 10 * Q, 0, PRICE)
+        .expect("L long 10 on asset 0 vs S0");
+    env.trade((&lo, l), (&s1o, s1), 10 * Q, RA, PRICE)
+        .expect("L long 10 on asset 1 vs S1");
+    env.shutdown().expect("shutdown asset 1");
+    for _ in 0..12 {
+        env.step([PRICE, PRICE], &[s0]);
+    }
+    env.warp(1); // asset 0 now needs an accrual
+    let mut data = env.mdata();
+    let orig = state::read_asset_oracle_profile(&data, 0).unwrap();
+    let mut profile = orig;
+    profile.mark_ewma_e6 = 0;
+    // raw bytes (the state writer validates the profile; this is a deliberate fault)
+    let ob = bytemuck::bytes_of(&orig);
+    let at = data
+        .windows(ob.len())
+        .position(|w| w == ob)
+        .expect("asset 0 profile bytes");
+    data[at..at + ob.len()].copy_from_slice(bytemuck::bytes_of(&profile));
+    let mut acct = env.svm.get_account(&env.market).unwrap();
+    acct.data = data;
+    env.svm.set_account(env.market, acct).unwrap();
+    let asset0_before = state::read_market(&env.mdata()).unwrap().1.assets[0];
+    let r = if owner_forfeit {
+        env.forfeit(&lo, l, 1_000_000_000_000)
+    } else {
+        env.tag130_on(l, RA)
+    };
+    eprintln!("[r4-skip] owner_forfeit={owner_forfeit} exit -> {}", code(&r));
+    r.expect("an accrual error on another asset never refuses the exit");
+    assert!(!env.has_leg_on(l, RA), "L's asset-1 leg closed");
+    let asset0_after = state::read_market(&env.mdata()).unwrap().1.assets[0];
+    assert_eq!(
+        format!("{asset0_after:?}"),
+        format!("{asset0_before:?}"),
+        "the failed accrual left asset 0 exactly as it was"
+    );
+}
+
+#[test]
+fn r4_wrapper_tag130_accrual_error_on_other_asset_is_skipped() {
+    accrual_error_is_skipped(false);
+}
+
+#[test]
+fn r4_wrapper_tag43_accrual_error_on_other_asset_is_skipped() {
+    accrual_error_is_skipped(true);
+}
