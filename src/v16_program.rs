@@ -51588,7 +51588,15 @@ pub mod processor {
         {
             target = staged_target;
             fresh_oracle_read = false;
-            profile.oracle_target_price_e6 = staged_target;
+            // U9: an AuthMark profile keeps the pushed reading recorded. Its target must equal
+            // `mark_ewma_e6` (validate_asset_oracle_profile), which the push set; overwriting the
+            // target with the staged one fails the profile write and every crank on the asset
+            // (InvalidAccountData) until the authority re-pushes the old mark. Only this accrual
+            // runs toward the staged target (`target`, and the engine's raw target below); a
+            // later crank at most one window behind applies the recorded reading.
+            if !oracle_v16::profile_is_auth_mark(profile) {
+                profile.oracle_target_price_e6 = staged_target;
+            }
         }
         let asset = group.markets[asset_index].engine.asset;
         let asset_slot = asset.slot_last.get();
