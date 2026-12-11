@@ -3088,9 +3088,10 @@ fn ab_run(so: &str, head: bool) -> Ab {
     let open = s.env.trade_with_tail(&att, &lp, q, &proof);
     let open_pos = s.env.position(att.portfolio);
     println!("GATE_AB [{}] attacker long open at stale P_last={p0} (pool +3%): {} position={open_pos}", if head { "HEAD" } else { "BASE" }, err_string(&open).chars().take(70).collect::<String>());
-    // exits still work during the divergence: the bystander closes with no proof
+    // exits still work during the divergence: the bystander closes (with the proof on the gated build)
     s.tick();
-    let bystander_close = s.env.trade_with_tail(&bystander, &lp, -qb, &[]);
+    // longtail LT-1: on the gated build the close carries the spot proof (the base binary has no gate)
+    let bystander_close = s.env.trade_with_tail(&bystander, &lp, -qb, &proof);
     println!("GATE_AB [{}] bystander close during +3% divergence: {}", if head { "HEAD" } else { "BASE" }, err_string(&bystander_close).chars().take(70).collect::<String>());
     // keeper pushes the +3% mark; staircase + cranks until P_last reaches it
     let mut slots = 0;
