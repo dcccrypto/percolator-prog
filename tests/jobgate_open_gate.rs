@@ -4062,3 +4062,49 @@ fn r5_d13_forced_close_evict_unpinned_stays_fee_free() {
     println!("R5_D13 unpinned victim equity drop={drop}");
     assert_eq!(drop, 0, "off the spot gate a forced close stays fee-free");
 }
+
+/// gate-840 round 5 (fresh-council note): exit CU breakdown. The same open / reduce / close script
+/// on (a) an UNPINNED market with no depth reading ever (DEPTH_EVER clear: the j45 off-band cap
+/// is None and the spot gate is Off) and (b) a PINNED market (DEPTH_EVER set: every fill, exits
+/// included, computes the j45 cap depth and reads the spot-gate state). Run on any binary
+/// (P1_WRAPPER_SO). Prints `R5_CU <market> <op> cu=<n>`. Measurement only.
+#[test]
+fn r5_cu_exit_breakdown_unpinned_vs_pinned() {
+    for pinned in [false, true] {
+        let label = if pinned { "pinned" } else { "unpinned" };
+        let mut s = scn(Kind::RaydiumColl, 1, false, &format!("r5-cu-{label}"));
+        let pool = s.pool;
+        if pinned {
+            let r = s.env.pin(&pool);
+            println!("R5_CU {label} pin cu={} result={}", s.env.last_cu, err_string(&r));
+            for _ in 0..2 {
+                s.env.next_slot();
+                let _ = s.env.push_dex(&pool);
+            }
+        }
+        let lp = lp_of(&s);
+        let t = s.trader();
+        s.tick();
+        let q = open_q(&s.env, OPEN_USD);
+        let r = if pinned {
+            match s.env.trade_with_tail(&t, &lp, q, &s.env.proof(&pool)) {
+                Ok(()) => Ok(()),
+                Err(_) => {
+                    s.tick();
+                    s.env.trade_with_tail(&t, &lp, q, &[])
+                }
+            }
+        } else {
+            s.env.trade_with_tail(&t, &lp, q, &[])
+        };
+        println!("R5_CU {label} open cu={} result={}", s.env.last_cu, err_string(&r));
+        s.tick();
+        let r = s.env.trade_with_tail(&t, &lp, -q / 2, &[]);
+        println!("R5_CU {label} reduce cu={} result={}", s.env.last_cu, err_string(&r));
+        s.tick();
+        let rest = -s.env.position(t.portfolio);
+        let r = s.env.trade_with_tail(&t, &lp, rest, &[]);
+        println!("R5_CU {label} close cu={} result={}", s.env.last_cu, err_string(&r));
+        assert_eq!(s.env.position(t.portfolio), 0, "[{label}] script closed the position");
+    }
+}
