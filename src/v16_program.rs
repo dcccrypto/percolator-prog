@@ -19196,18 +19196,17 @@ pub mod processor {
             let fee_bps = base_fee_bps
                 .checked_add(lp_requested_fee_bps)
                 .ok_or(PercolatorError::EngineArithmeticOverflow)?;
-            // gate-840 round 3 (D9 part 2): an OPEN on a spot-gated asset pays >= the band (same
-            // sides as the spot gate above; read from this fill's own charge, so no later fee or
-            // matcher-spread config change can bypass it). Exits never reach the check.
+            // D10 (gate-840 round 4): an OPEN on a spot-gated asset needs the market's net base
+            // fee >= the band (same sides as the spot gate above). Exits never reach the check.
             if !roles.forced_close {
-                reject_spot_fee_floor_view(&group, asset_index as usize, account_a_position, size_q, fee_bps)?;
+                reject_spot_fee_floor_view(&group, asset_index as usize, account_a_position, size_q, cfg_spot_net_base_fee_ok(&cfg))?;
                 if !roles.cpi {
                     reject_spot_fee_floor_view(
                         &group,
                         asset_index as usize,
                         account_b_position,
                         size_q.checked_neg().ok_or(PercolatorError::InvalidInstruction)?,
-                        fee_bps,
+                        cfg_spot_net_base_fee_ok(&cfg),
                     )?;
                 }
             }
@@ -19812,15 +19811,15 @@ pub mod processor {
                     leg.fee_bps,
                 )?;
                 let fee_bps_eff = leg_quote.fee_bps;
-                // gate-840 round 3 (D9 part 2): per leg, as the single executor.
-                reject_spot_fee_floor_view(&group, asset_index, account_a_position_for_accrual, leg.size_q, fee_bps_eff)?;
+                // D10: per leg, as the single executor.
+                reject_spot_fee_floor_view(&group, asset_index, account_a_position_for_accrual, leg.size_q, cfg_spot_net_base_fee_ok(&cfg))?;
                 if !roles.cpi {
                     reject_spot_fee_floor_view(
                         &group,
                         asset_index,
                         account_b_position_for_accrual,
                         leg.size_q.checked_neg().ok_or(PercolatorError::InvalidInstruction)?,
-                        fee_bps_eff,
+                        cfg_spot_net_base_fee_ok(&cfg),
                     )?;
                 }
                 requests.push(TradeRequestV16 {
@@ -26526,6 +26525,14 @@ pub mod processor {
         // bytes directly.
         let sequences = state::read_asset_control_sequences(&market_ai.try_borrow_data()?, 0)?;
         state::require_current_authority_epoch(sequences.authority_epoch, expected_authority_epoch)?;
+        // D10: while a pin is in force, the base fee net of the creator share may not drop below
+        // the spot band.
+        if !crate::depth_src_v22::spot_net_base_fee_ok(cfg.trade_fee_base_bps, creator_share_bps)
+            && market_any_dex_pinned(market_ai)?
+        {
+            solana_program::log::sol_log("spot_gate_fee_floor pinned: fee split change refused");
+            return Err(PercolatorError::FeeSplitFloorViolation.into());
+        }
         cfg.creator_share_bps = creator_share_bps;
         cfg.lp_share_bps = lp_share_bps;
         cfg.insurance_share_bps = insurance_share_bps;
@@ -30844,6 +30851,13 @@ pub mod processor {
         // are unchanged. Removing the scan also makes this handler O(1)
         // again, retiring the W11 multi-asset-bypass concern along with the
         // check it guarded.
+        // D10: while a pin is in force, the net base fee may not drop below the spot band.
+        if !crate::depth_src_v22::spot_net_base_fee_ok(trade_fee_base_bps, cfg.creator_share_bps)
+            && market_any_dex_pinned(market_ai)?
+        {
+            solana_program::log::sol_log("spot_gate_fee_floor pinned: base fee change refused");
+            return Err(PercolatorError::InvalidInstruction.into());
+        }
         let mut data = market_ai.try_borrow_mut_data()?;
         advance_control_sequence(&mut data, 0, ControlSequenceLane::TradeFee, policy_sequence)?;
         cfg.trade_fee_base_bps = trade_fee_base_bps;
@@ -43030,6 +43044,18 @@ pub mod processor {
             solana_program::log::sol_log("g8_depth_source_cleared");
             return Ok(());
         }
+        // D10: no pin unless the market's base fee net of the creator share is >= the spot band
+        // (every fill, open or close, pays it; tags 55 / 86 keep it there while pinned).
+        {
+            let (cfg, _, _, _) = state::read_market_config_mode_and_capacity(&market_ai.try_borrow_data()?)?;
+            if !crate::depth_src_v22::spot_net_base_fee_ok(cfg.trade_fee_base_bps, cfg.creator_share_bps) {
+                solana_program::log::sol_log(&alloc::format!(
+                    "spot_gate_fee_floor pin refused base_bps={} creator_bps={}",
+                    cfg.trade_fee_base_bps, cfg.creator_share_bps
+                ));
+                return Err(PercolatorError::DepthSourceInvalid.into());
+            }
+        }
         let collateral_mint = depth_source_market_collateral(market_ai, asset_index, market_id)?;
         let rec = depth_source_build_pin(
             accounts,
@@ -52048,30 +52074,53 @@ pub mod processor {
         }
     }
 
-    /// gate-840 round 3 (D9 part 2): refuse (`SpotGateUnavailable`, 162) a fill that OPENS risk
-    /// for this side on a spot-gated (`Required`) asset when the fill's whole charge `fee_bps` is
-    /// below the band (`depth_src_v22::spot_fee_floor_ok`): band <= effective spread + taker fee,
-    /// checked on the fill itself. A reduce / close returns `Ok` before anything is read.
+    /// D10 (gate-840 round 4): refuse (`SpotGateUnavailable`, 162) a fill that OPENS risk for
+    /// this side on a spot-gated (`Required`) asset unless the market's base fee net of the
+    /// creator share is >= the band (`depth_src_v22::spot_net_base_fee_ok`). Defence in depth: tag
+    /// 123 already refuses a pin below it and tags 55 / 86 refuse to drop it while pinned. The
+    /// fill's own charge (mark / util fee, matcher fee) is NOT counted: the base is what every
+    /// close also pays. A reduce / close returns `Ok` before anything is read.
     #[inline(never)]
     fn reject_spot_fee_floor_view(
         group: &state::MarketViewMutV16<'_>,
         asset_index: usize,
         position_before: i128,
         delta: i128,
-        fee_bps: u64,
+        net_base_ok: bool,
     ) -> ProgramResult {
         use crate::depth_src_v22 as ds;
-        if !fill_opens_position(position_before, delta) {
+        if net_base_ok || !fill_opens_position(position_before, delta) {
             return Ok(());
         }
-        if asset_spot_gate_view(group, asset_index)? != SpotGate::Required || ds::spot_fee_floor_ok(fee_bps) {
+        if asset_spot_gate_view(group, asset_index)? != SpotGate::Required {
             return Ok(());
         }
-        solana_program::log::sol_log(&alloc::format!(
-            "spot_gate_fee_floor fee_bps={} g={}",
-            fee_bps, ds::SPOT_GATE_BPS
-        ));
+        solana_program::log::sol_log(&alloc::format!("spot_gate_fee_floor net base fee < g={}", ds::SPOT_GATE_BPS));
         Err(PercolatorError::SpotGateUnavailable.into())
+    }
+
+    /// D10: `depth_src_v22::spot_net_base_fee_ok` on the market config (out of line, so the trade
+    /// executors pass one bool and keep their SBF frames unchanged).
+    #[inline(never)]
+    fn cfg_spot_net_base_fee_ok(cfg: &WrapperConfigV16) -> bool {
+        crate::depth_src_v22::spot_net_base_fee_ok(cfg.trade_fee_base_bps, cfg.creator_share_bps)
+    }
+
+    /// D10: whether any asset of this market has its depth pinned to a DEX pool (tag 123,
+    /// `DEPTH_DEX_PINNED`). Used by the fee setters (tags 55 / 86) to refuse a net base fee below
+    /// the band while a pin is in force.
+    #[inline(never)]
+    fn market_any_dex_pinned(market_ai: &AccountInfo<'_>) -> Result<bool, ProgramError> {
+        let mut data = market_ai.try_borrow_mut_data()?;
+        let (_cfg, group) = state::market_view_mut(&mut data)?;
+        for i in 0..group.markets.len() {
+            if let Some(g) = asset_growth_view(&group, i)? {
+                if growth_v19::depth_dex_pinned(g.depth_source) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Round 3 item 7 (design GAP-15): the graduation RATCHET alone (no rent routing, no rent

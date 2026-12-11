@@ -1916,13 +1916,14 @@ fn scn(kind: Kind, shallow: u64, pin_now: bool, label: &str) -> Scn {
     scn_fee(kind, shallow, pin_now, label, SCN_FEE_BPS)
 }
 
-/// gate-840 round 3 (D9 part 2): the market trade fee of every `scn` market. A pinned market's
-/// opens must pay >= the band (`ds::SPOT_GATE_BPS`), so the fixture market charges exactly the band
-/// (the fee floor's own test uses `scn_fee` with a lower fee).
+/// gate-840 round 4 (D10): the market base fee of every `scn` market. A pin needs the base fee net
+/// of the creator share >= the band (`ds::SPOT_GATE_BPS`), so the fixture market charges exactly the
+/// band with creator share 0 (tag 86 at setup; the D10 tests use `scn_fee` / tags 55 / 86 to vary it).
 const SCN_FEE_BPS: u64 = 30;
 
 fn scn_fee(kind: Kind, shallow: u64, pin_now: bool, label: &str, fee_bps: u64) -> Scn {
     let mut env = Env::new(Params { fee_bps, ..growth_params() });
+    env.set_creator_share(0).expect("tag 86: creator share 0 (setup)");
     let lp = env.bind(2_000);
     let admin = env.admin.insecure_clone();
     env.junior_deposit_as(&admin, lp.portfolio, 10_000_000_000).expect("junior $10k");
@@ -2478,9 +2479,17 @@ struct Run {
 
 fn so_paths() -> Option<(String, String)> {
     match (std::env::var("GATE_BASE_SO"), std::env::var("GATE_HEAD_SO")) {
-        (Ok(b), Ok(h)) => Some((b, h)),
+        (Ok(b), Ok(h)) => {
+            println!("GATE_RUN: golden test running base={b} head={h}");
+            Some((b, h))
+        }
         _ => {
-            println!("GATE_SKIP: GATE_BASE_SO / GATE_HEAD_SO not set; golden test skipped");
+            // gate-840 round 4 (r3 item 3): in CI (CI_TEST_ARTIFACTS_REQUIRED=1, scripts/ci-test.sh
+            // builds both binaries) a missing binary is a FAILURE, never a silent skip.
+            if std::env::var("CI_TEST_ARTIFACTS_REQUIRED").as_deref() == Ok("1") {
+                panic!("GATE_BASE_SO / GATE_HEAD_SO not set in CI: the golden test must run");
+            }
+            println!("GATE_SKIP: GATE_BASE_SO / GATE_HEAD_SO not set; golden test skipped (local run only)");
             None
         }
     }
@@ -3567,44 +3576,144 @@ fn r3_lp_withdraw_sandwich_live_cap_loses() {
     }
 }
 
-/// r2 finding 2 (D9 part 2), fail-first: on a pinned market an OPEN must pay at least the band
-/// (30 bps) per fill: market base fee + the matcher's requested fee (its spread / fee / impact) + the
-/// utilisation fee. The position books at the mark (`FillRec.price_e6`), so that charge IS the
-/// taker's whole entry cost. Market base fee 0 here. With the auto-pinned matcher (fee 10 + spread
-/// 10 + impact, requested through the P2 channel) an open fills. After a LATER matcher change
-/// (tag 95, upgrade authority: kind 0, spread 0, fee 0) both exits fill at that matcher with no
-/// proof, and a fresh open at LP inventory 0 (so no utilisation fee: charge 0) is refused 162.
-/// On 26d33747 that fee-0 open fills.
+// ---------------------------------------------------------------------------------------------------
+// gate-840 round 4 (D10): the fee floor is the ROUND TRIP: the market base fee net of the creator
+// share, which every fill (open and close) pays, must be >= the band (30 bps). Pin refused below it;
+// tags 55 / 86 refused while pinned; the per-open check uses the same net value; closes never refused.
+// ---------------------------------------------------------------------------------------------------
+
+fn custom(e: PercolatorError) -> String {
+    format!("Custom({})", e as u32)
+}
+
+impl Env {
+    fn cfg(&self) -> percolator_prog::state::WrapperConfigV16 {
+        let acc = self.svm.get_account(&self.market).unwrap();
+        state::read_market_config_mode_and_capacity(&acc.data).unwrap().0
+    }
+
+    /// Tag 55 UpdateTradeFeePolicy (marketauth = admin).
+    fn set_base_fee(&mut self, trade_fee_base_bps: u64) -> Result<(), String> {
+        let admin = self.admin.insecure_clone();
+        let acc = self.svm.get_account(&self.market).unwrap();
+        let policy_sequence = state::read_asset_control_sequences(&acc.data, 0).unwrap().trade_fee + 1;
+        let accounts = vec![AccountMeta::new(admin.pubkey(), true), AccountMeta::new(self.market, false)];
+        self.send(ProgInstruction::UpdateTradeFeePolicy { trade_fee_base_bps, policy_sequence }, accounts, &[&admin])
+    }
+
+    /// Tag 86 UpdateFeeSplit (marketauth = admin); LP gets the rest of 8000 above the insurance floor.
+    fn set_creator_share(&mut self, creator_share_bps: u16) -> Result<(), String> {
+        let admin = self.admin.insecure_clone();
+        let acc = self.svm.get_account(&self.market).unwrap();
+        let expected_authority_epoch = state::read_asset_control_sequences(&acc.data, 0).unwrap().authority_epoch;
+        let insurance_share_bps = 1_200u16;
+        let lp_share_bps = 8_000 - insurance_share_bps - creator_share_bps;
+        let accounts = vec![AccountMeta::new(admin.pubkey(), true), AccountMeta::new(self.market, false)];
+        self.send(
+            ProgInstruction::UpdateFeeSplit { creator_share_bps, lp_share_bps, insurance_share_bps, authority_epoch: expected_authority_epoch },
+            accounts,
+            &[&admin],
+        )
+    }
+
+    /// STATE POKE: write the market's base fee directly (a state tags 55 / 123 no longer allow).
+    fn poke_base_fee(&mut self, bps: u64) {
+        let mut acc = self.svm.get_account(&self.market).unwrap();
+        let mut cfg = state::read_market_config_mode_and_capacity(&acc.data).unwrap().0;
+        cfg.trade_fee_base_bps = bps;
+        state::write_wrapper_config(&mut acc.data, &cfg).unwrap();
+        self.svm.set_account(self.market, acc).unwrap();
+    }
+}
+
+fn expect_err(r: &Result<(), String>, code: &str, what: &str) {
+    println!("R4_D10 [{what}] result={}", err_string(r));
+    match r {
+        Ok(()) => panic!("[{what}] expected {code}, got Ok"),
+        Err(e) => assert!(e.contains(code), "[{what}] expected {code}, got {e}"),
+    }
+}
+
+/// D10, fail-first (r3 M1 "open 30 / close 0"): a market whose base fee is 0 charged opens 30 bps
+/// through the matcher's requested fee and let closes pay 0. Its pin is now refused. Base 29 too;
+/// base 30 pins. On c5de28a9 the base-0 pin succeeds.
 #[test]
-fn r3_spot_fee_floor_refuses_cheap_open_allows_exit() {
-    let mut s = scn_fee(Kind::RaydiumColl, 1, false, "r3-feefloor", 0);
-    let holder = open_unpinned(&mut s, OPEN_USD, true);
+fn r4_d10_pin_refused_below_net_base_fee_asym_open30_close0() {
+    for (base, ok) in [(0u64, false), (29, false), (30, true)] {
+        let label = format!("r4-asym-base{base}");
+        let mut s = scn_fee(Kind::RaydiumColl, 1, false, &label, base);
+        let pool = s.pool;
+        let r = s.env.pin(&pool);
+        if ok {
+            println!("R4_D10 [{label}] pin result={}", err_string(&r));
+            assert!(r.is_ok(), "[{label}] base {base} net {base} >= 30: pin allowed, got {}", err_string(&r));
+        } else {
+            expect_err(&r, &custom(PercolatorError::DepthSourceInvalid), &format!("{label}: pin refused"));
+            assert!(s.env.record().is_none(), "[{label}] a refused pin writes nothing");
+        }
+    }
+}
+
+/// D10, fail-first (r3 M1 creator rebate): base 30 with creator share 3600 (36% back to a creator who
+/// trades on their own market) nets 19.2 bps: pin refused. Base 47 at 3600 nets 30.08: pin allowed.
+/// On c5de28a9 the 19.2-net pin succeeds.
+#[test]
+fn r4_d10_pin_refused_net_of_creator_rebate() {
+    let mut s = scn_fee(Kind::RaydiumColl, 1, false, "r4-creator", 30);
+    s.env.set_creator_share(3_600).expect("tag 86 creator 3600 on an unpinned market");
     let pool = s.pool;
-    s.env.pin_with_depth(&pool, "r3-feefloor");
-    let t = s.trader();
+    let r = s.env.pin(&pool);
+    expect_err(&r, &custom(PercolatorError::DepthSourceInvalid), "base 30 creator 3600 (net 19.2): pin refused");
+    s.env.set_base_fee(47).expect("tag 55 base 47 on an unpinned market");
+    let r = s.env.pin(&pool);
+    println!("R4_D10 [base 47 creator 3600 (net 30.08)] pin result={}", err_string(&r));
+    assert!(r.is_ok(), "net 30.08 >= 30: pin allowed, got {}", err_string(&r));
+}
+
+/// D10, fail-first: while pinned, tag 55 may not lower the base fee below the band, and tag 86 may
+/// not raise the creator share so the net drops below it. Raising the fee / lowering the share stays
+/// allowed. On c5de28a9 both lowering changes succeed.
+#[test]
+fn r4_d10_fee_param_lowering_refused_while_pinned() {
+    let mut s = scn(Kind::RaydiumColl, 1, true, "r4-feeparams");
+    assert_eq!((s.env.cfg().trade_fee_base_bps, s.env.cfg().creator_share_bps), (30, 0), "setup: base 30, creator share 0 (net 30)");
+    let r = s.env.set_base_fee(29);
+    expect_err(&r, &custom(PercolatorError::InvalidInstruction), "pinned: tag 55 base 30 -> 29 refused");
+    let r = s.env.set_creator_share(3_600);
+    expect_err(&r, &custom(PercolatorError::FeeSplitFloorViolation), "pinned: tag 86 creator -> 3600 (net 19.2) refused");
+    assert_eq!(s.env.cfg().trade_fee_base_bps, 30, "a refused change writes nothing");
+    s.env.set_base_fee(47).expect("pinned: raising the base fee is allowed");
+    s.env.set_creator_share(3_600).expect("pinned: base 47 creator 3600 nets 30.08: allowed");
+    let r = s.env.set_base_fee(46);
+    expect_err(&r, &custom(PercolatorError::InvalidInstruction), "pinned: base 47 -> 46 at creator 3600 (net 29.44) refused");
+    s.env.set_creator_share(0).expect("pinned: lowering the creator share is allowed");
+    s.env.set_base_fee(30).expect("pinned: base 30 at creator 0 nets 30: allowed");
+}
+
+/// D10 per-open check (defence in depth), fail-first. STATE POKE: base fee 0 on a pinned market (tags
+/// 55 / 123 no longer allow it). An open whose own fill charge covers the band (auto-pinned matcher
+/// fee + spread + impact, plus the utilisation fee when the LP side is loaded) is refused 162: only
+/// the net base counts. The holder's close at the same state fills (exits never refused). On
+/// c5de28a9 the open fills (its charge was the whole fill charge).
+#[test]
+fn r4_d10_open_refused_net_base_below_band_matcher_and_util_fee_ignored() {
+    let mut s = scn(Kind::RaydiumColl, 1, true, "r4-peropen");
+    let pool = s.pool;
+    let lp = lp_of(&s);
+    let holder = s.trader();
     s.tick();
     let q = open_q(&s.env, OPEN_USD);
-    let lp = lp_of(&s);
+    let r = s.env.trade_with_tail(&holder, &lp, q, &s.env.proof(&pool));
+    expect_fills(&s.env, &r, &holder, 0, q, "base 30: open fills");
+    println!("R4_D10 LP inventory after the first open: {}", s.env.position(s.lp.portfolio));
+    s.env.poke_base_fee(0);
+    let t = s.trader();
+    s.tick();
     let r = s.env.trade_with_tail(&t, &lp, q, &s.env.proof(&pool));
-    expect_fills(&s.env, &r, &t, 0, q, "auto-pinned matcher (requested fee): open fills");
-    // a later config change: the protocol re-sets the vault LP's matcher to spread 0 / fee 0
-    let admin = s.env.admin.insecure_clone();
-    let lpp = s.lp.portfolio;
-    let lp0 = s.env.vault_lp_set_matcher_spread_as(&admin, lpp, 0).expect("tag 95: matcher spread 0, fee 0");
-    // exits at the fee-0 matcher, no proof: both fill
+    expect_refused(&s.env, &r, C_REFUSED_UNAVAILABLE, &t, 0, "net base 0 < 30: open refused 162 (matcher + util charge not counted)");
     s.tick();
-    let qh = s.env.position(holder.portfolio);
-    let r = s.env.trade_with_tail(&holder, &lp0, -qh, &[]);
-    expect_fills(&s.env, &r, &holder, qh, -qh, "holder exit at fee 0 on the pinned market fills");
-    s.tick();
-    let r = s.env.trade_with_tail(&t, &lp0, -q, &[]);
-    expect_fills(&s.env, &r, &t, q, -q, "trader exit at fee 0 on the pinned market fills");
-    assert_eq!(s.env.position(lpp), 0, "setup: LP inventory 0, so the next open pays no utilisation fee");
-    // a fresh open with a valid proof at the fee-0 matcher: its whole charge is 0 < 30
-    let t2 = s.trader();
-    s.tick();
-    let r = s.env.trade_with_tail(&t2, &lp0, q, &s.env.proof(&pool));
-    expect_refused(&s.env, &r, C_REFUSED_UNAVAILABLE, &t2, 0, "fill charge 0 < band 30: open refused 162");
+    let r = s.env.trade_with_tail(&holder, &lp, -q, &[]);
+    expect_fills(&s.env, &r, &holder, q, -q, "holder close at net base 0 fills (exits never refused)");
 }
 
 /// r2 finding 3, fail-first: a tag-123 pin drops the asset's earlier (keeper-attested) depth, so the
@@ -3685,4 +3794,42 @@ fn r3_matcher_exit_fills_with_zero_offband_caps() {
     assert_eq!(s.env.position(t.portfolio), q, "an open at a 0 depth cap does not grow the position (refused or a 0 fill)");
     let r = s.env.trade_with_tail(&t, &lp, -q, &[]);
     expect_fills(&s.env, &r, &t, q, -q, "matcher exit at off-band caps (0, 0)");
+}
+
+/// gate-840 round 4 (r3 item 4): paired CU log. The same pinned-market script on any binary
+/// (P1_WRAPPER_SO): tag-123 pin, an open (with the spot proof tail when the binary parses it, else
+/// without, as the base has no gate), a reduce and a close. Prints `R4_CU <op> cu=<n> result=<r>`.
+/// Measurement only: asserts nothing beyond the script running.
+#[test]
+fn r4_cu_pin_open_close_paired() {
+    let mut s = scn(Kind::RaydiumColl, 1, false, "r4-cu");
+    let pool = s.pool;
+    let r = s.env.pin(&pool);
+    println!("R4_CU pin cu={} result={}", s.env.last_cu, err_string(&r));
+    for _ in 0..2 {
+        s.env.next_slot();
+        let _ = s.env.push_dex(&pool);
+    }
+    let lp = lp_of(&s);
+    let t = s.trader();
+    s.tick();
+    let q = open_q(&s.env, OPEN_USD);
+    let proof = s.env.proof(&pool);
+    let r = s.env.trade_with_tail(&t, &lp, q, &proof);
+    let (r, how) = match r {
+        Ok(()) => (Ok(()), "with proof"),
+        Err(_) => {
+            s.tick();
+            (s.env.trade_with_tail(&t, &lp, q, &[]), "no proof (binary has no gate)")
+        }
+    };
+    println!("R4_CU open cu={} result={} ({how})", s.env.last_cu, err_string(&r));
+    s.tick();
+    let r = s.env.trade_with_tail(&t, &lp, -q / 2, &[]);
+    println!("R4_CU reduce cu={} result={}", s.env.last_cu, err_string(&r));
+    s.tick();
+    let rest = -s.env.position(t.portfolio);
+    let r = s.env.trade_with_tail(&t, &lp, rest, &[]);
+    println!("R4_CU close cu={} result={}", s.env.last_cu, err_string(&r));
+    assert_eq!(s.env.position(t.portfolio), 0, "script closed the position");
 }

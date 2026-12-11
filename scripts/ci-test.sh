@@ -181,6 +181,16 @@ echo "::group::build wrapper BPF"
 #   --no-default-features : passed=596 failed=30  -> 9 NEW failures vs the allowlist
 #   --features devnet     : passed=603 failed=21  -> exact allowlist match, 0 new, 0 stale
 cargo build-sbf --features devnet || exit 1
+# prog#840 round 4: the gate golden test (tests/jobgate_open_gate.rs gate_golden_*) runs the same
+# script on the base wrapper (GATE_BASE_WRAPPER, checked out by ci.yml) and on this head, with the
+# same toolchain. In CI the test FAILS when either binary is missing (it skips only locally).
+if [ -n "${GATE_BASE_DIR:-}" ]; then
+  ( cd "$GATE_BASE_DIR" && cargo build-sbf --features devnet ) || { echo "FATAL: gate base BPF build failed"; exit 1; }
+  export GATE_BASE_SO="$GATE_BASE_DIR/target/deploy/percolator_prog.so"
+  export GATE_HEAD_SO="$PWD/target/deploy/percolator_prog.so"
+  echo "gate golden: base $(git -C "$GATE_BASE_DIR" rev-parse HEAD) $(shasum -a 256 "$GATE_BASE_SO" | cut -d' ' -f1)"
+  echo "gate golden: head $(git rev-parse HEAD) $(shasum -a 256 "$GATE_HEAD_SO" | cut -d' ' -f1)"
+fi
 echo "::endgroup::"
 
 echo "::group::cargo test --no-fail-fast"

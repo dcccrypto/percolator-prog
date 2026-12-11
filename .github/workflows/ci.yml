@@ -379,6 +379,16 @@ jobs:
       - name: checkout growth base engine (its path dependency)
         uses: actions/checkout@v4
         with: { repository: dcccrypto/percolator, path: growth-base/percolator, ref: '${{ steps.refs.outputs.GROWTH_BASE_ENGINE }}', token: '${{ secrets.GITHUB_TOKEN }}' }
+      # prog#840 round 4: the gate golden test (tests/jobgate_open_gate.rs gate_golden_*) compares this
+      # base wrapper with the head, step by step. It shares the head's engine pin (ENGINE_CI_SIBLING),
+      # so its `../percolator` path dependency is a symlink to the head's engine checkout. ci-test.sh
+      # builds it with the suite toolchain and exports GATE_BASE_SO / GATE_HEAD_SO; the test fails
+      # (does not skip) in CI when either is missing.
+      - name: checkout gate base wrapper (tests only; prog#840 golden test base)
+        uses: actions/checkout@v4
+        with: { repository: dcccrypto/percolator-prog, path: gate-base/percolator-prog, ref: '${{ steps.refs.outputs.GATE_BASE_WRAPPER }}', token: '${{ secrets.GITHUB_TOKEN }}' }
+      - name: link the gate base's engine to the head's engine checkout (same pin)
+        run: ln -s "$GITHUB_WORKSPACE/percolator" "$GITHUB_WORKSPACE/gate-base/percolator"
       # STAKE_CI_SIBLING, not STAKE_DEPLOYED, for the 083a0d08 header flag day (engine header 806 -> 790):
       # the deployed stake reads the old offsets. Revert to STAKE_DEPLOYED once they deploy together.
       # 2026-12-06: the pin is now the stake that reads the whole 4107-byte market (790-byte header + 2725-byte
@@ -437,4 +447,5 @@ jobs:
           INDEP_P2_MATCHER_SO: /tmp/ci-test-so/p2-matcher.so
           P2_MATCHER_SO: ${{ github.workspace }}/percolator-match/target/deploy/percolator_match.so
           CI_TEST_ARTIFACTS_REQUIRED: "1"
+          GATE_BASE_DIR: ${{ github.workspace }}/gate-base/percolator-prog
         run: ./scripts/ci-test.sh

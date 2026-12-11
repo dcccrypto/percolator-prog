@@ -675,7 +675,9 @@ impl Env {
             maintenance_margin_bps: 500,
             initial_margin_bps: ENGINE_IMR,
             max_trading_fee_bps: 10_000,
-            trade_fee_base_bps: 0,
+            // prog#840 D10: a tag-123 pin needs the base fee net of the creator share (default
+            // 1600) >= 30 bps: 36 * 0.84 = 30.24.
+            trade_fee_base_bps: 36,
             liquidation_fee_bps: 100,
             liquidation_fee_cap: 1_000_000_000_000_000,
             min_liquidation_abs: 0,
