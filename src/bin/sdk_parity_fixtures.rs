@@ -124,7 +124,10 @@ fn variant_name(ix: &Instruction) -> &'static str {
         Instruction::PushEwmaMark { .. } => "PushEwmaMark",
         Instruction::ConfigureAuthMark { .. } => "ConfigureAuthMark",
         // G8: the 44-byte depth form is the same tag 63, same name.
-        Instruction::PushAuthMark { .. } | Instruction::PushAuthMarkDepth { .. } => "PushAuthMark",
+        // D8: the trailing HELD flag byte is the same tag 63, same name.
+        Instruction::PushAuthMark { .. }
+        | Instruction::PushAuthMarkDepth { .. }
+        | Instruction::PushAuthMarkFlagged { .. } => "PushAuthMark",
         Instruction::ForceCloseAbandonedAsset { .. } => "ForceCloseAbandonedAsset",
         Instruction::CloseRecoveryLegAtMark { .. } => "CloseRecoveryLegAtMark",
         Instruction::RestartAssetOracle { .. } => "RestartAssetOracle",

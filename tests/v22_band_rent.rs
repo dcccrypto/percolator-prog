@@ -2916,7 +2916,7 @@ fn env_with_launch(cfg: Cfg, l_launch: u16) -> Env {
 /// (a) Tag 63 wire: the 35 B form still works and ZEROES the stored depth (moving the old one to
 /// `depth_prev_e6`); the 44 B attested form stores depth, source 1 and the authenticated slot;
 /// mode 2 (and mode 0 with a non-zero depth) is refused with DepthInputInvalid (128); a length
-/// other than 35 / 44 is refused; on a growth-OFF asset (STATE POKE: growth record zeroed) a
+/// other than 35 / 44 / 36 / 45 (the D8 HELD-flag forms) is refused, as is a flag other than 0 / 1; on a growth-OFF asset (STATE POKE: growth record zeroed) a
 /// 44 B push lands and writes NO growth byte.
 #[test]
 fn g8_push_auth_mark_wire_35_44_and_mode_refusals() {
@@ -2964,11 +2964,19 @@ fn g8_push_auth_mark_wire_35_44_and_mode_refusals() {
     }
     .encode();
     assert_eq!(full.len(), 44);
-    for len in [36usize, 40, 43, 45] {
+    // D8 (prog#838): 36 B (35 B + flag) and 45 B (44 B + flag) are the HELD-flag forms; the flag must be 0 or 1.
+    for len in [37usize, 40, 43, 46] {
         let mut d = full.clone();
         d.resize(len, 0);
         let r = env.push_raw(d);
         assert!(r.as_ref().is_err_and(|e| e.contains("InvalidInstructionData")), "len {len}: {r:?}");
+    }
+    for len in [36usize, 45] {
+        let mut d = full.clone();
+        d.resize(len - 1, 0);
+        d.push(2);
+        let r = env.push_raw(d);
+        assert!(r.as_ref().is_err_and(|e| e.contains("InvalidInstructionData")), "len {len} flag 2: {r:?}");
     }
     let short = ProgInstruction::PushAuthMark {
         market_id: 1, asset_index: 0, now_slot: env.slot, mark_e6: PRICE, observation_sequence: seq + 1,
