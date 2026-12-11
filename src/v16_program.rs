@@ -33717,6 +33717,24 @@ pub mod processor {
                 // realise restores C seniors-first (`vault_lp_recover`, the booking rule) before
                 // the newcomer's shares are minted, so nobody buys in ahead of it.
                 let c_eff = if st.senior_draw_outstanding_atoms != 0 {
+                    // U11 (upstream percolator-lean f55ecf6: a vault deposit needs a live mark).
+                    // The recovery bound reads the NEXT-crank target, which on a Hybrid profile is
+                    // the committed one: a feed reading nobody has cranked is invisible, so a
+                    // deposit sent ahead of that crank bought at the pre-recovery C. While seniors
+                    // await a recovery, an entry on a Hybrid asset needs this slot's report
+                    // committed (bundle the crank; 85 otherwise), the same predicate the crank's
+                    // own Hybrid refresh gate uses (`reject_incomplete_asset_health_observation_view`).
+                    {
+                        let a = st.asset_index as usize;
+                        let profile = read_oracle_profile_from_view(&group, &cfg_v, a)?;
+                        let now = Clock::get()?.slot;
+                        if oracle_v16::profile_is_hybrid(&profile)
+                            && !oracle_v16::profile_hybrid_soft_stale_matured(&profile, now)
+                            && profile.last_good_oracle_slot != now
+                        {
+                            return Err(PercolatorError::VaultLpValuationStale.into());
+                        }
+                    }
                     let v_better = nav
                         .checked_add(better.max(0) as u128)
                         .ok_or(PercolatorError::EngineArithmeticOverflow)?;

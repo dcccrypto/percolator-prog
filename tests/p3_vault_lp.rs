@@ -8165,6 +8165,10 @@ fn sync_lean_f55ecf6_hybrid_entry_ahead_of_uncranked_recovery() {
     let shares_a = f55h_branch(true, amount).expect("A (crank first) is admitted");
     let b = f55h_branch(false, amount);
     eprintln!("F55H SUMMARY shares_A {shares_a} shares_B {b:?}");
+    if let Err(e) = &b {
+        // U11 port: an entry ahead of the crank is refused "crank first" (85), nothing else.
+        err_has(&Err::<(), String>(e.clone()), PercolatorError::VaultLpValuationStale);
+    }
     if let Ok(shares_b) = b {
         assert!(
             shares_b <= shares_a + 2,
