@@ -7930,7 +7930,7 @@ impl Env {
                 oracle_leg_count: 1,
                 oracle_leg_flags: 0,
                 max_staleness_secs: 60,
-                hybrid_soft_stale_slots: 1_000_000_000,
+                hybrid_soft_stale_slots: U11_SOFT_STALE.with(|c| c.get()),
                 mark_ewma_halflife_slots: 1,
                 mark_min_fee: 0,
                 invert: 0,
@@ -8239,6 +8239,78 @@ fn sync_lean_f55ecf6_hybrid_writable_draw_and_deposit_ahead_of_crank_refused() {
          committed price and buys at the cut C): {b:?}"
     );
     assert_eq!(senior_b, senior_a, "the original senior loses nothing to deposit-before-crank ordering");
+}
+
+/// Hybrid soft-stale window used by `configure_hybrid` (default: beyond every test).
+thread_local! { static U11_SOFT_STALE: std::cell::Cell<u64> = const { std::cell::Cell::new(1_000_000_000) }; }
+
+fn u11s_profile(env: &Env) -> (u64, u64, u64) {
+    let p = state::read_asset_oracle_profile(&env.svm.get_account(&env.market).unwrap().data, 0).unwrap();
+    (p.last_good_oracle_slot, p.oracle_target_price_e6, p.mark_ewma_e6)
+}
+
+/// Council u11 r1 (attacker/risk): the U11 world with a short soft-stale window (5 slots) that
+/// has MATURED when a favourable feed reading arrives (a reopen after a quiet feed), the asset
+/// 8 slots behind. `cranks` LP cranks with the feed run in the deposit's slot before tag 75 (LP
+/// read-only): 0 = deposit ahead of any crank; 1 = one crank, which reads the feed but is held
+/// back by INV-045 (the asset is more than one window behind); 40 = cranks until the asset has
+/// accrued to now (the reading staged). Returns (tag 75 result as shares, (last_good, staged
+/// raw target, slot_last), now).
+fn u11s_branch(cranks: usize) -> (Result<u128, String>, (u64, u64, u64), u64) {
+    U11_SOFT_STALE.with(|c| c.set(5));
+    let (mut env, lp, _t) = f55h_world();
+    U11_SOFT_STALE.with(|c| c.set(1_000_000_000));
+    env.slot += 8;
+    env.svm.warp_to_slot(env.slot);
+    env.write_feed(F55H_RECOVERY_PX);
+    for i in 0..cranks {
+        env.svm.expire_blockhash();
+        let l = env.f55h_crank_logs(lp.portfolio);
+        assert!(l.is_ok(), "crank {i}: {l:?}");
+        if env.market_state().1.assets[0].slot_last == env.slot {
+            break;
+        }
+    }
+    let (_, g) = env.market_state();
+    let st = (u11s_profile(&env).0, g.assets[0].raw_oracle_target_price, g.assets[0].slot_last);
+    eprintln!("U11S[{cranks}] now {} (last_good, staged target, slot_last) {st:?} outstanding {}",
+        env.slot, env.vlp().senior_draw_outstanding_atoms);
+    let d = env.new_depositor();
+    let accts = env.deposit_accounts(&d, Some(lp.portfolio));
+    let kp = d.kp.insecure_clone();
+    let r = env
+        .f55h_send_logs(ProgInstruction::DepositToLpVault { amount: (1_000 * U) as u128, domain: DOMAIN }, accts, &[&kp])
+        .map(|_| {
+            env.paid_in += (1_000 * U) as u128;
+            env.lp_shares(&d)
+        });
+    eprintln!("U11S[{cranks}] 75 -> {r:?}");
+    if r.is_ok() {
+        env.assert_conserved("u11s");
+    }
+    (r, st, env.slot)
+}
+
+#[test]
+fn sync_lean_f55ecf6_hybrid_soft_stale_matured_entry_ahead_of_crank_refused() {
+    let is85 = |r: &Result<u128, String>| matches!(r, Err(e) if e.starts_with("Custom(85)"));
+    // Ahead of any crank: the profile is matured (no soft-stale exemption any more).
+    let (b, st_b, now_b) = u11s_branch(0);
+    assert!(now_b - st_b.0 > 5, "vacuity: soft-stale matured before the deposit ({st_b:?}, now {now_b})");
+    assert!(is85(&b), "deposit ahead of the crank on a matured Hybrid profile, draw outstanding, must be refused 85: {b:?}");
+    // One crank: it reads the feed (last_good = now) but the INV-045 hold-back keeps the old
+    // target, so the deposit would still buy at the pre-recovery C.
+    let (h, st_h, now_h) = u11s_branch(1);
+    assert_eq!(st_h.0, now_h, "vacuity: the held crank read the feed (last_good = now)");
+    assert_ne!(st_h.1, F55H_RECOVERY_PX, "vacuity: the held crank did not stage the reading");
+    assert!(st_h.2 < now_h, "vacuity: the held crank left the asset behind now");
+    assert!(is85(&h), "deposit after a held-back crank (reading not staged) must be refused 85: {h:?}");
+    // Catch-up cranks in the same slot: the reading is staged, the deposit is accepted and
+    // mints fewer shares than the stale price would have given.
+    let (a, st_a, now_a) = u11s_branch(40);
+    assert_eq!((st_a.0, st_a.1, st_a.2), (now_a, F55H_RECOVERY_PX, now_a), "vacuity: caught up, reading staged");
+    let sa = a.expect("deposit after the catch-up cranks is accepted");
+    assert!(sa < 1_042_060_519, "the caught-up deposit prices the recovery (stale price minted 1,042,060,519): {sa}");
 }
 
 mod exit_cap_accts;
