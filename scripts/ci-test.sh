@@ -210,6 +210,10 @@ grep -E '^test (beta_|beta_gate_v22::|fix832_)' /tmp/ci_test.plain.log || true
 echo "--- beta-gate CU (beta_cu_report + R3-R7 CU lines) ---"
 cargo test --features devnet --test dev_gate_beta_gate -- --nocapture beta_cu_report beta_r3_bond_refunded beta_r4_idle_empty beta_r5_margin_rescue beta_r6_ beta_r7_ 2>&1 | grep -E '^(CU |R[34567] CU)' || true
 echo "::endgroup::"
+# J1 (#838 r3 LOW): per-test result lines of the J1 / D8 suites, so the CI log of the exact head carries them.
+echo "::group::J1 per-test results (job1_held_mark_open, p2b_adl_wind_down)"
+grep -E "Running tests/(job1_held_mark_open|p2b_adl_wind_down)\.rs|^test (j1_d8_|job1_)" /tmp/ci_test.plain.log || true
+echo "::endgroup::"
 
 # Bare test names, as before, for the allowlist diff.
 # #581: any `test <name> ... FAILED` line, including doc-tests (`test src/x.rs - item (line N) ... FAILED`).
