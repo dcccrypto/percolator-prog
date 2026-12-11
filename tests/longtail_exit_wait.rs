@@ -2967,3 +2967,23 @@ fn lt1_held_push_restarts_lapse_window() {
     let r = c.s.env.trade_with_tail(&t, &lp, -(q / 2), &proof);
     expect_fills(&c.s.env, &r, &t, q, -(q / 2), "1,501 slots after the last held push: wait lapsed");
 }
+
+/// RC27-1 rollback safety: the liveness bytes are set only by a HELD push and cleared by the next
+/// unheld one, so a market the keeper pushes normally carries zero there (what a pre-#841 binary
+/// requires).
+#[test]
+fn lt1_exit_live_bytes_cleared_by_unheld_push() {
+    println!("LT1 .so under test: {}", program_path().display());
+    let mut c = pinned("lt1-hbz");
+    assert_eq!(c.s.env.profile0().exit_live_slot(), 0, "setup: unheld pushes only so far");
+    c.s.env.next_slot();
+    let m = c.s.env.eff_price();
+    c.s.env.push_held(m).expect("held push");
+    let held_at = c.s.env.slot;
+    assert_eq!(c.s.env.profile0().exit_live_slot(), held_at, "a held push stamps its slot");
+    c.s.tick(); // unheld mode-2 push
+    let p = c.s.env.profile0();
+    assert_eq!(p.exit_live_slot(), 0, "the next unheld push clears the held stamp");
+    assert_eq!(p.last_good_oracle_slot, c.s.env.slot, "and stamps last_good_oracle_slot");
+}
+

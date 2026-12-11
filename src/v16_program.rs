@@ -3258,11 +3258,13 @@ pub mod state {
         /// and every later field's offset are UNCHANGED.
         ///
         /// RC27-1 (longtail LT-1): these six bytes are now `exit_live_slot_le`, the authenticated
-        /// slot (u48 LE) of the last PushAuthMark of ANY kind, HELD included. The LT-1 exit wait
-        /// lapses `EXIT_WAIT_MAX_ORACLE_AGE_SLOTS` after max(this, `last_good_oracle_slot`): a
-        /// live keeper's held heartbeat keeps it armed, a dead keeper still lets it lapse. Zero on
-        /// deployed slots (was padding) = "no held push yet": the lapse ages from
-        /// `last_good_oracle_slot` exactly as before. Any value is valid; no offset moves.
+        /// slot (u48 LE) of the last HELD PushAuthMark; an unheld push (which stamps
+        /// `last_good_oracle_slot`) zeroes them. The LT-1 exit wait lapses
+        /// `EXIT_WAIT_MAX_ORACLE_AGE_SLOTS` after max(this, `last_good_oracle_slot`), i.e. after the
+        /// last push of any kind: a live keeper's held heartbeat keeps it armed, a dead keeper still
+        /// lets it lapse. Zero on deployed slots (was padding) and after any unheld push. Any value
+        /// is valid here; no offset moves. ROLLBACK: a pre-#841 binary requires these bytes zero, so
+        /// every asset needs one unheld push (keeper HELD flag and withhold off) before it.
         pub exit_live_slot_le: [u8; 6],
 
         /// FIX (ADOPT upstream `547847ed` "invalidate terminal scan prefix after
@@ -3357,7 +3359,7 @@ pub mod state {
         assert!(core::mem::size_of::<AssetOracleProfileV16>() == ASSET_ORACLE_PROFILE_LEN);
 
     impl AssetOracleProfileV16 {
-        /// RC27-1: the slot of the last PushAuthMark of any kind (held included); 0 = none yet.
+        /// RC27-1: the slot of the last HELD PushAuthMark since the last unheld one; 0 = none.
         pub fn exit_live_slot(&self) -> u64 {
             let mut b = [0u8; 8];
             b[..6].copy_from_slice(&self.exit_live_slot_le);
@@ -32459,8 +32461,11 @@ pub mod processor {
             if !held {
                 profile.last_good_oracle_slot = authenticated_slot;
             }
-            // RC27-1: every push that reaches here (held included) proves the keeper is alive.
-            profile.set_exit_live_slot(authenticated_slot);
+            // RC27-1: every push that reaches here proves the keeper is alive. An unheld push already
+            // stamps `last_good_oracle_slot`, so it CLEARS the held stamp: the bytes are non-zero only
+            // during a held run (rollback note: a pre-#841 binary refuses a profile with these bytes
+            // set, so before a rollback every asset gets one unheld push first).
+            profile.set_exit_live_slot(if held { authenticated_slot } else { 0 });
             write_oracle_profile_to_view(&mut group, asset_index_usize, &profile)?;
             // v2.2 growth overnight §1.3 (G8): record the depth on a growth asset (a 35-byte
             // push zeroes it). Growth OFF: nothing is written (the record stays all-zero).
