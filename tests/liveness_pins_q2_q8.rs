@@ -179,6 +179,12 @@ fn q8_engine_liquidation_refusal_surface_is_pinned() {
             // InvalidLeg (structural leg decode, pinned above); a refusal that moved money now answers
             // InvalidLeg instead of NonProgress, which reverts, so the follow-on screen needs no new input.
             "liquidate_account_close_not_atomic",
+            // engine #431 r5 (RC24 1): the close sizing (`liquidation_engine_close_request_q`, then
+            // `unilateral_close_capacity`, then `kernel_reduce_position_delta`) moved unchanged into
+            // `liquidation_close_size`, shared with the crank's leg selector. Reviewed against
+            // `f1_follow_on_wanted` 2026-12-11: same calls and order, a zero budget is still the
+            // NonProgress refusal (now `None` -> NonProgress in the caller), no new error class.
+            "liquidation_close_size",
             "liquidation_residual_exceeds_single_step_capacity",
             "mark_bankruptcy_hlock_event",
             // engine #431 S1(a): read-only predicate shared with `try_reduce_position_matched`; never errors.
@@ -212,7 +218,6 @@ fn q8_engine_liquidation_refusal_surface_is_pinned() {
             "try_clear_bankruptcy_hlock_if_healthy",
             // bigtest F2: the matched close; refuses only InvalidLeg / ArithmeticOverflow (both already pinned above)
             "try_reduce_position_matched",
-            "unilateral_close_capacity",
             "validate_account_audit_scan",
             "validate_account_scalar_preflight",
             "validate_liquidation_progress_from_score",
