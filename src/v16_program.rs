@@ -2258,6 +2258,12 @@ VaultLpMultiAssetMarket,
         /// from the price the opening fill books at (`effective_price`). Exits are never refused.
         /// Custom(163). SDK: `SpotMarkDivergence = 163`.
         SpotMarkDivergence = 163,
+        /// RC25-1 (council rc-eng421-fc): tag 43 `ForfeitRecoveryLeg` in a Resolved market on a
+        /// portfolio that holds another active leg. Resolved legs settle only together, through
+        /// `CloseResolved` (tag 30); use that instead (it settles every leg and pays the net). A
+        /// portfolio with only the dead leg can still forfeit it. Custom(164), ops ledger
+        /// v22-allocations.md 2026-12-11. SDK: `ResolvedForfeitOtherLegsOpen = 164`.
+        ResolvedForfeitOtherLegsOpen = 164,
     }
     const _: () = assert!(PercolatorError::SpotGateUnavailable as u32 == 162);
     const _: () = assert!(PercolatorError::SpotMarkDivergence as u32 == 163);
@@ -2378,6 +2384,7 @@ VaultLpMultiAssetMarket,
     const _: () = assert!(PercolatorError::PriceBandPositionCap as u32 == 111);
     const _: () = assert!(PercolatorError::PriceBandTooNarrow as u32 == 112);
     const _: () = assert!(PercolatorError::PriceBandLegBelowMinNotional as u32 == 113);
+    const _: () = assert!(PercolatorError::ResolvedForfeitOtherLegsOpen as u32 == 164);
 
     impl From<PercolatorError> for ProgramError {
         fn from(value: PercolatorError) -> Self {
@@ -21342,7 +21349,7 @@ pub mod processor {
         ensure_portfolio_storage_for_market_slots(portfolio_ai, max_market_slots)?;
 
         let mut market_data = market_ai.try_borrow_mut_data()?;
-        let (cfg, mut group) = state::market_view_mut(&mut market_data)?;
+        let (mut cfg, mut group) = state::market_view_mut(&mut market_data)?;
         if group.header.mode != 0
             || asset_index_usize >= group.header.config.max_market_slots.get() as usize
             || asset_index_usize >= group.markets.len()
@@ -21382,6 +21389,15 @@ pub mod processor {
             .map_err(map_v16_error)?;
         // As tag 64: crystallize the accrued maintenance fee before any value debit.
         collect_maintenance_fee_before_value_debit_view(&cfg, &mut group, &mut portfolio)?;
+        // RC7: every other held asset accrued to now first (best effort, never a refusal).
+        accrue_held_assets_before_recovery_exit_view(
+            &mut cfg,
+            &mut group,
+            &portfolio,
+            asset_index_usize,
+            authenticated_slot,
+            accounts.get(3..).unwrap_or(&[]),
+        );
         let before = snapshot_effective_legs_view(&group, &portfolio);
         group
             .close_recovery_leg_at_mark_not_atomic(&mut portfolio, asset_index_usize)
@@ -21406,7 +21422,8 @@ pub mod processor {
                 price,
             );
         }
-        Ok(())
+        drop(group);
+        state::write_wrapper_config(&mut market_data, &cfg)
     }
 
     /// First matcher-tail account index of TradeCpi / BatchTradeCpi when the taker is the
@@ -26505,6 +26522,185 @@ pub mod processor {
         ))
     }
 
+    /// RC7 (council rc-eng421-r2 note 2) + RC15-3 (council rc-eng421-r3c finding 3): before a
+    /// Recovery-leg exit (tag 43 / tag 130), bring every OTHER asset the portfolio holds a leg in
+    /// to `now_slot` the way crank observations do (`adl_wind_down_refresh_asset_price_view`), so
+    /// the engine's settle-every-leg step (R2) reads current K/F and a price move on another asset
+    /// that no crank has accrued yet is not charged to the dead asset.
+    ///
+    /// It NEVER refuses (the exit must stay open, percolator-lean #34): this function has no error
+    /// path. Per asset:
+    /// * skipped: not Active / DrainOnly, already at `now_slot`, past its stale-resolve horizon,
+    ///   or a profile whose crank target is not a live price without an oracle read (a plain
+    ///   external feed: the crank would only re-stamp the stored price);
+    /// * EWMA_MARK / AUTH_MARK, and a Hybrid feed past soft-stale: accrued from the stored target;
+    /// * a Hybrid feed before soft-stale: accrued from its oracle accounts when the caller passes
+    ///   them as trailing accounts (found by the profile's first feed key), else skipped. The
+    ///   caller of the exit decides whether to append them, so on tag 43 the owner chooses
+    ///   whether that asset is accrued (bounded residual, spec D14 item 5);
+    /// * up to `RECOVERY_EXIT_ACCRUAL_PASSES` capped passes, until caught up;
+    /// * any error: the asset's header / slot / config bytes are restored to what they were
+    ///   before its accrual, and the next asset is tried. The engine settle still runs.
+    /// Each attempt runs in its own short-lived view (a split call, as a separate crank would be).
+    /// RC15-3: capped accrual passes per held asset before a Recovery-leg exit (each pass is one
+    /// crank observation, capped at `max_accrual_dt_slots`). A longer gap is left for the next
+    /// crank (spec D14 item 5).
+    const RECOVERY_EXIT_ACCRUAL_PASSES: u8 = 4;
+
+    #[inline(never)]
+    fn accrue_held_assets_before_recovery_exit_view(
+        cfg: &mut WrapperConfigV16,
+        group: &mut state::MarketViewMutV16<'_>,
+        portfolio: &percolator::PortfolioV16ViewMut<'_>,
+        dead_asset: usize,
+        now_slot: u64,
+        oracle_accounts: &[AccountInfo<'_>],
+    ) {
+        // One buffer for every asset (the SBF heap is a bump allocator), allocated on first use.
+        let mut saved: Vec<u8> = Vec::new();
+        let mut slot = 0usize;
+        while slot < percolator::V16_MAX_PORTFOLIO_ASSETS_N {
+            let Ok(leg) = portfolio.header.legs[slot].try_to_runtime() else {
+                slot += 1;
+                continue;
+            };
+            slot += 1;
+            let a = leg.asset_index as usize;
+            if !leg.active
+                || a == dead_asset
+                || a >= group.markets.len()
+                || a >= group.header.config.max_market_slots.get() as usize
+            {
+                continue;
+            }
+            let asset = group.markets[a].engine.asset;
+            if !matches!(
+                asset.lifecycle,
+                ASSET_LIFECYCLE_ACTIVE | ASSET_LIFECYCLE_DRAIN_ONLY
+            ) || asset.slot_last.get() >= now_slot
+            {
+                continue;
+            }
+            let Ok(profile) = read_oracle_profile_from_view(group, cfg, a) else {
+                continue;
+            };
+            let resolve_matured = cfg.permissionless_resolve_stale_slots != 0
+                && now_slot.saturating_sub(profile.last_good_oracle_slot)
+                    >= cfg.permissionless_resolve_stale_slots;
+            if resolve_matured
+                || reject_permissionless_resolve_matured_live_for_profile_view(cfg, &profile, group)
+                    .is_err()
+            {
+                continue;
+            }
+            let feeds: &[AccountInfo<'_>] = if oracle_v16::profile_is_ewma_mark(&profile)
+                || oracle_v16::profile_is_auth_mark(&profile)
+            {
+                &[]
+            } else if oracle_v16::profile_is_hybrid(&profile) {
+                let first = profile.oracle_leg_feeds[0];
+                match oracle_accounts.iter().position(|ai| ai.key.to_bytes() == first) {
+                    Some(at) => &oracle_accounts[at..],
+                    None if oracle_v16::profile_hybrid_soft_stale_matured(&profile, now_slot) => &[],
+                    None => continue,
+                }
+            } else {
+                continue;
+            };
+            // Snapshot what one asset's accrual can write: the wrapper config, the group header
+            // and this asset's slot (wrapper storage + engine slot).
+            if saved.capacity() == 0 {
+                saved.reserve_exact(
+                    core::mem::size_of::<WrapperConfigV16>()
+                        + core::mem::size_of::<percolator::MarketGroupV16HeaderAccount>()
+                        + core::mem::size_of_val(&group.markets[a]),
+                );
+            }
+            saved.clear();
+            saved.extend_from_slice(bytemuck::bytes_of(&*cfg));
+            saved.extend_from_slice(bytemuck::bytes_of(&*group.header));
+            saved.extend_from_slice(bytemuck::bytes_of(&group.markets[a]));
+            let mut failed = false;
+            {
+                let mut view =
+                    percolator::MarketGroupV16ViewMut::new(&mut *group.header, &mut *group.markets);
+                let mut pass = 0u8;
+                while pass < RECOVERY_EXIT_ACCRUAL_PASSES {
+                    pass += 1;
+                    match adl_wind_down_refresh_asset_price_view(cfg, &mut view, a, now_slot, feeds) {
+                        Ok((true, _)) => break,
+                        Ok((false, _)) => {}
+                        Err(_) => {
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if failed {
+                let cfg_len = core::mem::size_of::<WrapperConfigV16>();
+                let hdr_len = core::mem::size_of::<percolator::MarketGroupV16HeaderAccount>();
+                bytemuck::bytes_of_mut(&mut *cfg).copy_from_slice(&saved[..cfg_len]);
+                bytemuck::bytes_of_mut(&mut *group.header)
+                    .copy_from_slice(&saved[cfg_len..cfg_len + hdr_len]);
+                bytemuck::bytes_of_mut(&mut group.markets[a])
+                    .copy_from_slice(&saved[cfg_len + hdr_len..]);
+            }
+        }
+    }
+
+    /// Tag 43's call of `accrue_held_assets_before_recovery_exit_view`. The forfeit runs inside
+    /// `with_one_portfolio_view` (read-only config), so the accrual is its own step first, on the
+    /// same accounts (no owner check: accruing is what any crank may do).
+    #[inline(never)]
+    fn accrue_held_assets_before_forfeit<'a>(
+        program_id: &Pubkey,
+        accounts: &'a [AccountInfo<'a>],
+        dead_asset: usize,
+    ) -> ProgramResult {
+        let market_ai = account(accounts, 1)?;
+        let portfolio_ai = account(accounts, 2)?;
+        expect_writable(market_ai)?;
+        expect_writable(portfolio_ai)?;
+        expect_owner(market_ai, program_id)?;
+        expect_owner(portfolio_ai, program_id)?;
+        if market_ai.key == portfolio_ai.key {
+            return Err(PercolatorError::InvalidInstruction.into());
+        }
+        let (_, mode, max_market_slots, _) =
+            state::read_market_config_mode_and_capacity(&market_ai.try_borrow_data()?)?;
+        if mode != MarketModeV16::Live {
+            return Ok(());
+        }
+        ensure_portfolio_storage_for_market_slots(portfolio_ai, max_market_slots)?;
+        let mut market_data = market_ai.try_borrow_mut_data()?;
+        let (mut cfg, mut group) = state::market_view_mut(&mut market_data)?;
+        if group.header.mode != 0
+            || reject_permissionless_resolve_matured_live_view(&cfg, &group).is_err()
+        {
+            return Ok(());
+        }
+        let mut portfolio_data = portfolio_ai.try_borrow_mut_data()?;
+        let portfolio =
+            state::portfolio_view_mut_for_market_slots(&mut portfolio_data, max_market_slots)?;
+        expect_portfolio_view_account_key(&portfolio, portfolio_ai.key)?;
+        portfolio
+            .validate_with_market(&group.as_view())
+            .map_err(map_v16_error)?;
+        let now_slot = authenticated_market_slot_or_fallback_view(&group);
+        accrue_held_assets_before_recovery_exit_view(
+            &mut cfg,
+            &mut group,
+            &portfolio,
+            dead_asset,
+            now_slot,
+            accounts.get(3..).unwrap_or(&[]),
+        );
+        group.validate_shape().map_err(map_v16_error)?;
+        drop(group);
+        state::write_wrapper_config(&mut market_data, &cfg)
+    }
+
     /// Pure episode step (unit-tested): given the stored limits, the asset's current
     /// side-reset epochs and `now`, return the limits to store and whether the episode bound
     /// has expired. A missing record or a key mismatch (a reset happened since) re-arms at
@@ -28640,7 +28836,11 @@ pub mod processor {
         if b_loss_atom_budget == 0 {
             return Err(PercolatorError::InvalidInstruction.into());
         }
-        with_one_portfolio_view(
+        accrue_held_assets_before_forfeit(program_id, accounts, asset_index as usize)?;
+        // RC25-1 (council rc-eng421-fc): set when the engine refused tag 43 because the market is
+        // Resolved and the account holds another active leg; surfaced as Custom 164 below.
+        let mut resolved_other_legs_open = false;
+        let result = with_one_portfolio_view(
             program_id,
             accounts,
             true,
@@ -28667,14 +28867,37 @@ pub mod processor {
                 asset_index as usize,
                 true,
             )?;
-            group
-                .forfeit_recovery_leg_not_atomic(
-                    portfolio,
-                    asset_index as usize,
-                    b_loss_atom_budget,
-                )
-                .map(|_| ())
-        })
+            let r = group.forfeit_recovery_leg_not_atomic(
+                portfolio,
+                asset_index as usize,
+                b_loss_atom_budget,
+            );
+            // The engine returns `V16_RESOLVED_FORFEIT_OTHER_LEGS_OPEN` (an existing variant,
+            // InvalidLeg) for this refusal. Its other InvalidLeg paths need a bad index, a zero
+            // budget or no active leg on the asset, so "Resolved + active leg on this asset +
+            // another active leg" identifies the refusal exactly.
+            if r.as_ref().err() == Some(&percolator::V16_RESOLVED_FORFEIT_OTHER_LEGS_OPEN)
+                && group.header.mode == 1
+            {
+                let (mut own, mut other) = (false, false);
+                for leg in portfolio.header.legs.iter() {
+                    let leg = leg.try_to_runtime()?;
+                    if leg.active {
+                        if leg.asset_index == asset_index as u32 {
+                            own = true;
+                        } else {
+                            other = true;
+                        }
+                    }
+                }
+                resolved_other_legs_open = own && other;
+            }
+            r.map(|_| ())
+        });
+        if resolved_other_legs_open {
+            return Err(PercolatorError::ResolvedForfeitOtherLegsOpen.into());
+        }
+        result
     }
 
     #[inline(never)]

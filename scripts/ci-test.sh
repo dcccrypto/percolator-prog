@@ -227,6 +227,13 @@ echo "::endgroup::"
 echo "::group::J1 per-test results (job1_held_mark_open, p2b_adl_wind_down)"
 grep -E "Running tests/(job1_held_mark_open|p2b_adl_wind_down)\.rs|^test (j1_d8_|job1_)" /tmp/ci_test.plain.log || true
 echo "::endgroup::"
+# RC15-3 (#828): per-test results of the Recovery-exit accrual suites and the exit CU they measure
+# (tag 43 / tag 130, worst case at max held assets), printed on the exact head. Re-runs the two
+# already-built binaries with output shown; their pass/fail is still judged by the main run above.
+echo "::group::RC15-3 Recovery-exit accrual results and CU (r2_tag130_cross_margin_litesvm, r4_exit_accrual_hybrid_cu_litesvm)"
+grep -E "Running tests/(r2_tag130_cross_margin_litesvm|r4_exit_accrual_hybrid_cu_litesvm)\.rs|^test r(2|4|7)_wrapper_" /tmp/ci_test.plain.log || true
+cargo test --features devnet --test r2_tag130_cross_margin_litesvm --test r4_exit_accrual_hybrid_cu_litesvm -- --nocapture --test-threads=1 2>&1 | grep -F "[r4-cu]" || true
+echo "::endgroup::"
 # A1-04 (#837 RC14, council rc-port74d-r3 Skeptic LOW): per-test lines of the S1(a) suites on the exact head.
 echo "::group::A1-04 S1(a) per-test results (rc9_, rc14_, f2_tag5_, d24_)"
 grep -E "^test (rc9_|rc14_|f2_tag5_|d24_|adl_shallow_)" /tmp/ci_test.plain.log || true
