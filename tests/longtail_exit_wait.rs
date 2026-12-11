@@ -2987,3 +2987,108 @@ fn lt1_exit_live_bytes_cleared_by_unheld_push() {
     assert_eq!(p.last_good_oracle_slot, c.s.env.slot, "and stamps last_good_oracle_slot");
 }
 
+
+// =====================================================================================================
+// RC29-1 (rc-longtail-fc finding 1): HELD pushes feed no volatility sample
+// =====================================================================================================
+impl Env {
+    /// STATE POKE (setup only): the asset-0 growth variance (bytes 0..4 of the growth record).
+    fn poke_vol_var(&mut self, var_x100: u32) {
+        let mut acct = self.svm.get_account(&self.market).unwrap();
+        let r = state::asset_growth_range(&acct.data, 0).unwrap();
+        acct.data[r.start..r.start + 4].copy_from_slice(&var_x100.to_le_bytes());
+        self.svm.set_account(self.market, acct).unwrap();
+    }
+}
+
+/// (variance, has data, λ fallback cap bps, L_vol-free σ_72h bps) of asset 0.
+fn vol_view(env: &Env) -> (u32, bool, u32, u64) {
+    use percolator_prog::{growth_v19 as gv, lev_guard_v22 as lg};
+    let g = growth_rec(env).expect("growth record");
+    let var = if g.vol_has_data() { g.vol_var_x100() } else { gv::VOL_VAR_SEED_X100 };
+    let s = gv::sigma_h_bps(var, lg::LAMBDA_VOL_HORIZON_SLOTS);
+    (g.vol_var_x100(), g.vol_has_data(), lg::lambda_fallback_bps(10_000, s), s)
+}
+
+/// Runs a pinned market to a hot variance, then `withhold` slots with (or without) a HELD heartbeat
+/// every 400 slots at the unchanged mark, then one unheld push. Returns (before, after the withhold,
+/// after the resume push).
+fn rc29_withhold(label: &str, heartbeats: bool, withhold: u64) -> [(u32, bool, u32, u64); 3] {
+    use percolator_prog::lev_guard_v22 as lg;
+    let mut c = pinned(label);
+    // σ_72h ≈ 9,500 bps (λ_vol ≈ 0.5): a volatile stretch just before the keeper starts withholding.
+    let hot = (9_500u64 * 9_500 * 100 / lg::LAMBDA_VOL_HORIZON_SLOTS) as u32;
+    c.s.env.poke_vol_var(hot);
+    let before = vol_view(&c.s.env);
+    let start = c.s.env.slot;
+    let m = c.s.env.eff_price();
+    let mut held = 0u64;
+    while c.s.env.slot + 400 <= start + withhold {
+        c.s.env.slot += 399;
+        c.s.env.next_slot();
+        if heartbeats {
+            c.s.env.push_held(m).expect("held heartbeat push");
+            held += 1;
+        }
+    }
+    let after = vol_view(&c.s.env);
+    c.s.tick(); // the keeper resumes: one unheld mode-2 push
+    let resumed = vol_view(&c.s.env);
+    println!("RC29-1 [{label}] heartbeats {held}: before {before:?} after-withhold {after:?} resumed {resumed:?}");
+    [before, after, resumed]
+}
+
+/// RC29-1: a 2 h withhold (18,000 slots, 45 HELD heartbeats at the unchanged mark) leaves the
+/// variance and the λ fallback cap where they were before the withhold, and the resume push leaves
+/// them exactly where a dead-keeper gap of the same length (no heartbeat) leaves them.
+#[test]
+fn rc29_held_heartbeats_feed_no_vol_sample() {
+    println!("RC29-1 .so under test: {}", program_path().display());
+    let [b, a, r] = rc29_withhold("rc29-vol-hb", true, 18_000);
+    assert!(b.1 && b.2 < 10_000, "setup: hot variance with data, λ cap below 1x: {b:?}");
+    assert_eq!(a, b, "2 h of HELD heartbeats: variance and λ cap unchanged");
+    let [b0, a0, r0] = rc29_withhold("rc29-vol-dead", false, 18_000);
+    assert_eq!((b0, a0), (b, b), "control: same start, a silent gap changes nothing");
+    assert_eq!(r, r0, "resume after heartbeats == resume after a silent gap of the same length");
+}
+
+/// RC29-6 (rc-longtail-fc finding 7): the lapse boundary is strict. Exactly 1,500 slots after the
+/// last push (held, then unheld) the wait still holds (104); at +1,501 it lapses and the close fills.
+#[test]
+fn rc29_lt1_lapse_boundary_exactly_1500() {
+    println!("LT1 .so under test: {}", program_path().display());
+    for held in [true, false] {
+        let mut c = pinned(if held { "rc29-b1500-held" } else { "rc29-b1500-unheld" });
+        let (t, q) = c.open(2 * OPEN_USD, true);
+        let p = c.p_last;
+        let low = pct(p, 98);
+        let proof = c.proof();
+        c.s.env.next_slot();
+        let m = c.s.env.eff_price();
+        if held {
+            c.s.env.push_held(m).expect("held push");
+        } else {
+            let pool = c.pool;
+            c.s.env.push_dex(&pool).expect("unheld push");
+        }
+        let at = c.s.env.slot;
+        while c.s.env.slot < at + 1_500 {
+            c.s.env.next_slot();
+            for k in [c.lp.portfolio, t.portfolio] {
+                let _ = c.s.env.crank(k);
+            }
+        }
+        c.s.env.set_spot(&c.pool, low);
+        let lp = lp_of(&c.s);
+        let r = c.s.env.trade_with_tail(&t, &lp, -(q / 2), &proof);
+        expect_refused(&c.s.env, &r, C104, &t, q, "exactly +1,500 slots after the last push: wait holds");
+        c.s.env.next_slot();
+        for k in [c.lp.portfolio, t.portfolio] {
+            let _ = c.s.env.crank(k);
+        }
+        c.s.env.set_spot(&c.pool, low);
+        let lp = lp_of(&c.s);
+        let r = c.s.env.trade_with_tail(&t, &lp, -(q / 2), &proof);
+        expect_fills(&c.s.env, &r, &t, q, -(q / 2), "+1,501 slots after the last push: wait lapsed");
+    }
+}

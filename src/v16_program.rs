@@ -32475,7 +32475,12 @@ pub mod processor {
             write_oracle_profile_to_view(&mut group, asset_index_usize, &profile)?;
             // v2.2 growth overnight §1.3 (G8): record the depth on a growth asset (a 35-byte
             // push zeroes it). Growth OFF: nothing is written (the record stays all-zero).
-            push_auth_mark_depth_view(&mut group, asset_index_usize, depth, authenticated_slot, Some(vol_prev))?;
+            // RC29-1: a HELD push (the LT-1 heartbeat included) does not vouch for the mark, so it
+            // feeds no volatility sample: a withhold run must not decay the variance (and loosen the
+            // λ fallback cap) just before fresh pushes resume. The next unheld push samples the move
+            // from the last mark over the whole gap (`vol_prev_slot` above).
+            let vol_sample = if held { None } else { Some(vol_prev) };
+            push_auth_mark_depth_view(&mut group, asset_index_usize, depth, authenticated_slot, vol_sample)?;
             if asset_index_usize == 0 {
                 // #379/#501: the market-wide stale clock is the BASE asset's. Scoping this
                 // write to asset 0 keeps a non-base refresh from masking base hard-stale
