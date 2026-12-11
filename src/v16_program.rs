@@ -15440,6 +15440,42 @@ pub mod processor {
         state::read_asset_oracle_profile(market_data, asset_index)
     }
 
+    /// U11 (upstream percolator-lean f55ecf6 strict live mark): a minting path priced from the
+    /// vault-LP's BETTER lag bound reads the committed target, which on a Hybrid profile hides a
+    /// feed reading nobody has cranked. Such a path on a Hybrid asset needs this slot's report
+    /// committed (`last_good_oracle_slot == now` and the asset accrued to `now`; bundle the
+    /// crank(s)), else 85. Upstream-strict: no
+    /// soft-stale exemption (a matured profile commits the next reading on the crank, so the
+    /// hidden move is largest at a reopen). Non-Hybrid profiles: no-op (pushed marks are covered
+    /// by #666 / i570).
+    fn require_hybrid_live_mark_view(
+        group: &state::MarketViewMutV16<'_>,
+        cfg: &WrapperConfigV16,
+        asset_index: usize,
+    ) -> ProgramResult {
+        let profile = read_oracle_profile_from_view(group, cfg, asset_index)?;
+        if !oracle_v16::profile_is_hybrid(&profile) {
+            return Ok(());
+        }
+        let now = Clock::get()?.slot;
+        let slot_last = group
+            .markets
+            .get(asset_index)
+            .ok_or(PercolatorError::InvalidInstruction)?
+            .engine
+            .asset
+            .slot_last
+            .get();
+        // `slot_last == now` as well: a crank on an exposed asset more than one window behind
+        // reads the feed (last_good = now) but holds the changed target back (INV-045 hold-back
+        // in `crank_accrue_asset_view`) and accrues one window, so it always leaves
+        // slot_last < now. Only a crank that reached `now` within one window staged the reading.
+        if profile.last_good_oracle_slot != now || slot_last != now {
+            return Err(PercolatorError::VaultLpValuationStale.into());
+        }
+        Ok(())
+    }
+
     fn read_oracle_profile_from_view(
         group: &state::MarketViewMutV16<'_>,
         cfg: &WrapperConfigV16,
@@ -33724,17 +33760,9 @@ pub mod processor {
                     // await a recovery, an entry on a Hybrid asset needs this slot's report
                     // committed (bundle the crank; 85 otherwise), the same predicate the crank's
                     // own Hybrid refresh gate uses (`reject_incomplete_asset_health_observation_view`).
-                    {
-                        let a = st.asset_index as usize;
-                        let profile = read_oracle_profile_from_view(&group, &cfg_v, a)?;
-                        let now = Clock::get()?.slot;
-                        if oracle_v16::profile_is_hybrid(&profile)
-                            && !oracle_v16::profile_hybrid_soft_stale_matured(&profile, now)
-                            && profile.last_good_oracle_slot != now
-                        {
-                            return Err(PercolatorError::VaultLpValuationStale.into());
-                        }
-                    }
+                    // No soft-stale exemption (council u11 r1): a matured profile still commits
+                    // the next feed reading on the crank, so the gap is widest at a reopen.
+                    require_hybrid_live_mark_view(&group, &cfg_v, st.asset_index as usize)?;
                     let v_better = nav
                         .checked_add(better.max(0) as u128)
                         .ok_or(PercolatorError::EngineArithmeticOverflow)?;
@@ -43605,6 +43633,9 @@ pub mod processor {
                 return Err(PercolatorError::RescueRefused.into());
             }
             if let Some((_, _, _)) = bound_tail.as_ref() {
+                // U11 twin (council u11 r1): the bound rescue prices from the better lag bound
+                // (`rescue_readings`), so the same Hybrid live-mark rule applies.
+                require_hybrid_live_mark_view(&group, &cfg_v, asset_index)?;
                 let rec = read_vault_lp_draw_from_view(&group, asset_index)?;
                 if rec.pending_moved_atoms != 0
                     || rec.pending_out_even_atoms != 0
