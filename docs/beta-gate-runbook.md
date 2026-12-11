@@ -43,11 +43,16 @@ top; round 5 moved it in from the out-of-repo `dev-gate-abi.md`). Written by sea
   times the position plus one accrual segment of funding + rent counted as adverse; a loss or
   accrual beyond one segment on an asset nobody cranked is not in the bound (crank first); a fresh,
   not-yet-cranked Hybrid feed move is outside the price span (a top-up larger than the
-  last-seen requirement can be refused whole, 141 / 142, until the next crank; keepers crank
+  last-seen requirement can be refused whole, 141 / 142 / 143, until the next crank; keepers crank
   continuously; top up again; no client prepends a crank, it could liquidate the account it
   rescues); K/F not yet settled into the account is not counted (stored pnl only); one
   atom of user capital keeps a market out of EVICT (its bond stays held
-  and RELEASE still applies once it resolves).
+  and RELEASE still applies once it resolves). An LP vault's first deposit also locks a
+  permanent dead-share floor (a never-expiring backing bucket, `beta_gate_v22.rs:974,992-999`):
+  that market can never be EVICTed, and nobody can withdraw that floor. Its bond stays held and
+  RELEASE still applies after the market resolves. The wallet cap limits NET counted deposits, not holdings:
+  colluding allowlisted wallets can wash capital into one wallet, so holdings stay bounded only by
+  the per-market TVL cap.
 
 ## 1. Bootstrap (fresh program ID)
 
@@ -158,7 +163,7 @@ See the CHANGELOG at the top of `dev-gate-abi.md`. In short:
 - Keeper-outage forfeiture: DEVNET RC DEFAULT (lead call RC5-6, safe side): a market whose oracle
   is pushed by the protocol keeper (AUTH_MARK / EWMA_MARK with the gate's `mark_pusher` as
   oracle authority) is never "abandoned" for a keeper outage, so its bond is not forfeited. A
-  creator-pushed oracle that dies still forfeits. Final bond economics are Khubair's call.
+  creator-pushed oracle that dies forfeits only if the market's permissionless-resolve horizon is set (every market starts at 0, so by default it does not). Final bond economics are Khubair's call.
 - Forfeit destination: the bond treasury (protocol), not the traders / LPs of the market.
 - Bond range 0.1-100 SOL: the admin could price creation out of faucet reach on devnet.
 - "Clean" includes a creator-initiated resolve while positions are open, if winners are paid at par.
