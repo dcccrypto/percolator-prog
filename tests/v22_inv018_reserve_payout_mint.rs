@@ -268,9 +268,8 @@ impl Env {
                 maintenance_margin_bps: 10_000,
                 initial_margin_bps: 10_000,
                 max_trading_fee_bps: 10_000,
-                // INV-046 finding 6 (#836, upstream 5e286a61): a signed `fee_bps` is a ceiling, not
-                // the charge. The trades here sign FEE_BPS and expect it charged, so it is the
-                // market's base fee (the same fixture change #836 made in v22_587_creator_fee_payee).
+                // INV-046 (#836): a signed `fee_bps` is only the payer's ceiling; the charge is the
+                // market base, so the 500 bps taker fee this file relies on is set here (was 0).
                 trade_fee_base_bps: FEE_BPS,
                 liquidation_fee_bps: 0,
                 liquidation_fee_cap: 0,
