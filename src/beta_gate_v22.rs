@@ -99,10 +99,13 @@
 //!   keeper push can reach. It does NOT cover a fresh, not-yet-cranked Hybrid feed read: a Pyth
 //!   move that only the next crank reads is outside it, so a rescue sized to the bound can come
 //!   up short by that move.
-//!   Product rule (RC18-2): a rescue or cure deposit is never refused up to the requirement at
+//!   Product rule (RC18-2 / RC22-1): a rescue or cure deposit is never refused up to the requirement at
 //!   the program's last-seen price (stored mark / target / push). After a fresh, not-yet-cranked
-//!   Hybrid move, the part above that can be refused (141 / 142) until the next crank (keepers
-//!   crank continuously); then top up again. Beta-only, capped-wallet residual. No client
+//!   Hybrid move, a top-up larger than that requirement can be refused (141 / 142) until the
+//!   next crank (keepers crank continuously); then top up again. Admission is ALL-OR-NOTHING
+//!   (round 10, RC22-1): an amount at most `exempt` is never refused; a larger amount is not
+//!   split, it is judged whole as new money (`admit_deposit`) and refused whole if that fails,
+//!   so a client sends at most the requirement. Beta-only, capped-wallet residual. No client
 //!   prepends a crank (it could liquidate the very account it rescues). Post-RC option: read the
 //!   Hybrid feed inside the gate when the instruction carries the oracle account. The loss side is the account's STORED pnl and fee
 //!   credits only: K/F (funding / mark) not yet settled into the account is not seen either.
@@ -1252,12 +1255,14 @@ fn segment_charge_hi(l: &TopUpLeg, per_slot_e9: u128) -> u128 {
 /// is `capital_before`. Syncs that portfolio's slot first (so money that already left cannot
 /// hold the cap), then counts the deposit. Order: allowlist (141), wallet cap / free slot (142).
 ///
-/// `exempt` (round 5, lead call RC5-2) is the part of the deposit that only brings a POSITIONED
-/// portfolio up to its initial-margin requirement (`im_shortfall`; 0 for a flat portfolio). A
+/// `exempt` (round 5, lead call RC5-2) is the amount that only brings a POSITIONED portfolio up
+/// to its initial-margin requirement (`im_shortfall`; 0 for a flat portfolio). Admission is
+/// all-or-nothing (round 10): `amount <= exempt` is a rescue; a larger `amount` is judged whole
+/// as new money (its counted total less `exempt` must fit the cap), never split. A
 /// deposit with `amount <= exempt` is a margin rescue and is not refused (up to the
 /// requirement at the program's last-seen price, see the module doc) — not for a delisted
 /// wallet, not by the wallet cap, not when every slot is in use (exits are never refused; a
-/// rescue within `exempt` is not). Any amount beyond `exempt` is new money and is judged like any deposit: the wallet
+/// rescue within `exempt` is not). Any amount beyond `exempt` makes the whole deposit new money, judged like any deposit: the wallet
 /// needs `allowed = 1` (141) and a slot, and its counted total less the exempt part must stay
 /// within the cap (142). A deposit is COUNTED whenever the entry has (or frees) a slot for the
 /// portfolio, rescue or not. Returns the entry to write back (`None`: no entry to count in).

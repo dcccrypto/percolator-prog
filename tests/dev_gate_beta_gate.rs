@@ -2036,7 +2036,7 @@ fn beta_cap_counters_cannot_be_filled_for_free() {
     assert_err(&env.deposit(&other.kp, other.portfolio, 1), E_MARKET_CAP, "market full (real money)");
     // Round 5 (RC5-2): the positioned victim is well above its initial margin, so a top-up is
     // new money and the full market refuses it like any other deposit (a margin RESCUE below
-    // IM is never refused: `beta_r5_margin_rescue_within_im_is_never_refused`).
+    // IM, up to the requirement at the last-seen price, is never refused: `beta_r5_margin_rescue_within_im_is_never_refused`).
     assert_err(&env.deposit(&victim.kp, victim.portfolio, 1), E_MARKET_CAP, "above IM: new money");
 }
 
@@ -2248,7 +2248,7 @@ fn world(s: GateState) -> (Env, Lp, Trader, Trader) {
 fn beta_exits_succeed_in_every_gate_state() {
     for s in ALL_STATES {
         // 0. Round 5 (RC5-2): a margin RESCUE (up to the initial margin) is never refused in
-        //    any gate state: `beta_r5_margin_rescue_within_im_is_never_refused` (every cap shut,
+        //    any gate state (the requirement at the last-seen price; a larger deposit is refused whole): `beta_r5_margin_rescue_within_im_is_never_refused` (every cap shut,
         //    delisted, reduce-only, no suffix). A top-up ABOVE IM is new money and is capped.
         // 1. reduce, 2. close, 3. withdraw (TradeCpi / Withdraw with NO gate accounts).
         let (mut env, lp, a, b) = world(s);
@@ -2912,7 +2912,7 @@ fn beta_r3_hybrid_stale_exits_are_never_double_refused_on_the_gated_build() {
 // fix832 ROUND 4 (council prog832r3): idle eviction (finding 1), CloseSlab never forfeits a
 // clean bond (finding 2), refund / forfeit tests that can fail (finding 3: creator, gate admin
 // and bond treasury are three different wallets in every fixture), gate fee ceiling, margin
-// top-ups never refused. Fail-first: RED on the bc8d363a gated image (`BETA_GATE_SO` +
+// top-ups never refused (round 4 wording; superseded by the round 9 / 10 scope). Fail-first: RED on the bc8d363a gated image (`BETA_GATE_SO` +
 // `BETA_FAIL_FIRST_OLD_SO`), logs in out/fix832-logs/r4-*.
 // ─────────────────────────────────────────────────────────────────────────────────────────
 
@@ -3528,7 +3528,7 @@ fn beta_r5_margin_rescue_within_im_is_never_refused() {
 
 /// Round 6 (council rc-prog832-r2 finding 1, RC11-1): a keeper push BELOW the engine target
 /// is adverse for a long. The next crank realises the loss and prices the IM there, so the
-/// rescue the engine then needs is never refused — delisted, every cap shut, reduce-only.
+/// rescue the engine then needs (at the last-seen price) is never refused — delisted, every cap shut, reduce-only.
 /// Long 50 at 1.0 with 6.0; push 0.5: loss 25.0 + IM 2.5 = 27.5 of equity, a 21.5 top-up.
 /// Red on 5ec5a401 (the bound took max(target, push) and saw no shortfall: 141).
 #[test]
@@ -3624,8 +3624,9 @@ fn close_canceled(env: &Env, portfolio: &Pubkey) -> bool {
 }
 
 /// Round 6 (council rc-prog832-r2 finding 2, RC11-2): CureAndCancelClose's optional deposit
-/// is a never-refused rescue only up to the close residual plus the IM shortfall; the excess is
-/// new money, judged like any Deposit (141 / 142 / 143 / 145). Red on 5ec5a401 (Exempt: a cure
+/// is a never-refused rescue only up to the IM shortfall (the close residual is inside it; the
+/// round-6 text said "residual plus shortfall", superseded in round 7); a larger deposit is
+/// judged whole as new money, like any Deposit (141 / 142 / 143 / 145). Red on 5ec5a401 (Exempt: a cure
 /// of cap + 1 beyond the residual passed).
 #[test]
 fn beta_r6_cure_deposit_beyond_residual_is_capped_like_any_deposit() {

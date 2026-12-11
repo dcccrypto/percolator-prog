@@ -29,7 +29,9 @@ top; round 5 moved it in from the out-of-repo `dev-gate-abi.md`). Written by sea
 - Exits (reduce, close, withdraw, resolved claims, force closes, LP / Earn / junior / bond exits)
   never need a gate account and are never refused by the gate. A margin RESCUE (a top-up that only
   brings a positioned account up to its initial margin at the program's last-seen price: stored
-  mark / target / push) is not refused either; any amount beyond that is new money and needs the suffix, the allowlist and room under both caps.
+  mark / target / push) is not refused either. Admission is all-or-nothing (round 10): a top-up
+  larger than that requirement is not split, it is judged whole as new money (suffix, allowlist,
+  room under both caps) and refused whole if that fails, so send at most the requirement.
   Round 6: the margin bound prices each leg over the whole span of effective / engine-target /
   keeper-pushed prices, so a keeper push in EITHER direction is covered. Round 7: the span also
   takes the staged EWMA mark (a trade moves it), and the bound adds the pending maintenance fee
@@ -40,9 +42,10 @@ top; round 5 moved it in from the out-of-repo `dev-gate-abi.md`). Written by sea
   counted in the wallet's entry and can exceed the engine's real need by up to the price span
   times the position plus one accrual segment of funding + rent counted as adverse; a loss or
   accrual beyond one segment on an asset nobody cranked is not in the bound (crank first); a fresh,
-  not-yet-cranked Hybrid feed move is outside the price span (the part of a top-up above the
-  last-seen requirement can be refused 141 / 142 until the next crank; keepers crank continuously;
-  top up again; no client prepends a crank, it could liquidate the account it rescues); K/F not yet settled into the account is not counted (stored pnl only); one
+  not-yet-cranked Hybrid feed move is outside the price span (a top-up larger than the
+  last-seen requirement can be refused whole, 141 / 142, until the next crank; keepers crank
+  continuously; top up again; no client prepends a crank, it could liquidate the account it
+  rescues); K/F not yet settled into the account is not counted (stored pnl only); one
   atom of user capital keeps a market out of EVICT (its bond stays held
   and RELEASE still applies once it resolves).
 
@@ -141,8 +144,12 @@ See the CHANGELOG at the top of `dev-gate-abi.md`. In short:
 - Round 5: a Deposit into a positioned portfolio sends the gate suffix like any deposit; only
   the IM-shortfall part is exempt (the app can show "top up to margin" = the shortfall).
 - Round 6: a CureAndCancelClose that carries money appends the Deposit suffix
-  `gate, entry(owner)`; the residual + IM-shortfall part needs nothing.
+  `gate, entry(owner)`; a cure up to the IM shortfall (the residual is inside it) needs nothing; more is judged
+  whole as a deposit with new money (round 10).
 - Exits must not append the gate suffix (rollback safety).
+- Two-signer NoCpi (round 10): a TradeNoCpi / BatchTradeNoCpi in which the counterparty's side
+  opens is gated on that side and can be refused. The user's exit paths (TradeCpi against the
+  LP, close, withdraw) are never gated.
 - A keeper / bot sweep that sends RELEASE for resolved markets and EVICT for idle ones is
   recommended (anyone may send them).
 
