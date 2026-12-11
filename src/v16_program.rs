@@ -20886,7 +20886,8 @@ pub mod processor {
             &portfolio,
             asset_index_usize,
             authenticated_slot,
-        )?;
+            accounts.get(3..).unwrap_or(&[]),
+        );
         let before = snapshot_effective_legs_view(&group, &portfolio);
         group
             .close_recovery_leg_at_mark_not_atomic(&mut portfolio, asset_index_usize)
@@ -26009,14 +26010,29 @@ pub mod processor {
         ))
     }
 
-    /// RC7 (council rc-eng421-r2 note 2): before a Recovery-leg exit (tag 43 / tag 130), bring
-    /// every OTHER asset the portfolio holds a leg in to `now_slot` the way one crank observation
-    /// does (`adl_wind_down_refresh_asset_price_view`), so the engine's settle-every-leg step
-    /// (R2) reads current K/F and a price move on another asset that no crank has accrued yet
-    /// is not charged to the dead asset. Best effort, never a new refusal (the exit must stay
-    /// open, percolator-lean #34): an asset that is not Active / DrainOnly, already at
-    /// `now_slot`, past its stale-resolve horizon, or whose target needs an oracle account the
-    /// exit does not carry (a Hybrid feed before soft-stale) is left as it is.
+    /// RC7 (council rc-eng421-r2 note 2) + RC15-3 (council rc-eng421-r3c finding 3): before a
+    /// Recovery-leg exit (tag 43 / tag 130), bring every OTHER asset the portfolio holds a leg in
+    /// to `now_slot` the way crank observations do (`adl_wind_down_refresh_asset_price_view`), so
+    /// the engine's settle-every-leg step (R2) reads current K/F and a price move on another asset
+    /// that no crank has accrued yet is not charged to the dead asset.
+    ///
+    /// It NEVER refuses (the exit must stay open, percolator-lean #34): this function has no error
+    /// path. Per asset:
+    /// * skipped: not Active / DrainOnly, already at `now_slot`, past its stale-resolve horizon,
+    ///   or a profile whose crank target is not a live price without an oracle read (a plain
+    ///   external feed: the crank would only re-stamp the stored price);
+    /// * EWMA_MARK / AUTH_MARK, and a Hybrid feed past soft-stale: accrued from the stored target;
+    /// * a Hybrid feed before soft-stale: accrued from its oracle accounts when the caller passes
+    ///   them as trailing accounts (found by the profile's first feed key), else skipped;
+    /// * up to `RECOVERY_EXIT_ACCRUAL_PASSES` capped passes, until caught up;
+    /// * any error: the asset's header / slot / config bytes are restored to what they were
+    ///   before its accrual, and the next asset is tried. The engine settle still runs.
+    /// Each attempt runs in its own short-lived view (a split call, as a separate crank would be).
+    /// RC15-3: capped accrual passes per held asset before a Recovery-leg exit (each pass is one
+    /// crank observation, capped at `max_accrual_dt_slots`). A longer gap is left for the next
+    /// crank (spec D14 item 5).
+    const RECOVERY_EXIT_ACCRUAL_PASSES: u8 = 4;
+
     #[inline(never)]
     fn accrue_held_assets_before_recovery_exit_view(
         cfg: &mut WrapperConfigV16,
@@ -26024,12 +26040,16 @@ pub mod processor {
         portfolio: &percolator::PortfolioV16ViewMut<'_>,
         dead_asset: usize,
         now_slot: u64,
-    ) -> ProgramResult {
+        oracle_accounts: &[AccountInfo<'_>],
+    ) {
+        // One buffer for every asset (the SBF heap is a bump allocator), allocated on first use.
+        let mut saved: Vec<u8> = Vec::new();
         let mut slot = 0usize;
         while slot < percolator::V16_MAX_PORTFOLIO_ASSETS_N {
-            let leg = portfolio.header.legs[slot]
-                .try_to_runtime()
-                .map_err(map_v16_error)?;
+            let Ok(leg) = portfolio.header.legs[slot].try_to_runtime() else {
+                slot += 1;
+                continue;
+            };
             slot += 1;
             let a = leg.asset_index as usize;
             if !leg.active
@@ -26047,22 +26067,72 @@ pub mod processor {
             {
                 continue;
             }
-            let profile = read_oracle_profile_from_view(group, cfg, a)?;
-            let stored_target = !oracle_v16::profile_is_hybrid(&profile)
-                || oracle_v16::profile_hybrid_soft_stale_matured(&profile, now_slot);
+            let Ok(profile) = read_oracle_profile_from_view(group, cfg, a) else {
+                continue;
+            };
             let resolve_matured = cfg.permissionless_resolve_stale_slots != 0
                 && now_slot.saturating_sub(profile.last_good_oracle_slot)
                     >= cfg.permissionless_resolve_stale_slots;
-            if !stored_target
-                || resolve_matured
+            if resolve_matured
                 || reject_permissionless_resolve_matured_live_for_profile_view(cfg, &profile, group)
                     .is_err()
             {
                 continue;
             }
-            adl_wind_down_refresh_asset_price_view(cfg, group, a, now_slot, &[])?;
+            let feeds: &[AccountInfo<'_>] = if oracle_v16::profile_is_ewma_mark(&profile)
+                || oracle_v16::profile_is_auth_mark(&profile)
+            {
+                &[]
+            } else if oracle_v16::profile_is_hybrid(&profile) {
+                let first = profile.oracle_leg_feeds[0];
+                match oracle_accounts.iter().position(|ai| ai.key.to_bytes() == first) {
+                    Some(at) => &oracle_accounts[at..],
+                    None if oracle_v16::profile_hybrid_soft_stale_matured(&profile, now_slot) => &[],
+                    None => continue,
+                }
+            } else {
+                continue;
+            };
+            // Snapshot what one asset's accrual can write: the wrapper config, the group header
+            // and this asset's slot (wrapper storage + engine slot).
+            if saved.capacity() == 0 {
+                saved.reserve_exact(
+                    core::mem::size_of::<WrapperConfigV16>()
+                        + core::mem::size_of::<percolator::MarketGroupV16HeaderAccount>()
+                        + core::mem::size_of_val(&group.markets[a]),
+                );
+            }
+            saved.clear();
+            saved.extend_from_slice(bytemuck::bytes_of(&*cfg));
+            saved.extend_from_slice(bytemuck::bytes_of(&*group.header));
+            saved.extend_from_slice(bytemuck::bytes_of(&group.markets[a]));
+            let mut failed = false;
+            {
+                let mut view =
+                    percolator::MarketGroupV16ViewMut::new(&mut *group.header, &mut *group.markets);
+                let mut pass = 0u8;
+                while pass < RECOVERY_EXIT_ACCRUAL_PASSES {
+                    pass += 1;
+                    match adl_wind_down_refresh_asset_price_view(cfg, &mut view, a, now_slot, feeds) {
+                        Ok((true, _)) => break,
+                        Ok((false, _)) => {}
+                        Err(_) => {
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if failed {
+                let cfg_len = core::mem::size_of::<WrapperConfigV16>();
+                let hdr_len = core::mem::size_of::<percolator::MarketGroupV16HeaderAccount>();
+                bytemuck::bytes_of_mut(&mut *cfg).copy_from_slice(&saved[..cfg_len]);
+                bytemuck::bytes_of_mut(&mut *group.header)
+                    .copy_from_slice(&saved[cfg_len..cfg_len + hdr_len]);
+                bytemuck::bytes_of_mut(&mut group.markets[a])
+                    .copy_from_slice(&saved[cfg_len + hdr_len..]);
+            }
         }
-        Ok(())
     }
 
     /// Tag 43's call of `accrue_held_assets_before_recovery_exit_view`. The forfeit runs inside
@@ -26110,7 +26180,8 @@ pub mod processor {
             &portfolio,
             dead_asset,
             now_slot,
-        )?;
+            accounts.get(3..).unwrap_or(&[]),
+        );
         group.validate_shape().map_err(map_v16_error)?;
         drop(group);
         state::write_wrapper_config(&mut market_data, &cfg)
