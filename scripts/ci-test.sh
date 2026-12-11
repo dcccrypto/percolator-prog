@@ -180,7 +180,16 @@ echo "::group::build wrapper BPF"
 # matcher d4d4f1c):
 #   --no-default-features : passed=596 failed=30  -> 9 NEW failures vs the allowlist
 #   --features devnet     : passed=603 failed=21  -> exact allowlist match, 0 new, 0 stale
+# v22dev item 5 (dev-gate): the BETA-GATE build (`--features devnet,beta-gate`, the devnet beta
+# RC) for tests/dev_gate_beta_gate.rs, copied aside BEFORE the plain devnet build below
+# overwrites target/deploy/percolator_prog.so. Every other suite runs the plain devnet build.
+cargo build-sbf --features devnet,beta-gate || exit 1
+cp target/deploy/percolator_prog.so target/deploy/percolator_prog_beta_gate.so || exit 1
+echo "  built beta-gate wrapper: target/deploy/percolator_prog_beta_gate.so ($(wc -c < target/deploy/percolator_prog_beta_gate.so | tr -d ' ') B)"
 cargo build-sbf --features devnet || exit 1
+# fix832: the two images must be told apart by their flavor marker (council prog832 finding 5).
+./scripts/check-beta-sbf.sh gated target/deploy/percolator_prog_beta_gate.so || exit 1
+./scripts/check-beta-sbf.sh plain target/deploy/percolator_prog.so || exit 1
 echo "::endgroup::"
 
 echo "::group::cargo test --no-fail-fast"
@@ -193,6 +202,13 @@ cargo test --features devnet --no-fail-fast 2>&1 | tee /tmp/ci_test.log | tail -
 cargo_rc=${PIPESTATUS[0]}
 # CI colours cargo's status lines (ESC[1mESC[92m   Running ...): strip the escapes before counting.
 sed $'s/\x1b\\[[0-9;]*m//g' /tmp/ci_test.log > /tmp/ci_test.plain.log
+# fix832 (council prog832): the beta-gate suite's per-test lines, visible in the CI log (the tail
+# above hides them).
+echo "--- beta-gate tests (dev_gate_beta_gate + beta_gate_v22 units) ---"
+grep -E '^test (beta_|beta_gate_v22::|fix832_)' /tmp/ci_test.plain.log || true
+# fix832 round 4 (council prog832r3 operator note): the gated vs plain CU numbers in the CI log.
+echo "--- beta-gate CU (beta_cu_report + R3-R7 CU lines) ---"
+cargo test --features devnet --test dev_gate_beta_gate -- --nocapture beta_cu_report beta_r3_bond_refunded beta_r4_idle_empty beta_r5_margin_rescue beta_r6_ beta_r7_ 2>&1 | grep -E '^(CU |R[34567] CU)' || true
 echo "::endgroup::"
 # J1 (#838 r3 LOW): per-test result lines of the J1 / D8 suites, so the CI log of the exact head carries them.
 echo "::group::J1 per-test results (job1_held_mark_open, p2b_adl_wind_down)"
