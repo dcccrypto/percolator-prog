@@ -32663,12 +32663,6 @@ pub mod processor {
             } else {
                 None
             };
-            // Maintenance collection is senior to a liquidation reward. Snapshot insurance only
-            // after that collection so the reward calculation below sees liquidation proceeds,
-            // never the old maintenance obligation.
-            let insurance_before = group.header.insurance.get();
-            // v2.2: rent charged inside this action is the vault LP's claim, not a fee.
-            let rent_unrouted_before = group.rent_unrouted_total().map_err(map_v16_error)?;
             // bigtest-2026-11-05 finding 2: a liquidation is matched against the market's bound
             // vault LP (engine `permissionless_auto_crank_s10_with_counterparty_not_atomic`)
             // instead of closed unilaterally through quantity ADL, which would latch the asset
@@ -32690,6 +32684,32 @@ pub mod processor {
                 }
                 _ => None,
             };
+            // RC24 2 (council rc-port74d-f finding 2): refresh the bound vault LP BEFORE any of this
+            // crank's snapshots (insurance, rent, the refused-plan guard's money and the LP's own
+            // capital). The engine refreshes it inside a liquidation anyway; when that refresh
+            // realized an unsettled LP loss after a pre-call snapshot, the guard read it as a refused
+            // plan moving money and reverted tag 5 (EngineInvalidLeg) on every crank until someone
+            // refreshed the LP. Same engine refresh, same eligibility preflight; it runs only when the
+            // LP could take this account's close, and the engine then settles nothing new on it.
+            if let Some((cp_ai, bound_asset)) = lp_counterparty {
+                let mut cp_data = cp_ai.try_borrow_mut_data()?;
+                let mut cp_view =
+                    state::portfolio_view_mut_for_market_slots(&mut cp_data, max_market_slots)?;
+                expect_portfolio_view_account_key(&cp_view, cp_ai.key)?;
+                group
+                    .refresh_bound_counterparty_not_atomic(
+                        &portfolio.as_view(),
+                        &mut cp_view,
+                        bound_asset,
+                    )
+                    .map_err(map_v16_error)?;
+            }
+            // Maintenance collection is senior to a liquidation reward. Snapshot insurance only
+            // after that collection so the reward calculation below sees liquidation proceeds,
+            // never the old maintenance obligation.
+            let insurance_before = group.header.insurance.get();
+            // v2.2: rent charged inside this action is the vault LP's claim, not a fee.
+            let rent_unrouted_before = group.rent_unrouted_total().map_err(map_v16_error)?;
             // Upstream 81a8a8ec keeps a NonProgress state only when the engine took no fee and
             // moved no position before giving up. Applied here to the case this port adds (a
             // crank whose only prior work is the collection); the accrual case is unchanged.

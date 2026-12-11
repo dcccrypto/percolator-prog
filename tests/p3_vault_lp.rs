@@ -7489,6 +7489,62 @@ fn f2_tag5_a_caller_cannot_name_an_arbitrary_counterparty() {
     assert_eq!(env.a_factors(), (percolator::ADL_ONE, percolator::ADL_ONE));
 }
 
+/// RC24 2 (council rc-port74d-f finding 2, Attacker): a STALE vault LP whose own refresh realizes a
+/// loss. T1 is long 10 against the thin LP at $1.00; the mark rises to $1.20 and the LP is never
+/// cranked (committed equity = its capital, >= 0). The target T2 opens long 10 at $1.20 against T3
+/// (not the LP) and the mark dips to $1.185: T2 is below maintenance and solvent. The LP is
+/// appended to T2's crank. Its refresh realizes 10 x $0.185 against $1.5 of capital: underwater, so
+/// the liquidation drops it and S1(a) refuses T2's unilateral partial close (unit A).
+/// RED on c31810b8: the engine refreshed the LP inside the call, after the wrapper's snapshot, and
+/// the refused-plan guard read the LP's capital drop as money moved: `EngineInvalidLeg` on every
+/// crank, so T2's refresh was never committed. Green: the wrapper refreshes the LP first (engine
+/// `refresh_bound_counterparty_not_atomic`), then snapshots; the refused plan commits T2's refresh
+/// and the LP's, moves no position and no `A`, and later cranks are a plain `EngineNonProgress`.
+#[test]
+fn rc24_tag5_stale_vault_lp_loss_does_not_revert_the_refused_plan() {
+    let mut env = Env::new(Params { liq_fee_bps: 100, ..Params::default() });
+    let lp = env.bind(1_000);
+    let admin = env.admin.insecure_clone();
+    env.junior_deposit_as(&admin, lp.portfolio, 1_500_000).expect("junior");
+    let t1 = env.new_trader(20_000_000);
+    env.trade(&t1, &lp, 10 * POS).expect("T1 long 10 vs the vault LP");
+    env.move_price(1_200_000, &[t1.portfolio]);
+    let t2 = env.new_trader(1_300_000);
+    let t3 = env.new_trader(20_000_000);
+    env.trade_nocpi(&t2, &t3, 10 * POS).expect("T2 long 10 vs T3 at $1.20");
+    env.move_price(1_185_000, &[t1.portfolio, t3.portfolio]);
+    let equity = |a: &state::PortfolioAccountV16| a.capital as i128 + a.pnl;
+    let lp0 = env.portfolio(lp.portfolio);
+    println!("stale LP committed: capital {} pnl {} equity {}", lp0.capital, lp0.pnl, equity(&lp0));
+    assert!(equity(&lp0) >= 0, "the LP's committed state reads usable");
+    let (p2, plp) = (env.position(t2.portfolio), env.position(lp.portfolio));
+    env.svm.expire_blockhash();
+    let r = env.crank_with_lp(t2.portfolio, lp.portfolio);
+    let lp1 = env.portfolio(lp.portfolio);
+    let t2p = env.portfolio(t2.portfolio);
+    println!(
+        "first crank: {r:?}; LP capital {} pnl {} equity {}; T2 capital {} pnl {} pos {}",
+        lp1.capital, lp1.pnl, equity(&lp1), t2p.capital, t2p.pnl, env.position(t2.portfolio)
+    );
+    assert!(r.is_ok(), "the refused plan commits its refreshes: {r:?}");
+    assert!(equity(&lp1) < 0, "vacuity: the LP's refresh realized its loss (committed)");
+    assert_eq!(env.position(t2.portfolio), p2, "S1(a) refused T2's close");
+    assert_eq!(env.position(lp.portfolio), plp, "the underwater LP took nothing");
+    assert_eq!(env.a_factors(), (percolator::ADL_ONE, percolator::ADL_ONE), "A stays at unit");
+    for _ in 0..2 {
+        env.svm.expire_blockhash();
+        let r = env.crank_with_lp(t2.portfolio, lp.portfolio);
+        println!("later crank: {r:?}");
+        if let Err(e) = &r {
+            assert!(
+                e.contains(&code(PercolatorError::EngineNonProgress)),
+                "never EngineInvalidLeg: {e}"
+            );
+        }
+    }
+    env.assert_conserved("rc24 stale vault LP");
+}
+
 /// A keeper may append the vault LP to EVERY crank of the market, including the LP's own.
 #[test]
 fn f2_tag5_crank_of_the_vault_lp_itself_accepts_the_appended_lp() {
