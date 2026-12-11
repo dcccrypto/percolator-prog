@@ -28,8 +28,8 @@ top; round 5 moved it in from the out-of-repo `dev-gate-abi.md`). Written by sea
   keeper stopped (round 5 devnet default).
 - Exits (reduce, close, withdraw, resolved claims, force closes, LP / Earn / junior / bond exits)
   never need a gate account and are never refused by the gate. A margin RESCUE (a top-up that only
-  brings a positioned account up to its initial margin) is never refused either; any amount
-  beyond that is new money and needs the suffix, the allowlist and room under both caps.
+  brings a positioned account up to its initial margin at the program's last-seen price: stored
+  mark / target / push) is not refused either; any amount beyond that is new money and needs the suffix, the allowlist and room under both caps.
   Round 6: the margin bound prices each leg over the whole span of effective / engine-target /
   keeper-pushed prices, so a keeper push in EITHER direction is covered. Round 7: the span also
   takes the staged EWMA mark (a trade moves it), and the bound adds the pending maintenance fee
@@ -40,8 +40,9 @@ top; round 5 moved it in from the out-of-repo `dev-gate-abi.md`). Written by sea
   counted in the wallet's entry and can exceed the engine's real need by up to the price span
   times the position plus one accrual segment of funding + rent counted as adverse; a loss or
   accrual beyond one segment on an asset nobody cranked is not in the bound (crank first); a fresh,
-  not-yet-cranked Hybrid feed move is outside the price span (crank in the same tx; the SDK prepends
-  the crank); K/F not yet settled into the account is not counted (stored pnl only); one
+  not-yet-cranked Hybrid feed move is outside the price span (the part of a top-up above the
+  last-seen requirement can be refused 141 / 142 until the next crank; keepers crank continuously;
+  top up again; no client prepends a crank, it could liquidate the account it rescues); K/F not yet settled into the account is not counted (stored pnl only); one
   atom of user capital keeps a market out of EVICT (its bond stays held
   and RELEASE still applies once it resolves).
 

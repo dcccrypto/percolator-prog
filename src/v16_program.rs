@@ -54752,7 +54752,7 @@ pub mod processor {
         Launch,
         /// Collateral mint config: the mint must be on the gate's list.
         BaseUnitMints,
-        /// Trader Deposit: allowlist, wallet cap, market cap; a margin rescue never refused.
+        /// Trader Deposit: allowlist, wallet cap, market cap; a margin rescue (up to the last-seen requirement) is not refused.
         Deposit,
         /// CureAndCancelClose (round 6, RC11-2; round 7, RC13): its optional deposit is a
         /// never-refused rescue up to the IM shortfall only (computed also when flat; the close
@@ -55177,7 +55177,7 @@ pub mod processor {
                 let Some(gate_ai) = gate_ai else {
                     // Round 5 (RC5-2): without the gate suffix only a pure MARGIN RESCUE (the
                     // whole amount within the positioned portfolio's IM shortfall) passes, so a
-                    // rescue is never refused; anything else needs the suffix (145). Such a
+                    // rescue (up to the last-seen requirement) is not refused; anything else needs the suffix (145). Such a
                     // rescue has no entry to count in (the SDK always sends the suffix); the
                     // market total counts it (the cap is measured on the real vault).
                     let (_, exempt) =

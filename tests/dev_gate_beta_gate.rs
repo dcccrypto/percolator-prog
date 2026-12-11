@@ -1994,7 +1994,7 @@ fn beta_deposit_allowlist_wallet_cap_market_cap_and_sync() {
 
 /// Council prog832 attacker PoC `attacker_poc_global_cap_grief_by_withdraw_without_gate`, turned
 /// around: the same Deposit / Withdraw-without-the-gate cycle can no longer hold any cap, and a
-/// positioned trader's margin top-up is never refused by the market cap.
+/// positioned trader's margin rescue top-up is not refused by the market cap.
 #[test]
 fn beta_cap_counters_cannot_be_filled_for_free() {
     let mut env = Env::gated();

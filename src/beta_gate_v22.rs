@@ -79,7 +79,8 @@
 //! * **Margin rescue (round 5, council rc-prog832-fresh finding 2, lead call RC5-2).** Only the
 //!   part of a Deposit that brings a POSITIONED portfolio up to its initial margin
 //!   (`im_shortfall` of `im_requirement_hi`, an upper bound on the engine's requirement) is a
-//!   rescue: never refused — not by the wallet or market cap, a delisting, full slots or a
+//!   rescue: never refused up to the requirement at the program's last-seen price (see Scope
+//!   below) — not by the wallet or market cap, a delisting, full slots or a
 //!   missing suffix — and counted in the wallet's entry whenever the suffix is present. Anything
 //!   beyond it is new money, judged like any deposit (141 / 142 / 143 / 145). So the money in a
 //!   market is at most `market_tvl_cap_atoms` of non-rescue money plus rescue money that only
@@ -97,8 +98,13 @@
 //!   Scope (round 8, RC16-1 / RC16-3). The span covers any move the STORED mark / engine target /
 //!   keeper push can reach. It does NOT cover a fresh, not-yet-cranked Hybrid feed read: a Pyth
 //!   move that only the next crank reads is outside it, so a rescue sized to the bound can come
-//!   up short by that move. Crank the market in the same tx first (the SDK prepends the
-//!   permissionless crank on Hybrid markets). The loss side is the account's STORED pnl and fee
+//!   up short by that move.
+//!   Product rule (RC18-2): a rescue or cure deposit is never refused up to the requirement at
+//!   the program's last-seen price (stored mark / target / push). After a fresh, not-yet-cranked
+//!   Hybrid move, the part above that can be refused (141 / 142) until the next crank (keepers
+//!   crank continuously); then top up again. Beta-only, capped-wallet residual. No client
+//!   prepends a crank (it could liquidate the very account it rescues). Post-RC option: read the
+//!   Hybrid feed inside the gate when the instruction carries the oracle account. The loss side is the account's STORED pnl and fee
 //!   credits only: K/F (funding / mark) not yet settled into the account is not seen either.
 //! * **Protocol reduce-only switch.** Gate flag `FLAG_REDUCE_ONLY`: every opening fill is
 //!   refused (144). The `admin` sets and clears it; the `guardian` can only SET it.
@@ -1166,8 +1172,8 @@ fn notional_ceil_sat(abs_q: u128, price: u64) -> u128 {
 /// rc-prog832-r2 finding 1 / lead call RC11-1): per leg, the engine's
 /// `margin_requirement(notional, initial_margin_bps, min_nonzero_im_req)` taken at the HIGHEST
 /// of the effective, engine-target and pushed prices, plus the lag notional over the WHOLE
-/// span `highest - lowest` of those three. Whichever way the next crank moves the price (a
-/// keeper push below the engine target hurts a long, above it a short), the engine's need —
+/// span `highest - lowest` of those three. For any move of the STORED mark / target / push
+/// (a keeper push below the engine target hurts a long, above it a short), the engine's need —
 /// the IM at the new price plus the adverse lag plus the mark-to-market loss realised by the
 /// move — is at most this. Saturating. Over-stating the requirement can only make a margin
 /// top-up MORE often exempt, never refuse a real rescue. It over-states by up to the
@@ -1248,9 +1254,10 @@ fn segment_charge_hi(l: &TopUpLeg, per_slot_e9: u128) -> u128 {
 ///
 /// `exempt` (round 5, lead call RC5-2) is the part of the deposit that only brings a POSITIONED
 /// portfolio up to its initial-margin requirement (`im_shortfall`; 0 for a flat portfolio). A
-/// deposit with `amount <= exempt` is a margin rescue and is NEVER refused — not for a delisted
-/// wallet, not by the wallet cap, not when every slot is in use (exits and rescues are never
-/// refused). Any amount beyond `exempt` is new money and is judged like any deposit: the wallet
+/// deposit with `amount <= exempt` is a margin rescue and is not refused (up to the
+/// requirement at the program's last-seen price, see the module doc) — not for a delisted
+/// wallet, not by the wallet cap, not when every slot is in use (exits are never refused; a
+/// rescue within `exempt` is not). Any amount beyond `exempt` is new money and is judged like any deposit: the wallet
 /// needs `allowed = 1` (141) and a slot, and its counted total less the exempt part must stay
 /// within the cap (142). A deposit is COUNTED whenever the entry has (or frees) a slot for the
 /// portfolio, rescue or not. Returns the entry to write back (`None`: no entry to count in).
