@@ -586,6 +586,37 @@ pub fn reserve_value_e6(
     }
 }
 
+/// D2: the +2% depth of a pinned pool from its trading reserves, `plus2pct_depth_e6` of
+/// `reserve_value_e6`. The ONE formula for both the stored PushAuthMark mode-2 reading and the
+/// live reading a spot proof carries (gate-840 round 3, D9 part 1). `None` = no reading.
+pub fn d2_depth_e6(
+    path: ValuePath,
+    base_atoms: u64,
+    quote_atoms: u64,
+    mark_e6: u64,
+    base_decimals: u8,
+    lot_exp: u8,
+) -> Option<u64> {
+    reserve_value_e6(path, base_atoms, quote_atoms, mark_e6, base_decimals, lot_exp).map(plus2pct_depth_e6)
+}
+
+/// D10 (gate-840 round 4): the spot-gated fee floor is the ROUND TRIP. Every fill on every
+/// non-forced route pays the market's base fee `trade_fee_base_bps` (`hybrid_trade_fee_quote_view`
+/// refuses a signed ceiling below it), opens and closes alike, and the matcher cannot lower it.
+/// D13 (gate-840 round 5): the floor nets every leg of that fee that can flow back to a market
+/// insider: the creator share (tag 90) and the insurance share (permissionless tag 87 to the stake
+/// pool, whose dominant staker can be the creator). Protocol and LP shares do not come back. The
+/// utilisation fee (open-only) and the matcher spread do not count. `net >= SPOT_GATE_BPS` on both
+/// legs means a lag trade pays >= 2 x band for a round trip whose capture is at most the band at
+/// entry. Exact integer test (no rounding):
+/// `base * (10_000 - creator - insurance) >= SPOT_GATE_BPS * 10_000`.
+pub fn spot_net_base_fee_ok(trade_fee_base_bps: u64, creator_share_bps: u16, insurance_share_bps: u16) -> bool {
+    let keep = 10_000u128
+        .saturating_sub(creator_share_bps as u128)
+        .saturating_sub(insurance_share_bps as u128);
+    (trade_fee_base_bps as u128) * keep >= (SPOT_GATE_BPS as u128) * 10_000
+}
+
 // ── PushAuthMark depth-mode decode ─────────────────────────────────────────────────────────
 
 /// The decoded 44-byte depth tail of PushAuthMark (tag 63).
@@ -610,6 +641,167 @@ pub fn decode_depth_mode(mode: u8, depth_e6: u64) -> Option<DepthMode> {
         (1, d) => Some(DepthMode::Attested(d)),
         (DEPTH_MODE_DEX, 0) => Some(DepthMode::Dex),
         _ => None,
+    }
+}
+
+// ── jobgate: the in-transaction spot-vs-mark OPEN gate (pure part) ────────────────────────────
+//
+// On an asset whose depth is pinned to an on-chain pool (tag 123, `DEPTH_DEX_PINNED`), a fill that
+// OPENS risk for the side that chose it must carry the pinned pool (a "spot proof") and the pool's
+// spot must sit within `SPOT_GATE_BPS` of the price the fill books at (`effective_price`). The
+// processor gathers the accounts; everything numeric lives here so it is a Kani / proptest target.
+// Exits never reach this code.
+
+/// The open band: a fill that opens risk books only while `|spot - P| <= SPOT_GATE_BPS * P / 1e4`.
+/// 30 bps (round 2, lead decision D7: the widest band in {30, 25} with zero lag-trade profit).
+/// J4/J5 replay (GATO 24 h, PUMP, SOL 72 h x1 / x3; matcher spread 10 and 20; WSOL conversion lag
+/// 0 / 10 / 20 / 30 bps and the measured push feed; sandwich on / off): 50 bps leaves GATO profit
+/// at spread 10 (0.2 - 6.2 bps/day), 30 bps gives 0 in every one of those cells. The one cell no
+/// band removes (a 50 bps-stale SOL/USD conversion at spread 10: 0.22 bps/day at 15, 20, 25 and
+/// 30 bps alike) is a conversion-lag cell, not a band cell; the pinned feed's measured move
+/// between updates is <= 24 bps. Honest-open refusal from the spot piece at 30 bps: SOL 0.21 %,
+/// SOL x3 vol 6.44 %, GATO 1.62 %. Tables: gate-840 round-2 evidence (sim/).
+pub const SPOT_GATE_BPS: u64 = 30;
+/// A WSOL-quoted pool's spot is converted with Pyth SOL/USD; the push feed may be at most this old
+/// (= `OPEN_MAX_ORACLE_PUBLISH_AGE_SECS`, the #831 open bound on a Hybrid leg).
+pub const SPOT_PYTH_MAX_AGE_SECS: u64 = 60;
+/// Pyth SOL/USD feed id.
+pub const PYTH_SOL_USD_FEED_ID: [u8; 32] = [
+    0xef, 0x0d, 0x8b, 0x6f, 0xda, 0x2c, 0xeb, 0xa4, 0x1d, 0xa1, 0x5d, 0x40, 0x95, 0xd1, 0xda, 0x39,
+    0x2a, 0x0d, 0x2f, 0x8e, 0xd0, 0xc6, 0xc7, 0xbc, 0x0f, 0x4c, 0xfa, 0xc8, 0xc2, 0x80, 0xb5, 0x6d,
+];
+/// The ONLY account accepted as the SOL/USD conversion: Pyth's sponsored shard-0 push feed (a PDA of
+/// the Pyth push-oracle program; same address on mainnet and devnet). Pinning the address (not just
+/// the feed id) stops a caller from posting an older, still-valid update of their choice.
+pub const PYTH_SOL_USD_PUSH_FEED: Pubkey =
+    solana_program::pubkey!("7UVimffxr9ow1uXYxsr4LHAcV58mLzhmwaeKvJ1pjLiE");
+/// Wrapped SOL.
+pub const WSOL_MINT: [u8; 32] = solana_program::pubkey!("So11111111111111111111111111111111111111112").to_bytes();
+
+/// How many pool accounts precede the depth-source PDA in a spot proof: pool, base vault, quote
+/// vault, and for a WSOL-quoted pin the Pyth SOL/USD push feed. Decided by the STORED pin, never by
+/// the caller.
+pub fn spot_proof_pool_accounts(pin: &DepthSourceV22) -> usize {
+    if pin.quote_mint == WSOL_MINT {
+        4
+    } else {
+        3
+    }
+}
+
+/// Per pool side `(lo, hi)`: the range of reserves the pool's own swaps could be priced on.
+/// * PumpSwap: side 0 (base) = the raw base vault. Side 1 (quote): the hull of the effective
+///   reserve `vault + virtual_quote`, the real reserve `vault - protocol - creator fees`, and
+///   `vault - fees + virtual_quote`. A pricing formula we are unsure of can only WIDEN the range,
+///   and the gate needs the whole range inside the band, so it can only refuse, never pass.
+/// * Raydium CPMM: each side `vault - (protocol + fund + creator fees)` exactly (`lo == hi`); a pool
+///   with swaps disabled is refused.
+///
+/// `None` (fail closed): an unknown kind, a short account, an underflow, a negative or over-u64
+/// reserve, or a zero reserve on either side.
+pub fn pool_spot_reserves(amm_kind: u8, data: &[u8], vault_amounts: [u64; 2]) -> Option<[(u64, u64); 2]> {
+    let out = match amm_kind {
+        AMM_PUMPSWAP => {
+            if data.len() < PUMPSWAP_POOL_MIN_LEN {
+                return None;
+            }
+            let vq: i128 = match data.get(PUMPSWAP_OFF_VIRTUAL_QUOTE..PUMPSWAP_OFF_VIRTUAL_QUOTE + 16) {
+                Some(b) => {
+                    let mut a = [0u8; 16];
+                    a.copy_from_slice(b);
+                    i128::from_le_bytes(a)
+                }
+                None => 0,
+            };
+            let v = vault_amounts[1] as i128;
+            let fees = (u64_at_or_zero(data, PUMPSWAP_OFF_PROTOCOL_FEES) as i128)
+                .checked_add(u64_at_or_zero(data, PUMPSWAP_OFF_CREATOR_FEES) as i128)?;
+            let c = [v.checked_add(vq)?, v.checked_sub(fees)?, v.checked_sub(fees)?.checked_add(vq)?];
+            let lo = *c.iter().min()?;
+            let hi = *c.iter().max()?;
+            if lo <= 0 || hi > u64::MAX as i128 {
+                return None;
+            }
+            [(vault_amounts[0], vault_amounts[0]), (lo as u64, hi as u64)]
+        }
+        AMM_RAYDIUM_CPMM => {
+            let r = pool_reserves(AMM_RAYDIUM_CPMM, data, vault_amounts)?;
+            [(r[0], r[0]), (r[1], r[1])]
+        }
+        _ => return None,
+    };
+    if out[0].0 == 0 || out[1].0 == 0 {
+        return None;
+    }
+    Some(out)
+}
+
+/// The gate's answer for one opening fill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpotVerdict {
+    /// No usable spot (no proof, zero price / reserve, overflow): refuse the open.
+    Unavailable,
+    /// Some spot in the proven range lies outside the band around the booked price.
+    Diverged,
+    /// Every spot in the range lies inside `[P (1 - g), P (1 + g)]` (both ends inclusive).
+    Within,
+}
+
+/// Largest power of ten the scale may carry (10^60 < 2^200, leaving room in U256 for the products).
+pub const SPOT_MAX_EXP10: u32 = 60;
+
+/// The spot RANGE per lot, in collateral atoms, rounded OUTWARD (`lo` floored, `hi` ceiled), so the
+/// band test on it can only be stricter than on the exact rationals:
+/// `spot = quote * conv * 10^exp10 / base` over the market asset's reserve range `base = (lo, hi)`,
+/// the other side's `quote = (lo, hi)` and the conversion range `conv = (lo, hi)`:
+/// `lo = floor(quote.lo * conv.lo * 10^exp10 / base.hi)`, `hi = ceil(quote.hi * conv.hi * 10^exp10 / base.lo)`.
+/// `conv` = (1, 1) when the quote is the collateral, else the conversion price range (Pyth SOL/USD
+/// e6 `price -/+ conf`, rounded outward by `oracle_v16::read_pyth_price_conf_range_e6`), so the
+/// Pyth confidence WIDENS the range and can only refuse. U256-checked; `None` (refuse) on a zero /
+/// inverted input, an exponent beyond `SPOT_MAX_EXP10`, an overflow, a `hi` above u64, or a `lo` of 0.
+pub fn spot_range_e6(base: (u64, u64), quote: (u64, u64), conv: (u64, u64), exp10: i32) -> Option<(u64, u64)> {
+    use percolator::wide_math::U256;
+    if base.0 == 0 || quote.0 == 0 || conv.0 == 0 || base.0 > base.1 || quote.0 > quote.1 || conv.0 > conv.1 {
+        return None;
+    }
+    let e = exp10.unsigned_abs();
+    if e > SPOT_MAX_EXP10 {
+        return None;
+    }
+    let half = U256::from_u128(10u128.pow(e / 2)); // 10^30 fits u128
+    let pow = half.checked_mul(half)?;
+    let pow = if e % 2 == 1 { pow.checked_mul(U256::from_u128(10))? } else { pow };
+    let (c_lo, c_hi) = (U256::from_u128(conv.0 as u128), U256::from_u128(conv.1 as u128));
+    let (k_lo, k_hi, k_den) =
+        if exp10 >= 0 { (c_lo.checked_mul(pow)?, c_hi.checked_mul(pow)?, U256::ONE) } else { (c_lo, c_hi, pow) };
+    let lo_num = U256::from_u128(quote.0 as u128).checked_mul(k_lo)?;
+    let lo_den = U256::from_u128(base.1 as u128).checked_mul(k_den)?;
+    let hi_num = U256::from_u128(quote.1 as u128).checked_mul(k_hi)?;
+    let hi_den = U256::from_u128(base.0 as u128).checked_mul(k_den)?;
+    let lo = lo_num.checked_div(lo_den)?;
+    let hi_q = hi_num.checked_div(hi_den)?;
+    let hi = if hi_q.checked_mul(hi_den)? == hi_num { hi_q } else { hi_q.checked_add(U256::ONE)? };
+    let lo = lo.try_into_u128()?;
+    let hi = hi.try_into_u128()?;
+    if lo == 0 || hi > u64::MAX as u128 {
+        return None;
+    }
+    Some((lo as u64, hi as u64))
+}
+
+/// The band test for a fill booked at per-lot price `p_e6` against the spot range `(lo, hi)`:
+/// `Within` iff `hi * 1e4 <= p * (1e4 + g)` AND `lo * 1e4 >= p * (1e4 - g)` (exactly `g` passes).
+/// Exact in u128 (`u64 * 2e4 < 2^79`). `Unavailable` for a zero price, an empty / inverted range,
+/// or `g >= 1e4`.
+pub fn spot_band_verdict(p_e6: u64, lo: u64, hi: u64, g_bps: u64) -> SpotVerdict {
+    if p_e6 == 0 || lo == 0 || lo > hi || g_bps >= 10_000 {
+        return SpotVerdict::Unavailable;
+    }
+    let p = p_e6 as u128;
+    if (hi as u128) * 10_000 <= p * (10_000 + g_bps as u128) && (lo as u128) * 10_000 >= p * (10_000 - g_bps as u128) {
+        SpotVerdict::Within
+    } else {
+        SpotVerdict::Diverged
     }
 }
 
@@ -653,6 +845,218 @@ mod kani_proofs {
         let x = isqrt_u128(n);
         assert!(x * x <= n);
         assert!((x + 1) * (x + 1) > n);
+    }
+
+    /// jobgate (round 2): the band test at the SHIPPED band `SPOT_GATE_BPS`. BOUNDED: price, range
+    /// and spot are u16 (u64 and u32 did not finish in 15 min: CBMC must show `|s - p| * 1e4 <= g p`
+    /// equals the two one-sided products, a multiplier-equivalence query). The full-width claim is
+    /// the proptest `band_sound_tight` in tests/jobgate_spot_math.rs. No `kani::assume`.
+    /// SOUND: no spot in a `Within` range lies outside the band. COMPLETE / TIGHT: a range whose two
+    /// ends are inside the band (edges included) is `Within`. Degenerate inputs are exactly
+    /// `Unavailable`.
+    /// Mutants killed: `<` for `<=` on either edge; test only `hi`; test only `lo`; `1e4 + g` on
+    /// both edges; drop the `lo > hi` check.
+    #[kani::proof]
+    fn kani_spot_band_sound_and_tight() {
+        let g = SPOT_GATE_BPS;
+        let p: u64 = kani::any::<u16>() as u64;
+        let lo: u64 = kani::any::<u16>() as u64;
+        let hi: u64 = kani::any::<u16>() as u64;
+        let v = spot_band_verdict(p, lo, hi, g);
+        let degenerate = p == 0 || lo == 0 || lo > hi;
+        assert_eq!(v == SpotVerdict::Unavailable, degenerate);
+        // exact in u64: u16 * 1e4 < 2^30
+        let within = |s: u64| s.abs_diff(p) * 10_000 <= g * p;
+        let s: u64 = kani::any::<u16>() as u64;
+        if v == SpotVerdict::Within && lo <= s && s <= hi {
+            assert!(within(s), "a passing range has no spot outside the band");
+        }
+        if !degenerate {
+            assert_eq!(v == SpotVerdict::Within, within(lo) && within(hi), "Within iff both ends in band");
+        }
+        kani::cover!(v == SpotVerdict::Within && lo == hi && lo * 10_000 == p * (10_000 + g), "exactly +g passes");
+        kani::cover!(v == SpotVerdict::Within && lo == hi && lo * 10_000 == p * (10_000 - g), "exactly -g passes");
+        kani::cover!(
+            v == SpotVerdict::Diverged && lo == hi && lo * 10_000 > p * (10_000 + g) && (lo - 1) * 10_000 <= p * (10_000 + g),
+            "the first unit past +g refuses"
+        );
+        kani::cover!(v == SpotVerdict::Within && lo < hi, "a non-trivial range passes");
+    }
+
+    /// jobgate (round 2): widening a `Diverged` range never makes it `Within` (a wider spot range,
+    /// e.g. from the Pyth conf, can only refuse). Shipped band, u16 inputs (u32 did not finish in
+    /// 15 min; full width: proptest `band_sound_tight`), no `kani::assume`.
+    #[kani::proof]
+    fn kani_spot_band_widening_never_passes() {
+        let g = SPOT_GATE_BPS;
+        let p: u64 = kani::any::<u16>() as u64;
+        let (lo, hi) = (kani::any::<u16>() as u64, kani::any::<u16>() as u64);
+        let (lo2, hi2) = (kani::any::<u16>() as u64, kani::any::<u16>() as u64);
+        let v = spot_band_verdict(p, lo, hi, g);
+        if v == SpotVerdict::Diverged && 0 < lo2 && lo2 <= lo && hi <= hi2 {
+            assert_eq!(spot_band_verdict(p, lo2, hi2, g), SpotVerdict::Diverged, "widening never passes");
+        }
+        kani::cover!(v == SpotVerdict::Diverged && lo2 < lo && hi < hi2, "a strictly wider range of a diverged one");
+    }
+
+    /// jobgate (round 2): the same claims for ANY band `g` (u16, incl. `g >= 1e4`), on a BOUNDED
+    /// domain: price, range and spot are u8 (u16 did not finish in 15 min: `g * p` is a symbolic
+    /// product). The full-width claim for any `g` is the proptest `band_sound_tight`.
+    #[kani::proof]
+    fn kani_spot_band_any_g_u16() {
+        let g: u64 = kani::any::<u16>() as u64;
+        let p: u64 = kani::any::<u8>() as u64;
+        let lo: u64 = kani::any::<u8>() as u64;
+        let hi: u64 = kani::any::<u8>() as u64;
+        let v = spot_band_verdict(p, lo, hi, g);
+        let degenerate = p == 0 || lo == 0 || lo > hi || g >= 10_000;
+        assert_eq!(v == SpotVerdict::Unavailable, degenerate);
+        // exact in u64: u16 * u8 < 2^24
+        let within = |s: u64| s.abs_diff(p) * 10_000 <= g * p;
+        let s: u64 = kani::any::<u8>() as u64;
+        if v == SpotVerdict::Within && lo <= s && s <= hi {
+            assert!(within(s), "a passing range has no spot outside the band");
+        }
+        if !degenerate {
+            assert_eq!(v == SpotVerdict::Within, within(lo) && within(hi), "Within iff both ends in band");
+        }
+        kani::cover!(v == SpotVerdict::Within && lo == hi && g > 0 && lo * 10_000 == p * (10_000 + g), "exactly +g passes");
+        kani::cover!(v == SpotVerdict::Diverged, "divergence refuses");
+        kani::cover!(v == SpotVerdict::Unavailable && p > 0 && lo > 0 && lo <= hi, "g >= 1e4 refuses");
+    }
+
+    /// Kani models of `U256::checked_div` / `U256::checked_mul`, used ONLY by
+    /// `kani_spot_range_rounds_outward_*`. CBMC does not finish the real U256 code at this width
+    /// (the shift-subtract division loop, `div_rem_u256`, and the 128x128 widening multiply; round
+    /// 1 timed out, CBMC status 15), nor a u32 `/` (round 2: timed out at 15 min with u8 inputs).
+    /// Both models ASSERT (never assume) that the operands and the product fit u32, so an input
+    /// outside their domain FAILS the harness instead of being dropped. The division model returns
+    /// the quotient by its DEFINITION: a nondet `q` with `q * y <= x < (q + 1) * y` (the only
+    /// `kani::assume` this harness reaches; it has exactly one solution, so it drops no input). On that
+    /// domain both equal the production U256 (non-Kani limb version): proptests
+    /// `u256_div_matches_u128_div` and `u256_mul_matches_u128_mul` in tests/jobgate_spot_math.rs
+    /// (they cover all u128 operands, a superset).
+    fn u32_of(x: percolator::wide_math::U256) -> u32 {
+        let v = x.try_into_u128();
+        assert!(v.is_some() && v.unwrap() <= u32::MAX as u128, "U256 model domain: operand fits u32");
+        v.unwrap() as u32
+    }
+
+    fn u256_checked_div_model(a: percolator::wide_math::U256, b: percolator::wide_math::U256) -> Option<percolator::wide_math::U256> {
+        let (x, y) = (u32_of(a) as u128, u32_of(b) as u128);
+        if y == 0 {
+            return None;
+        }
+        let q: u32 = kani::any();
+        let q = q as u128;
+        kani::assume(q * y <= x && x < (q + 1) * y);
+        Some(percolator::wide_math::U256::from_u128(q as u128))
+    }
+
+    fn u256_checked_mul_model(a: percolator::wide_math::U256, b: percolator::wide_math::U256) -> Option<percolator::wide_math::U256> {
+        let (x, y) = (u32_of(a), u32_of(b));
+        let p = x.checked_mul(y);
+        assert!(p.is_some(), "U256 model domain: product fits u32");
+        Some(percolator::wide_math::U256::from_u128(p.unwrap() as u128))
+    }
+
+    /// jobgate (round 2): the spot range is rounded OUTWARD and is the TIGHTEST such integer range:
+    /// `lo = floor(q.lo * c.lo * 10^e / b.hi)` and `hi = ceil(q.hi * c.hi * 10^e / b.lo)` exactly,
+    /// so the band test on it is never looser than on the exact rationals, and the conversion range
+    /// (`c.lo <= c.hi`, the Pyth conf widening) only widens it. BOUNDED: reserves and conversion are
+    /// u8, `|exp10| <= 3` (u16 did not finish in 15 min: the floor / ceil claims are nonlinear);
+    /// U256 `checked_div` / `checked_mul` are the u32 models above (every operand here is < 2^27;
+    /// the only assume is the division model's definition of the quotient). The full-width claim
+    /// is the proptest `range_outward_and_tight`.
+    /// Mutants killed: floor for `hi`; ceil for `lo`; `base.hi` / `base.lo` swapped; `conv.hi` on the
+    /// low end; `conv.lo` on the high end.
+    /// One exponent per harness (`kani_spot_range_rounds_outward_{m3..p3}`; with `exp10` symbolic
+    /// CBMC did not finish in 15 min). VERDICTS (CI runner, 15 min cap): `_m3` SUCCESSFUL; `_m2`,
+    /// `_m1`, `_0`, `_p1`, `_p2`, `_p3` NO VERDICT (timeout), so they are NOT proofs: they are rows
+    /// of ci/kani-nightly-harnesses.tsv. The claim for every exponent rests on the proptest
+    /// `range_outward_and_tight`.
+    fn spot_range_rounds_outward_at(e: i32) {
+        let b = (kani::any::<u8>() as u64, kani::any::<u8>() as u64);
+        let q = (kani::any::<u8>() as u64, kani::any::<u8>() as u64);
+        let c = (kani::any::<u8>() as u64, kani::any::<u8>() as u64);
+        let r = spot_range_e6(b, q, c, e);
+        let bad = b.0 == 0 || q.0 == 0 || c.0 == 0 || b.0 > b.1 || q.0 > q.1 || c.0 > c.1;
+        if bad {
+            assert!(r.is_none(), "zero / inverted input refuses");
+        }
+        let pow = 10u64.pow(e.unsigned_abs());
+        let (m, den) = if e >= 0 { (pow, 1u64) } else { (1u64, pow) };
+        if let Some((lo, hi)) = r {
+            assert!(!bad);
+            assert!(0 < lo && lo <= hi);
+            // every product below is < 2^44 (u8 * u8 * 10^3 * u8 * 10^3), checked by Kani's
+            // overflow checks
+            let lo_n = q.0 * (c.0 * m); // exact low spot = lo_n / lo_d
+            let lo_d = b.1 * den;
+            let hi_n = q.1 * (c.1 * m); // exact high spot = hi_n / hi_d
+            let hi_d = b.0 * den;
+            assert!(lo * lo_d <= lo_n && lo_n < (lo + 1) * lo_d, "lo = floor(exact low)");
+            assert!(hi * hi_d >= hi_n && hi_n > (hi - 1) * hi_d, "hi = ceil(exact high)");
+        }
+        kani::cover!(r.is_some(), "priced");
+        kani::cover!(matches!(r, Some((lo, hi)) if lo < hi) && c.0 < c.1, "conf widening gives a proper range");
+        kani::cover!(!bad && r.is_none(), "lo floors to 0 refuses");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)] // `U256 ==` is a 32-byte memcmp loop; `u128::pow` needs <= 3
+    #[kani::stub(percolator::wide_math::U256::checked_div, u256_checked_div_model)]
+    #[kani::stub(percolator::wide_math::U256::checked_mul, u256_checked_mul_model)]
+    fn kani_spot_range_rounds_outward_m3() {
+        spot_range_rounds_outward_at(-3);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)] // `U256 ==` is a 32-byte memcmp loop; `u128::pow` needs <= 3
+    #[kani::stub(percolator::wide_math::U256::checked_div, u256_checked_div_model)]
+    #[kani::stub(percolator::wide_math::U256::checked_mul, u256_checked_mul_model)]
+    fn kani_spot_range_rounds_outward_m2() {
+        spot_range_rounds_outward_at(-2);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)] // `U256 ==` is a 32-byte memcmp loop; `u128::pow` needs <= 3
+    #[kani::stub(percolator::wide_math::U256::checked_div, u256_checked_div_model)]
+    #[kani::stub(percolator::wide_math::U256::checked_mul, u256_checked_mul_model)]
+    fn kani_spot_range_rounds_outward_m1() {
+        spot_range_rounds_outward_at(-1);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)] // `U256 ==` is a 32-byte memcmp loop; `u128::pow` needs <= 3
+    #[kani::stub(percolator::wide_math::U256::checked_div, u256_checked_div_model)]
+    #[kani::stub(percolator::wide_math::U256::checked_mul, u256_checked_mul_model)]
+    fn kani_spot_range_rounds_outward_0() {
+        spot_range_rounds_outward_at(0);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)] // `U256 ==` is a 32-byte memcmp loop; `u128::pow` needs <= 3
+    #[kani::stub(percolator::wide_math::U256::checked_div, u256_checked_div_model)]
+    #[kani::stub(percolator::wide_math::U256::checked_mul, u256_checked_mul_model)]
+    fn kani_spot_range_rounds_outward_p1() {
+        spot_range_rounds_outward_at(1);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)] // `U256 ==` is a 32-byte memcmp loop; `u128::pow` needs <= 3
+    #[kani::stub(percolator::wide_math::U256::checked_div, u256_checked_div_model)]
+    #[kani::stub(percolator::wide_math::U256::checked_mul, u256_checked_mul_model)]
+    fn kani_spot_range_rounds_outward_p2() {
+        spot_range_rounds_outward_at(2);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)] // `U256 ==` is a 32-byte memcmp loop; `u128::pow` needs <= 3
+    #[kani::stub(percolator::wide_math::U256::checked_div, u256_checked_div_model)]
+    #[kani::stub(percolator::wide_math::U256::checked_mul, u256_checked_mul_model)]
+    fn kani_spot_range_rounds_outward_p3() {
+        spot_range_rounds_outward_at(3);
     }
 
     fn any_key() -> [u8; 32] {

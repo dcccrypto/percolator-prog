@@ -3013,13 +3013,21 @@ fn g8_off_band_ceiling_stays_launch_whatever_depth_and_capital() {
     env.deposit_to(&lp_owner, lp.account, 7_000 * USD);
     env.warp(9_001);
     env.depth_twice(5 * DEPTH_T1);
-    let taker = env.trader(100 * USD);
-    let r = env.trade_cpi(&taker.0, taker.1, &lp, 350 * Q);
+    // jobgate (j45 restated): an off-band market WITH a depth source now takes the κ_eff·depth cap
+    // too, so the taker is sized under it ($1 margin: 3.5x = 3.5 units): the ceiling, not
+    // capacity, must be what refuses 3.5x. Was $100 / 350 units, which only fit because depth
+    // was ignored off-band (the rule j45 removes).
+    let cap = cap_q_of(env.growth().depth_last_good_e6);
+    let open35 = 35 * Q / 10;
+    eprintln!("off-band depth cap {cap} q; 3.5x of $1 = {open35} q");
+    assert!(2 * open35 as u64 <= cap, "sized under the off-band depth cap ({cap})");
+    let taker = env.trader(USD);
+    let r = env.trade_cpi(&taker.0, taker.1, &lp, open35);
     assert_err(&r, &code(PercolatorError::GrowthLeverageExceeded), "off-band: 3.5x over the 3x launch ceiling");
-    env.trade_cpi(&taker.0, taker.1, &lp, 290 * Q).expect("control: 2.9x inside the launch ceiling");
+    env.trade_cpi(&taker.0, taker.1, &lp, 29 * Q / 10).expect("control: 2.9x inside the launch ceiling");
     let g = env.growth();
     assert_eq!((g.ceil_x100, g.ceil_slot), (g0.ceil_x100, g0.ceil_slot), "never ratcheted off-band");
-    assert_eq!(g.depth_source, 1 | DEPTH_PREV_REAL | DEPTH_EVER, "the depth is stored (and ignored) off-band");
+    assert_eq!(g.depth_source, 1 | DEPTH_PREV_REAL | DEPTH_EVER, "the depth is stored (and, j45, caps N_cap) off-band");
 }
 
 /// (c) Band market (clamp-enforced, L_tier 10x), L_launch 3x, tier-1 attested depth (venue tier
@@ -3199,7 +3207,11 @@ fn g8_kappa_depth_cap_clips_n_cap_only_when_fresh() {
     env.svm.set_account(env.market, acc).unwrap();
     env.depth_twice(600 * USD as u64);
     env.settle_rent(lp.account, lp.account).expect("tag 106");
-    assert!(env.growth().rent_n_cap_q >= full, "r_gap mismatch: not enforced, no depth cap");
+    // jobgate (j45 restated): not clamp-enforced (no λ_depth, no graduation), but an off-band
+    // asset with a depth source now takes the κ_eff·depth cap: N_cap never returns to the
+    // uncapped capital figure (was: `>= full`, "no depth cap" -- the rule j45 removes).
+    let rn = env.growth().rent_n_cap_q;
+    assert!(rn < full && rn <= cap_q_of(600 * USD as u64), "r_gap mismatch: not enforced, but the off-band depth cap binds: {rn}");
     assert_err(&env.set_growth_dials(20_000, 5_000, 0), &code(PercolatorError::GrowthInvalidConfig), "r_gap mismatch: no lambda > 1x");
 }
 
@@ -5428,7 +5440,11 @@ fn lev_deep_env() -> (Env, Lp) {
     let now = env.engine_asset().slot_last;
     let mut acct = env.svm.get_account(&env.market).unwrap();
     let mut g = state::read_asset_growth(&acct.data, 0, ENGINE_IMR).unwrap().unwrap();
-    g.depth_source = gv::DEPTH_SOURCE_DEX | gv::DEPTH_EVER | gv::DEPTH_PREV_REAL | gv::DEPTH_DEX_PINNED;
+    // jobgate: no `DEPTH_DEX_PINNED` in this STATE POKE. There is no real pin record here, and a
+    // pinned asset now needs an in-transaction spot proof of that pin for every OPEN (tests/
+    // jobgate_open_gate.rs); the λ properties below only need the deep depth (the later pushes are
+    // mark-only, which the pin bit never affected).
+    g.depth_source = gv::DEPTH_SOURCE_DEX | gv::DEPTH_EVER | gv::DEPTH_PREV_REAL;
     g.depth_e6 = d;
     g.depth_prev_e6 = d;
     g.depth_slot = now;

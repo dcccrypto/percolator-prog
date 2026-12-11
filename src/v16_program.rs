@@ -732,6 +732,12 @@ pub mod constants {
     /// bound guard (fail closed); devnet builds keep the guard opt-in (growth flag bit 2) so the
     /// existing devnet markets keep trading until the guard is created for them.
     pub const LEV_GUARD_REQUIRED_ON_EVERY_GROWTH_ASSET: bool = cfg!(not(feature = "devnet"));
+    /// jobgate: mainnet builds treat an asset that EVER had depth (`DEPTH_EVER`) but has no DEX pin
+    /// (`DEPTH_DEX_PINNED`) as spot-gated with no possible proof, so its OPENS fail closed
+    /// (`SpotGateUnavailable`): a DEX-priced asset must be pinned to get an in-transaction spot.
+    /// Devnet builds keep keeper-attested-only assets open (cross-cluster devnet cannot pin a
+    /// mainnet pool); they still take the depth cap. Same pattern as the guard above.
+    pub const SPOT_GATE_REQUIRED_ON_EVERY_DEPTH_ASSET: bool = cfg!(not(feature = "devnet"));
     /// D12 / GH#614: mainnet builds treat a guard whose base-mint authorities were never proven
     /// (`GUARD_FLAG_PERM_PROVEN` clear) as if the mint/freeze authority were LIVE, so the open gate
     /// applies the authority-live overlay (L 2x, N $200) -- fail tight, never refuse. Tag 124 op 3
@@ -2237,7 +2243,24 @@ VaultLpMultiAssetMarket,
         /// #840) and 160 is prog#842's `CreatorFeePotOutstanding`; see ops ledger
         /// v22-allocations.md 2026-12-10. SDK agent: `LpVaultRedemptionStale = 161`.
         LpVaultRedemptionStale = 161,
+        /// jobgate (in-transaction OPEN gate): a fill that OPENS risk for a side that chose it
+        /// (`fill_opens_position`, the #831 sides) on an asset whose depth is DEX-pinned (tag 123)
+        /// did not carry a usable spot proof: none, a depth-source / pool / vault / Pyth account
+        /// that does not match the pin, an unusable pool (zero reserve, swaps disabled), a
+        /// WSOL-quoted pin whose Pyth SOL/USD push feed is older than 60 s, or an arithmetic
+        /// overflow. Also a pinned asset before its first depth reading (no κ·depth cap yet), and
+        /// on a mainnet build any asset that ever had depth but has no DEX pin.
+        /// Never returned for a reduce, close, withdraw, liquidation or forced close.
+        /// Custom(162): 141-153 are #832's beta-gate codes, 160/161 are #842/#843 (ops ledger
+        /// v22-allocations.md 2026-12-10). SDK: `SpotGateUnavailable = 162`.
+        SpotGateUnavailable = 162,
+        /// jobgate: the pinned pool's live spot is more than `depth_src_v22::SPOT_GATE_BPS` away
+        /// from the price the opening fill books at (`effective_price`). Exits are never refused.
+        /// Custom(163). SDK: `SpotMarkDivergence = 163`.
+        SpotMarkDivergence = 163,
     }
+    const _: () = assert!(PercolatorError::SpotGateUnavailable as u32 == 162);
+    const _: () = assert!(PercolatorError::SpotMarkDivergence as u32 == 163);
     const _: () = assert!(PercolatorError::LpVaultRedemptionStale as u32 == 161);
     const _: () = assert!(PercolatorError::CloseSlabAuxRentOpen as u32 == 137);
     const _: () = assert!(PercolatorError::CreatorFeePotOutstanding as u32 == 160);
@@ -2281,7 +2304,7 @@ VaultLpMultiAssetMarket,
     const _: () = assert!(PercolatorError::InsuranceBackstopRefused as u32 == 116);
     /// v2.2 combined release: every error code of the Phase 2b / v2.2 block, pinned DISTINCT at
     /// compile time (rustc also rejects duplicate enum discriminants; this keeps the claim visible).
-    const V22_ERROR_CODES: [u32; 45] = [
+    const V22_ERROR_CODES: [u32; 47] = [
         PercolatorError::GrowthUtilisationFeeRequiresTradeCpi as u32,
         PercolatorError::VaultLpAllocateRefused as u32,
         101, 102, 103,
@@ -2311,6 +2334,8 @@ VaultLpMultiAssetMarket,
         PercolatorError::DepthSourceInvalid as u32,
         PercolatorError::GrowthTierConfigInvalid as u32,
         PercolatorError::OracleStaleOpen as u32,
+        PercolatorError::SpotGateUnavailable as u32,
+        PercolatorError::SpotMarkDivergence as u32,
         PercolatorError::BetaNotAllowlisted as u32,
         PercolatorError::BetaWalletDepositCap as u32,
         PercolatorError::BetaMarketTvlCap as u32,
@@ -8830,6 +8855,18 @@ pub mod state {
             }
         }
 
+        /// gate-840 round 3: clear the stored depth readings on a tag-123 pin (source bits and
+        /// `DEPTH_PREV_REAL` cleared; `DEPTH_EVER` and `DEPTH_DEX_PINNED` kept).
+        pub fn reset_depth_for_pin(&mut self) {
+            self.depth_e6 = 0;
+            self.depth_slot = 0;
+            self.depth_prev_e6 = 0;
+            self.depth_last_good_e6 = 0;
+            self.depth_last_good_slot = 0;
+            self.depth_source &= crate::growth_v19::DEPTH_EVER | crate::growth_v19::DEPTH_DEX_PINNED;
+            self.set_depth_tw(crate::growth_v19::DepthWindow { cur_tokens: 0, prev_tokens: 0, bucket_p1: 0 });
+        }
+
         pub fn set_depth_tw(&mut self, w: crate::growth_v19::DepthWindow) {
             // SEC-RC L-1: a window lives in the round-3 layout only (bytes 30..38 / 118..120);
             // migrate first so a window write can never produce flags 0 with a window.
@@ -13254,6 +13291,50 @@ pub mod oracle_v16 {
             return Err(PercolatorError::OracleInvalid.into());
         }
         Ok(e6 as u64)
+    }
+
+    /// jobgate (round 2): the Pyth price as an e6 RANGE `[floor((price - conf) e6), ceil((price + conf) e6)]`,
+    /// with every check of `read_pyth_price_e12` (owner, discriminator, FULL verification, feed id,
+    /// staleness, `conf_bps` filter, exponent). Used by the spot gate's WSOL conversion so the Pyth
+    /// confidence WIDENS the spot range outward (the gate needs the whole range in band, so a wider
+    /// range can only refuse). `Err` when the low end is not positive.
+    pub fn read_pyth_price_conf_range_e6(
+        price_ai: &AccountInfo,
+        expected_feed_id: &[u8; 32],
+        now_unix_ts: i64,
+        max_staleness_secs: u64,
+        conf_bps: u16,
+    ) -> Result<(u64, u64), ProgramError> {
+        let (price_e12, _) =
+            read_pyth_price_e12(price_ai, expected_feed_id, now_unix_ts, max_staleness_secs, conf_bps)?;
+        let data = price_ai.try_borrow_data()?;
+        let msg = <PriceFeedMessage as BorshDeserialize>::deserialize(
+            &mut &data[OFF_PRICE_FEED_MESSAGE..],
+        )
+        .map_err(|_| PercolatorError::OracleInvalid)?;
+        // conf at e12, rounded UP (the exponent was range-checked by read_pyth_price_e12).
+        let scale = msg.exponent + 12;
+        let conf = msg.conf as u128;
+        let conf_e12 = if scale >= 0 {
+            conf.checked_mul(10u128.pow(scale as u32))
+                .ok_or(PercolatorError::EngineArithmeticOverflow)?
+        } else {
+            let d = 10u128.pow((-scale) as u32);
+            conf / d + u128::from(conf % d != 0)
+        };
+        let lo_e12 = price_e12.checked_sub(conf_e12).ok_or(PercolatorError::OracleInvalid)?;
+        // + 1 e12 unit when the price itself was floored (negative scale): the high end stays >= the
+        // exact `price + conf`.
+        let hi_e12 = price_e12
+            .checked_add(conf_e12)
+            .and_then(|x| x.checked_add(u128::from(scale < 0)))
+            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+        let lo = lo_e12 / LEG_E12_PER_E6;
+        let hi = hi_e12 / LEG_E12_PER_E6 + u128::from(hi_e12 % LEG_E12_PER_E6 != 0);
+        if lo == 0 || hi > u64::MAX as u128 {
+            return Err(PercolatorError::OracleInvalid.into());
+        }
+        Ok((lo as u64, hi as u64))
     }
 
     pub fn read_pyth_price_e6(
@@ -19435,6 +19516,22 @@ pub mod processor {
                 .asset
                 .effective_price
                 .get();
+            // jobgate: no OPEN while the pinned pool's live spot is off the price this fill books
+            // at (`fee_basis_price` IS the booked price, see `FillOut`). Same sides and predicate as
+            // the #831 stale-open rule above; exits never read the proof.
+            if !roles.forced_close {
+                reject_spot_open_view(&group, asset_index as usize, account_a_position, size_q, fee_basis_price, roles.spot)?;
+                if !roles.cpi {
+                    reject_spot_open_view(
+                        &group,
+                        asset_index as usize,
+                        account_b_position,
+                        size_q.checked_neg().ok_or(PercolatorError::InvalidInstruction)?,
+                        fee_basis_price,
+                        roles.spot,
+                    )?;
+                }
+            }
             // v2.2 band: account_b is the asset's BOUND vault LP. It is the one standing
             // counterparty the engine exempts from the band minimum-leg and position-cap rules
             // (its leg is the net of its takers; `execute_trade_band_maker_exempt_not_atomic`).
@@ -19447,8 +19544,9 @@ pub mod processor {
                 return Err(PercolatorError::VaultLpNotBound.into());
             }
             let fee_quote = if roles.forced_close {
-                // A forced close charges nothing: the closed account loses only its position.
-                HybridTradeFeeQuote::base_only(0)
+                // A forced close (tags 118 / 119 / 124 op 5) charges nothing, except on a
+                // spot-gated asset where it pays the market base fee like any close (D13).
+                HybridTradeFeeQuote::base_only(forced_close_fee_bps_view(&cfg, &group, asset_index as usize)?)
             } else {
                 hybrid_trade_fee_quote_view(
                     &cfg,
@@ -19465,6 +19563,20 @@ pub mod processor {
             let fee_bps = base_fee_bps
                 .checked_add(lp_requested_fee_bps)
                 .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+            // D10 (gate-840 round 4): an OPEN on a spot-gated asset needs the market's net base
+            // fee >= the band (same sides as the spot gate above). Exits never reach the check.
+            if !roles.forced_close {
+                reject_spot_fee_floor_view(&group, asset_index as usize, account_a_position, size_q, cfg_spot_net_base_fee_ok(&cfg))?;
+                if !roles.cpi {
+                    reject_spot_fee_floor_view(
+                        &group,
+                        asset_index as usize,
+                        account_b_position,
+                        size_q.checked_neg().ok_or(PercolatorError::InvalidInstruction)?,
+                        cfg_spot_net_base_fee_ok(&cfg),
+                    )?;
+                }
+            }
             let req = TradeRequestV16 {
                 asset_index: asset_index as usize,
                 // size_q is signed (i128) in the engine; direction is carried by the long/short
@@ -19858,7 +19970,8 @@ pub mod processor {
             legs,
             max_market_slots,
             None,
-            P1TradeRoles::for_nocpi(account_a_ai, account_b_ai)?,
+            P1TradeRoles::for_nocpi(account_a_ai, account_b_ai)?
+                .with_spot(read_spot_proof(program_id, market_ai, spot_proof_split(accounts, program_id, 5).1)),
             &mut fills,
         )?;
         vault_lp_refuse_outside_growth(market_ai, account_a_ai, account_b_ai, &vault_lp_pre, max_market_slots)?;
@@ -20043,6 +20156,18 @@ pub mod processor {
                     .asset
                     .effective_price
                     .get();
+                // jobgate: the spot-vs-mark open gate, per leg (sides as the single executor).
+                reject_spot_open_view(&group, asset_index, account_a_position_for_accrual, leg.size_q, fee_basis_price, roles.spot)?;
+                if !roles.cpi {
+                    reject_spot_open_view(
+                        &group,
+                        asset_index,
+                        account_b_position_for_accrual,
+                        leg.size_q.checked_neg().ok_or(PercolatorError::InvalidInstruction)?,
+                        fee_basis_price,
+                        roles.spot,
+                    )?;
+                }
                 let leg_quote = hybrid_trade_fee_quote_view(
                     &cfg,
                     &oracle_profile,
@@ -20053,6 +20178,17 @@ pub mod processor {
                     leg.fee_bps,
                 )?;
                 let fee_bps_eff = leg_quote.fee_bps;
+                // D10: per leg, as the single executor.
+                reject_spot_fee_floor_view(&group, asset_index, account_a_position_for_accrual, leg.size_q, cfg_spot_net_base_fee_ok(&cfg))?;
+                if !roles.cpi {
+                    reject_spot_fee_floor_view(
+                        &group,
+                        asset_index,
+                        account_b_position_for_accrual,
+                        leg.size_q.checked_neg().ok_or(PercolatorError::InvalidInstruction)?,
+                        cfg_spot_net_base_fee_ok(&cfg),
+                    )?;
+                }
                 requests.push(TradeRequestV16 {
                     asset_index,
                     size_q: leg.size_q,
@@ -20576,7 +20712,8 @@ pub mod processor {
             Some(backing_fee_cap_bps),
             Some(backing_fee_cap_bps),
             max_market_slots,
-            P1TradeRoles::for_nocpi(account_a_ai, account_b_ai)?,
+            P1TradeRoles::for_nocpi(account_a_ai, account_b_ai)?
+                .with_spot(read_spot_proof(program_id, market_ai, spot_proof_split(accounts, program_id, 5).1)),
             0,
         )?;
         vault_lp_refuse_outside_growth(market_ai, account_a_ai, account_b_ai, &vault_lp_pre, max_market_slots)?;
@@ -21374,6 +21511,7 @@ pub mod processor {
     fn handle_trade_cpi_inner<'a>(
         program_id: &Pubkey,
         accounts: &'a [AccountInfo<'a>],
+        spot: SpotProof,
         account_a_portfolio_id: u64,
         account_a_position_epoch: u64,
         account_b_portfolio_id: u64,
@@ -21805,7 +21943,7 @@ pub mod processor {
             // only the matcher can authorize it, via `backing_fee_cap_bps()` on its CPI return.
             Some(ret.backing_fee_cap_bps()),
             max_market_slots,
-            P1TradeRoles::for_cpi(account_a_ai)?,
+            P1TradeRoles::for_cpi(account_a_ai)?.with_spot(spot),
             requested_fee_bps,
         )?;
         vault_lp_post_fill(
@@ -22536,6 +22674,7 @@ pub mod processor {
     fn handle_batch_trade_cpi_inner<'a>(
         program_id: &Pubkey,
         accounts: &'a [AccountInfo<'a>],
+        spot: SpotProof,
         account_a_portfolio_id: u64,
         account_a_position_epoch: u64,
         account_b_portfolio_id: u64,
@@ -22985,7 +23124,7 @@ pub mod processor {
             &exec_legs,
             max_market_slots,
             Some(max_fee_atoms),
-            P1TradeRoles::for_cpi(account_a_ai)?,
+            P1TradeRoles::for_cpi(account_a_ai)?.with_spot(spot),
             &mut fills,
         )?;
         vault_lp_post_fill(
@@ -26753,6 +26892,14 @@ pub mod processor {
         // bytes directly.
         let sequences = state::read_asset_control_sequences(&market_ai.try_borrow_data()?, 0)?;
         state::require_current_authority_epoch(sequences.authority_epoch, expected_authority_epoch)?;
+        // D10 / D13: while a pin is in force, the base fee net of the creator and insurance shares
+        // may not drop below the spot band.
+        if !crate::depth_src_v22::spot_net_base_fee_ok(cfg.trade_fee_base_bps, creator_share_bps, insurance_share_bps)
+            && market_any_dex_pinned(market_ai)?
+        {
+            solana_program::log::sol_log("spot_gate_fee_floor pinned: fee split change refused");
+            return Err(PercolatorError::FeeSplitFloorViolation.into());
+        }
         cfg.creator_share_bps = creator_share_bps;
         cfg.lp_share_bps = lp_share_bps;
         cfg.insurance_share_bps = insurance_share_bps;
@@ -28631,7 +28778,7 @@ pub mod processor {
     }
 
     /// v2.2 band: close `victim_ai`'s WHOLE leg on `asset_index` against the asset's bound vault
-    /// LP (`lp_ai`) at `P_last`, with no fee, through the shared trade executor (so every
+    /// LP (`lp_ai`) at `P_last`, with no fee (the base fee on a spot-gated asset, D13), through the shared trade executor (so every
     /// per-fill rule and the vault-LP bookkeeping run exactly as for a matcher fill). Bilateral:
     /// open interest leaves both sides together, so `A` is untouched and nobody else's leg is
     /// scaled (round-2 re-review N-6: the old unilateral reduce pushed the asset close-only).
@@ -28751,13 +28898,13 @@ pub mod processor {
             Some(0),
             Some(0),
             max_market_slots,
-            P1TradeRoles { cpi: true, a_is_lp: false, b_is_lp: true, forced_close: true },
+            P1TradeRoles { cpi: true, a_is_lp: false, b_is_lp: true, forced_close: true, spot: SpotProof::NONE },
             0,
         )?;
         vault_lp_post_fill(market_ai, victim_ai, lp_ai, &vault_lp_pre, max_market_slots)?;
         // v2.2 reduce event: what was closed of the victim's leg (the whole leg for 118 / 119, the
         // W1 cut for 124), against the bound vault LP at `P_last` (the booked price of a forced
-        // close), no fee.
+        // close); no fee except the base fee on a spot-gated asset (D13).
         fill_events_v22::emit_reduce(
             event_tag,
             &market_ai.key.to_bytes(),
@@ -28776,7 +28923,7 @@ pub mod processor {
     /// sweep. Accounts: `[0] caller`, `[1] market (w)`, `[2] portfolio (w)`, `[3] the asset's
     /// bound vault LP portfolio (w)`. The leg must be dust (`band_leg_is_dust`: under HALF the
     /// market's minimum leg notional at `P_last`); the asset must not lag its target (21); the
-    /// close is BILATERAL against the bound vault LP at `P_last`, no fee
+    /// close is BILATERAL against the bound vault LP at `P_last`, no fee (base fee if spot-gated, D13)
     /// (`band_forced_close_against_vault_lp`), so `A` is unchanged and the market stays open.
     #[inline(never)]
     fn handle_sweep_band_dust_leg<'a>(
@@ -28845,7 +28992,7 @@ pub mod processor {
     ///   `band_min_leg_notional` (N-8): a larger trader is never evictable, whatever the taker
     ///   brings.
     ///
-    /// Then the victim's whole leg is closed against the bound vault LP at `P_last` with no fee
+    /// Then the victim's whole leg is closed against the bound vault LP at `P_last` with no fee (base fee if spot-gated, D13)
     /// (it loses nothing but the position), the taker's `TradeCpi` runs unchanged on
     /// `accounts[1..]`, and the taker must END with a leg on that side of at least the
     /// multiple (a partial or failed fill reverts the eviction with it).
@@ -31071,6 +31218,13 @@ pub mod processor {
         // are unchanged. Removing the scan also makes this handler O(1)
         // again, retiring the W11 multi-asset-bypass concern along with the
         // check it guarded.
+        // D10: while a pin is in force, the net base fee may not drop below the spot band.
+        if !crate::depth_src_v22::spot_net_base_fee_ok(trade_fee_base_bps, cfg.creator_share_bps, cfg.insurance_share_bps)
+            && market_any_dex_pinned(market_ai)?
+        {
+            solana_program::log::sol_log("spot_gate_fee_floor pinned: base fee change refused");
+            return Err(PercolatorError::InvalidInstruction.into());
+        }
         let mut data = market_ai.try_borrow_mut_data()?;
         advance_control_sequence(&mut data, 0, ControlSequenceLane::TradeFee, policy_sequence)?;
         cfg.trade_fee_base_bps = trade_fee_base_bps;
@@ -32108,6 +32262,7 @@ pub mod processor {
         };
         let value = ds::reserve_value_e6(path, r.base_atoms, r.quote_atoms, mark, r.base_decimals, lot_exp)
             .ok_or(PercolatorError::DepthSourceInvalid)?;
+        // == ds::d2_depth_e6 (the spot proof's live reading uses that same function)
         let depth = ds::plus2pct_depth_e6(value);
         solana_program::log::sol_log(&alloc::format!(
             "g8_dex_depth path={} base={} quote={} mark={} lot_exp={} value={} depth={}",
@@ -43189,6 +43344,13 @@ pub mod processor {
             return Ok(());
         };
         g.set_dex_pinned(pinned);
+        if pinned {
+            // gate-840 round 3 (r2 LOW 3): a pin drops every earlier depth reading (e.g. keeper-
+            // attested multi-venue depth), so the κ cap reads only the pinned pool from now on:
+            // 0 until its first mode-2 push. DEPTH_EVER is kept (the sticky cap stays in force,
+            // now at 0: tighten-only), and so is the pin bit.
+            g.reset_depth_for_pin();
+        }
         state::asset_growth_to_wrapper_bytes(&mut market.wrapper[..], &g, engine_imr)
     }
 
@@ -43406,6 +43568,21 @@ pub mod processor {
     /// pinned pool's claim PDA `["pool_claim", pool]` (w; created for this market, refused if another
     /// market holds it) and, when the pin moves to a different pool, `[11]` the old pool's claim (w;
     /// released). op 0 takes `[5]` the pinned pool's claim (w; released, rent to the UA).
+    ///
+    /// jobgate round 2 (same-tx sandwich, council gate-840): the spot gate reads the pool's LIVE
+    /// reserves, so an attacker can swap the pinned pool to the band edge, open, and swap back in
+    /// one transaction. What makes that lose is the kappa*depth cap against the pool's swap fee:
+    /// the open is at most `N_cap = kappa_eff * D2` (0.0253 * D2, D2 ~ R / 101.5 on a CPMM), so it
+    /// gains at most `N_cap * gap`, while the round trip pays about `f * R * (gap - g)` in pool
+    /// fees (a fee-less CPMM round trip at the same reserves is lossless). It loses whenever
+    /// `f > ~2.5 bps` (0.0253 / 101.5); tests/jobgate_open_gate.rs
+    /// `gate_same_tx_sandwich_loses_at_n_cap` prices it end to end at 25 and 5 bps. The fee is NOT
+    /// checked here because this instruction cannot read it: neither a Raydium CPMM `PoolState`
+    /// nor a PumpSwap `Pool` stores its fee (CPMM: `AmmConfig.trade_fee_rate`, a separate account;
+    /// PumpSwap: `GlobalConfig` plus the fee program's market-cap tiers), none of those accounts
+    /// is in this instruction's list, and the AMM admin can change them after the pin, so a
+    /// pin-time check would not bind anyway. The floor is an operator rule (release checklist
+    /// "#840 pre-deploy"): never pin a pool whose total swap fee can fall below 3 bps.
     #[inline(never)]
     fn handle_set_depth_source<'a>(
         program_id: &Pubkey,
@@ -43458,6 +43635,18 @@ pub mod processor {
             depth_source_mark_market(market_ai, old.asset_index, false)?;
             solana_program::log::sol_log("g8_depth_source_cleared");
             return Ok(());
+        }
+        // D10 / D13: no pin unless the market's base fee net of the creator and insurance shares is >= the spot band
+        // (every fill, open or close, pays it; tags 55 / 86 keep it there while pinned).
+        {
+            let (cfg, _, _, _) = state::read_market_config_mode_and_capacity(&market_ai.try_borrow_data()?)?;
+            if !crate::depth_src_v22::spot_net_base_fee_ok(cfg.trade_fee_base_bps, cfg.creator_share_bps, cfg.insurance_share_bps) {
+                solana_program::log::sol_log(&alloc::format!(
+                    "spot_gate_fee_floor pin refused base_bps={} creator_bps={} insurance_bps={}",
+                    cfg.trade_fee_base_bps, cfg.creator_share_bps, cfg.insurance_share_bps
+                ));
+                return Err(PercolatorError::DepthSourceInvalid.into());
+            }
         }
         let collateral_mint = depth_source_market_collateral(market_ai, asset_index, market_id)?;
         let rec = depth_source_build_pin(
@@ -48191,18 +48380,26 @@ pub mod processor {
         pub b_is_lp: bool,
         /// v2.2 band (round-2 re-review N-6 / N-1b): a FORCED bilateral close of account_a's
         /// whole leg against the asset's bound vault LP (account_b) at `P_last`: the dust sweep
-        /// (tag 118) and the slot eviction (tag 119). No signer, no matcher, no fee of any
+        /// (tag 118) and the slot eviction (tag 119). No signer, no matcher, no fee (base fee if spot-gated, D13) of any
         /// kind; the caller has already refused a lagged mark.
         pub forced_close: bool,
+        /// jobgate: the instruction's spot proof (`SpotProof::NONE` when it carried none). Read
+        /// only by `reject_spot_open_view`, i.e. only for an OPENING fill on a spot-gated asset.
+        pub spot: SpotProof,
     }
 
     impl P1TradeRoles {
+        fn with_spot(mut self, spot: SpotProof) -> Self {
+            self.spot = spot;
+            self
+        }
         fn for_cpi(account_a_ai: &AccountInfo<'_>) -> Result<Self, ProgramError> {
             Ok(Self {
                 cpi: true,
                 a_is_lp: portfolio_is_matcher_lp(account_a_ai)?,
                 b_is_lp: true,
                 forced_close: false,
+                spot: SpotProof::NONE,
             })
         }
         fn for_nocpi(
@@ -48214,6 +48411,7 @@ pub mod processor {
                 a_is_lp: portfolio_is_matcher_lp(account_a_ai)?,
                 b_is_lp: portfolio_is_matcher_lp(account_b_ai)?,
                 forced_close: false,
+                spot: SpotProof::NONE,
             })
         }
     }
@@ -48445,18 +48643,42 @@ pub mod processor {
         let band_bps = group.header.config.band_bps.get();
         let clamp = growth_v19::clamp_enforced_for(band_bps, g.r_gap_bps);
         if !clamp {
+            // j45 (tighten-only): an off-band market that has EVER had a depth reading still
+            // takes the G8 depth cap `kappa_eff * cap_depth / P` (the band path's `cap_depth_e6`:
+            // fresh / sticky / TW-min), at the S-3 interim kappa_eff. Never-had-depth (DLMM /
+            // SOL, DEPTH_EVER clear): None, byte-for-byte growth-1. Nothing else is loosened.
+            let (cap_depth_e6, kappa_bps) = if growth_v19::depth_ever(g.depth_source) {
+                let now = authenticated_market_slot_or_fallback_view(group);
+                let fresh =
+                    growth_v19::fresh_depth_e6(g.depth_e6, g.depth_prev_e6, g.depth_slot, g.depth_source, now);
+                let tw_min = g.depth_tw_min_e6();
+                let fresh = growth_v19::usable_depth_e6(fresh, g.depth_last_good_e6, tw_min);
+                (
+                    growth_v19::cap_depth_e6(
+                        g.depth_source,
+                        fresh,
+                        g.depth_last_good_e6,
+                        g.depth_last_good_slot,
+                        now,
+                        tw_min,
+                    ),
+                    growth_v19::kappa_eff_bps(growth_v19::KAPPA_TABLE_BPS[0] as u32, None),
+                )
+            } else {
+                (None, growth_v19::KAPPA_TABLE_BPS[0] as u32)
+            };
             return Ok(GrowthG8Ctx {
                 clamp: false,
                 graduation: false,
                 tier: 0,
                 venue_tier: 0,
-                cap_depth_e6: None,
+                cap_depth_e6,
                 stress: growth_v19::STRESS_NONE,
                 now: 0,
                 l_table: [0; 4],
                 dials: growth_v19::SmoothDials {
                     l_signal_x100: 0,
-                    kappa_bps: growth_v19::KAPPA_TABLE_BPS[0] as u32,
+                    kappa_bps: kappa_bps,
                     lambda_depth_bps: growth_v19::LAMBDA_DEPTH_TABLE_BPS[0] as u32,
                 },
                 venue_l_x100: 0,
@@ -48762,10 +48984,15 @@ pub mod processor {
         backing_fee_cap_bps: u16,
     ) -> ProgramResult {
         let (accounts, guard_ai) = lev_guard_split(accounts, program_id);
+        // jobgate: the spot proof sits just before the guard; the trade body (and the matcher
+        // tail) never sees it.
+        let (accounts, spot_ais) = spot_proof_split(accounts, program_id, MATCHER_TAIL_BASE);
+        let spot = read_spot_proof(program_id, account(accounts, 1)?, spot_ais);
         let pre = lev_trade_pre(program_id, accounts, asset_index)?;
         handle_trade_cpi_inner(
             program_id,
             accounts,
+            spot,
             account_a_portfolio_id,
             account_a_position_epoch,
             account_b_portfolio_id,
@@ -48809,9 +49036,13 @@ pub mod processor {
                 pre.push((leg.asset_index, t));
             }
         }
+        // jobgate: as TradeCpi (BatchTradeCpi carries no guard, so the proof is last).
+        let (accounts, spot_ais) = spot_proof_split(accounts, program_id, MATCHER_TAIL_BASE);
+        let spot = read_spot_proof(program_id, account(accounts, 1)?, spot_ais);
         handle_batch_trade_cpi_inner(
             program_id,
             accounts,
+            spot,
             account_a_portfolio_id,
             account_a_position_epoch,
             account_b_portfolio_id,
@@ -49697,7 +49928,7 @@ pub mod processor {
     /// ONCE per round to `floor(k·|pos|)`, `k = (U - E) / U` from the aggregate opposing book `U`
     /// and the LP's excess `E` (`w1_keep_bps_users`), so the LP reaches the target only after every
     /// opposing account is cut (the whole leg when the rest is below the band minimum
-    /// leg) by a forced bilateral reduce against the vault LP at `P_last`, no fee (tags 118 /
+    /// leg) by a forced bilateral reduce against the vault LP at `P_last`, no fee except the base fee if spot-gated (D13) (tags 118 /
     /// 119's primitive). The per-account result depends only on that account's position and `k`,
     /// so the order and grouping of the calls do not matter (rule 27). The round closes, and the
     /// NAV reference resets, once the LP's net is within the target. Refused (21) while the asset
@@ -49961,13 +50192,29 @@ pub mod processor {
         // §1.3 + R2.1: N_cap = min(n_cap_q(C_m, λ_eff), κ·cap_depth/P) on a clamp-enforced
         // market (the same `n_cap_g8_q` numbers as the clip / ext-v3 / rent readers); off it the
         // stored lambda and no depth cap (growth-1).
-        let (gate_lambda_bps, gate_depth_cap_q) = if ctx.clamp {
-            (
-                core::cmp::min(g.lambda_bps, ctx.dials.lambda_depth_bps),
-                growth_v19::depth_cap_q_kappa(ctx.dials.kappa_bps, ctx.cap_depth_e6, price, percolator::POS_SCALE),
-            )
+        // gate-840 round 3 (D9 part 1): on a spot-gated asset the cap depth is
+        // min(stored, LIVE) -- the live +2% depth of the pinned pool read by this instruction's
+        // spot proof with the stored reading's formula -- so liquidity pulled from the pool in
+        // the same transaction shrinks the cap. No live reading: a risk-increasing taker below
+        // is refused 162. Every other asset: the stored depth exactly as before.
+        let (cap_depth_e6, live_missing) = match asset_spot_gate_view(group, asset_index)? {
+            SpotGate::Required if roles.spot.asset_index as usize == asset_index && roles.spot.lo != 0 => (
+                Some(match ctx.cap_depth_e6 {
+                    Some(d) => core::cmp::min(d, roles.spot.live_depth_e6),
+                    None => roles.spot.live_depth_e6,
+                }),
+                false,
+            ),
+            SpotGate::Required => (ctx.cap_depth_e6, true),
+            _ => (ctx.cap_depth_e6, false),
+        };
+        let gate_depth_cap_q =
+            growth_v19::depth_cap_q_kappa(ctx.dials.kappa_bps, cap_depth_e6, price, percolator::POS_SCALE);
+        // j45: off-band, cap_depth_e6 is Some only once DEPTH_EVER (else u128::MAX as before).
+        let gate_lambda_bps = if ctx.clamp {
+            core::cmp::min(g.lambda_bps, ctx.dials.lambda_depth_bps)
         } else {
-            (g.lambda_bps, u128::MAX)
+            g.lambda_bps
         };
         let sides: [(bool, &percolator::PortfolioV16ViewMut<'_>, i128, i128, i128); 2] = [
             (a_is_taker, account_a, position_a_before, a_eff, a_eff),
@@ -49976,6 +50223,9 @@ pub mod processor {
         for (is_taker, taker, before, after, eff) in sides {
             if !is_taker || !growth_v19::taker_risk_increasing(before, after) {
                 continue;
+            }
+            if live_missing {
+                return Err(PercolatorError::SpotGateUnavailable.into());
             }
             let cert = taker
                 .header
@@ -52156,6 +52406,333 @@ pub mod processor {
         Ok(())
     }
 
+    /// jobgate (in-transaction OPEN gate): the spot RANGE a trade's trailing spot proof proved for
+    /// ONE asset, in collateral atoms per lot, rounded outward (`depth_src_v22::spot_range_e6`).
+    /// `lo == 0` = no usable proof (which refuses only OPENS on a spot-gated asset).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct SpotProof {
+        pub asset_index: u16,
+        pub lo: u64,
+        pub hi: u64,
+        /// gate-840 round 3 (D9 part 1): the pool's LIVE +2% depth at this instruction
+        /// (`depth_src_v22::d2_depth_e6`, the stored mode-2 formula, at the asset's current mark).
+        /// The κ·depth cap of an open on a spot-gated asset uses min(stored, live).
+        pub live_depth_e6: u64,
+    }
+
+    impl SpotProof {
+        pub(crate) const NONE: Self = Self { asset_index: u16::MAX, lo: 0, hi: 0, live_depth_e6: 0 };
+    }
+
+    /// The split-off spot proof: the depth-source PDA and the pool accounts before it.
+    type SpotProofAccounts<'a> = Option<(&'a AccountInfo<'a>, &'a [AccountInfo<'a>])>;
+
+    /// jobgate: split the trailing spot proof off a trade's account list (after any LevGuard has
+    /// been split off). The proof is recognised ONLY by its last account: owned by this program and
+    /// a valid kind-16 `DepthSourceV22` record (`state::read_depth_source`). How many pool accounts
+    /// precede it (3, or 4 with the Pyth SOL/USD push feed) is read from that STORED record
+    /// (`spot_proof_pool_accounts`), never chosen by the caller, and never reaches below
+    /// `min_index` (the instruction's fixed accounts). Such a record can never be a matcher-tail
+    /// account (`validate_matcher_tail` refuses program-owned accounts), so splitting it changes
+    /// no transaction that succeeds today. Nothing is validated here: a wrong proof only refuses
+    /// OPENS later (`read_spot_proof` -> `SpotProof::NONE`), so it can never fail an exit.
+    fn spot_proof_split<'a>(
+        accounts: &'a [AccountInfo<'a>],
+        program_id: &Pubkey,
+        min_index: usize,
+    ) -> (&'a [AccountInfo<'a>], SpotProofAccounts<'a>) {
+        let Some((last, rest)) = accounts.split_last() else {
+            return (accounts, None);
+        };
+        if rest.len() < min_index || last.owner != program_id {
+            return (accounts, None);
+        }
+        let pin = match last.try_borrow_data() {
+            Ok(d) => state::read_depth_source(&d).ok(),
+            Err(_) => None,
+        };
+        let Some(pin) = pin else {
+            return (accounts, None);
+        };
+        let n = crate::depth_src_v22::spot_proof_pool_accounts(&pin);
+        let cut = if rest.len() >= min_index + n { rest.len() - n } else { rest.len() };
+        let (body, pool) = rest.split_at(cut);
+        (body, Some((last, pool)))
+    }
+
+    /// jobgate: evaluate a split-off spot proof. It prices the asset its PIN names (one pin per
+    /// market); the executor accepts it only for that asset. Never an error: any failure is
+    /// `SpotProof::NONE`, which refuses only OPENS on a spot-gated asset and is ignored by every
+    /// exit.
+    #[inline(never)]
+    fn read_spot_proof<'a>(
+        program_id: &Pubkey,
+        market_ai: &AccountInfo<'a>,
+        proof: SpotProofAccounts<'a>,
+    ) -> SpotProof {
+        if proof.is_none() {
+            return SpotProof::NONE;
+        }
+        read_spot_proof_inner(program_id, market_ai, proof).unwrap_or(SpotProof::NONE)
+    }
+
+    /// The checks, all-or-nothing (`None` on the first failure):
+    /// * the PDA: program-owned kind-16 record, valid, ACTIVE, pins THIS asset, address =
+    ///   `["depth_src", market, bump]`;
+    /// * the pool and both vaults: `depth_src_v22::pin_matches` exactly as PushAuthMark mode 2
+    ///   (market / asset / generation, allow-listed owner == pinned program, pool key, vault keys ==
+    ///   pinned == the pool's own fields, mints, token programs);
+    /// * the reserves: `pool_spot_reserves` (zero / underflow / swaps disabled refuse);
+    /// * the unit: quote == the market's collateral mint -> `spot = Q * 10^(base_dec + lot_exp) / B`;
+    ///   quote == WSOL -> times Pyth SOL/USD read ONLY from `PYTH_SOL_USD_PUSH_FEED` (receiver-owned,
+    ///   FULL verification, SOL/USD feed id, age <= `SPOT_PYTH_MAX_AGE_SECS`, conf <= g/2) and the
+    ///   collateral decimals; any other quote mint refuses.
+    fn read_spot_proof_inner<'a>(
+        program_id: &Pubkey,
+        market_ai: &AccountInfo<'a>,
+        proof: SpotProofAccounts<'a>,
+    ) -> Option<SpotProof> {
+        use crate::depth_src_v22 as ds;
+        let (pda_ai, accs) = proof?;
+        if accs.len() < 3 || pda_ai.owner != program_id {
+            return None;
+        }
+        let pin = state::read_depth_source(&pda_ai.try_borrow_data().ok()?).ok()?;
+        if !pin.is_active() {
+            return None;
+        }
+        let asset_index = pin.asset_index;
+        let pda = Pubkey::create_program_address(
+            &[ds::DEPTH_SOURCE_SEED, market_ai.key.as_ref(), &[pin.bump]],
+            program_id,
+        )
+        .ok()?;
+        if *pda_ai.key != pda {
+            return None;
+        }
+        let market_id = state::read_market_trade_preflight(&market_ai.try_borrow_data().ok()?, asset_index as usize)
+            .ok()?
+            .3;
+        let (collateral_mint, lot_exp, collateral_decimals, mark_e6) = {
+            let mut data = market_ai.try_borrow_mut_data().ok()?;
+            let (cfg, group) = state::market_view_mut(&mut data).ok()?;
+            let profile = read_oracle_profile_from_view(&group, &cfg, asset_index as usize).ok()?;
+            let g = asset_growth_view(&group, asset_index as usize).ok()??;
+            let dec = if g.collateral_decimals_p1 == 0 {
+                None
+            } else {
+                Some(growth_v19::collateral_decimals_of(g.collateral_decimals_p1))
+            };
+            (cfg.collateral_mint, state::profile_lot_exp(&profile), dec, profile.mark_ewma_e6)
+        };
+        let (pool_ai, bv_ai, qv_ai) = (&accs[0], &accs[1], &accs[2]);
+        let pool_owner = pool_ai.owner.to_bytes();
+        let kind = ds::amm_kind_for_program(&pool_owner)?;
+        let pool_data = pool_ai.try_borrow_data().ok()?;
+        let sides = ds::parse_pool(kind, &pool_data)?;
+        let base_vault = ds::parse_token_account(&bv_ai.owner.to_bytes(), &bv_ai.try_borrow_data().ok()?)?;
+        let quote_vault = ds::parse_token_account(&qv_ai.owner.to_bytes(), &qv_ai.try_borrow_data().ok()?)?;
+        let view = ds::PushView {
+            market: market_ai.key.to_bytes(),
+            asset_index,
+            market_id,
+            pool_key: pool_ai.key.to_bytes(),
+            pool_owner,
+            sides,
+            base_vault_key: bv_ai.key.to_bytes(),
+            quote_vault_key: qv_ai.key.to_bytes(),
+            base_vault_program: bv_ai.owner.to_bytes(),
+            quote_vault_program: qv_ai.owner.to_bytes(),
+            base_vault,
+            quote_vault,
+        };
+        if !ds::pin_matches(&pin, &view) {
+            return None;
+        }
+        let (b, q) = pin.sides();
+        let mut amounts = [0u64; 2];
+        amounts[b] = base_vault.amount;
+        amounts[q] = quote_vault.amount;
+        let r = ds::pool_spot_reserves(kind, &pool_data, amounts)?;
+        // D9 part 1: the live depth, exactly as PushAuthMark mode 2 computes the stored one
+        // (`dex_depth_reading` -> `pool_reserves`; `dex_depth_e6` -> value -> +2% depth), at the
+        // asset's current mark. No reading -> no proof -> opens refused 162.
+        let live_depth_e6 = {
+            let tr = ds::pool_reserves(kind, &pool_data, amounts)?;
+            let path = if pin.quote_mint == collateral_mint {
+                ds::ValuePath::QuoteIsCollateral
+            } else {
+                ds::ValuePath::BaseAtMark
+            };
+            ds::d2_depth_e6(path, tr[b], tr[q], mark_e6, pin.base_decimals, lot_exp)?
+        };
+        let base_lot_exp = pin.base_decimals as i32 + lot_exp as i32;
+        let (conv, exp10) = if pin.quote_mint == collateral_mint {
+            ((1u64, 1u64), base_lot_exp)
+        } else if pin.quote_mint == ds::WSOL_MINT {
+            let pyth = accs.get(3)?;
+            if *pyth.key != ds::PYTH_SOL_USD_PUSH_FEED {
+                return None;
+            }
+            let now = Clock::get().ok()?.unix_timestamp;
+            // round 2: SOL/USD as the range price -/+ conf (rounded outward), so the Pyth
+            // confidence widens the spot range and can only refuse an open.
+            let sol_usd_e6 = oracle_v16::read_pyth_price_conf_range_e6(
+                pyth,
+                &ds::PYTH_SOL_USD_FEED_ID,
+                now,
+                ds::SPOT_PYTH_MAX_AGE_SECS,
+                (ds::SPOT_GATE_BPS / 2) as u16,
+            )
+            .ok()?;
+            // collateral atoms per lamport = sol_usd_e6 * 10^cd / (1e6 * 10^quote_dec)
+            let cd = collateral_decimals? as i32;
+            (sol_usd_e6, base_lot_exp + cd - 6 - pin.quote_decimals as i32)
+        } else {
+            return None;
+        };
+        let (lo, hi) = ds::spot_range_e6(r[b], r[q], conv, exp10)?;
+        Some(SpotProof { asset_index, lo, hi, live_depth_e6 })
+    }
+
+    /// jobgate: how an OPEN on `asset_index` is spot-gated.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum SpotGate {
+        /// Not gated: no growth record, or neither pinned nor (mainnet) ever had depth.
+        Off,
+        /// Needs a valid spot proof within the band.
+        Required,
+        /// Refused outright (`SpotGateUnavailable`): pinned to a pool but no depth reading yet
+        /// (`DEPTH_EVER` clear, so no κ·depth cap is in force and OI would be bounded only by LP
+        /// capital -- the J4 pump), or a mainnet build's ever-had-depth asset with no pin.
+        Closed,
+    }
+
+    /// jobgate: the asset's gate. Its depth is pinned to an on-chain pool (`DEPTH_DEX_PINNED`,
+    /// tag 123): `Required` once it has had a depth reading, `Closed` before. Mainnet builds only
+    /// (`SPOT_GATE_REQUIRED_ON_EVERY_DEPTH_ASSET`): an asset that ever had depth but has no pin
+    /// (keeper-attested depth) has no in-transaction spot: `Closed`. Everything else: `Off`.
+    fn asset_spot_gate_view(
+        group: &state::MarketViewMutV16<'_>,
+        asset_index: usize,
+    ) -> Result<SpotGate, ProgramError> {
+        let Some(g) = asset_growth_view(group, asset_index)? else {
+            return Ok(SpotGate::Off);
+        };
+        let pinned = growth_v19::depth_dex_pinned(g.depth_source);
+        let ever = growth_v19::depth_ever(g.depth_source);
+        Ok(match (pinned, ever) {
+            (true, true) => SpotGate::Required,
+            (true, false) => SpotGate::Closed,
+            (false, true) if constants::SPOT_GATE_REQUIRED_ON_EVERY_DEPTH_ASSET => SpotGate::Closed,
+            _ => SpotGate::Off,
+        })
+    }
+
+    /// jobgate: refuse a fill that OPENS risk for this side (`fill_opens_position`, the #831
+    /// predicate; called for the same sides as `reject_stale_open_view`: the taker on matcher
+    /// routes, both signers on NoCpi, never the passive CPI LP, never a forced close) on a
+    /// spot-gated asset unless the proof prices THIS asset and its whole spot range lies within
+    /// `SPOT_GATE_BPS` of `booked_e6`, the `effective_price` the fill books at. A reduce / close is
+    /// returned `Ok` before anything is read.
+    #[inline(never)]
+    fn reject_spot_open_view(
+        group: &state::MarketViewMutV16<'_>,
+        asset_index: usize,
+        position_before: i128,
+        delta: i128,
+        booked_e6: u64,
+        spot: SpotProof,
+    ) -> ProgramResult {
+        use crate::depth_src_v22 as ds;
+        if !fill_opens_position(position_before, delta) {
+            return Ok(());
+        }
+        match asset_spot_gate_view(group, asset_index)? {
+            SpotGate::Off => return Ok(()),
+            SpotGate::Closed => return Err(PercolatorError::SpotGateUnavailable.into()),
+            SpotGate::Required => {}
+        }
+        if spot.asset_index as usize != asset_index {
+            return Err(PercolatorError::SpotGateUnavailable.into());
+        }
+        match ds::spot_band_verdict(booked_e6, spot.lo, spot.hi, ds::SPOT_GATE_BPS) {
+            ds::SpotVerdict::Within => Ok(()),
+            ds::SpotVerdict::Diverged => {
+                solana_program::log::sol_log(&alloc::format!(
+                    "spot_gate_refused p={} lo={} hi={} g={}",
+                    booked_e6, spot.lo, spot.hi, ds::SPOT_GATE_BPS
+                ));
+                Err(PercolatorError::SpotMarkDivergence.into())
+            }
+            ds::SpotVerdict::Unavailable => Err(PercolatorError::SpotGateUnavailable.into()),
+        }
+    }
+
+    /// D10 (gate-840 round 4): refuse (`SpotGateUnavailable`, 162) a fill that OPENS risk for
+    /// this side on a spot-gated (`Required`) asset unless the market's base fee net of the
+    /// creator and insurance shares (D13) is >= the band (`depth_src_v22::spot_net_base_fee_ok`). Defence in depth: tag
+    /// 123 already refuses a pin below it and tags 55 / 86 refuse to drop it while pinned. The
+    /// fill's own charge (mark / util fee, matcher fee) is NOT counted: the base is what every
+    /// close also pays. A reduce / close returns `Ok` before anything is read.
+    #[inline(never)]
+    fn reject_spot_fee_floor_view(
+        group: &state::MarketViewMutV16<'_>,
+        asset_index: usize,
+        position_before: i128,
+        delta: i128,
+        net_base_ok: bool,
+    ) -> ProgramResult {
+        use crate::depth_src_v22 as ds;
+        if net_base_ok || !fill_opens_position(position_before, delta) {
+            return Ok(());
+        }
+        if asset_spot_gate_view(group, asset_index)? != SpotGate::Required {
+            return Ok(());
+        }
+        solana_program::log::sol_log(&alloc::format!("spot_gate_fee_floor net base fee < g={}", ds::SPOT_GATE_BPS));
+        Err(PercolatorError::SpotGateUnavailable.into())
+    }
+
+    /// D13 (gate-840 round 5): the fee bps of a forced close (tags 118 / 119 / 124 op 5, all at
+    /// `P_last` against the bound vault LP). On a spot-gated (`Required`, pinned) asset it is the
+    /// market base fee, the same fee a voluntary close pays, so self-forcing a close (e.g. a tag-119
+    /// self-eviction) cannot skip the second leg of the round-trip floor. Elsewhere 0 (unchanged).
+    /// Never refuses: a forced close only reduces, the engine charges `min(fee, capital)` (waived on
+    /// negative PnL, remainder from the vault LP) and checks no margin on a reduce.
+    #[inline(never)]
+    fn forced_close_fee_bps_view(
+        cfg: &WrapperConfigV16,
+        group: &state::MarketViewMutV16<'_>,
+        asset_index: usize,
+    ) -> Result<u64, ProgramError> {
+        Ok(if asset_spot_gate_view(group, asset_index)? == SpotGate::Required { cfg.trade_fee_base_bps } else { 0 })
+    }
+
+    /// D10: `depth_src_v22::spot_net_base_fee_ok` on the market config (out of line, so the trade
+    /// executors pass one bool and keep their SBF frames unchanged).
+    #[inline(never)]
+    fn cfg_spot_net_base_fee_ok(cfg: &WrapperConfigV16) -> bool {
+        crate::depth_src_v22::spot_net_base_fee_ok(cfg.trade_fee_base_bps, cfg.creator_share_bps, cfg.insurance_share_bps)
+    }
+
+    /// D10: whether any asset of this market has its depth pinned to a DEX pool (tag 123,
+    /// `DEPTH_DEX_PINNED`). Used by the fee setters (tags 55 / 86) to refuse a net base fee below
+    /// the band while a pin is in force.
+    #[inline(never)]
+    fn market_any_dex_pinned(market_ai: &AccountInfo<'_>) -> Result<bool, ProgramError> {
+        let mut data = market_ai.try_borrow_mut_data()?;
+        let (_cfg, group) = state::market_view_mut(&mut data)?;
+        for i in 0..group.markets.len() {
+            if let Some(g) = asset_growth_view(&group, i)? {
+                if growth_v19::depth_dex_pinned(g.depth_source) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// Round 3 item 7 (design GAP-15): the graduation RATCHET alone (no rent routing, no rent
     /// snapshot) at a site that has just certified the bound vault LP: the keeper's tag-5 crank
     /// of the vault LP (after its refresh) and tag 78 (the fee crank, LP passed read-only). Before
@@ -52333,8 +52910,7 @@ pub mod processor {
             // for any open OI), since 0 here means "not measured" (rent 0). Band-pinned (D-1
             // no-move) accruals still charge no rent: the wrapper feeds rent 0 to a duration-
             // pinned accrual and the engine grows the rent index only on non-pinned steps.
-            let depth_cap_zero = ctx.clamp
-                && growth_v19::depth_cap_q_kappa(ctx.dials.kappa_bps, ctx.cap_depth_e6, price, percolator::POS_SCALE) == 0;
+            let depth_cap_zero = growth_v19::depth_cap_q_kappa(ctx.dials.kappa_bps, ctx.cap_depth_e6, price, percolator::POS_SCALE) == 0;
             let n_cap = growth_v19::rent_snapshot_n_cap_q(n_cap, depth_cap_zero);
             // Round 3 item 7 (GAP-10): the snapshot (rent on OPEN positions) falls at most 2x per
             // 900 slots toward the new N_cap; it rises at once. The gate keeps the instant N_cap.
@@ -58912,12 +59488,17 @@ mod g8_kani_proofs {
         kani::cover!(price == 0, "price 0 fails closed");
     }
 
-    /// Off-band identity: with the clamp predicate false the ceiling in force is exactly
-    /// min(L_launch, L_tier), N_cap is exactly growth-1's `n_cap_q` at the STORED λ and the ext v3
-    /// caps are exactly `growth_matcher_caps`, whatever the depth (fresh, sticky or none), tier
-    /// and stored ceiling.
-    /// Mutants: apply λ_eff off the clamp; apply the (sticky) depth cap off the clamp; read the
-    /// stored ceiling off the clamp.
+    /// Off-band identity, RESTATED by jobgate (j45 off-band depth cap, tighten-only). With the
+    /// clamp predicate false: the ceiling in force is exactly min(L_launch, L_tier) (unchanged);
+    /// with NO cap depth (`DEPTH_EVER` clear: DLMM / SOL / never pushed) N_cap is exactly growth-1's
+    /// `n_cap_q` at the STORED λ and the ext v3 caps are exactly `growth_matcher_caps` (the
+    /// byte-for-byte claim, unchanged); WITH a cap depth N_cap is exactly
+    /// `min(n_cap_q(stored λ), κ·depth/P)` -- never above growth-1 -- and both ext v3 caps are at
+    /// most growth-1's. The old statement ("whatever the depth") is the rule j45 removes: an
+    /// off-band market with a depth source now takes the κ·depth cap (J4: OI bounded only by LP
+    /// capital let a pump pay). Nothing is loosened anywhere.
+    /// Mutants: apply λ_eff off the clamp; drop the depth cap off the clamp (old rule); apply it
+    /// with no depth; loosen (max instead of min); read the stored ceiling off the clamp.
     #[kani::proof]
     #[kani::solver(cadical)]
     fn kani_g8_off_band_identity() {
@@ -58925,7 +59506,6 @@ mod g8_kani_proofs {
         let tgt: u16 = kani::any();
         let la: u16 = kani::any();
         let lt: u16 = kani::any();
-        let st: u8 = kani::any();
         assert_eq!(ceiling_in_force_x100(false, stored, tgt, la, lt), la.min(lt));
         let c_m: u16 = kani::any();
         let lam: u16 = kani::any();
@@ -58933,19 +59513,41 @@ mod g8_kani_proofs {
         let depth: Option<u16> = kani::any();
         let depth = depth.map(|d| d as u64);
         let price: u16 = kani::any();
+        // Any λ_depth / κ dial (the program passes κ_eff = 253 bps off-band, `growth_g8_ctx_view`).
+        let lam_depth: u16 = kani::any();
+        let kappa: u16 = kani::any();
+        let base = n_cap_q(c_m as u128, lam as u32, price as u64, 1);
         assert_eq!(
             n_cap_g8_q(false, c_m as u128, lam as u32, tier, depth, price as u64, 1),
-            n_cap_q(c_m as u128, lam as u32, price as u64, 1)
+            n_cap_g8_q_dials(false, c_m as u128, lam as u32, lambda_depth_bps(tier), kappa_depth_bps(tier), depth, price as u64, 1)
         );
+        let got = n_cap_g8_q_dials(false, c_m as u128, lam as u32, lam_depth as u32, kappa as u32, depth, price as u64, 1);
+        match depth {
+            None => assert_eq!(got, base),
+            Some(_) => {
+                let d = depth_cap_q_kappa(kappa as u32, depth, price as u64, 1);
+                assert_eq!(got, base.map(|n| n.min(d)));
+                if let (Some(g), Some(b)) = (got, base) {
+                    assert!(g <= b, "tighten-only");
+                }
+            }
+        }
         let hl: bool = kani::any();
         let mq: u16 = kani::any();
-        assert_eq!(
-            growth_matcher_caps_g8(hl, false, c_m as u128, lam as u32, tier, depth, price as u64, 1, mq as u128),
-            growth_matcher_caps(hl, c_m as u128, lam as u32, price as u64, 1, mq as u128)
+        let new = growth_matcher_caps_g8_dials(
+            hl, false, c_m as u128, lam as u32, lam_depth as u32, kappa as u32, depth, price as u64, 1, mq as u128,
         );
+        let old = growth_matcher_caps(hl, c_m as u128, lam as u32, price as u64, 1, mq as u128);
+        if depth.is_none() {
+            assert_eq!(new, old);
+        } else {
+            assert!(new.0 <= old.0 && new.1 <= old.1, "ext v3 caps tighten-only");
+        }
         kani::cover!(stored > la.min(lt), "a graduated stored ceiling is ignored off-band");
-        kani::cover!(depth.is_some_and(|d| d != 0) && lam > 10_000, "depth and λ > 1x ignored off-band");
-        kani::cover!(depth == Some(0), "a sticky 0 is ignored off-band");
+        kani::cover!(depth.is_none() && lam > 10_000 && got.is_some_and(|x| x > 0), "no depth: growth-1 exactly");
+        kani::cover!(got.is_some_and(|g| base.is_some_and(|b| g < b)), "off-band depth cap binds");
+        kani::cover!(depth.is_some_and(|d| d != 0) && got == base && got.is_some_and(|x| x > 0), "capital binds off-band");
+        kani::cover!(depth == Some(0) && price != 0 && got == Some(0), "a sticky 0 closes off-band opens");
     }
 
     /// Security review R2-M1 + D-L2: the depth every reader uses (`usable_depth_e6` =
