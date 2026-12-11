@@ -1760,3 +1760,67 @@ fn afr4_unsigned_module_key_settle_refused_when_pool_exists() {
     assert_custom(env.afr4_send_as_griefer(vec![ix]), AFR4_EXPECTED_SIGNER, "unsigned module settle into the stake vault");
     assert_eq!(env.header_insurance_vault(), (ins, vault));
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// testgaps-1207 (#819): the no-pool escape's repeat / partial path and a lamport-griefed pool
+// address. The afr3 tests above take the whole seed in one call; nothing pinned that two partial
+// escapes sum exactly to the budget (no double count, no over-draw on a repeat), nor that a third
+// party sending lamports to the derived pool address (which anyone can do; it stays system-owned
+// and empty) cannot block the creator's exit.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Partial then repeated escapes: 2_000 + 4_000 of a 6_000 seed both land into the creator's own
+/// accounts; a third call for even 1 atom is refused and moves nothing; CloseSlab then closes.
+#[test]
+fn tg_afr3_escape_partial_then_repeat_sums_exactly_to_the_budget() {
+    const SEED: u64 = 6_000;
+    let mut env = Env::build(false, false);
+    let admin = env.admin.insecure_clone();
+    let (ins0, vault0) = env.header_insurance_vault();
+    env.top_up_insurance_as(&admin, SEED, 1).expect("creator seed as marketauth (tag 9)");
+    assert_custom(env.real_stake_init_pool(), 48, "no pool can exist on a multi-asset market");
+    env.resolve();
+
+    let (res, d1) = env.terminal_withdraw_insurance(&admin, true, 2_000, true);
+    res.expect("first partial escape");
+    assert_eq!(env.token_amount(d1), 2_000);
+    assert_eq!(env.header_insurance_vault(), (ins0 + 4_000, vault0 + 4_000));
+
+    let (res, _) = env.terminal_withdraw_insurance(&admin, true, 4_001, true);
+    // Over the remaining budget: tag 41's `amount > available_insurance` gate (EngineLockActive).
+    assert_custom(res, 21, "the remaining budget is 4_000");
+    assert_eq!(env.header_insurance_vault(), (ins0 + 4_000, vault0 + 4_000));
+
+    let (res, d2) = env.terminal_withdraw_insurance(&admin, true, 4_000, true);
+    res.expect("second partial escape takes the rest");
+    assert_eq!(env.token_amount(d2), 4_000);
+    assert_eq!(env.header_insurance_vault(), (ins0, vault0), "exactly the seed left, no more");
+
+    let (res, _) = env.terminal_withdraw_insurance(&admin, true, 1, true);
+    assert_custom(res, 21, "a repeat after the budget is spent is refused");
+    assert_eq!(env.header_insurance_vault(), (ins0, vault0));
+    env.afr4_close_until_closed();
+}
+
+/// Anyone can fund the derived (never-created) stake pool address with lamports. It stays
+/// system-owned with empty data, so it is still provably NOT a pool: the creator's escape still
+/// opens and takes the whole seed.
+#[test]
+fn tg_afr3_lamports_sent_to_pool_address_do_not_block_the_escape() {
+    const SEED: u64 = 5_000;
+    let mut env = Env::build(false, false);
+    let admin = env.admin.insecure_clone();
+    let (ins0, vault0) = env.header_insurance_vault();
+    env.top_up_insurance_as(&admin, SEED, 1).expect("creator seed");
+    assert_custom(env.real_stake_init_pool(), 48, "no pool can exist on a multi-asset market");
+    env.resolve();
+    let pool = env.pool_pda;
+    env.svm.airdrop(&pool, 5_000_000).unwrap();
+    let acc = env.svm.get_account(&pool).expect("griefer-funded pool address exists");
+    assert!(acc.data.is_empty() && acc.owner == solana_sdk::system_program::ID, "vacuity: funded, empty, system-owned");
+
+    let (res, dest) = env.terminal_withdraw_insurance(&admin, true, SEED as u128, true);
+    res.expect("escape still opens on a lamport-funded pool address");
+    assert_eq!(env.token_amount(dest), SEED);
+    assert_eq!(env.header_insurance_vault(), (ins0, vault0));
+}
