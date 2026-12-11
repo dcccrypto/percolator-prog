@@ -3625,6 +3625,10 @@ fn beta_r6_cure_deposit_beyond_residual_is_capped_like_any_deposit() {
     env.reduce_only_on_as(&g).unwrap();
     cure_with(&mut env, &a, R, vec![]).expect("cure of the residual, every gate shut, no suffix");
     assert!(close_canceled(&env, &a.portfolio));
+    // The same with the suffix (the SDK's normal form).
+    seed_cancellable_close(&mut env, &a.portfolio, R);
+    cure(&mut env, &a, R).expect("cure of the residual, every gate shut, with the suffix");
+    assert!(close_canceled(&env, &a.portfolio));
     // With room, a cure beyond the residual is an ordinary counted deposit.
     seed_cancellable_close(&mut env, &a.portfolio, R);
     env.allow(&a.kp.pubkey(), 1, 2 * DEPOSIT);
