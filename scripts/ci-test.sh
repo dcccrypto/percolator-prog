@@ -208,7 +208,7 @@ echo "--- beta-gate tests (dev_gate_beta_gate + beta_gate_v22 units) ---"
 grep -E '^test (beta_|beta_gate_v22::|fix832_)' /tmp/ci_test.plain.log || true
 # fix832 round 4 (council prog832r3 operator note): the gated vs plain CU numbers in the CI log.
 echo "--- beta-gate CU (beta_cu_report + R3/R4/R5 CU lines) ---"
-cargo test --features devnet --test dev_gate_beta_gate -- --nocapture beta_cu_report beta_r3_bond_refunded beta_r4_idle_empty beta_r5_margin_rescue 2>&1 | grep -E '^(CU |R[345] CU)' || true
+cargo test --features devnet --test dev_gate_beta_gate -- --nocapture beta_cu_report beta_r3_bond_refunded beta_r4_idle_empty beta_r5_margin_rescue beta_r6_ 2>&1 | grep -E '^(CU |R[3456] CU)' || true
 echo "::endgroup::"
 
 # Bare test names, as before, for the allowlist diff.
