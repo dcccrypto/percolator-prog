@@ -3551,14 +3551,18 @@ pub mod state {
     /// P2b L2: default bound, about one hour of slots (400 ms slots).
     pub const ADL_WIND_DOWN_DEFAULT_MAX_EPISODE_SLOTS: u32 = 9_000;
     /// D24 / #554: tag 104 may force-close a healthy leg only while the asset's worse side has
-    /// `A < ADL_WIND_DOWN_A_THRESHOLD_BPS / 10_000 * ADL_ONE` (strict). A is monotone down within
-    /// a side epoch (`ADL_ONE` -> `MIN_A_SIDE` = 10% is the whole engine range), so the threshold
-    /// marks "at least 1% of one side's open interest has been ADL-scaled away", which a single
-    /// unit through the designated exit (tag 44) cannot do on a real book; it takes a real
-    /// reduction of >= 1% of the side's open interest, at the reducer's own cost. 99% is the
-    /// "e.g. a_side < 99%" of the D24 decision (and of the lock-exits audit it echoes), kept as
-    /// the one tunable named constant.
-    pub const ADL_WIND_DOWN_A_THRESHOLD_BPS: u128 = 9_900;
+    /// `A < ADL_WIND_DOWN_A_THRESHOLD_BPS / 10_000 * ADL_ONE` (strict).
+    ///
+    /// RC9 1 (engine #431 S1(a), council rc-port74d-r2 finding 1): 10_000, i.e. ANY `A < ADL_ONE`
+    /// arms the episode. Under S1(a) a solvent unilateral close can no longer take an asset off unit
+    /// `A` (the #554 one-unit tag-44 trigger is refused), so `A < ADL_ONE` starts only with a
+    /// bankruptcy (own-market shortfall). With the old 99% threshold a bankrupt close that cut `A`
+    /// by less than 1% (a minimum-size leg left to go bankrupt) put the asset in ADL reduce-only
+    /// with no episode clock at all: opens refused until a side happened to go flat (A1-04 by
+    /// bankruptcy). Now every such cut is bounded by the episode bound plus tag 104. Cost (engine
+    /// spec 11.2 S1a-4): after the bound anyone may force-close the asset's remaining legs at the
+    /// mark, for the price of one small bankruptcy.
+    pub const ADL_WIND_DOWN_A_THRESHOLD_BPS: u128 = 10_000;
     /// D24 / #554: is `min(a_long, a_short)` below the wind-down threshold?
     pub fn adl_wind_down_a_below_threshold(a_long: u128, a_short: u128) -> bool {
         let worst = a_long.min(a_short);
@@ -26057,9 +26061,9 @@ pub mod processor {
             &group.markets[asset_index].wrapper[..],
         )?;
         // D24 / #554: the episode clock (and with it the force-close of HEALTHY legs) only runs
-        // while a side's A is below the wind-down threshold. A shallow A (e.g. a one-unit tag-44
-        // exit) neither arms the episode nor ever expires it; only the engine's dust bound (a leg
-        // worth at most one whole collateral unit) can act, as before.
+        // while a side's A is below the wind-down threshold. RC9 1: the threshold is ADL_ONE, so
+        // every A below unit (after engine #431 only a bankruptcy gets there) arms the episode;
+        // a solvent one-unit tag 44 at unit A is refused by the engine and never reaches here.
         let (limits, expired) = if state::adl_wind_down_a_below_threshold(asset.a_long, asset.a_short) {
             adl_episode_step(
                 stored,
@@ -32586,19 +32590,34 @@ pub mod processor {
                 observations: observations.as_slice(),
                 resolved_close_fee_rate_per_slot: 0,
             };
+            // RC9 2 (council rc-port74d-r2 finding 3): what a REFUSED Liquidate plan must leave
+            // as it was (positions aside): market money, every asset's A/OI/B and booked loss, the
+            // target's capital. Taken only when the plan can be Liquidate.
+            let refused_money_before = match liq_legs_before {
+                Some(_) => Some(refused_plan_money_view(&group, &portfolio)?),
+                None => None,
+            };
+            let mut cp_positions_moved = false;
             let engine_result = match lp_counterparty {
                 Some((cp_ai, bound_asset)) => {
                     let mut cp_data = cp_ai.try_borrow_mut_data()?;
                     let mut cp_view =
                         state::portfolio_view_mut_for_market_slots(&mut cp_data, max_market_slots)?;
                     expect_portfolio_view_account_key(&cp_view, cp_ai.key)?;
-                    group.permissionless_auto_crank_s10_with_counterparty_not_atomic(
+                    let cp_legs_before = refused_money_before
+                        .as_ref()
+                        .map(|_| snapshot_effective_legs_view(&group, &cp_view));
+                    let r = group.permissionless_auto_crank_s10_with_counterparty_not_atomic(
                         &mut portfolio,
                         &mut cp_view,
                         bound_asset,
                         crank_work,
                         s10_grant,
-                    )
+                    );
+                    if let Some(before) = cp_legs_before {
+                        cp_positions_moved = before != snapshot_effective_legs_view(&group, &cp_view);
+                    }
+                    r
                 }
                 None => group.permissionless_auto_crank_s10_not_atomic(
                     &mut portfolio,
@@ -32624,15 +32643,19 @@ pub mod processor {
                 // refresh is a separate permissionless step there, while here this crank is the only
                 // keeper refresh of a liquidatable account. Reverting it would leave the account K/F-stale
                 // and the asset loss-stale, refusing every open (EngineLossStale): A1-04 again.
-                // Defence in depth: a refused plan must not have closed any position.
+                // Defence in depth (RC9 2, departure S1a-6 in the engine spec 11.2): commit only if the
+                // refused plan moved nothing but that refresh; else revert (`EngineInvalidLeg`).
                 Err(V16Error::NonProgress)
                     if liq_legs_before.is_some() && (market_accrual_performed || summary.stale) =>
                 {
-                    if liq_legs_before
-                        .as_ref()
-                        .map_or(false, |legs| *legs != snapshot_effective_legs_view(&group, &portfolio))
-                    {
-                        return Err(PercolatorError::EngineNonProgress.into());
+                    if !refused_plan_left_only_the_refresh(
+                        &group,
+                        &portfolio,
+                        liq_legs_before.as_ref(),
+                        refused_money_before.as_ref(),
+                        cp_positions_moved,
+                    )? {
+                        return Err(PercolatorError::EngineInvalidLeg.into());
                     }
                     None
                 }
@@ -32647,6 +32670,21 @@ pub mod processor {
                     None
                 }
                 Err(V16Error::NonProgress) => {
+                    // RC9 2: the tag-5 F1 follow-on keeps the certified refresh of its first step
+                    // when this step returns `EngineNonProgress` (it checks only the portfolio
+                    // bytes). A refused Liquidate plan that moved anything else (market money, A/OI/B,
+                    // the counterparty) must not look like that refusal: `EngineInvalidLeg`.
+                    if liq_legs_before.is_some()
+                        && !refused_plan_left_only_the_refresh(
+                            &group,
+                            &portfolio,
+                            liq_legs_before.as_ref(),
+                            refused_money_before.as_ref(),
+                            cp_positions_moved,
+                        )?
+                    {
+                        return Err(PercolatorError::EngineInvalidLeg.into());
+                    }
                     log_portfolio_lagging_assets(&group, &portfolio, authenticated_now_slot);
                     return Err(PercolatorError::EngineNonProgress.into());
                 }
@@ -32898,6 +32936,102 @@ pub mod processor {
         };
         let eff = i128::try_from(eff_abs).ok()?;
         Some((idx as u16, if long { eff } else { -eff }))
+    }
+
+    /// RC9 2 (council rc-port74d-r2 finding 3): the state a REFUSED Liquidate plan must leave as it
+    /// was, apart from the refresh the engine runs before it decides S1(a) (engine spec 11.2
+    /// S1a-6): market vault, insurance, `c_tot`, unrouted rent, the target's capital, and a hash of
+    /// every asset's A, effective OI, B indices and booked-loss fields.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct RefusedPlanMoneyV22 {
+        pub vault: u128,
+        pub insurance: u128,
+        pub c_tot: u128,
+        pub rent_unrouted: u128,
+        pub capital: u128,
+        pub assets: [u8; 32],
+    }
+
+    #[inline(never)]
+    fn refused_plan_money_view(
+        group: &state::MarketViewMutV16<'_>,
+        portfolio: &percolator::PortfolioV16ViewMut<'_>,
+    ) -> Result<RefusedPlanMoneyV22, ProgramError> {
+        let mut bytes: Vec<u8> = Vec::with_capacity(group.markets.len() * 161);
+        for m in group.markets.iter() {
+            match m.engine.asset.try_to_runtime() {
+                Ok(a) => {
+                    bytes.push(1);
+                    for v in [
+                        a.a_long,
+                        a.a_short,
+                        a.oi_eff_long_q,
+                        a.oi_eff_short_q,
+                        a.b_long_num,
+                        a.b_short_num,
+                        a.explicit_unallocated_loss_long,
+                        a.explicit_unallocated_loss_short,
+                        a.social_loss_remainder_long_num,
+                        a.social_loss_remainder_short_num,
+                    ] {
+                        bytes.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+                Err(_) => bytes.push(0),
+            }
+        }
+        Ok(RefusedPlanMoneyV22 {
+            vault: group.header.vault.get(),
+            insurance: group.header.insurance.get(),
+            c_tot: group.header.c_tot.get(),
+            rent_unrouted: group.rent_unrouted_total().map_err(map_v16_error)?,
+            capital: portfolio.header.capital.get(),
+            assets: solana_program::hash::hash(&bytes).to_bytes(),
+        })
+    }
+
+    /// RC9 2, pure: did a refused plan move only what the refresh may move? The vault and every
+    /// asset's A/OI/B/booked loss are unchanged, and insurance, `c_tot` and the target's capital
+    /// moved only by the rent the refresh settled (rent moves capital to insurance and is booked
+    /// as unrouted LP rent; a liquidation fee would credit insurance without it).
+    pub fn refused_plan_money_unchanged_but_rent(
+        before: &RefusedPlanMoneyV22,
+        after: &RefusedPlanMoneyV22,
+    ) -> bool {
+        if before.vault != after.vault || before.assets != after.assets {
+            return false;
+        }
+        let rent = match after.rent_unrouted.checked_sub(before.rent_unrouted) {
+            Some(r) => r,
+            None => return false,
+        };
+        after.insurance.checked_sub(before.insurance) == Some(rent)
+            && before.c_tot.checked_sub(after.c_tot) == Some(rent)
+            && before
+                .capital
+                .checked_sub(after.capital)
+                .map_or(false, |d| d <= rent)
+    }
+
+    /// RC9 2: positions of the target and of the offered counterparty unchanged, and
+    /// `refused_plan_money_unchanged_but_rent`. False when either snapshot is missing.
+    fn refused_plan_left_only_the_refresh(
+        group: &state::MarketViewMutV16<'_>,
+        portfolio: &percolator::PortfolioV16ViewMut<'_>,
+        legs_before: Option<&Vec<(u16, i128)>>,
+        money_before: Option<&RefusedPlanMoneyV22>,
+        cp_positions_moved: bool,
+    ) -> Result<bool, ProgramError> {
+        let (Some(legs), Some(money)) = (legs_before, money_before) else {
+            return Ok(false);
+        };
+        if cp_positions_moved || *legs != snapshot_effective_legs_view(group, portfolio) {
+            return Ok(false);
+        }
+        Ok(refused_plan_money_unchanged_but_rent(
+            money,
+            &refused_plan_money_view(group, portfolio)?,
+        ))
     }
 
     /// v2.2 fill events: the ADL-effective signed size of every active leg, in one pass over the

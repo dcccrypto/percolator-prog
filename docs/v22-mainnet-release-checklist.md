@@ -69,5 +69,13 @@ A mismatch at any step stops the release.
 
 ## 4. Keeper switches
 
+- Engine #431 / wrapper #837 (A1-04 S1(a)) deploy gates, engine `spec.md` 11.2 S1a-4:
+  `KEEPER_V22_LIQUIDATE_MATCH_VAULT_LP=ON` (default OFF: every solvent liquidation at unit A is
+  then refused); a bound vault LP on every market (one net leg per asset: accounts on its side or
+  on unbound assets wait for bankruptcy, which arms the tag-104 episode, default bound 9,000
+  slots); the keeper cranks tag 104 every sweep. OPEN, not implemented: an alert on accounts that
+  stay liquidatable while their crank returns `EngineNonProgress` (22) and on Unattributable
+  h-lock holders. Also in percolator-ops `ledger/v22-release-checklist-2026-10-13.md` section 6.
+
 - Tag 118 (dust sweep) only against a deployment that carries the bilateral sweep
   (4 accounts). Leave it OFF otherwise.

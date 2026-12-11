@@ -161,6 +161,8 @@ struct Params {
     /// vault LP (tag 94) must carry >= `MIN_BOUND_VAULT_REDEMPTION_COOLDOWN_SLOTS`, so the
     /// default is that minimum and `earn_execute` warps past it.
     cooldown: u64,
+    /// Liquidation fee (bps of the closed notional). 0 (default) => no fee; nonzero => cap 10^6 atoms.
+    liq_fee_bps: u64,
 }
 
 impl Default for Params {
@@ -176,6 +178,7 @@ impl Default for Params {
             growth: None,
             price: PRICE,
             cooldown: percolator_prog::constants::MIN_BOUND_VAULT_REDEMPTION_COOLDOWN_SLOTS,
+            liq_fee_bps: 0,
         }
     }
 }
@@ -323,14 +326,16 @@ impl Env {
                 h_min: 0,
                 h_max: 10,
                 initial_price: p.price,
-                min_nonzero_mm_req: 1,
-                min_nonzero_im_req: 2,
+                // a nonzero liquidation fee needs a real per-account minimum (the engine's exact
+                // solvency envelope rounds the fee and the loss up at tiny notionals)
+                min_nonzero_mm_req: if p.liq_fee_bps == 0 { 1 } else { 10_000 },
+                min_nonzero_im_req: if p.liq_fee_bps == 0 { 2 } else { 20_000 },
                 maintenance_margin_bps: p.mm_bps,
                 initial_margin_bps: p.im_bps,
                 max_trading_fee_bps: 10_000,
                 trade_fee_base_bps: p.fee_bps,
-                liquidation_fee_bps: 0,
-                liquidation_fee_cap: 0,
+                liquidation_fee_bps: p.liq_fee_bps,
+                liquidation_fee_cap: if p.liq_fee_bps == 0 { 0 } else { 1_000_000 },
                 min_liquidation_abs: 0,
                 max_price_move_bps_per_slot: p.move_bps,
                 max_accrual_dt_slots: 1,
@@ -7339,7 +7344,16 @@ impl Env {
 /// A trader 10 units long against the bound vault LP, walked down to $0.87: below maintenance
 /// (equity ~$0.70 < MM ~$0.87), NOT bankrupt. Only the LP is cranked on the way down.
 fn f2_world() -> (Env, Lp, Trader) {
-    let mut env = Env::new(Params::default());
+    f2_world_with(Params::default())
+}
+
+/// RC9 2: `f2_world` on a market with a NONZERO liquidation fee (100 bps).
+fn f2_world_fee() -> (Env, Lp, Trader) {
+    f2_world_with(Params { liq_fee_bps: 100, ..Params::default() })
+}
+
+fn f2_world_with(params: Params) -> (Env, Lp, Trader) {
+    let mut env = Env::new(params);
     let lp = env.bind(1_000);
     let admin = env.admin.insecure_clone();
     env.junior_deposit_as(&admin, lp.portfolio, 20_000_000).expect("junior");
@@ -7368,15 +7382,27 @@ fn f2_liquidate(env: &mut Env, t: &Trader, with_lp: Option<Pubkey>) {
 }
 
 /// engine #431 S1(a): a SOLVENT liquidation at unit A with no vault LP appended is REFUSED (it would
-/// take the asset off unit A by a unilateral ADL close): no position, A or insurance moves. The
-/// refusal still COMMITS the account's refresh (a104 r2: before it, tag 5 reverted that refresh, so
+/// take the asset off unit A by a unilateral ADL close): no position, A, insurance or capital moves.
+/// The refusal still COMMITS the account's refresh (S1a-6: before it, tag 5 reverted that refresh, so
 /// the trader stayed K/F-stale, the asset loss-stale, and the next open was refused with
 /// EngineLossStale 121 for as long as the trader stayed liquidatable: A1-04 again).
+/// RC9 2: on a market with a NONZERO liquidation fee (100 bps); the matched control below charges it.
 #[test]
 fn f2_tag5_without_the_vault_lp_is_refused_and_the_asset_stays_open() {
-    let (mut env, lp, t) = f2_world();
+    let (mut env, lp, t) = f2_world_fee();
     let (p0, lp0) = (env.position(t.portfolio), env.position(lp.portfolio));
     let ins0 = env.market_state().1.insurance;
+    // The first crank is the trader's Refresh (it settles the walk's loss against principal: real
+    // progress) and its F1 follow-on Liquidate is refused. From then on every crank is the refused
+    // plan alone, and nothing may move: market money, insurance, the trader's capital and pnl.
+    env.svm.expire_blockhash();
+    let r = env.crank(t.portfolio);
+    if let Err(e) = r {
+        assert!(e.contains(&code(PercolatorError::EngineNonProgress)), "expected EngineNonProgress, got {e}");
+    }
+    let (_, g0) = env.market_state();
+    let money0 = (g0.vault, g0.c_tot, g0.insurance);
+    let tp0 = env.portfolio(t.portfolio);
     for _ in 0..3 {
         env.svm.expire_blockhash();
         let r = env.crank(t.portfolio);
@@ -7384,10 +7410,14 @@ fn f2_tag5_without_the_vault_lp_is_refused_and_the_asset_stays_open() {
             assert!(e.contains(&code(PercolatorError::EngineNonProgress)), "expected EngineNonProgress, got {e}");
         }
         assert_eq!(env.position(t.portfolio), p0, "the refused liquidation moved nothing");
+        let (_, g) = env.market_state();
+        assert_eq!((g.vault, g.c_tot, g.insurance), money0, "no market money moved");
+        let tp = env.portfolio(t.portfolio);
+        assert_eq!((tp.capital, tp.pnl), (tp0.capital, tp0.pnl), "no fee left the trader");
     }
     assert_eq!(env.position(lp.portfolio), lp0);
     assert_eq!(env.a_factors(), (percolator::ADL_ONE, percolator::ADL_ONE), "A stays at unit");
-    assert_eq!(env.market_state().1.insurance, ins0, "no liquidation fee reached insurance");
+    assert_eq!(env.market_state().1.insurance, ins0, "no liquidation fee reached insurance at all");
     env.svm.expire_blockhash();
     err_has(&env.crank(t.portfolio), PercolatorError::EngineNonProgress);
     let t2 = env.new_trader(5_000_000);
@@ -7395,15 +7425,37 @@ fn f2_tag5_without_the_vault_lp_is_refused_and_the_asset_stays_open() {
     env.trade(&t2, &lp, POS).expect("no ADL latch and loss-current: the asset stays open");
 }
 
+/// RC9 7 (council rc-port74d-r2 finding 7): the trader's money assertion against a control, restored
+/// at equal strength. The old control (the same liquidation WITHOUT the LP) is refused now, so the
+/// control is the same world whose refused crank committed only the trader's refresh (S1a-6). The
+/// matched close then costs the trader exactly the liquidation fee: equity (capital + pnl) equals the
+/// control's minus the fee, the fee is exactly what insurance gained, it is nonzero (100 bps market),
+/// and the LP's equity equals the control LP's (a matched close at the mark moves no value to it).
 #[test]
 fn f2_tag5_with_the_vault_lp_matches_the_close_and_the_asset_stays_open() {
-    let (mut env, lp, t) = f2_world();
+    let (mut env, lp, t) = f2_world_fee();
+    let (mut ctl, ctl_lp, ctl_t) = f2_world_fee();
+    for _ in 0..3 {
+        ctl.svm.expire_blockhash();
+        let _ = ctl.crank(ctl_t.portfolio);
+    }
+    assert_eq!(ctl.position(ctl_t.portfolio), 10 * POS, "control: refused, refreshed only");
     let lp_pos0 = env.position(lp.portfolio);
+    let ins0 = env.market_state().1.insurance;
     f2_liquidate(&mut env, &t, Some(lp.portfolio));
     let p = env.position(t.portfolio);
-    // engine #431 S1(a): the no-LP control is now refused, so the close is checked against the engine's own
-    // sizing instead: a partial close that restores maintenance (a further matched crank moves nothing).
     assert!(p > 0 && p < 10 * POS, "a partial, non-bankrupt close: {p}");
+    let fee = env.market_state().1.insurance - ins0;
+    assert!(fee > 0, "vacuity: the 100 bps market charged a liquidation fee");
+    assert_eq!(ctl.market_state().1.insurance, ins0, "control: no fee");
+    let equity = |a: &state::PortfolioAccountV16| a.capital as i128 + a.pnl;
+    let (tp, cp) = (env.portfolio(t.portfolio), ctl.portfolio(ctl_t.portfolio));
+    assert_eq!(equity(&tp), equity(&cp) - fee as i128, "the trader paid exactly the fee: {tp:?} vs {cp:?}");
+    assert_eq!(
+        equity(&env.portfolio(lp.portfolio)),
+        equity(&ctl.portfolio(ctl_lp.portfolio)),
+        "the LP gained nothing but the position"
+    );
     env.svm.expire_blockhash();
     let _ = env.crank_with_lp(t.portfolio, lp.portfolio);
     assert_eq!(env.position(t.portfolio), p, "engine-sized close: the account is healthy after it");

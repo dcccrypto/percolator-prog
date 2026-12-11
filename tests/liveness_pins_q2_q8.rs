@@ -179,6 +179,10 @@ fn q8_engine_liquidation_refusal_surface_is_pinned() {
             // also accrued commits the accrual only if the refused plan left the account unmoved (else
             // EngineNonProgress, nothing committed).
             "require_s1a_unilateral_close_admitted",
+            // engine #431 r3 (RC9 2): the late S1(a) check after the fee. Reviewed against
+            // `f1_follow_on_wanted` 2026-12-11: same predicate as the preflight, refuses only
+            // InvalidLeg (pinned above), never NonProgress, so the follow-on never keeps it.
+            "require_s1a_unilateral_close_admitted_late",
             "risk_score_unchecked",
             // engine #431 S1(a): read-only per-leg shortfall predicate (pre-fee state); refuses only on a
             // corrupt lock/provenance byte (structural).
