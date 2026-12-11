@@ -2296,7 +2296,10 @@ pub fn n_cap_g8_q_dials(
     pos_scale: u128,
 ) -> Option<u128> {
     if !clamp {
-        return n_cap_q(c_m, stored_lambda_bps, price_e6, pos_scale);
+        // j45: off-band, only the depth cap (Some once DEPTH_EVER, else MAX) tightens growth-1.
+        let n = n_cap_q(c_m, stored_lambda_bps, price_e6, pos_scale)?;
+        let d = depth_cap_q_kappa(kappa_bps, cap_depth_e6, price_e6, pos_scale);
+        return Some(if n < d { n } else { d });
     }
     let lam = if stored_lambda_bps < lambda_depth_bps { stored_lambda_bps } else { lambda_depth_bps };
     let n = n_cap_q(c_m, lam, price_e6, pos_scale)?;
@@ -2469,7 +2472,9 @@ pub fn growth_matcher_caps_g8_dials(
     pos_scale: u128,
     max_position_abs_q: u128,
 ) -> (u128, u128) {
-    if !clamp {
+    // j45: off-band with no cap depth: growth-1 exactly. Off-band WITH a cap depth: the clamp
+    // path below at lambda = stored (no lambda_depth tightening, no loosening).
+    if !clamp && cap_depth_e6.is_none() {
         return growth_matcher_caps(
             hlock_active,
             c_m,
@@ -2479,6 +2484,7 @@ pub fn growth_matcher_caps_g8_dials(
             max_position_abs_q,
         );
     }
+    let lambda_depth_bps = if clamp { lambda_depth_bps } else { stored_lambda_bps };
     let lam = if stored_lambda_bps < lambda_depth_bps { stored_lambda_bps } else { lambda_depth_bps };
     let nd = match cap_depth_e6.map(|d| (d as u128) * (kappa_bps as u128) / BPS) {
         None => {
@@ -4081,14 +4087,27 @@ mod tests {
     #[test]
     fn g8_n_cap_depth_cap_only_when_fresh_and_identity_off_clamp() {
         let c_m = 1_000_000_000u128; // $1,000
-        // off the clamp: n_cap_q with the STORED lambda, depth ignored entirely
-        for (lam, d) in [(10_000u32, None), (30_000, Some(1u64)), (10_000, Some(DEPTH_TIER1_E6)), (10_000, Some(0))] {
-            assert_eq!(n_cap_g8_q(false, c_m, lam, 1, d, 1_000_000, PS), n_cap_q(c_m, lam, 1_000_000, PS));
-            assert_eq!(
-                growth_matcher_caps_g8(false, false, c_m, lam, 1, d, 1_000_000, PS, u128::MAX),
-                growth_matcher_caps(false, c_m, lam, 1_000_000, PS, u128::MAX)
-            );
+        // off the clamp (jobgate, j45 restated): n_cap_q with the STORED lambda when there is NO
+        // cap depth (growth-1 exactly); WITH a cap depth the κ·depth cap also binds, tighten-only
+        // (was: "depth ignored entirely" -- the rule j45 removes).
+        assert_eq!(n_cap_g8_q(false, c_m, 10_000, 1, None, 1_000_000, PS), n_cap_q(c_m, 10_000, 1_000_000, PS));
+        assert_eq!(
+            growth_matcher_caps_g8(false, false, c_m, 10_000, 1, None, 1_000_000, PS, u128::MAX),
+            growth_matcher_caps(false, c_m, 10_000, 1_000_000, PS, u128::MAX)
+        );
+        for (lam, d) in [(30_000u32, Some(1u64)), (10_000, Some(DEPTH_TIER1_E6)), (10_000, Some(0))] {
+            let g1 = n_cap_q(c_m, lam, 1_000_000, PS);
+            let off = n_cap_g8_q(false, c_m, lam, 1, d, 1_000_000, PS);
+            assert_eq!(off, g1.map(|n| n.min(depth_cap_q(1, d, 1_000_000, PS))));
+            assert!(off <= g1, "tighten-only");
+            let (inv, liq) = growth_matcher_caps_g8(false, false, c_m, lam, 1, d, 1_000_000, PS, u128::MAX);
+            let (inv1, liq1) = growth_matcher_caps(false, c_m, lam, 1_000_000, PS, u128::MAX);
+            assert!(inv <= inv1 && liq <= liq1, "ext v3 caps tighten-only");
         }
+        // depth $1 (1e6 e6) at tier 1 (κ 1x): $1 of capacity, far below the $1,000 of capital
+        assert_eq!(n_cap_g8_q(false, c_m, 30_000, 1, Some(1_000_000), 1_000_000, PS), Some(1_000_000));
+        // a sticky 0 closes off-band opens too
+        assert_eq!(n_cap_g8_q(false, c_m, 10_000, 1, Some(0), 1_000_000, PS), Some(0));
         // on the clamp, no cap depth: n_cap at λ_eff (a stored 3x reads 1x at tier 0/1)
         assert_eq!(n_cap_g8_q(true, c_m, 30_000, 0, None, 1_000_000, PS), n_cap_q(c_m, 10_000, 1_000_000, PS));
         // depth $100 at tier 0 (κ 0.5): cap = $50 of notional, below the capital's $1,000
