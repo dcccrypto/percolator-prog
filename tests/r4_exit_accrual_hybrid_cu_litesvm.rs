@@ -5,8 +5,8 @@
 //!   the exit still succeeds.
 //! * Worst-case CU: 4 held assets (the wrapper's cap, WRAPPER_MAX_PORTFOLIO_ASSETS; the engine
 //!   allows 16), one in Recovery, the other 3 each four capped slots behind. The Hybrid tests also
-//!   print the exit CU with and without the Hybrid oracle parse (one Hybrid other asset). Lapsed
-//!   backing buckets are not in either print.
+//!   print the exit CU with and without the Hybrid oracle parse (one Hybrid other asset).
+//! * Worst case with pending B on the 3 other legs, with and without lapsed backing buckets (RC23-4).
 //! Helpers are a trimmed copy of `tests/r2_tag130_cross_margin_litesvm.rs` (Env) and
 //! `tests/job1_held_mark_open.rs` (Hybrid / Pyth fixture).
 #![allow(dead_code)]
@@ -681,7 +681,11 @@ impl Env {
             AccountMeta::new(m, false),
             AccountMeta::new(portfolio, false),
         ];
-        metas.extend(trailing.iter().map(|k| AccountMeta::new_readonly(*k, false)));
+        metas.extend(
+            trailing
+                .iter()
+                .map(|k| AccountMeta::new_readonly(*k, false)),
+        );
         self.send(
             ProgInstruction::ForfeitRecoveryLeg {
                 portfolio_id: pid,
@@ -704,7 +708,11 @@ impl Env {
             AccountMeta::new(m, false),
             AccountMeta::new(p, false),
         ];
-        metas.extend(trailing.iter().map(|k| AccountMeta::new_readonly(*k, false)));
+        metas.extend(
+            trailing
+                .iter()
+                .map(|k| AccountMeta::new_readonly(*k, false)),
+        );
         self.send(
             ProgInstruction::CloseRecoveryLegAtMark {
                 asset_index: RA,
@@ -790,7 +798,11 @@ fn hybrid_other_asset(owner_forfeit: bool, with_oracle: bool) {
     let new_price = PRICE + PRICE / 20;
     let ts = env.unix_ts();
     let leg = env.set_pyth(new_price, ts);
-    assert_eq!(env.mark_of(0), PRICE, "publishing alone does not accrue asset 0");
+    assert_eq!(
+        env.mark_of(0),
+        PRICE,
+        "publishing alone does not accrue asset 0"
+    );
     let trailing: Vec<Pubkey> = if with_oracle { vec![leg] } else { vec![] };
     let r = if owner_forfeit {
         env.forfeit(&lo, l, &trailing)
@@ -906,11 +918,18 @@ fn exit_cu_at_max_held_assets(owner_forfeit: bool) -> u64 {
     let moved = (0..held)
         .filter(|a| *a != RA && env.mark_of(*a) == target)
         .count();
-    eprintln!("[r4-cu-debug] {tag} assets accrued to target: {moved} of {}", held - 1);
+    eprintln!(
+        "[r4-cu-debug] {tag} assets accrued to target: {moved} of {}",
+        held - 1
+    );
     let cu = r.unwrap_or_else(|e| panic!("{tag} exit failed: {}", code(&Err(e))));
     println!("[r4-cu] {tag} max_assets={held} market_slots={n} CU={cu}");
     assert!(!env.has_leg_on(l, RA), "L's asset-1 leg closed");
-    assert_eq!(moved, (held - 1) as usize, "every other asset was caught up");
+    assert_eq!(
+        moved,
+        (held - 1) as usize,
+        "every other asset was caught up"
+    );
     assert!(cu <= 1_400_000, "{tag} CU {cu} over the 1.4M limit");
     cu
 }
@@ -919,4 +938,230 @@ fn exit_cu_at_max_held_assets(owner_forfeit: bool) -> u64 {
 fn r4_wrapper_exit_cu_at_max_held_assets() {
     exit_cu_at_max_held_assets(false);
     exit_cu_at_max_held_assets(true);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Test 3 (RC23-4): worst-case CU of the Recovery-leg exits when the 3 OTHER legs carry pending B
+// loss (a bankrupt short X_a liquidated on each), optionally with every backing bucket lapsed.
+// ---------------------------------------------------------------------------------------------
+
+/// (b_long_num, b_short_num) of `asset`.
+fn b_index(env: &Env, asset: u16) -> (u128, u128) {
+    let (_, g) = state::read_market(&env.mdata()).unwrap();
+    let a = g.assets[asset as usize];
+    (a.b_long_num, a.b_short_num)
+}
+
+/// `b_snap` of `p`'s active leg on `asset`.
+fn leg_b_snap(env: &Env, p: Pubkey, asset: u16) -> u128 {
+    state::read_portfolio(&env.svm.get_account(&p).unwrap().data)
+        .unwrap()
+        .legs
+        .iter()
+        .find(|l| l.active && l.asset_index == asset as u32 && l.basis_pos_q != 0)
+        .unwrap_or_else(|| panic!("no active leg on asset {asset}"))
+        .b_snap
+}
+
+/// The 4-held-asset market of `exit_cu_at_max_held_assets`, plus, for each asset a != RA, a small
+/// under-capitalised short X_a that L is long against. The price of a is walked up until X_a is
+/// bankrupt, X_a is liquidated (permissionless crank) and the loss is socialised to the longs
+/// through the B index. S is cranked each slot, L never is, so L's three other legs carry pending B.
+/// Returns (env, L owner, L, S owner, S).
+fn pending_b_market() -> (Env, Keypair, Pubkey, Keypair, Pubkey) {
+    let held = MAX_HELD;
+    let mut env = Env::new(16, held, false, 1_000, 500);
+    let (lo, so) = (Keypair::new(), Keypair::new());
+    let l = env.portfolio(&lo, 1_000 * USDC);
+    let s = env.portfolio(&so, 1_000 * USDC);
+    // 0.15 USDC against a 1 USDC notional short: above IM (10%) at the start, bankrupt after ~3 steps.
+    let xs: Vec<(u16, Keypair, Pubkey)> = (0..held)
+        .filter(|a| *a != RA)
+        .map(|a| {
+            let xo = Keypair::new();
+            let x = env.portfolio(&xo, 150_000);
+            (a, xo, x)
+        })
+        .collect();
+    env.warp(1);
+    for a in 0..held {
+        env.trade((&lo, l), (&so, s), Q, a, PRICE)
+            .unwrap_or_else(|e| panic!("L long asset {a} vs S: {}", code(&Err(e))));
+    }
+    for (a, xo, x) in &xs {
+        env.trade((&lo, l), (xo, *x), Q, *a, PRICE)
+            .unwrap_or_else(|e| panic!("L long asset {a} vs X: {}", code(&Err(e))));
+    }
+    let before: Vec<(u16, (u128, u128))> =
+        xs.iter().map(|(a, _, _)| (*a, b_index(&env, *a))).collect();
+    // Walk every other asset up (5% per slot); only S is cranked.
+    let mut p = PRICE;
+    for _ in 0..8 {
+        env.warp(1);
+        p += p / 20;
+        for (a, _, _) in &xs {
+            env.push(*a, p)
+                .unwrap_or_else(|e| panic!("push asset {a}: {}", code(&Err(e))));
+            let r = env.crank(s, *a);
+            assert!(
+                r.is_ok() || code(&r).contains("Custom(22)"),
+                "crank S asset {a}: {}",
+                code(&r)
+            );
+        }
+    }
+    // Liquidate each X_a (permissionless crank on X_a), a few calls at most.
+    for (a, _, x) in &xs {
+        env.warp(1);
+        for i in 0..8 {
+            if !env.has_leg_on(*x, *a) {
+                break;
+            }
+            let r = env.crank(*x, *a);
+            eprintln!("[r4-cu-debug] liquidate X_{a} call {i}: {}", code(&r));
+        }
+        if env.has_leg_on(*x, *a) {
+            let pf = state::read_portfolio(&env.svm.get_account(x).unwrap().data).unwrap();
+            eprintln!(
+                "[r4-cu-debug] X_{a} mark={} slot={} portfolio={:?}",
+                env.mark_of(*a),
+                env.slot(),
+                pf
+            );
+        }
+        assert!(!env.has_leg_on(*x, *a), "X_{a} liquidated");
+    }
+    for (a, (bl0, bs0)) in &before {
+        let (bl1, bs1) = b_index(&env, *a);
+        eprintln!("[r4-cu-debug] asset {a} B index long {bl0}->{bl1} short {bs0}->{bs1}");
+    }
+    (env, lo, l, so, s)
+}
+
+/// Backing buckets that are Fresh and funded but whose expiry slot has passed (lapsed).
+fn lapsed_buckets(env: &Env) -> usize {
+    let (_, g) = state::read_market(&env.mdata()).unwrap();
+    let now = env.slot();
+    let mut n = 0;
+    for (i, b) in g.source_backing_buckets.iter().enumerate() {
+        if b.status == percolator::BackingBucketStatusV16::Empty {
+            continue;
+        }
+        let lapsed = b.status == percolator::BackingBucketStatusV16::Fresh
+            && b.fresh_unliened_backing_num > 0
+            && b.expiry_slot <= now;
+        eprintln!(
+            "[r4-cu-debug] bucket {i}: {:?} fresh={} expiry={} now={now} lapsed={lapsed}",
+            b.status, b.fresh_unliened_backing_num, b.expiry_slot
+        );
+        n += lapsed as usize;
+    }
+    n
+}
+
+fn exit_cu_worst_case_pending_b(owner_forfeit: bool, lapse: bool) -> u64 {
+    let held = MAX_HELD;
+    let (mut env, lo, l, _so, s) = pending_b_market();
+    let others: Vec<u16> = (0..held).filter(|a| *a != RA).collect();
+    // Pending B on every other leg of L.
+    for a in &others {
+        let (bl, _) = b_index(&env, *a);
+        let snap = leg_b_snap(&env, l, *a);
+        eprintln!("[r4-cu-debug] L leg {a}: b_long_num={bl} b_snap={snap}");
+        assert!(
+            bl > snap,
+            "L's leg on asset {a} carries pending B ({bl} > {snap})"
+        );
+    }
+    env.shutdown().expect("shutdown asset 1");
+    assert_eq!(env.lifecycle(RA), AssetLifecycleV16::Recovery);
+    for _ in 0..8 {
+        env.warp(1);
+        for a in &others {
+            let r = env.crank(s, *a);
+            assert!(
+                r.is_ok() || code(&r).contains("Custom(22)"),
+                "crank asset {a}: {}",
+                code(&r)
+            );
+        }
+    }
+    if lapse {
+        // Let every Fresh backing bucket pass its expiry slot; S keeps the other assets current,
+        // L is never cranked.
+        let (_, g) = state::read_market(&env.mdata()).unwrap();
+        let horizon = g
+            .source_backing_buckets
+            .iter()
+            .map(|b| b.expiry_slot)
+            .max()
+            .unwrap();
+        while env.slot() <= horizon + 1 {
+            env.warp(1);
+            for a in &others {
+                let r = env.crank(s, *a);
+                assert!(
+                    r.is_ok() || code(&r).contains("Custom(22)"),
+                    "lapse crank asset {a}: {}",
+                    code(&r)
+                );
+            }
+        }
+    }
+    let lapsed = lapsed_buckets(&env);
+    // tag 130 needs max(force_close_delay, 10) slots since the shutdown; no crank in between.
+    env.warp(4);
+    // L is still stale on all three: pending B untouched.
+    let pending = others
+        .iter()
+        .filter(|a| b_index(&env, **a).0 > leg_b_snap(&env, l, **a))
+        .count();
+    let tag = if owner_forfeit { "tag43" } else { "tag130" };
+    let (mut max_cu, mut calls) = (0u64, 0);
+    while env.has_leg_on(l, RA) {
+        assert!(calls < 16, "{tag}: exit not finished after 16 calls");
+        env.warp(1);
+        let r = if owner_forfeit {
+            env.forfeit(&lo, l, &[])
+        } else {
+            env.tag130(l, &[])
+        };
+        let cu = r.unwrap_or_else(|e| panic!("{tag} exit call {calls} failed: {}", code(&Err(e))));
+        eprintln!("[r4-cu-debug] {tag} call {calls} CU={cu}");
+        max_cu = max_cu.max(cu);
+        calls += 1;
+    }
+    let lapsed_after = lapsed_buckets(&env);
+    let settled = others
+        .iter()
+        .filter(|a| b_index(&env, **a).0 <= leg_b_snap(&env, l, **a))
+        .count();
+    eprintln!("[r4-cu-debug] {tag}: pending-B legs before exit {pending}, settled after {settled}, calls {calls}");
+    assert_eq!(pending, 3, "all three other legs carried pending B at exit");
+    assert_eq!(
+        settled, 3,
+        "{tag}: the exit settled the pending B of all three other legs"
+    );
+    // The exit itself committed the lapsed expiries it read (counted in its CU).
+    let expired_by_exit = lapsed - lapsed_after;
+    if lapse {
+        assert!(lapsed > 0, "{tag}: setup must leave lapsed buckets");
+    }
+    println!(
+        "[r4-cu] {tag} worst_case pending_b_legs={pending} lapsed_buckets={lapsed} expired_by_exit={expired_by_exit} calls={calls} CU={max_cu}"
+    );
+    assert!(max_cu <= 1_400_000, "{tag} CU {max_cu} over the 1.4M limit");
+    max_cu
+}
+
+#[test]
+fn r4_wrapper_exit_cu_worst_case_pending_b() {
+    exit_cu_worst_case_pending_b(true, false);
+    exit_cu_worst_case_pending_b(false, false);
+}
+
+#[test]
+fn r4_wrapper_exit_cu_worst_case_pending_b_lapsed() {
+    exit_cu_worst_case_pending_b(true, true);
+    exit_cu_worst_case_pending_b(false, true);
 }
