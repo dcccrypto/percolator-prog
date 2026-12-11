@@ -3452,7 +3452,8 @@ fn im_shortfall_of(env: &Env, portfolio: &Pubkey) -> u128 {
             bg::TopUpLeg {
                 abs_q: l.basis_pos_q.unsigned_abs(),
                 effective_price: a.effective_price.get(),
-                target_price: a.raw_oracle_target_price.get().max(pushed[l.asset_index as usize]),
+                target_price: a.raw_oracle_target_price.get(),
+                pushed_price: pushed[l.asset_index as usize],
             }
         })
         .collect();
@@ -3504,6 +3505,135 @@ fn beta_r5_margin_rescue_within_im_is_never_refused() {
     assert_err(&env.deposit(&a.kp, a.portfolio, 1), E_NOT_ALLOWLISTED, "at IM: new money");
     env.allow(&a.kp.pubkey(), 1, 1_000 * DEPOSIT);
     assert_err(&env.deposit(&a.kp, a.portfolio, 1), E_MARKET_CAP, "at IM, market full");
+}
+
+/// Round 6 (council rc-prog832-r2 finding 1, RC11-1): a keeper push BELOW the engine target
+/// is adverse for a long. The next crank realises the loss and prices the IM there, so the
+/// rescue the engine then needs is never refused — delisted, every cap shut, reduce-only.
+/// Long 50 at 1.0 with 6.0; push 0.5: loss 25.0 + IM 2.5 = 27.5 of equity, a 21.5 top-up.
+/// Red on 5ec5a401 (the bound took max(target, push) and saw no shortfall: 141).
+#[test]
+fn beta_r6_rescue_after_a_down_push_is_never_refused() {
+    let mut env = Env::gated();
+    let lp = env.lp();
+    let a = env.trader_without_deposit();
+    env.deposit(&a.kp, a.portfolio, 6_000_000).expect("A funds 6.0");
+    env.push_auth_mark();
+    env.open(&a, &lp, 50 * Q).expect("A long 50 at 1.0 (IM 5.0)");
+    assert_eq!(im_shortfall_of(&env, &a.portfolio), 0, "A is above IM");
+    env.push_auth_mark_at(PRICE / 2).expect("keeper pushes 0.5");
+    let short = im_shortfall_of(&env, &a.portfolio);
+    println!("R6 IM shortfall after a down push = {short}");
+    assert!(short >= 21_500_000, "the bound covers the post-crank need: {short}");
+    let vault_now = env.token(&env.vault.clone()) as u128;
+    let mut l = env.current_limits();
+    l.market_cap = vault_now;
+    env.set_limits(l);
+    env.allow(&a.kp.pubkey(), 0, 6_000_000);
+    let g = env.guardian.insecure_clone();
+    env.reduce_only_on_as(&g).unwrap();
+    assert_err(&env.deposit(&a.kp, a.portfolio, short + 1), E_NOT_ALLOWLISTED, "beyond the shortfall");
+    let cu = env
+        .deposit(&a.kp, a.portfolio, 21_500_000)
+        .expect("the post-crank rescue, every gate shut");
+    println!("R6 CU rescue after a down push = {cu}");
+}
+
+/// Seeds a cancellable close on `portfolio` (asset 0, long domain, `residual` atoms of loss) and
+/// its market barrier — the state the engine's close machinery leaves before any progress (the
+/// same seed as `v16_wrapper_cure_and_cancel_close_uses_owner_deposit_before_support_is_consumed`).
+fn seed_cancellable_close(env: &mut Env, portfolio: &Pubkey, residual: u128) {
+    let m = env.market;
+    let mut ma = env.svm.get_account(&m).unwrap();
+    let mut pa = env.svm.get_account(portfolio).unwrap();
+    let (cfg, mut group) = state::read_market(&ma.data).unwrap();
+    let mut acct = state::read_portfolio(&pa.data).unwrap();
+    acct.close_progress = percolator::CloseProgressLedgerV16 {
+        active: true,
+        finalized: false,
+        canceled: false,
+        close_id: 1,
+        asset_index: 0,
+        market_id: group.assets[0].market_id,
+        domain_side: SideV16::Long,
+        gross_loss_at_close_start: residual,
+        drift_reference_slot: 0,
+        max_close_slot: u64::MAX,
+        residual_remaining: residual,
+        ..percolator::CloseProgressLedgerV16::EMPTY
+    };
+    group.pending_domain_loss_barriers[0] = 1;
+    state::write_market(&mut ma.data, &cfg, &group).unwrap();
+    state::write_portfolio(&mut pa.data, &acct).unwrap();
+    env.svm.set_account(m, ma).unwrap();
+    env.svm.set_account(*portfolio, pa).unwrap();
+}
+
+fn cure_with(env: &mut Env, t: &Trader, amount: u128, suffix: Vec<AccountMeta>) -> Result<u64, String> {
+    let source = env.new_token(&t.kp.pubkey(), amount as u64);
+    let (portfolio_id, _, position_epoch) = env.identity(t.portfolio);
+    let mut accounts = vec![
+        AccountMeta::new(t.kp.pubkey(), true),
+        AccountMeta::new(env.market, false),
+        AccountMeta::new(t.portfolio, false),
+        AccountMeta::new(source, false),
+        AccountMeta::new(env.vault, false),
+        AccountMeta::new_readonly(spl_token::ID, false),
+    ];
+    accounts.extend(suffix);
+    let kp = t.kp.insecure_clone();
+    env.send(
+        ProgInstruction::CureAndCancelClose { portfolio_id, position_epoch, optional_deposit: amount },
+        accounts,
+        &[&kp],
+    )
+}
+
+fn cure(env: &mut Env, t: &Trader, amount: u128) -> Result<u64, String> {
+    let s = env.suffix(&[t.kp.pubkey()], true);
+    cure_with(env, t, amount, s)
+}
+
+fn close_canceled(env: &Env, portfolio: &Pubkey) -> bool {
+    state::read_portfolio(&env.svm.get_account(portfolio).unwrap().data).unwrap().close_progress.canceled
+}
+
+/// Round 6 (council rc-prog832-r2 finding 2, RC11-2): CureAndCancelClose's optional deposit
+/// is a never-refused rescue only up to the close residual plus the IM shortfall; the excess is
+/// new money, judged like any Deposit (141 / 142 / 143 / 145). Red on 5ec5a401 (Exempt: a cure
+/// of cap + 1 beyond the residual passed).
+#[test]
+fn beta_r6_cure_deposit_beyond_residual_is_capped_like_any_deposit() {
+    const R: u128 = 1_000;
+    let mut env = Env::gated();
+    let a = env.trader();
+    env.allow(&a.kp.pubkey(), 1, DEPOSIT); // wallet cap full
+    seed_cancellable_close(&mut env, &a.portfolio, R);
+    assert_err(&cure(&mut env, &a, R + 1), E_WALLET_CAP, "one atom beyond the residual, cap full");
+    assert_err(&cure_with(&mut env, &a, R + 1, vec![]), E_GATE_INVALID, "beyond, no suffix");
+    env.allow(&a.kp.pubkey(), 0, DEPOSIT);
+    assert_err(&cure(&mut env, &a, R + 1), E_NOT_ALLOWLISTED, "beyond, delisted");
+    env.allow(&a.kp.pubkey(), 1, 2 * DEPOSIT);
+    let mut l = env.current_limits();
+    l.market_cap = env.token(&env.vault.clone()) as u128;
+    env.set_limits(l);
+    assert_err(&cure(&mut env, &a, R + 1), E_MARKET_CAP, "beyond, market full");
+    assert!(!close_canceled(&env, &a.portfolio), "nothing landed");
+    // The residual itself: delisted, wallet cap full, market cap full, no suffix: admitted.
+    env.allow(&a.kp.pubkey(), 0, DEPOSIT);
+    let g = env.guardian.insecure_clone();
+    env.reduce_only_on_as(&g).unwrap();
+    cure_with(&mut env, &a, R, vec![]).expect("cure of the residual, every gate shut, no suffix");
+    assert!(close_canceled(&env, &a.portfolio));
+    // With room, a cure beyond the residual is an ordinary counted deposit.
+    seed_cancellable_close(&mut env, &a.portfolio, R);
+    env.allow(&a.kp.pubkey(), 1, 2 * DEPOSIT);
+    l.market_cap += 10 * R;
+    env.set_limits(l);
+    let before = env.entry(&a.kp.pubkey()).unwrap().deposited_atoms;
+    let cu = cure(&mut env, &a, R + 5).expect("within both caps");
+    println!("R6 CU gated cure = {cu}");
+    assert_eq!(env.entry(&a.kp.pubkey()).unwrap().deposited_atoms, before + R + 5, "counted");
 }
 
 fn fee_split_ix(env: &Env, creator: u16, lp: u16, ins: u16) -> (ProgInstruction, Vec<AccountMeta>) {

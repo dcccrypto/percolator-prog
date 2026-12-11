@@ -54437,8 +54437,9 @@ pub mod processor {
             return Ok((capital, 0));
         }
         // The latest PUSHED target of each asset (the wrapper's oracle profile: a keeper push
-        // lands there at once, the engine's target only at the next crank). The bound takes the
-        // highest of the engine's effective and target prices and this one.
+        // lands there at once, the engine's target only at the next crank). The bound prices
+        // each leg at the highest of the engine's effective and target prices and this one, and
+        // adds the lag over the whole span highest - lowest (round 6, RC11-1).
         let (pushed, max_market_slots) = {
             let data = market_ai.try_borrow_data()?;
             let (_, _, slots, _) = state::read_market_config_mode_and_capacity(&data)?;
@@ -54474,10 +54475,10 @@ pub mod processor {
             legs.push(bg::TopUpLeg {
                 abs_q: leg.basis_pos_q.unsigned_abs(),
                 effective_price: a.effective_price.get(),
-                target_price: core::cmp::max(
-                    a.raw_oracle_target_price.get(),
-                    pushed.get(leg.asset_index as usize).copied().unwrap_or(0),
-                ),
+                target_price: a.raw_oracle_target_price.get(),
+                // Round 6 (RC11-1): the push enters the span in either direction, so a push
+                // BELOW the engine target (adverse for a long) is no longer dropped.
+                pushed_price: pushed.get(leg.asset_index as usize).copied().unwrap_or(0),
             });
         }
         let req = bg::im_requirement_hi(&legs, config.initial_margin_bps, config.min_nonzero_im_req);
@@ -54486,6 +54487,35 @@ pub mod processor {
             capital,
             bg::im_shortfall(req, h.capital.get(), h.pnl.get(), h.fee_credits.get()),
         ))
+    }
+
+    /// The never-refused part of a money-in to `portfolio_ai`: a Deposit's IM shortfall
+    /// (`beta_topup_exempt`), or for a CureAndCancelClose (`cure`, round 6, council
+    /// rc-prog832-r2 finding 2 / RC11-2) the active close ledger's `residual_remaining` plus that
+    /// shortfall (`beta_gate_v22::cure_exempt`). A portfolio that does not read: 145.
+    #[cfg(feature = "beta-gate")]
+    #[inline(never)]
+    fn beta_money_in_exempt(
+        program_id: &Pubkey,
+        market_ai: &AccountInfo<'_>,
+        portfolio_ai: &AccountInfo<'_>,
+        cure: bool,
+    ) -> Result<(u128, u128), ProgramError> {
+        let (capital, im) = beta_topup_exempt(program_id, market_ai, portfolio_ai)?;
+        if !cure {
+            return Ok((capital, im));
+        }
+        let (_, _, slots, _) =
+            state::read_market_config_mode_and_capacity(&market_ai.try_borrow_data()?)?;
+        let mut data = portfolio_ai.try_borrow_mut_data()?;
+        let portfolio = state::portfolio_view_mut_for_market_slots(&mut data, slots)?;
+        let ledger = portfolio
+            .header
+            .close_progress
+            .try_to_runtime()
+            .map_err(|_| beta_invalid())?;
+        let residual = if ledger.active { ledger.residual_remaining } else { 0 };
+        Ok((capital, crate::beta_gate_v22::cure_exempt(residual, im)))
     }
 
     /// Trader Deposit on a gated build: sync the target portfolio's slot, count the deposit
@@ -54500,6 +54530,7 @@ pub mod processor {
         gate_ai: &'a AccountInfo<'a>,
         entry_ai: Option<&'a AccountInfo<'a>>,
         amount: u128,
+        cure: bool,
     ) -> Result<u128, ProgramError> {
         use crate::beta_gate_v22 as bg;
         let market_ai = account(body, 1)?;
@@ -54509,7 +54540,7 @@ pub mod processor {
             Some(ai) => Some(beta_entry_read(program_id, ai)?),
             None => None,
         };
-        let (capital, exempt) = beta_topup_exempt(program_id, market_ai, portfolio_ai)?;
+        let (capital, exempt) = beta_money_in_exempt(program_id, market_ai, portfolio_ai, cure)?;
         let counted = bg::admit_deposit(
             &g,
             entry.as_ref(),
@@ -54592,6 +54623,9 @@ pub mod processor {
         BaseUnitMints,
         /// Trader Deposit: allowlist, wallet cap, market cap; a margin rescue never refused.
         Deposit,
+        /// CureAndCancelClose (round 6, RC11-2): its optional deposit is a never-refused rescue
+        /// up to the close residual plus the IM shortfall; the excess is judged like a Deposit.
+        Cure,
         /// Withdraw: never refused; best-effort counter sync.
         Withdraw,
         /// A money-in that buys a withdrawable claim: allowlisted and market-capped.
@@ -54622,6 +54656,7 @@ pub mod processor {
             }
             I::UpdateBaseUnitMints { .. } => C::BaseUnitMints,
             I::Deposit { .. } => C::Deposit,
+            I::CureAndCancelClose { .. } => C::Cure,
             I::Withdraw { .. } => C::Withdraw,
             I::DepositToLpVault { .. }
             | I::DepositJuniorTranche { .. }
@@ -54671,13 +54706,12 @@ pub mod processor {
             | I::VaultLpReleaseSurplus { .. }
             | I::VaultLpConvertPnl { .. } => C::Exempt,
             // Keeper / engine progress, liquidation and risk-reducing paths (no new money, no
-            // new position). CureAndCancelClose adds safety (exempt by decision, round 3).
+            // new position). CureAndCancelClose is its own class (round 6, RC11-2).
             I::PermissionlessCrank { .. }
             | I::ResolveMarket { .. }
             | I::ResolveStalePermissionless { .. }
             | I::ForceCloseAbandonedAsset { .. }
             | I::CloseRecoveryLegAtMark { .. }
-            | I::CureAndCancelClose { .. }
             | I::ForfeitRecoveryLeg { .. }
             | I::RebalanceReduce { .. }
             | I::FinalizeResetSide { .. }
@@ -54993,10 +55027,16 @@ pub mod processor {
                 }
                 Ok((body, BetaPost::Nothing))
             }
-            BetaClass::Deposit => {
-                let Instruction::Deposit { amount, .. } = ix else {
-                    return Err(beta_invalid());
+            BetaClass::Deposit | BetaClass::Cure => {
+                let (amount, cure) = match ix {
+                    Instruction::Deposit { amount, .. } => (amount, false),
+                    Instruction::CureAndCancelClose { optional_deposit, .. } => (optional_deposit, true),
+                    _ => return Err(beta_invalid()),
                 };
+                // A cure that brings no money in is never gated (it only adds safety).
+                if cure && *amount == 0 {
+                    return Ok((body, BetaPost::Nothing));
+                }
                 let owner = account(body, 0)?;
                 let Some(gate_ai) = gate_ai else {
                     // Round 5 (RC5-2): without the gate suffix only a pure MARGIN RESCUE (the
@@ -55004,14 +55044,15 @@ pub mod processor {
                     // rescue is never refused; anything else needs the suffix (145). Such a
                     // rescue has no entry to count in (the SDK always sends the suffix); the
                     // market total counts it (the cap is measured on the real vault).
-                    let (_, exempt) = beta_topup_exempt(program_id, account(body, 1)?, account(body, 2)?)?;
+                    let (_, exempt) =
+                        beta_money_in_exempt(program_id, account(body, 1)?, account(body, 2)?, cure)?;
                     if *amount <= exempt {
                         return Ok((body, BetaPost::Nothing));
                     }
                     return Err(beta_invalid());
                 };
                 let exempt =
-                    beta_admit_deposit(program_id, body, gate_ai, entry_for(owner.key), *amount)?;
+                    beta_admit_deposit(program_id, body, gate_ai, entry_for(owner.key), *amount, cure)?;
                 let post = if *amount <= exempt {
                     BetaPost::Nothing
                 } else {

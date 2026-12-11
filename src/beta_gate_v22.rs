@@ -70,8 +70,9 @@
 //!   must be at most `market_tvl_cap_atoms` (143). It is measured on the REAL vault balance, so it
 //!   cannot be filled without parking real money. Round 3: a backing top-up (tag 24) buys a
 //!   withdrawable claim too, so it is allowlisted and market-capped the same way.
-//!   RescueDeposit (112), insurance top-ups and CureAndCancelClose are exempt by decision
-//!   (they add safety).
+//!   RescueDeposit (112) and insurance top-ups are exempt by decision (they add safety).
+//!   CureAndCancelClose (round 6, RC11-2) is a rescue only up to the close residual plus the
+//!   IM shortfall (`cure_exempt`); beyond it, judged like a Deposit.
 //! * **Margin rescue (round 5, council rc-prog832-fresh finding 2, lead call RC5-2).** Only the
 //!   part of a Deposit that brings a POSITIONED portfolio up to its initial margin
 //!   (`im_shortfall` of `im_requirement_hi`, an upper bound on the engine's requirement) is a
@@ -79,8 +80,12 @@
 //!   missing suffix — and counted in the wallet's entry whenever the suffix is present. Anything
 //!   beyond it is new money, judged like any deposit (141 / 142 / 143 / 145). So the money in a
 //!   market is at most `market_tvl_cap_atoms` of non-rescue money plus rescue money that only
-//!   ever lifts positioned accounts to their IM requirement (bounded by the side OI cap × price
-//!   × IM, plus the settled losses and fee debt it covers). Residual: a loss not yet settled into
+//!   ever lifts positioned accounts to the gate's bound on their IM requirement: per leg
+//!   `|q| × (highest × IM + (highest − lowest))` over the effective / engine-target / pushed
+//!   prices, plus the settled losses and fee debt it covers, summed over the side OI the OI cap
+//!   allows. The bound counts both directions of the span, so a rescue (counted with the
+//!   suffix, UNCOUNTED without it) can exceed the engine's real need by up to `|q| × span` plus
+//!   the IM on the span (residual R5-C13, round 6 wording). Residual: a loss not yet settled into
 //!   the account (no crank touched it since the move) is not seen; that trader can crank first,
 //!   or reduce / close (never refused).
 //! * **Protocol reduce-only switch.** Gate flag `FLAG_REDUCE_ONLY`: every opening fill is
@@ -1099,10 +1104,29 @@ pub fn sync_slot(entry: &mut AllowEntry, i: usize, capital: u128) -> u128 {
 pub struct TopUpLeg {
     /// |basis position| in q units (`POS_SCALE` per base unit).
     pub abs_q: u128,
-    /// The asset's `effective_price`, and the higher of its engine `raw_oracle_target_price`
-    /// and the latest keeper-pushed target in the wrapper's oracle profile.
+    /// The asset's engine `effective_price`.
     pub effective_price: u64,
+    /// The asset's engine `raw_oracle_target_price`.
     pub target_price: u64,
+    /// The latest keeper-pushed target in the wrapper's oracle profile (0 = none pushed). It
+    /// lands at once; the engine's target only at the next crank, in EITHER direction.
+    pub pushed_price: u64,
+}
+
+impl TopUpLeg {
+    /// (lowest, highest) of the leg's effective, engine-target and pushed prices; a 0 push is
+    /// "none" and takes no part (round 6, council rc-prog832-r2 finding 1).
+    pub fn price_span(&self) -> (u64, u64) {
+        let (mut lo, mut hi) = (
+            core::cmp::min(self.effective_price, self.target_price),
+            core::cmp::max(self.effective_price, self.target_price),
+        );
+        if self.pushed_price != 0 {
+            lo = core::cmp::min(lo, self.pushed_price);
+            hi = core::cmp::max(hi, self.pushed_price);
+        }
+        (lo, hi)
+    }
 }
 
 /// The engine's position scale (`percolator::POS_SCALE`; pinned equal by a unit test).
@@ -1116,18 +1140,24 @@ fn notional_ceil_sat(abs_q: u128, price: u64) -> u128 {
     }
 }
 
-/// An UPPER bound on a portfolio's initial-margin requirement (round 5): per leg, the engine's
-/// `margin_requirement(notional, initial_margin_bps, min_nonzero_im_req)` taken at the HIGHER
-/// of the effective and target prices, plus the full |effective - target| lag notional (the
-/// engine adds only the adverse half). Saturating. Over-stating the requirement can only make
-/// a margin top-up MORE often exempt, never refuse a real rescue.
+/// An UPPER bound on a portfolio's initial-margin requirement (round 5; round 6 council
+/// rc-prog832-r2 finding 1 / lead call RC11-1): per leg, the engine's
+/// `margin_requirement(notional, initial_margin_bps, min_nonzero_im_req)` taken at the HIGHEST
+/// of the effective, engine-target and pushed prices, plus the lag notional over the WHOLE
+/// span `highest - lowest` of those three. Whichever way the next crank moves the price (a
+/// keeper push below the engine target hurts a long, above it a short), the engine's need —
+/// the IM at the new price plus the adverse lag plus the mark-to-market loss realised by the
+/// move — is at most this. Saturating. Over-stating the requirement can only make a margin
+/// top-up MORE often exempt, never refuse a real rescue. It over-states by up to the
+/// favourable side of the span (both directions are counted), so an exempt rescue can carry
+/// up to `|q| * span` atoms more than the engine needs (residual R5-C13, documented).
 pub fn im_requirement_hi(legs: &[TopUpLeg], initial_margin_bps: u64, min_nonzero_im_req: u128) -> u128 {
     let mut req: u128 = 0;
     for l in legs {
         if l.abs_q == 0 {
             continue;
         }
-        let price = core::cmp::max(l.effective_price, l.target_price);
+        let (lo, price) = l.price_span();
         let notional = notional_ceil_sat(l.abs_q, price);
         let base = if notional == 0 {
             0
@@ -1138,7 +1168,9 @@ pub fn im_requirement_hi(legs: &[TopUpLeg], initial_margin_bps: u64, min_nonzero
             };
             core::cmp::max(raw, min_nonzero_im_req)
         };
-        let lag = notional_ceil_sat(l.abs_q, l.effective_price.abs_diff(l.target_price));
+        // The adverse lag and the realised move are two ceil'd amounts that together span at
+        // most `price - lo`: one extra atom per moving leg covers the second rounding.
+        let lag = notional_ceil_sat(l.abs_q, price - lo).saturating_add(u128::from(price != lo));
         req = req.saturating_add(base).saturating_add(lag);
     }
     req
@@ -1153,6 +1185,14 @@ pub fn im_shortfall(im_req: u128, capital: u128, pnl: i128, fee_credits: i128) -
         .saturating_add(loss)
         .saturating_add(fee_credits.unsigned_abs())
         .saturating_sub(capital)
+}
+
+/// The never-refused part of a CureAndCancelClose deposit (round 6, council rc-prog832-r2
+/// finding 2 / lead call RC11-2): the close ledger's `residual_remaining` (the loss the cure
+/// must cover) plus the portfolio's IM shortfall. Any deposit beyond it is new money, judged
+/// like any Deposit (141 / 142 / 143). Saturating.
+pub fn cure_exempt(residual_remaining: u128, im_shortfall: u128) -> u128 {
+    residual_remaining.saturating_add(im_shortfall)
 }
 
 /// Admission of a trader Deposit of `amount` into `portfolio`, whose capital BEFORE the deposit
@@ -1614,18 +1654,31 @@ mod tests {
     fn im_headroom_bounds_the_engine_requirement() {
         assert_eq!(POS_SCALE, percolator::POS_SCALE as u128, "pinned to the engine");
         // 5 base units at 1.0 (1e6), IM 10%: notional 5e6, requirement 5e5.
-        let l = TopUpLeg { abs_q: 5 * POS_SCALE, effective_price: 1_000_000, target_price: 1_000_000 };
+        let l = TopUpLeg { abs_q: 5 * POS_SCALE, effective_price: 1_000_000, target_price: 1_000_000, pushed_price: 0 };
         assert_eq!(im_requirement_hi(&[l], 1_000, 0), 500_000);
         assert_eq!(im_requirement_hi(&[l], 1_000, 600_000), 600_000, "min_nonzero_im_req floor");
         assert_eq!(im_requirement_hi(&[TopUpLeg { abs_q: 0, ..l }], 1_000, 600_000), 0, "flat leg");
-        // Target above effective: the higher price plus the full lag notional.
+        // Target above effective: the higher price plus the full lag notional (+1 rounding atom).
         let up = TopUpLeg { target_price: 2_000_000, ..l };
-        assert_eq!(im_requirement_hi(&[up], 1_000, 0), 1_000_000 + 5_000_000);
-        assert_eq!(im_requirement_hi(&[l, up], 1_000, 0), 500_000 + 6_000_000, "legs add");
+        assert_eq!(im_requirement_hi(&[up], 1_000, 0), 1_000_000 + 5_000_000 + 1);
+        assert_eq!(im_requirement_hi(&[l, up], 1_000, 0), 500_000 + 6_000_000 + 1, "legs add");
+        // Round 6 (RC11-1): a keeper push BELOW effective = target (adverse for a long) counts
+        // the whole span: price 1.0, lag 5 * 0.5. Red at 5ec5a401 (it took max(target, push)).
+        let down = TopUpLeg { pushed_price: 500_000, ..l };
+        assert_eq!(down.price_span(), (500_000, 1_000_000));
+        assert_eq!(im_requirement_hi(&[down], 1_000, 0), 500_000 + 2_500_000 + 1, "down push");
+        // A push above both: priced at the push, span from the lowest.
+        let hi = TopUpLeg { pushed_price: 3_000_000, target_price: 2_000_000, ..l };
+        assert_eq!(im_requirement_hi(&[hi], 1_000, 0), 1_500_000 + 10_000_000 + 1, "up push");
+        // No push (0) takes no part.
+        assert_eq!(im_requirement_hi(&[TopUpLeg { pushed_price: 0, ..up }], 1_000, 0), 1_000_000 + 5_000_000 + 1);
+        // Cure: residual plus the IM shortfall, saturating.
+        assert_eq!(cure_exempt(40, 2), 42);
+        assert_eq!(cure_exempt(u128::MAX, 1), u128::MAX);
         // Ceil, never floor.
-        assert_eq!(im_requirement_hi(&[TopUpLeg { abs_q: 1, effective_price: 1, target_price: 1 }], 1, 0), 1);
+        assert_eq!(im_requirement_hi(&[TopUpLeg { abs_q: 1, effective_price: 1, target_price: 1, pushed_price: 0 }], 1, 0), 1);
         // Saturates instead of wrapping.
-        let big = TopUpLeg { abs_q: u128::MAX, effective_price: u64::MAX, target_price: 0 };
+        let big = TopUpLeg { abs_q: u128::MAX, effective_price: u64::MAX, target_price: 0, pushed_price: 0 };
         assert_eq!(im_requirement_hi(&[big, big], 10_000, 0), u128::MAX);
         // Shortfall: capital + min(pnl, 0) - |fee_credits| up to the requirement.
         assert_eq!(im_shortfall(500, 1_000, 0, 0), 0, "above IM");
@@ -2215,6 +2268,43 @@ mod kani_proofs {
         }
         kani::cover!(s > 0 && pnl > 0);
         kani::cover!(s == 0 && req > 0);
+    }
+
+    /// Round 6 (council rc-prog832-r2 finding 1, RC11-1): for one leg, whichever of the
+    /// effective / engine-target / pushed prices the next crank lands on, and from whichever it
+    /// moves, the bound covers the engine's need there: the IM at the new price plus the lag to
+    /// any of the three plus the mark-to-market loss of the move (each at most `|q| * span`).
+    #[kani::proof]
+    fn kani_im_requirement_hi_covers_any_move() {
+        let l = TopUpLeg {
+            abs_q: kani::any::<u16>() as u128,
+            effective_price: kani::any::<u16>() as u64,
+            target_price: kani::any::<u16>() as u64,
+            pushed_price: kani::any::<u16>() as u64,
+        };
+        let (bps, floor) = (kani::any::<u16>() as u64, kani::any::<u8>() as u128);
+        kani::assume(bps <= 10_000);
+        let long: bool = kani::any();
+        let req = im_requirement_hi(&[l], bps, floor);
+        let im = |p: u64| {
+            let n = notional_ceil_sat(l.abs_q, p);
+            if n == 0 { 0 } else { core::cmp::max((n * bps as u128).div_ceil(10_000), floor) }
+        };
+        let adverse = |from: u64, to: u64| if long { from.saturating_sub(to) } else { to.saturating_sub(from) };
+        // Now (before any crank): IM at the effective price + adverse lag to the engine target.
+        let eff = l.effective_price;
+        assert!(req >= im(eff) + notional_ceil_sat(l.abs_q, adverse(eff, l.target_price)));
+        // After the next crank the latest target (the push if any, else the engine target) is
+        // the engine's, and the effective price has moved to any `eff2` between: IM at eff2 +
+        // adverse lag eff2 -> latest + the loss realised moving eff -> eff2.
+        let latest = if l.pushed_price == 0 { l.target_price } else { l.pushed_price };
+        let eff2: u64 = kani::any();
+        kani::assume(core::cmp::min(eff, latest) <= eff2 && eff2 <= core::cmp::max(eff, latest));
+        let need = im(eff2)
+            + notional_ceil_sat(l.abs_q, adverse(eff2, latest))
+            + notional_ceil_sat(l.abs_q, adverse(eff, eff2));
+        assert!(req >= need);
+        kani::cover!(long && l.pushed_price != 0 && l.pushed_price < eff && eff == l.target_price && l.abs_q > 0 && need > im(eff));
     }
 
     /// Round 5 (RC5-1): insurance in any amount is never user money; anything else in the

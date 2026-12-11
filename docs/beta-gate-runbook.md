@@ -30,6 +30,13 @@ top; round 5 moved it in from the out-of-repo `dev-gate-abi.md`). Written by sea
   never need a gate account and are never refused by the gate. A margin RESCUE (a top-up that only
   brings a positioned account up to its initial margin) is never refused either; any amount
   beyond that is new money and needs the suffix, the allowlist and room under both caps.
+  Round 6: the margin bound prices each leg over the whole span of effective / engine-target /
+  keeper-pushed prices, so a keeper push in EITHER direction is covered. A CureAndCancelClose
+  deposit is a rescue up to the close residual plus the IM shortfall, and new money beyond it.
+- Known residuals (accepted for the beta, RC11-3): a rescue sent without the suffix is not
+  counted in the wallet's entry and can exceed the engine's real need by up to the price span
+  times the position; one atom of user capital keeps a market out of EVICT (its bond stays held
+  and RELEASE still applies once it resolves).
 
 ## 1. Bootstrap (fresh program ID)
 
@@ -125,6 +132,8 @@ See the CHANGELOG at the top of `dev-gate-abi.md`. In short:
   a fee-split / redirect / vault-LP-risk change against the LPs once money is in (round 5).
 - Round 5: a Deposit into a positioned portfolio sends the gate suffix like any deposit; only
   the IM-shortfall part is exempt (the app can show "top up to margin" = the shortfall).
+- Round 6: a CureAndCancelClose that carries money appends the Deposit suffix
+  `gate, entry(owner)`; the residual + IM-shortfall part needs nothing.
 - Exits must not append the gate suffix (rollback safety).
 - A keeper / bot sweep that sends RELEASE for resolved markets and EVICT for idle ones is
   recommended (anyone may send them).

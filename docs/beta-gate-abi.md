@@ -1,6 +1,14 @@
 # dev-gate ABI — beta gate + open-staleness (v22dev items 3 and 5)
 
-## CHANGELOG round 5 (read first — fix832 r5, 2026-12-10, after council rc-prog832-fresh FAIL 7.36) — CURRENT ABI
+## CHANGELOG round 6 (read first — 832r6, 2026-12-11, after council rc-prog832-r2 FAIL 7.00) — CURRENT ABI
+
+Beta-gate build only. Lead call RC11 1-3 (rc1210). No new error code, no new account, no wire change.
+
+1. **Rescue bound over the whole price span (RC11-1).** Per leg the IM upper bound now takes the HIGHEST of the effective price, the engine target and the keeper-pushed target, plus the lag notional over `highest − lowest` of those three (+1 rounding atom per leg whose prices differ). A keeper push BELOW the engine target (adverse for a long) used to be dropped (`max(target, push)`), so the rescue the next crank needs could be refused 141/142. Proved for one leg by Kani `kani_im_requirement_hi_covers_any_move` (IM at the new price + adverse lag + realised move ≤ bound).
+2. **CureAndCancelClose (tag 42) is gated money-in (RC11-2).** Its `optional_deposit` is a never-refused rescue up to the close ledger's `residual_remaining` plus the portfolio's IM shortfall (`beta_gate_v22::cure_exempt`); anything beyond is judged exactly like a Deposit: suffix `gate, entry(owner) (w)` (else **145**), allowlisted (**141**), wallet cap (**142**), market cap after the body (**143**). With the suffix the whole amount is counted. A cure with `optional_deposit = 0` is never gated. Clients: append the Deposit suffix to a cure that carries money.
+3. **Documented residuals (RC11-3).** (a) A rescue without the suffix is uncounted. It is bounded by the gate's bound, which can exceed the engine's real need by up to `|q| × (highest − lowest)` per leg plus the IM difference between the highest and the actual price (both directions of the span are counted). (b) One atom of user capital keeps a market out of EVICT (153): an allowlisted wallet can hold up to 8 markets non-evictable this way; the creation bond stays held and RELEASE still applies once the market resolves. Accepted for the beta (lead call RC11-3).
+
+## CHANGELOG round 5 (fix832 r5, 2026-12-10, after council rc-prog832-fresh FAIL 7.36)
 
 Beta-gate build only. Lead calls RC5 1-7 (rc1210). No new error code, no new account, no wire change; behaviour changes only.
 
@@ -315,7 +323,8 @@ Exits never need any of these accounts.
 | InitMarket / V19 / LotV22 / V22 | `gate (w), creator_record (w), market_record (w), system program` | **Any signer may create.** Launch rules (147), creator / deployment LIVE limits (148), pays the creation bond into `market_record` (round 3). A missing or wrong suffix gets 145. |
 | UpdateTradeFeePolicy (55), UpdateBackingFeePolicy, UpdateMaintenanceFeePerSlot (88) | — | Round 3: a RAISE on a traded market gets 150; lowering always allowed. |
 | UpdateBaseUnitMints (60) | `gate` | Every non-zero mint must be on the gate's list (147). |
-| Deposit (tag 2) | `gate, entry(owner) (w)` | **Flat portfolio:** allowlisted (141), wallet cap (142), then after the body the market vault ≤ cap (143). **Positioned portfolio (margin top-up):** an entry is required (allowed may be 0), wallet cap (142), no market cap. A missing gate gets 145. |
+| Deposit (tag 2) | `gate, entry(owner) (w)` | Allowlisted (141), wallet cap (142), then after the body the market vault ≤ cap (143). Round 5/6: the part within a positioned portfolio's IM shortfall (bound over the effective / target / pushed price span) is a rescue, never refused, suffix optional. A missing gate on anything else gets 145. |
+| CureAndCancelClose (tag 42) with `optional_deposit > 0` | `gate, entry(owner) (w)` | Round 6: up to the close residual + IM shortfall never refused (no suffix needed); beyond it exactly like a Deposit (145 / 141 / 142 / 143). `optional_deposit = 0`: not gated. |
 | Withdraw (tag 3) | *optional* `gate, entry(owner) (w)` | **Never refused.** (v2.2 Withdraw is flat-only: Custom 19 while any leg is open, as before.) If the suffix is present, the counted slot for this portfolio is synced down to its new capital. Without it, the count stays until the next Deposit there or anyone's SYNC. |
 | DepositToLpVault (75), DepositJuniorTranche (96), BondDeposit (108) | `gate, entry([0] signer)` | Allowlisted (141). After the body, the market vault ≤ cap (143). |
 | RescueDeposit (112) | `gate, entry([0] signer)` | Allowlisted (141). Exempt from the cap. |
@@ -323,7 +332,7 @@ Exits never need any of these accounts.
 | TradeCpi, BatchTradeCpi | `gate, entry(taker)` | Only if the taker **opens**. Checks in §1 order. |
 | EvictAndTradeCpi | `gate, entry([1] taker)` | same, for the taker |
 | TradeNoCpi, BatchTradeNoCpi | `gate, entry(a), entry(b)` | the same checks, for each signer that opens |
-| everything else (incl. every exit, LP/Earn/junior/bond exits, WithdrawBackingBucket, TopUpInsurance*, CureAndCancelClose, crank, liquidation, resolve, claims, op 6 RELEASE) | — | not gated |
+| everything else (incl. every exit, LP/Earn/junior/bond exits, WithdrawBackingBucket, TopUpInsurance*, a CureAndCancelClose without money, crank, liquidation, resolve, claims, op 6 RELEASE) | — | not gated |
 
 - An open with no gate account at all gets **145**.
 - A close, a reduce, or a withdraw with no gate accounts **succeeds**.
