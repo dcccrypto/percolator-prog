@@ -1262,6 +1262,14 @@ impl V16CuEnv {
         self.svm.set_account(token, account).unwrap();
     }
 
+    /// INV-046 finding 6 (upstream 5e286a61): a signed `fee_bps` is the payer's ceiling for the
+    /// market base plus any mark-movement fee. A test that signed 0 on a mark-moving market and
+    /// expects its trade to go through signs the market's maximum instead, which is what signing 0
+    /// authorized before (the mark fee could reach the market maximum). The charge is unchanged.
+    fn market_max_fee_bps(&self) -> u64 {
+        self.market_state().1.config.max_trading_fee_bps
+    }
+
     fn market_state(&self) -> (state::WrapperConfigV16, MarketGroupV16) {
         let account = self.svm.get_account(&self.market).expect("market account");
         state::read_market(&account.data).unwrap()
@@ -6227,6 +6235,10 @@ fn prog547_resolve_and_close_resolved_emit_events() {
 #[test]
 fn v16_bpf_tradenocpi_executes_and_is_bounded() {
     let mut env = V16CuEnv::new();
+    // INV-046 finding 6 (upstream 5e286a61): a signed `fee_bps` is a ceiling, not the charge;
+    // every route charges the market base (+ any mark fee). This test expects its signed rate
+    // to be charged, so it installs that rate as the market's base fee (as upstream did).
+    env.update_trade_fee_policy_with_cu(100);
     let long_owner = Keypair::new();
     let short_owner = Keypair::new();
     let long_account = env.create_portfolio(&long_owner);
@@ -6287,6 +6299,10 @@ fn v16_bpf_tradenocpi_fee_is_billed_on_mark_not_exec_price() {
     let mut prev: Option<u128> = None;
     for exec_price in [1u64, 50, 100, 100_000] {
         let mut env = V16CuEnv::new();
+        // INV-046 finding 6 (upstream 5e286a61): a signed `fee_bps` is a ceiling, not the charge;
+        // every route charges the market base (+ any mark fee). This test expects its signed rate
+        // to be charged, so it installs that rate as the market's base fee (as upstream did).
+        env.update_trade_fee_policy_with_cu(100);
         let long_owner = Keypair::new();
         let short_owner = Keypair::new();
         let long_account = env.create_portfolio(&long_owner);
@@ -7957,7 +7973,8 @@ fn v16_bpf_permissionless_crank_computes_funding_from_internal_mark_premium() {
         short_account,
         POS_SCALE as i128,
         INITIAL_PRICE,
-        0,
+        // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was 0).
+        env.market_max_fee_bps(),
     );
 
     env.svm.warp_to_slot(1);
@@ -8211,7 +8228,8 @@ fn v16_bpf_zero_move_funding_accrues_across_trade_without_crank() {
         short_account,
         POS_SCALE as i128,
         INITIAL_PRICE,
-        0,
+        // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was 0).
+        env.market_max_fee_bps(),
     );
     let (_, group_after_open) = env.market_state();
     assert_eq!(group_after_open.assets[0].f_long_num, 0);
@@ -8311,7 +8329,8 @@ ProgInstruction::PermissionlessCrank {
         short_account,
         -(POS_SCALE as i128),
         INITIAL_PRICE,
-        0,
+        // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was 0).
+        env.market_max_fee_bps(),
     );
     println!("v16 zero-move funding close trade CU: {close_cu}");
     assert_cu_within(
@@ -11835,7 +11854,8 @@ fn s1_23_crank_liquidation_advances_position_epoch_and_refuses_a_stale_owner_act
     env.deposit(&long_owner, long_account, 1_000_000);
     env.deposit(&short_owner, short_account, 100);
     env.configure_ewma_mark_with_cu(0, 100, 1, 0);
-    env.trade_with_cu(&long_owner, long_account, &short_owner, short_account, POS_SCALE as i128, 100, 0);
+    // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was 0).
+    env.trade_with_cu(&long_owner, long_account, &short_owner, short_account, POS_SCALE as i128, 100, env.market_max_fee_bps());
     let epoch_of = |env: &V16CuEnv, k: Pubkey| {
         state::read_portfolio_position_epoch(&env.svm.get_account(&k).unwrap().data).unwrap()
     };
@@ -11978,7 +11998,8 @@ fn v16_bpf_permissionless_liquidation_is_bounded() {
         short_account,
         POS_SCALE as i128,
         100,
-        0,
+        // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was 0).
+        env.market_max_fee_bps(),
     );
 
     // ADOPT upstream Group-B subsystem #2 (AutoCrankObservation): this used to reach full
@@ -12749,7 +12770,8 @@ fn v16_bpf_no_cranker_liquidation_rejects_invalid_final_market_shape() {
         short_account,
         POS_SCALE as i128,
         100,
-        0,
+        // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was 0).
+        env.market_max_fee_bps(),
     );
 
     env.svm.warp_to_slot(1);
@@ -12810,7 +12832,8 @@ fn v16_bpf_cranker_reward_liquidation_rejects_invalid_shape_without_paying_rewar
         short_account,
         POS_SCALE as i128,
         100,
-        0,
+        // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was 0).
+        env.market_max_fee_bps(),
     );
 
     env.svm.warp_to_slot(1);
@@ -12914,7 +12937,8 @@ fn v16_bpf_ewma_mark_liquidation_reward_never_reclaimable_by_self_cranked_attack
         short_account,
         POS_SCALE as i128,
         1_000_000,
-        0,
+        // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was 0).
+        env.market_max_fee_bps(),
     );
 
     // Push the EWMA mark up by 1% via an ADMIN-authenticated push -- since
@@ -13098,7 +13122,8 @@ fn v16_bpf_hybrid_trade_driven_liquidation_reward_is_not_reclaimable_by_self_cra
         attacker2_account,
         POS_SCALE as i128,
         2_000_000,
-        0,
+        // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was 0).
+        env.market_max_fee_bps(),
     );
     let (attacker_move_cfg, _) = env.market_state();
     assert!(
@@ -15170,7 +15195,8 @@ fn v16_bpf_hybrid_mark_uses_ewma_after_hours_then_oracle_when_fresh() {
         short_account,
         size_q as i128,
         after_hours_exec_price,
-        0,
+        // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was 0).
+        env.market_max_fee_bps(),
     );
     assert_cu_within("HybridMark after-hours open", open_cu, TRADE_CU_LIMIT);
     let (after_hours_cfg, after_hours_group) = env.market_state();
@@ -15194,7 +15220,8 @@ fn v16_bpf_hybrid_mark_uses_ewma_after_hours_then_oracle_when_fresh() {
         short_account,
         -(size_q as i128),
         after_hours_exec_price,
-        0,
+        // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was 0).
+        env.market_max_fee_bps(),
     );
     assert_cu_within("HybridMark after-hours close", close_cu, TRADE_CU_LIMIT);
     let (_, flat_group) = env.market_state();
@@ -16674,6 +16701,10 @@ fn v16_attack_non_active_asset_cannot_enable_backing_fee_batch_gate() {
 #[test]
 fn v16_bpf_batch_trade_nocpi_subatom_leg_charges_fee_on_ceil_notional() {
     let mut env = V16CuEnv::new();
+    // INV-046 finding 6 (upstream 5e286a61): a signed `fee_bps` is a ceiling, not the charge;
+    // every route charges the market base (+ any mark fee). This test expects its signed rate
+    // to be charged, so it installs that rate as the market's base fee (as upstream did).
+    env.update_trade_fee_policy_with_cu(1);
     let taker_owner = Keypair::new();
     let lp_owner = Keypair::new();
     let taker_account = env.create_portfolio(&taker_owner);
@@ -17290,7 +17321,8 @@ fn v16_fzs1_real_partial_adl_flat_accrual_mints_under_asymmetric_a() {
         short_account,
         (2 * POS_SCALE) as i128,
         INITIAL_PRICE,
-        0,
+        // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was 0).
+        env.market_max_fee_bps(),
     );
     let (_, g_pre) = env.market_state();
     assert_eq!(g_pre.assets[0].a_long, ADL_ONE, "pre-ADL a_long balanced");
@@ -25726,7 +25758,8 @@ fn v16_w2_autocrank_hint_crank_drives_engine_selected_plan() {
     env.deposit(&cp_owner, cp, 1_000_000);
     env.deposit(&victim_owner, victim, 100);
     env.configure_ewma_mark_with_cu(0, 100, 1, 0);
-    env.trade_with_cu(&cp_owner, cp, &victim_owner, victim, POS_SCALE as i128, 100, 0);
+    // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was 0).
+    env.trade_with_cu(&cp_owner, cp, &victim_owner, victim, POS_SCALE as i128, 100, env.market_max_fee_bps());
 
     // Call 1: a fresh account's only pending work is its own certification -- the plan
     // selector has nothing to do BUT RefreshAccount (no deficit exists yet). The wire
@@ -30566,7 +30599,8 @@ fn v16_attack_soft_stale_hybrid_target_does_not_depend_on_the_writer() {
         portfolios[0],
         POS_SCALE as i128,
         mark,
-        0,
+        // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was 0).
+        env.market_max_fee_bps(),
     )
     .expect("a one-unit reducing trade");
     record(&env, "reducing trade", &mut targets);
@@ -30906,7 +30940,8 @@ fn v16_bpf_low_mark_ewma_push_keeps_the_carry_on_a_same_side_target_change() {
         short_account,
         POS_SCALE as i128,
         LOW_PIN_PRICE,
-        0,
+        // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was 0).
+        env.market_max_fee_bps(),
     );
     let carry = |env: &V16CuEnv| {
         state::read_asset_oracle_profile(&env.svm.get_account(&env.market).unwrap().data, 0)
@@ -31313,6 +31348,890 @@ fn issue749_unsigned_terminal_insurance_payout_is_primary_mint_only() {
         .expect("a signing insurer may take the secondary mint");
     assert_eq!(env.token_amount(junk_dest), 100);
 }
+// INV-046 second read, finding 6 (port of upstream aeyakovenko/percolator-prog 5e286a61): the
+// BatchTradeCpi route, which only a real runtime can drive (the host harness has no
+// get_return_data). Each leg's fee ceiling is min(taker's signed leg rate, LP's matcher cap); the
+// base fee plus any mark-movement fee may not exceed it. The market is on an EWMA mark (base
+// 10 bps, maximum 10_000 bps, 81 bps per slot of mark envelope), so a one-leg batch owes a mark
+// fee. Before the port the leg ceiling passed to the shared executor was the market base, which
+// bounded only the base: the taker paid the base plus a mark fee up to the market maximum.
+/// The oracle mode asset 0 runs on in the INV-046 BatchTradeCpi fixture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Inv046MarkKind {
+    /// No price management (the InitMarket default): no mark fee, the quote is the base.
+    Plain,
+    /// Authority-pushed mark: no mark fee, the quote is the base.
+    AuthMark,
+    /// EWMA mark: a print away from the mark moves it and owes a mark fee.
+    Ewma,
+    /// Hybrid oracle, soft-stale-matured (after-hours): the trade-driven EWMA mark owes a mark fee.
+    Hybrid,
+}
+
+/// One BatchTradeCpi leg (asset 0, size 10 units) against the deployed matcher, on a fresh market
+/// with base 10 bps and maximum `max_fee_bps`, the taker signing `leg_fee_bps` and the LP's matcher
+/// cap at `lp_cap_bps`. Returns the raw result and what it cost the taker.
+struct Inv046BatchCpiFill {
+    result: Result<u64, String>,
+    capital_before: u128,
+    capital_after: u128,
+    market_before: Account,
+    market_after: Account,
+    effective: u64,
+    notional: u128,
+    /// The transaction's logs show the matcher program being invoked (the CPI was reached).
+    matcher_invoked: bool,
+}
+
+fn inv046_batchtradecpi_send_one_leg(
+    kind: Inv046MarkKind,
+    max_fee_bps: u64,
+    leg_fee_bps: u64,
+    lp_cap_bps: u16,
+) -> Inv046BatchCpiFill {
+    inv046_cpi_send_one(kind, max_fee_bps, leg_fee_bps, lp_cap_bps, true)
+}
+
+/// The same fixture through the single-fill TradeCpi route (council progInv046r2 note 5: the
+/// TradeCpi ceiling on the deployed bytecode).
+fn inv046_tradecpi_send_one(
+    kind: Inv046MarkKind,
+    max_fee_bps: u64,
+    fee_bps: u64,
+    lp_cap_bps: u16,
+) -> Inv046BatchCpiFill {
+    inv046_cpi_send_one(kind, max_fee_bps, fee_bps, lp_cap_bps, false)
+}
+
+fn inv046_cpi_send_one(
+    kind: Inv046MarkKind,
+    max_fee_bps: u64,
+    leg_fee_bps: u64,
+    lp_cap_bps: u16,
+    batch: bool,
+) -> Inv046BatchCpiFill {
+    inv046_cpi_send_one_ex(kind, max_fee_bps, leg_fee_bps, lp_cap_bps, batch, None)
+}
+
+/// `growth_lp_deposit = Some(atoms)`: asset 0 is a growth asset bound to the LP (state poke, as
+/// `batch_trade_cpi_tail_fanout_budget_case`), and the LP holds only `atoms` of capital so a
+/// 10-unit open lands above the utilisation kink (N-2 util fee > 0).
+fn inv046_cpi_send_one_ex(
+    kind: Inv046MarkKind,
+    max_fee_bps: u64,
+    leg_fee_bps: u64,
+    lp_cap_bps: u16,
+    batch: bool,
+    growth_lp_deposit: Option<u64>,
+) -> Inv046BatchCpiFill {
+    const PRICE: u64 = 1_000_000;
+    const BASE_BPS: u64 = 10;
+    let size_q = 10 * POS_SCALE;
+    let mut env = V16CuEnv::new_with_init_params(V16CuMarketParams {
+        initial_price: PRICE,
+        max_trading_fee_bps: max_fee_bps,
+        trade_fee_base_bps: BASE_BPS,
+        max_price_move_bps_per_slot: 81,
+        max_accrual_dt_slots: 1,
+        // growth record tier (10x) must fit the engine IMR (10%)
+        initial_margin_bps: if growth_lp_deposit.is_some() { 1_000 } else { 10_000 },
+        maintenance_margin_bps: if growth_lp_deposit.is_some() { 1_000 } else { 10_000 },
+        ..V16CuMarketParams::default()
+    });
+    env.svm.warp_to_slot(0);
+    match kind {
+        Inv046MarkKind::Plain => {}
+        Inv046MarkKind::AuthMark => {
+            env.configure_auth_mark_with_cu(0, PRICE);
+        }
+        Inv046MarkKind::Ewma => {
+            env.configure_ewma_mark_with_cu(0, PRICE, 1, 0);
+        }
+        Inv046MarkKind::Hybrid => {
+            // Configure at slot 1 with a 1-slot soft-stale window, then trade at slot 3: the
+            // oracle is soft-stale-matured, so the trade drives the mark (as the liquidation-
+            // reward hybrid test above).
+            set_test_clock(&mut env, 1, 100);
+            let feed = [0x46u8; 32];
+            let leg0 = env.set_pyth_price(&feed, PRICE as i64, -6, 100);
+            env.try_configure_hybrid_asset_with_cu(
+                0,
+                1,
+                0,
+                [feed, [0u8; 32], [0u8; 32]],
+                &[leg0],
+                1,
+                100,
+                0,
+                0,
+                1,
+            )
+            .expect("configure single-leg hybrid oracle");
+            set_test_clock(&mut env, 3, 100);
+        }
+    }
+    let matcher_program = Pubkey::new_unique();
+    let matcher_bytes = std::fs::read(matcher_program_path()).expect("read matcher BPF");
+    env.svm.add_program(matcher_program, &matcher_bytes);
+    let taker = Keypair::new();
+    let lp = Keypair::new();
+    let taker_account = env.create_portfolio(&taker);
+    let lp_account = env.create_portfolio(&lp);
+    env.deposit(&taker, taker_account, 1_000_000_000);
+    env.deposit(&lp, lp_account, u128::from(growth_lp_deposit.unwrap_or(1_000_000_000)));
+    let (ctx, delegate, _) = env.init_matcher_context(&lp, matcher_program, lp_account);
+    if growth_lp_deposit.is_some() {
+        let mut m = env.svm.get_account(&env.market).unwrap();
+        let r = state::asset_growth_range(&m.data, 0).unwrap();
+        let slot0 = r.start - percolator_prog::constants::ASSET_GROWTH_OFF;
+        let g = state::AssetGrowthV19 {
+            lambda_bps: 10_000,
+            l_launch_x100: 1_000,
+            l_tier_x100: 1_000,
+            ceil_x100: 1_000,
+            kink_bps: 5_000,
+            r_gap_bps: 400,
+            version: 1,
+            ..Default::default()
+        };
+        state::asset_growth_to_wrapper_bytes(
+            &mut m.data[slot0..slot0 + percolator_prog::constants::ASSET_ORACLE_WRAPPER_LEN],
+            &g,
+            1_000,
+        )
+        .unwrap();
+        let rec = state::AssetVaultLpV18 {
+            vault_lp_portfolio: lp_account.to_bytes(),
+            flags: state::ASSET_VAULT_LP_FLAG_BOUND,
+            ..Default::default()
+        };
+        state::asset_vault_lp_to_wrapper_bytes(
+            &mut m.data[slot0..slot0 + percolator_prog::constants::ASSET_ORACLE_WRAPPER_LEN],
+            &rec,
+        )
+        .unwrap();
+        env.svm.set_account(env.market, m).unwrap();
+    }
+    if lp_cap_bps != 10_000 {
+        env.svm.expire_blockhash();
+        let (portfolio_id, expected_sequence, _) = env.portfolio_identity(lp_account);
+        env.send(
+            ProgInstruction::SetMatcherConfig {
+                portfolio_id,
+                expected_sequence,
+                asset_generation_frontier: state::read_market_asset_generation_frontier(
+                    &env.svm.get_account(&env.market).unwrap().data,
+                )
+                .unwrap(),
+                enabled: 1,
+                trade_fee_cap_bps: lp_cap_bps,
+                expiry_slot: u64::MAX,
+            },
+            vec![
+                AccountMeta::new(lp.pubkey(), true),
+                AccountMeta::new_readonly(env.market, false),
+                AccountMeta::new(lp_account, false),
+                AccountMeta::new_readonly(matcher_program, false),
+                AccountMeta::new_readonly(ctx, false),
+                AccountMeta::new_readonly(delegate, false),
+            ],
+            &[&lp],
+        )
+        .expect("LP sets its matcher fee cap");
+    }
+    let effective = env.market_state().1.assets[0].effective_price;
+    let capital_before = env.portfolio_state(taker_account).capital;
+    let market_before = env.svm.get_account(&env.market).unwrap();
+    env.svm.expire_blockhash();
+    let (taker_portfolio_id, _, taker_position_epoch) = env.portfolio_identity(taker_account);
+    let (lp_portfolio_id, lp_matcher_sequence, lp_position_epoch) =
+        env.portfolio_identity(lp_account);
+    let ix = if batch {
+        ProgInstruction::BatchTradeCpi {
+            account_a_portfolio_id: taker_portfolio_id,
+            account_a_position_epoch: taker_position_epoch,
+            account_b_portfolio_id: lp_portfolio_id,
+            account_b_position_epoch: lp_position_epoch,
+            account_b_matcher_sequence: lp_matcher_sequence,
+            max_slippage_atoms: u128::MAX,
+            max_fee_atoms: u128::MAX,
+            legs: vec![percolator_prog::ix::BatchTradeCpiLeg {
+                asset_index: 0,
+                market_id: 1,
+                size_q: size_q as i128,
+                fee_bps: leg_fee_bps,
+                limit_price: 0,
+            }],
+        }
+    } else {
+        ProgInstruction::TradeCpi {
+            account_a_portfolio_id: taker_portfolio_id,
+            account_a_position_epoch: taker_position_epoch,
+            account_b_portfolio_id: lp_portfolio_id,
+            account_b_position_epoch: lp_position_epoch,
+            market_id: 1,
+            account_b_matcher_sequence: lp_matcher_sequence,
+            asset_index: 0,
+            size_q: size_q as i128,
+            fee_bps: leg_fee_bps,
+            limit_price: 0,
+            backing_fee_cap_bps: 10_000,
+        }
+    };
+    let result = env.send(
+        ix,
+        vec![
+            AccountMeta::new(taker.pubkey(), true),
+            AccountMeta::new(env.market, false),
+            AccountMeta::new(taker_account, false),
+            AccountMeta::new(lp_account, false),
+            AccountMeta::new_readonly(matcher_program, false),
+            AccountMeta::new(ctx, false),
+            AccountMeta::new_readonly(delegate, false),
+        ],
+        &[&taker],
+    );
+    let matcher_invoke_log = format!("Program {matcher_program} invoke");
+    let matcher_invoked = last_logs()
+        .iter()
+        .any(|l| l.starts_with(&matcher_invoke_log));
+    Inv046BatchCpiFill {
+        result,
+        capital_before,
+        capital_after: env.portfolio_state(taker_account).capital,
+        market_before,
+        market_after: env.svm.get_account(&env.market).unwrap(),
+        effective,
+        notional: size_q * effective as u128 / POS_SCALE,
+        matcher_invoked,
+    }
+}
+
+/// INV-046 r3 clamp, the LiteSVM twin of tests/v16_wrapper.rs `inv046_assert_clamped_fill`: a fill
+/// whose base + mark quote (91 bps here) is above its ceiling fills, pays exactly the ceiling, and
+/// moves the EWMA mark at most the bps the fee above the base (10 bps) pays for over the one-side
+/// externality notional (no side OI before this fill, so the trade notional).
+fn inv046_assert_clamped_cpi_fill(label: &str, fill: &Inv046BatchCpiFill, ceiling: u64) {
+    if let Err(e) = &fill.result {
+        panic!("{label}: the clamp fills at the ceiling {ceiling} bps, got {e}");
+    }
+    let fee = fill.capital_before - fill.capital_after;
+    assert_eq!(
+        fee,
+        (fill.notional * ceiling as u128).div_ceil(10_000),
+        "{label}: pays exactly the ceiling ({ceiling} bps)"
+    );
+    assert_ne!(
+        fill.market_after, fill.market_before,
+        "{label}: the fill persisted"
+    );
+    let base_fee = (fill.notional * 10).div_ceil(10_000);
+    let paid_move_bps = ((fee - base_fee) * 10_000 / fill.notional) as u64;
+    let mark_before = state::read_market(&fill.market_before.data).unwrap().0.mark_ewma_e6;
+    let mark_after = state::read_market(&fill.market_after.data).unwrap().0.mark_ewma_e6;
+    let mark_move_bps =
+        percolator_prog::policy_v16::price_move_bps_ceil(mark_before, mark_after).unwrap();
+    eprintln!(
+        "INV046 {label}: clamped fill ok, taker charged {fee} atoms = {} bps; mark {mark_before} \
+         -> {mark_after} = {mark_move_bps} bps, paid for {paid_move_bps} bps",
+        (fee * 10_000).div_ceil(fill.notional)
+    );
+    assert!(
+        mark_move_bps <= paid_move_bps,
+        "{label}: EWMA move ({mark_move_bps} bps) must be covered by the paid fee \
+         ({paid_move_bps} bps)"
+    );
+}
+
+fn inv046_batchtradecpi_one_leg(leg_fee_bps: u64, lp_cap_bps: u16) {
+    // The leg's ceiling: min(leg fee_bps signed by the taker, LP matcher cap).
+    {
+        let ceiling = core::cmp::min(leg_fee_bps, u64::from(lp_cap_bps));
+        let Inv046BatchCpiFill {
+            result: r,
+            capital_before,
+            capital_after,
+            market_before,
+            market_after,
+            effective: _,
+            notional,
+            matcher_invoked: _,
+        } = inv046_batchtradecpi_send_one_leg(
+            Inv046MarkKind::Ewma,
+            10_000,
+            leg_fee_bps,
+            lp_cap_bps,
+        );
+        let label = format!("BatchTradeCpi leg signed {leg_fee_bps} bps, LP cap {lp_cap_bps} bps");
+        match r {
+            Ok(_) => {
+                let fee = capital_before - capital_after;
+                let cap = (notional * ceiling as u128).div_ceil(10_000);
+                eprintln!(
+                    "INV046 {label}: ok, taker charged {fee} atoms = {} bps of notional {notional} \
+                     at the effective price (ceiling {ceiling} bps = {cap} atoms)",
+                    (fee * 10_000).div_ceil(notional)
+                );
+                assert!(
+                    fee <= cap,
+                    "{label}: the leg's ceiling is {ceiling} bps ({cap} atoms) but the taker was \
+                     charged {fee} atoms"
+                );
+            }
+            Err(e) => {
+                eprintln!("INV046 {label}: refused: {e}");
+                assert!(
+                    e.contains("Custom(14)"),
+                    "{label}: the only acceptable refusal is the fee-above-ceiling refusal: {e}"
+                );
+                assert_eq!(market_after, market_before);
+                assert_eq!(capital_before, capital_after);
+            }
+        }
+    }
+}
+
+#[test]
+fn v16_bpf_inv046_batchtradecpi_signed_leg_rate_caps_the_mark_fee() {
+    // Taker signs the base (10 bps), the LP's matcher cap is 10_000: ceiling 10 bps.
+    inv046_batchtradecpi_one_leg(10, 10_000);
+}
+
+#[test]
+fn v16_bpf_inv046_batchtradecpi_lp_matcher_cap_bounds_the_mark_fee() {
+    // Taker signs the market maximum, the unsigned LP capped its matcher at 20 bps: ceiling 20.
+    inv046_batchtradecpi_one_leg(10_000, 20);
+}
+
+/// Council progInv046 note 2 (prover mutant M1): BatchTradeCpi stays live AT the ceiling. On the
+/// EWMA fixture a one-leg batch quotes base 10 + mark fee = 91 bps. A ceiling of exactly 91 bps,
+/// whether it comes from the taker's signed leg rate or from the LP's matcher cap, fills and pays
+/// exactly 91 bps of the notional at the effective price; a ceiling of 90 bps (r3 clamp; it was
+/// refused with Custom(14) before) fills, pays exactly 90 bps, and moves the mark at most what the
+/// fee above the base pays for. Reverting the leg ceiling to the old base pin (42e70c84,
+/// `fee_bps: trade_fee_base_bps_pre`) charges 10 bps on every row (refused before the r3 clamp),
+/// so this test goes red.
+#[test]
+fn v16_bpf_inv046_batchtradecpi_fills_exactly_at_the_quoted_ceiling() {
+    const QUOTED_BPS: u64 = 91;
+    for (leg_fee_bps, lp_cap_bps) in [
+        (QUOTED_BPS, 10_000u16),
+        (10_000, QUOTED_BPS as u16),
+        (QUOTED_BPS - 1, 10_000),
+        (10_000, (QUOTED_BPS - 1) as u16),
+    ] {
+        let ceiling = core::cmp::min(leg_fee_bps, u64::from(lp_cap_bps));
+        let label = format!("BatchTradeCpi leg signed {leg_fee_bps} bps, LP cap {lp_cap_bps} bps");
+        let fill = inv046_batchtradecpi_send_one_leg(
+            Inv046MarkKind::Ewma,
+            10_000,
+            leg_fee_bps,
+            lp_cap_bps,
+        );
+        if ceiling >= QUOTED_BPS {
+            fill.result.unwrap_or_else(|e| {
+                panic!("{label}: must fill at the quoted {QUOTED_BPS} bps: {e}")
+            });
+            let fee = fill.capital_before - fill.capital_after;
+            eprintln!(
+                "INV046 {label}: ok, taker charged {fee} atoms = {} bps of notional {}",
+                (fee * 10_000).div_ceil(fill.notional),
+                fill.notional
+            );
+            assert_eq!(
+                fee,
+                (fill.notional * QUOTED_BPS as u128).div_ceil(10_000),
+                "{label}: pays exactly the quoted base + mark fee ({QUOTED_BPS} bps)"
+            );
+            assert_ne!(
+                fill.market_after, fill.market_before,
+                "{label}: the fill persisted"
+            );
+        } else {
+            // r3 clamp (ADAPT upstream 248931b0 + da010842 + c8cf4de8 #198). Was: refused with
+            // Custom(14), nothing persisted or charged. Rewritten under upstream's own rule for
+            // that change (the fill succeeds, the charge is bounded, the EWMA move is covered by
+            // the paid fee), stricter here: it pays EXACTLY the ceiling.
+            inv046_assert_clamped_cpi_fill(&label, &fill, ceiling);
+        }
+    }
+}
+
+/// Council progInv046 note 5 + progInv046r2 note 1: a BatchTradeCpi leg signed above the market's
+/// maximum trading fee is refused (InvalidInstruction, Custom(9)) BEFORE the matcher CPI, on every
+/// oracle kind and whatever the LP's matcher cap: upstream d7e131c0's `fee_bounds_ok`, as at
+/// upstream 5e286a61 src/v16_program.rs:10409-10434, and as our TradeCpi's up-front
+/// `fee_floor_pre > max_trading_fee_bps` check. On the base the leg was pinned to the base fee,
+/// so the signed leg rate was never compared with the maximum; at cf9745c4 (round 2) only the
+/// quote compared min(leg, LP cap) with the maximum, after the matcher CPI, so a leg above the
+/// maximum with an LP cap at or below it filled at the cap (the third case, which this test
+/// asserted as a fill in round 2 and now asserts refused, as upstream does).
+/// Here the market maximum is 1000 bps. Proof of life on each kind: the same leg signed at
+/// exactly the maximum fills, through the matcher. The kinds loop covers Plain, AuthMark, EWMA and
+/// a soft-stale-matured Hybrid (council progInv046r3b r2#11); the check reads only the signed
+/// rate, the base and the maximum, before any per-kind code.
+#[test]
+fn v16_bpf_inv046_batchtradecpi_refuses_a_leg_signed_above_the_market_max_on_every_kind() {
+    const MAX_BPS: u64 = 1_000;
+    for kind in [
+        Inv046MarkKind::Plain,
+        Inv046MarkKind::AuthMark,
+        Inv046MarkKind::Ewma,
+        Inv046MarkKind::Hybrid,
+    ] {
+        let fill = inv046_batchtradecpi_send_one_leg(kind, MAX_BPS, MAX_BPS + 1, 10_000);
+        let e = fill.result.expect_err(&format!(
+            "{kind:?}: a leg signed {} bps on a {MAX_BPS} bps max market must be refused",
+            MAX_BPS + 1
+        ));
+        eprintln!(
+            "INV046 {kind:?} leg signed {} bps (max {MAX_BPS}): refused: {e}",
+            MAX_BPS + 1
+        );
+        assert!(
+            e.contains("Custom(9)"),
+            "{kind:?}: above-max refusal is InvalidInstruction: {e}"
+        );
+        assert_eq!(
+            fill.market_after, fill.market_before,
+            "{kind:?}: nothing persisted"
+        );
+        assert_eq!(
+            fill.capital_before, fill.capital_after,
+            "{kind:?}: nothing charged"
+        );
+        assert!(
+            !fill.matcher_invoked,
+            "{kind:?}: an above-max leg is refused before the matcher CPI"
+        );
+
+        let fill = inv046_batchtradecpi_send_one_leg(kind, MAX_BPS, MAX_BPS, 10_000);
+        fill.result.unwrap_or_else(|e| {
+            panic!("{kind:?}: a leg signed exactly the market max ({MAX_BPS} bps) fills: {e}")
+        });
+        let fee = fill.capital_before - fill.capital_after;
+        assert!(
+            fee <= (fill.notional * MAX_BPS as u128).div_ceil(10_000),
+            "{kind:?}: charged {fee} atoms, above the {MAX_BPS} bps signed"
+        );
+        assert!(
+            fill.matcher_invoked,
+            "{kind:?}: positive control: the fill at the max went through the matcher"
+        );
+
+        // Leg above the max, LP cap == max: refused before the matcher (upstream d7e131c0). In
+        // round 2 (no pre-matcher bound) this filled at the LP cap.
+        let fill = inv046_batchtradecpi_send_one_leg(kind, MAX_BPS, MAX_BPS + 1, MAX_BPS as u16);
+        let e = fill.result.expect_err(&format!(
+            "{kind:?}: leg signed above the max with LP cap == max must be refused, as upstream"
+        ));
+        assert!(
+            e.contains("Custom(9)"),
+            "{kind:?}: above-max refusal (LP cap == max) is InvalidInstruction: {e}"
+        );
+        assert_eq!(
+            fill.market_after, fill.market_before,
+            "{kind:?}: nothing persisted (LP cap == max)"
+        );
+        assert_eq!(
+            fill.capital_before, fill.capital_after,
+            "{kind:?}: nothing charged (LP cap == max)"
+        );
+        assert!(
+            !fill.matcher_invoked,
+            "{kind:?}: refused before the matcher CPI (LP cap == max)"
+        );
+    }
+}
+
+/// Adapted port of upstream's d7e131c0 regression
+/// `v16_attack_batch_tradecpi_fee_bps_rejects_before_hostile_matcher_cpi` (still at upstream
+/// 5e286a61 tests/invariants/cu/inv_036_fee_destination_and_policy_version_integrity.rs:1342).
+/// Upstream uses a hostile matcher whose invocation fails a distinct way; this tree has no hostile
+/// matcher artifact, so the sentinel here is the transaction log: a refusal must come before
+/// "Program <matcher> invoke" is logged. Over-fee legs (max + 1, 10_001 and u64::MAX on a market
+/// whose maximum is 10_000, against LP caps 10_000 and 100) are refused with InvalidInstruction
+/// (Custom 9) without invoking the matcher and without persisting anything. Control: a valid
+/// leg (100 bps) reaches the matcher. Without the pre-matcher bound (round-2 head cf9745c4) every
+/// over-fee case here reaches the matcher and fills at min(leg, LP cap) <= max.
+#[test]
+fn v16_bpf_inv046_batchtradecpi_fee_bps_rejects_before_matcher_cpi() {
+    const MAX_BPS: u64 = 10_000;
+    let control = inv046_batchtradecpi_send_one_leg(Inv046MarkKind::Plain, MAX_BPS, 100, 10_000);
+    control
+        .result
+        .unwrap_or_else(|e| panic!("control: a 100 bps leg fills through the matcher: {e}"));
+    assert!(
+        control.matcher_invoked,
+        "control: the sentinel sees the matcher CPI on a valid leg"
+    );
+    for lp_cap_bps in [10_000u16, 100] {
+        for bad_fee in [MAX_BPS + 1, u64::MAX] {
+            let label = format!("leg signed {bad_fee} bps, max {MAX_BPS}, LP cap {lp_cap_bps}");
+            let fill = inv046_batchtradecpi_send_one_leg(
+                Inv046MarkKind::Plain,
+                MAX_BPS,
+                bad_fee,
+                lp_cap_bps,
+            );
+            let e = fill
+                .result
+                .expect_err(&format!("{label}: over-fee BatchTradeCpi must be refused"));
+            eprintln!("INV046 {label}: refused: {e}");
+            assert!(
+                e.contains("Custom(9)"),
+                "{label}: refused as InvalidInstruction: {e}"
+            );
+            assert!(
+                !fill.matcher_invoked,
+                "{label}: refused BEFORE the matcher CPI (no matcher invoke in the logs)"
+            );
+            assert_eq!(fill.market_after, fill.market_before, "{label}: nothing persisted");
+            assert_eq!(fill.capital_before, fill.capital_after, "{label}: nothing charged");
+        }
+    }
+}
+
+/// Council progInv046r2 note 5 (prover mutant M2 on the .so): the TradeCpi ceiling
+/// min(fee_bps - requested - util, LP cap) on the deployed bytecode. On the EWMA fixture a 10-unit
+/// TradeCpi quotes base 10 + mark fee = 91 bps (the deployed matcher requests no P2 fee and the
+/// asset has no growth record, so requested = util = 0). A ceiling of exactly 91 bps, from the
+/// taker's signed rate or from the LP's matcher cap, fills and pays exactly 91 bps of the notional
+/// at the effective price; 90 bps (r3 clamp; it was refused with Custom(14) before) fills, pays
+/// exactly 90 bps, and moves the mark at most what the fee above the base pays for. Reverting the
+/// TradeCpi ceiling to the old base pin (`cfg_pre.trade_fee_base_bps`) charges 10 bps on the 91 bps
+/// rows, so this test goes red.
+#[test]
+fn v16_bpf_inv046_tradecpi_fills_exactly_at_the_quoted_ceiling() {
+    const QUOTED_BPS: u64 = 91;
+    for (fee_bps, lp_cap_bps) in [
+        (QUOTED_BPS, 10_000u16),
+        (10_000, QUOTED_BPS as u16),
+        (QUOTED_BPS - 1, 10_000),
+        (10_000, (QUOTED_BPS - 1) as u16),
+    ] {
+        let ceiling = core::cmp::min(fee_bps, u64::from(lp_cap_bps));
+        let label = format!("TradeCpi signed {fee_bps} bps, LP cap {lp_cap_bps} bps");
+        let fill = inv046_tradecpi_send_one(Inv046MarkKind::Ewma, 10_000, fee_bps, lp_cap_bps);
+        if ceiling >= QUOTED_BPS {
+            fill.result.unwrap_or_else(|e| {
+                panic!("{label}: must fill at the quoted {QUOTED_BPS} bps: {e}")
+            });
+            let fee = fill.capital_before - fill.capital_after;
+            eprintln!(
+                "INV046 {label}: ok, taker charged {fee} atoms = {} bps of notional {}",
+                (fee * 10_000).div_ceil(fill.notional),
+                fill.notional
+            );
+            assert_eq!(
+                fee,
+                (fill.notional * QUOTED_BPS as u128).div_ceil(10_000),
+                "{label}: pays exactly the quoted base + mark fee ({QUOTED_BPS} bps)"
+            );
+            assert_ne!(
+                fill.market_after, fill.market_before,
+                "{label}: the fill persisted"
+            );
+        } else {
+            // r3 clamp (ADAPT upstream 248931b0 + da010842 + c8cf4de8 #198). Was: refused with
+            // Custom(14), nothing persisted or charged. Rewritten under upstream's own rule for
+            // that change (the fill succeeds, the charge is bounded, the EWMA move is covered by
+            // the paid fee), stricter here: it pays EXACTLY the ceiling.
+            inv046_assert_clamped_cpi_fill(&label, &fill, ceiling);
+        }
+    }
+}
+
+/// Council progInv046r3b r2#6: the N-2 utilisation fee inside the signed rate, on the deployed
+/// bytecode. Asset 0 is a growth asset bound to the LP (state poke) and the LP is small enough
+/// that a 10-unit open lands above the 50% kink, so `util_fee_bps > 0`. Plain mark and the
+/// deployed matcher requests no P2 fee, so the quote is base + util. Signing exactly base + util
+/// fills and charges exactly that rate; one bps less is refused (GrowthUtilisationFeeNotCovered,
+/// checked after the matcher answers, so nothing persists and nothing is charged).
+#[test]
+fn v16_bpf_inv046_tradecpi_growth_util_fee_is_inside_the_signed_rate() {
+    const BASE_BPS: u64 = 10;
+    const LP_DEPOSIT: u64 = 15_000_000; // N_cap = 15 units at $1, lambda 1x
+    let size_q = 10 * POS_SCALE;
+    let n_cap = percolator_prog::growth_v19::n_cap_q(LP_DEPOSIT as u128, 10_000, 1_000_000, POS_SCALE)
+        .unwrap();
+    let util_bps = u64::from(
+        percolator_prog::growth_v19::utilisation_fee_bps(
+            size_q,
+            n_cap,
+            5_000,
+            percolator_prog::growth_v19::util_fee_max_effective_bps(0),
+        )
+        .unwrap(),
+    );
+    assert!(util_bps > 0, "fixture must open above the kink: util {util_bps} bps (n_cap {n_cap})");
+    let quote = BASE_BPS + util_bps;
+
+    let fill = inv046_cpi_send_one_ex(Inv046MarkKind::Plain, 10_000, quote, 10_000, false, Some(LP_DEPOSIT));
+    fill.result
+        .unwrap_or_else(|e| panic!("signed exactly base + util = {quote} bps must fill: {e}"));
+    let fee = fill.capital_before - fill.capital_after;
+    assert_eq!(
+        fee,
+        (fill.notional * quote as u128).div_ceil(10_000),
+        "fills at the ceiling: pays exactly base {BASE_BPS} + util {util_bps} bps"
+    );
+    assert!(fill.matcher_invoked);
+    assert_ne!(fill.market_after, fill.market_before, "the fill persisted");
+
+    let fill = inv046_cpi_send_one_ex(Inv046MarkKind::Plain, 10_000, quote - 1, 10_000, false, Some(LP_DEPOSIT));
+    let e = fill
+        .result
+        .expect_err("signed one bps under base + util must be refused");
+    eprintln!("INV046 growth util: signed {} (quote {quote}): refused: {e}", quote - 1);
+    assert!(
+        e.contains(&format!(
+            "Custom({})",
+            percolator_prog::error::PercolatorError::GrowthUtilisationFeeNotCovered as u32
+        )),
+        "GrowthUtilisationFeeNotCovered: {e}"
+    );
+    assert_eq!(fill.market_after, fill.market_before, "nothing persisted");
+    assert_eq!(fill.capital_before, fill.capital_after, "nothing charged");
+}
+
+/// Council progInv046 note 1 / progInv046r2 note 7: adapted port of upstream 5e286a61's
+/// `v16_attack_authority_average_push_does_not_set_the_trade_fee_notional`
+/// (tests/invariants/cu/inv_046_trade_availability_without_unsafe_mark_admission.rs:1399). The
+/// oracle authority pushes the EWMA average to 10x, 100x and MAX_ORACLE_PRICE, then the taker
+/// closes one unit through TradeCpi in the same slot, signing the market maximum. Upstream fills
+/// and charges the base on the effective-price notional. Here the kept externality floor
+/// (departure: upstream 9aa74ea0 not ported) prices the close above the base, so the adapted
+/// assertion is the property the regression guards: the fee is never valued at the pushed
+/// average. On this fixture the close fills at exactly
+/// base + floor x side OI / trade = 820 bps of the unit's notional at the effective price (which
+/// stays within 2x of the old mark), the same for every push. (It also shows the floor's cost: a
+/// 1-unit close next to 10 units of side OI pays 820 bps; see docs/v22-inv046-fee-ceiling.md.)
+#[test]
+fn v16_bpf_inv046_authority_average_push_does_not_set_the_trade_fee_notional() {
+    const MARK: u64 = 1_000_000;
+    const MAX_BPS: u64 = 10_000;
+    for push in [10 * MARK, 100 * MARK, percolator::MAX_ORACLE_PRICE] {
+        let mut env = V16CuEnv::new_with_init_params(V16CuMarketParams {
+            initial_price: MARK,
+            max_trading_fee_bps: MAX_BPS,
+            trade_fee_base_bps: 10,
+            max_price_move_bps_per_slot: 81,
+            max_accrual_dt_slots: 1,
+            ..V16CuMarketParams::default()
+        });
+        env.svm.warp_to_slot(0);
+        env.configure_ewma_mark_with_cu(0, MARK, 1, 0);
+        let matcher_program = Pubkey::new_unique();
+        let matcher_bytes = std::fs::read(matcher_program_path()).expect("read matcher BPF");
+        env.svm.add_program(matcher_program, &matcher_bytes);
+        let taker = Keypair::new();
+        let lp = Keypair::new();
+        let taker_account = env.create_portfolio(&taker);
+        let lp_account = env.create_portfolio(&lp);
+        env.deposit(&taker, taker_account, 1_000_000_000);
+        env.deposit(&lp, lp_account, 1_000_000_000);
+        let (ctx, delegate, _) = env.init_matcher_context(&lp, matcher_program, lp_account);
+        env.svm.expire_blockhash();
+        env.try_trade_cpi_with_cu_on_asset(
+            &taker,
+            taker_account,
+            &lp,
+            lp_account,
+            matcher_program,
+            ctx,
+            delegate,
+            0,
+            (10 * POS_SCALE) as i128,
+            MAX_BPS,
+        )
+        .expect("open 10 units signing the market max");
+        // One slot later (an EWMA push at dt = 0 does not move the average); halflife 1, so the
+        // average moves halfway to the push: 5.5x, 50.5x, ~MAX/2.
+        env.svm.warp_to_slot(1);
+        env.push_ewma_mark_with_cu(1, push);
+        assert!(
+            env.market_state().0.mark_ewma_e6 > 5 * MARK,
+            "push {push}: the authority push moved the average"
+        );
+        let effective = env.market_state().1.assets[0].effective_price;
+        assert!(
+            effective < 2 * MARK,
+            "push {push}: the effective price stays near the old mark ({effective})"
+        );
+        let unit_notional_at_effective = (POS_SCALE * effective as u128) / POS_SCALE;
+        let capital_before = env.portfolio_state(taker_account).capital;
+        env.svm.expire_blockhash();
+        let result = env.try_trade_cpi_with_cu_on_asset(
+            &taker,
+            taker_account,
+            &lp,
+            lp_account,
+            matcher_program,
+            ctx,
+            delegate,
+            0,
+            -(POS_SCALE as i128),
+            MAX_BPS,
+        );
+        let capital_after = env.portfolio_state(taker_account).capital;
+        result.unwrap_or_else(|e| {
+            panic!("push {push}: the one-unit close signed at the market max fills: {e}")
+        });
+        let charged = capital_before - capital_after;
+        eprintln!(
+            "INV046 push {push}: close filled, charged {charged} atoms on a unit notional of \
+             {unit_notional_at_effective} at the effective price {effective}"
+        );
+        // Our quote (floor kept): base 10 + floor 81 bps x max(side OI 10 units, trade 1 unit) /
+        // trade 1 unit = 820 bps, valued on the EFFECTIVE-price notional. Valued at the pushed
+        // average (>= 5.5x) the same rate would charge >= 5.5x this.
+        const QUOTED_BPS: u128 = 10 + 81 * 10;
+        assert_eq!(
+            charged,
+            (unit_notional_at_effective * QUOTED_BPS).div_ceil(10_000),
+            "push {push}: the fee is {QUOTED_BPS} bps of the effective-price notional, not of \
+             the pushed average"
+        );
+        assert!(
+            charged <= (unit_notional_at_effective * MAX_BPS as u128).div_ceil(10_000),
+            "push {push}: charged {charged}, above the signed rate"
+        );
+    }
+}
+
+/// Council progInv046r2 trader + risk PoCs on the deployed bytecode (r3 STEER, orchestrator call
+/// under Khubair's 7 Dec 21:30 delegation: port Toly's clamp so signing the market max always
+/// exits). LiteSVM twin of tests/v16_wrapper.rs
+/// `inv046_small_close_on_a_busy_ewma_market_exits_at_the_market_max`, shaped like upstream
+/// 248931b0's `assert_no_cpi_tiny_exit_accepts_extreme_reported_price`: a small trader opens 1 unit
+/// on an EWMA market (base 10, max 10_000, 81 bps/slot), a whale opens `whale` units against the
+/// same maker, and the small trader closes 1 unit through TradeNoCpi signing the market max, at
+/// the effective price and at a 1.5x print. Before the clamp the close was refused (Custom 14) at
+/// any signature once base + 81 x side OI / 1 unit passed the max (200x here). Now it fills: OI
+/// drops by the unit on both sides, the taker pays at least the base and at most the max it
+/// signed, and the EWMA moves at most what the fee above the base pays for over
+/// max(side OI notional, trade notional).
+#[test]
+fn v16_bpf_inv046_small_close_on_a_busy_ewma_market_exits_at_the_market_max() {
+    const MARK: u64 = 1_000_000;
+    const MAX_BPS: u64 = 10_000;
+    const BASE_BPS: u64 = 10;
+    for (whale_units, close_print_bps) in [0u128, 100, 200, 400]
+        .into_iter()
+        .flat_map(|w| [(w, 10_000u64), (w, 15_000)])
+    {
+        let mut env = V16CuEnv::new_with_init_params(V16CuMarketParams {
+            initial_price: MARK,
+            max_trading_fee_bps: MAX_BPS,
+            trade_fee_base_bps: BASE_BPS,
+            max_price_move_bps_per_slot: 81,
+            max_accrual_dt_slots: 1,
+            ..V16CuMarketParams::default()
+        });
+        env.svm.warp_to_slot(0);
+        env.configure_ewma_mark_with_cu(0, MARK, 1, 0);
+        env.svm.warp_to_slot(1);
+        let small = Keypair::new();
+        let maker = Keypair::new();
+        let whale = Keypair::new();
+        let small_account = env.create_portfolio(&small);
+        let maker_account = env.create_portfolio(&maker);
+        let whale_account = env.create_portfolio(&whale);
+        env.deposit(&small, small_account, 1_000_000_000);
+        env.deposit(&maker, maker_account, 1_000_000_000);
+        env.deposit(&whale, whale_account, 1_000_000_000);
+        let effective = env.market_state().1.assets[0].effective_price;
+        env.svm.expire_blockhash();
+        env.try_trade_asset_with_cu(
+            0,
+            &small,
+            small_account,
+            &maker,
+            maker_account,
+            POS_SCALE as i128,
+            effective,
+            MAX_BPS,
+        )
+        .unwrap_or_else(|e| panic!("whale {whale_units}: small open: {e}"));
+        if whale_units > 0 {
+            env.svm.expire_blockhash();
+            env.try_trade_asset_with_cu(
+                0,
+                &whale,
+                whale_account,
+                &maker,
+                maker_account,
+                (whale_units * POS_SCALE) as i128,
+                effective,
+                MAX_BPS,
+            )
+            .unwrap_or_else(|e| panic!("whale {whale_units}: whale open: {e}"));
+        }
+        let (cfg_before, group_before) = env.market_state();
+        let effective = group_before.assets[0].effective_price;
+        let long_before = group_before.assets[0].oi_eff_long_q;
+        let short_before = group_before.assets[0].oi_eff_short_q;
+        assert_eq!(long_before, (whale_units + 1) * POS_SCALE);
+        let capital_before = env.portfolio_state(small_account).capital;
+        env.svm.expire_blockhash();
+        let label = format!(
+            "whale {whale_units}u: 1u close signing the market max, print {close_print_bps} bps \
+             of effective"
+        );
+        env.try_trade_asset_with_cu(
+            0,
+            &small,
+            small_account,
+            &maker,
+            maker_account,
+            -(POS_SCALE as i128),
+            effective * close_print_bps / 10_000,
+            MAX_BPS,
+        )
+        .unwrap_or_else(|e| panic!("{label}: signing the market max must always exit, got {e}"));
+        let (cfg_after, group_after) = env.market_state();
+        assert_eq!(
+            group_after.assets[0].oi_eff_long_q,
+            long_before - POS_SCALE,
+            "{label}: long OI reduced by the close"
+        );
+        assert_eq!(
+            group_after.assets[0].oi_eff_short_q,
+            short_before - POS_SCALE,
+            "{label}: short OI reduced by the close"
+        );
+        let fee = capital_before - env.portfolio_state(small_account).capital;
+        let trade_notional = (POS_SCALE * effective as u128).div_ceil(POS_SCALE);
+        assert!(
+            fee <= (trade_notional * MAX_BPS as u128).div_ceil(10_000),
+            "{label}: charged {fee} atoms, above the market max it signed"
+        );
+        let base_fee = (trade_notional * BASE_BPS as u128).div_ceil(10_000);
+        assert!(fee >= base_fee, "{label}: the close still pays at least the base");
+        let side_notional =
+            (core::cmp::max(long_before, short_before) * effective as u128).div_ceil(POS_SCALE);
+        let paid_move_bps =
+            ((fee - base_fee) * 10_000 / core::cmp::max(side_notional, trade_notional)) as u64;
+        let mark_move_bps = percolator_prog::policy_v16::price_move_bps_ceil(
+            cfg_before.mark_ewma_e6,
+            cfg_after.mark_ewma_e6,
+        )
+        .unwrap();
+        eprintln!(
+            "INV046 {label}: ok, charged {fee} atoms = {} bps; mark {} -> {} = {mark_move_bps} \
+             bps, paid for {paid_move_bps} bps",
+            (fee * 10_000).div_ceil(trade_notional),
+            cfg_before.mark_ewma_e6,
+            cfg_after.mark_ewma_e6
+        );
+        assert!(
+            mark_move_bps <= paid_move_bps,
+            "{label}: EWMA move ({mark_move_bps} bps) must be covered by the paid fee \
+             ({paid_move_bps} bps)"
+        );
+    }
+}
 
 /// #831 round 4 (council prog831r3 P4d): a FORCED CLOSE (permissionless liquidation crank) on a
 /// Hybrid asset whose external price is STALE by its own publish age is never refused by the
@@ -31349,7 +32268,8 @@ fn v16_bpf_831_hybrid_stale_publish_forced_close_is_never_refused() {
     // After-hours print (publish age 0 here: this suite's clock stays at unix 100) moves the
     // fallback mark above the short's entry, making the short liquidatable.
     env.svm.warp_to_slot(25);
-    env.trade_with_cu(&mover_owner, mover_account, &mover2_owner, mover2_account, POS_SCALE as i128, 2_000_000, 0);
+    // INV-046 (5e286a61): sign the market maximum, see `market_max_fee_bps` (was 0).
+    env.trade_with_cu(&mover_owner, mover_account, &mover2_owner, mover2_account, POS_SCALE as i128, 2_000_000, env.market_max_fee_bps());
     // The external price is now 1,000 s old by its own publish time.
     let mut clock = env.svm.get_sysvar::<Clock>();
     clock.unix_timestamp = 100 + 1_000;
