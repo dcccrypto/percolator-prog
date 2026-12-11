@@ -221,6 +221,11 @@ echo "--- beta-gate CU (beta_cu_report + R3-R7 CU lines) ---"
 cargo test --features devnet --test dev_gate_beta_gate -- --nocapture beta_cu_report beta_r3_bond_refunded beta_r4_idle_empty beta_r5_margin_rescue beta_r6_ beta_r7_ 2>&1 | grep -E '^(CU |R[34567] CU)' || true
 echo "::endgroup::"
 # J1 (#838 r3 LOW): per-test result lines of the J1 / D8 suites, so the CI log of the exact head carries them.
+# RC27-6 (rc-longtail-fb): per-test result lines of the longtail LT-1 suites (and the RC27-4 band test).
+echo "::group::longtail per-test results (longtail_exit_wait, longtail_predicates, longtail_s10_mainnet)"
+awk '/Running (unittests|tests\/)/{on=($0 ~ /tests\/longtail_/)} on && (/Running tests\/longtail_/ || /^test /)' /tmp/ci_test.plain.log || true
+grep -E '^test lt1_band_floor_stuck_pinned_exit_open' /tmp/ci_test.plain.log || true
+echo "::endgroup::"
 echo "::group::J1 per-test results (job1_held_mark_open, p2b_adl_wind_down)"
 grep -E "Running tests/(job1_held_mark_open|p2b_adl_wind_down)\.rs|^test (j1_d8_|job1_)" /tmp/ci_test.plain.log || true
 echo "::endgroup::"

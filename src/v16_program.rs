@@ -3256,7 +3256,14 @@ pub mod state {
         /// `price_move_remainder_bps_num` immediately above -- the pair together
         /// still occupy exactly the original 8 bytes, so `ASSET_ORACLE_PROFILE_LEN`
         /// and every later field's offset are UNCHANGED.
-        pub _padding1: [u8; 6],
+        ///
+        /// RC27-1 (longtail LT-1): these six bytes are now `exit_live_slot_le`, the authenticated
+        /// slot (u48 LE) of the last PushAuthMark of ANY kind, HELD included. The LT-1 exit wait
+        /// lapses `EXIT_WAIT_MAX_ORACLE_AGE_SLOTS` after max(this, `last_good_oracle_slot`): a
+        /// live keeper's held heartbeat keeps it armed, a dead keeper still lets it lapse. Zero on
+        /// deployed slots (was padding) = "no held push yet": the lapse ages from
+        /// `last_good_oracle_slot` exactly as before. Any value is valid; no offset moves.
+        pub exit_live_slot_le: [u8; 6],
 
         /// FIX (ADOPT upstream `547847ed` "invalidate terminal scan prefix after
         /// backing expiry" + its neighbour test `d134c64d`, adapted --
@@ -3348,6 +3355,20 @@ pub mod state {
     // slot.
     const _: () =
         assert!(core::mem::size_of::<AssetOracleProfileV16>() == ASSET_ORACLE_PROFILE_LEN);
+
+    impl AssetOracleProfileV16 {
+        /// RC27-1: the slot of the last PushAuthMark of any kind (held included); 0 = none yet.
+        pub fn exit_live_slot(&self) -> u64 {
+            let mut b = [0u8; 8];
+            b[..6].copy_from_slice(&self.exit_live_slot_le);
+            u64::from_le_bytes(b)
+        }
+
+        pub fn set_exit_live_slot(&mut self, slot: u64) {
+            let s = core::cmp::min(slot, (1u64 << 48) - 1);
+            self.exit_live_slot_le.copy_from_slice(&s.to_le_bytes()[..6]);
+        }
+    }
 
     /// TB-2a (W2, "asset control-sequences INFRA"; ADOPTS upstream `ef3b1a55`
     /// "fix: sequence-bind retained market controls" byte-for-byte -- see
@@ -5250,7 +5271,6 @@ pub mod state {
             // asset starts in before ConfigureAuthMark), and Hybrid, whose external price the
             // tiny-price format scales by 10^lot_exp. EwmaMark refuses it.
             || !profile_lot_and_p4_bytes_ok(profile)
-            || profile._padding1 != [0u8; 6]
             // FIX (ADOPT upstream 18f3ae94/2669bf1b, adapted): the carried
             // price-move-cap numerator remainder is a bps-of-10,000 fraction and
             // must never reach or exceed a whole unit -- `set_price_move_remainder_bps_num_view`
@@ -5417,7 +5437,7 @@ pub mod state {
             funding_mark_pending_e6: 0,
             funding_mark_pending_slot: 0,
             price_move_remainder_bps_num: 0,
-            _padding1: [0u8; 6],
+            exit_live_slot_le: [0u8; 6],
             terminal_slab_scan_progress: 0,
             next_portfolio_id: 0,
             _padding2: [0u8; 8],
@@ -5471,7 +5491,7 @@ pub mod state {
             funding_mark_pending_e6: 0,
             funding_mark_pending_slot: 0,
             price_move_remainder_bps_num: 0,
-            _padding1: [0u8; 6],
+            exit_live_slot_le: [0u8; 6],
             terminal_slab_scan_progress: 0,
             next_portfolio_id: 0,
             _padding2: [0u8; 8],
@@ -31550,7 +31570,7 @@ pub mod processor {
                 funding_mark_pending_e6: 0,
                 funding_mark_pending_slot: 0,
                 price_move_remainder_bps_num: 0,
-            _padding1: [0u8; 6],
+            exit_live_slot_le: [0u8; 6],
                 terminal_slab_scan_progress: 0,
                 // TB-1a: preserve the asset-0 portfolio_id allocator counter
                 // across oracle reconfiguration -- this handler rebuilds the
@@ -31728,7 +31748,7 @@ pub mod processor {
                 funding_mark_pending_e6: 0,
                 funding_mark_pending_slot: 0,
                 price_move_remainder_bps_num: 0,
-            _padding1: [0u8; 6],
+            exit_live_slot_le: [0u8; 6],
                 terminal_slab_scan_progress: 0,
                 // TB-1a: preserve the asset-0 portfolio_id allocator counter
                 // across oracle reconfiguration -- this handler rebuilds the
@@ -31875,7 +31895,7 @@ pub mod processor {
                 funding_mark_pending_e6: 0,
                 funding_mark_pending_slot: 0,
                 price_move_remainder_bps_num: 0,
-            _padding1: [0u8; 6],
+            exit_live_slot_le: [0u8; 6],
                 terminal_slab_scan_progress: 0,
                 // TB-1a: preserve the asset-0 portfolio_id allocator counter
                 // across oracle reconfiguration -- this handler rebuilds the
@@ -32439,6 +32459,8 @@ pub mod processor {
             if !held {
                 profile.last_good_oracle_slot = authenticated_slot;
             }
+            // RC27-1: every push that reaches here (held included) proves the keeper is alive.
+            profile.set_exit_live_slot(authenticated_slot);
             write_oracle_profile_to_view(&mut group, asset_index_usize, &profile)?;
             // v2.2 growth overnight §1.3 (G8): record the depth on a growth asset (a 35-byte
             // push zeroes it). Growth OFF: nothing is written (the record stays all-zero).
@@ -52535,7 +52557,8 @@ pub mod processor {
     ///   side of `P_last` (`depth_src_v22::spot_exit_favourable`): `PriceBandPinned` (104).
     /// It never refuses: a non-reducing fill, an unpinned / `Off` / `Closed` asset, a proof with the
     /// pinned keys whose data gives no range (pool disabled / migrated, Pyth stale), or a mark that
-    /// has not advanced for `EXIT_WAIT_MAX_ORACLE_AGE_SLOTS` (a dead keeper never traps an exit).
+    /// has had no PushAuthMark of any kind (held included) for `EXIT_WAIT_MAX_ORACLE_AGE_SLOTS`
+    /// (a dead keeper never traps an exit), or a band market stuck at its floor (RC27-4).
     /// Returns the refusal instead of erroring so the RebalanceReduce closure can map it.
     #[inline(never)]
     fn spot_exit_refusal_view(
@@ -52559,8 +52582,17 @@ pub mod processor {
         if asset_spot_gate_view(group, asset_index)? != SpotGate::Required {
             return Ok(None);
         }
+        // RC27-1: the lapse measures keeper LIVENESS (the last push of any kind, held included),
+        // not price freshness, so a live keeper withholding a fresh mark keeps the wait armed.
         let now_slot = authenticated_market_slot_or_fallback_view(group);
-        if now_slot.saturating_sub(profile.last_good_oracle_slot) > ds::EXIT_WAIT_MAX_ORACLE_AGE_SLOTS {
+        let live_slot = core::cmp::max(profile.last_good_oracle_slot, profile.exit_live_slot());
+        if now_slot.saturating_sub(live_slot) > ds::EXIT_WAIT_MAX_ORACLE_AGE_SLOTS {
+            return Ok(None);
+        }
+        // RC27-4 (re-review N-2 shape, as `band_favourable_close_refused_view`): at the band floor
+        // the mark can no longer catch up and BandPinExpired settles everyone at P_last anyway, so
+        // the wait only delays the same price: exits stay open.
+        if band_floor_stuck_view(group, asset_index)? {
             return Ok(None);
         }
         let asset = &group.markets[asset_index].engine.asset;

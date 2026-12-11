@@ -2848,3 +2848,122 @@ fn lt1_band_pinned_rebalance_reduce_bound() {
     let after = c.s.env.position(t.portfolio);
     assert!(after > 0 && after < q, "tag 44 adverse reduce moved the position {q} -> {after}");
 }
+
+// =====================================================================================================
+// RC27-1 / RC27-4 (rc-longtail-fb findings 1 and 4)
+// =====================================================================================================
+impl Env {
+    /// D8 HELD PushAuthMark (tag 63, 36 B = the 35-byte mark-only body + held flag 1): the keeper's
+    /// heartbeat while it withholds a fresh mark (source frozen, breaker hold, LT-2 withhold).
+    fn push_held(&mut self, mark: u64) -> Result<(), String> {
+        let admin = self.admin.insecure_clone();
+        let seq = self.oracle_seq() + 1;
+        self.send(
+            ProgInstruction::PushAuthMarkFlagged {
+                asset_index: 0,
+                market_id: 1,
+                now_slot: self.slot,
+                mark_e6: mark,
+                observation_sequence: seq,
+                depth: None,
+                held: true,
+            },
+            vec![AccountMeta::new(admin.pubkey(), true), AccountMeta::new(self.market, false)],
+            &[&admin],
+        )
+    }
+
+    fn profile0(&self) -> state::AssetOracleProfileV16 {
+        state::read_asset_oracle_profile(&self.svm.get_account(&self.market).unwrap().data, 0).unwrap()
+    }
+}
+
+/// RC27-1: a LIVE keeper that only sends HELD pushes (one every 400 slots, < lapse/3 = 500) keeps
+/// the LT-1 wait armed past 1,500 slots without a fresh mark: a favourable close after a -15% spot
+/// shock is refused 104 (no booking at the stale mark). When the heartbeats stop too (dead keeper),
+/// the wait lapses after 1,500 slots and the close fills (the escape valve).
+#[test]
+fn lt1_held_heartbeat_keeps_wait_armed() {
+    println!("LT1 .so under test: {}", program_path().display());
+    let mut c = pinned("lt1-hb");
+    let (t, q) = c.open(2 * OPEN_USD, true);
+    let p = c.p_last;
+    let shock = pct(p, 85);
+    let proof = c.proof();
+    let lg0 = c.s.env.profile0().last_good_oracle_slot;
+    let mut held_pushes = 0;
+    for i in 0..1_600u64 {
+        c.s.env.next_slot();
+        if i % 400 == 0 {
+            let m = c.s.env.eff_price();
+            c.s.env.push_held(m).expect("held heartbeat push");
+            held_pushes += 1;
+        }
+        for k in [c.lp.portfolio, t.portfolio] {
+            let _ = c.s.env.crank(k);
+        }
+    }
+    let now = c.s.env.slot;
+    let prof = c.s.env.profile0();
+    println!(
+        "LT1 heartbeat: slot {now}, last_good_oracle_slot {lg0} -> {}, held pushes {held_pushes}",
+        prof.last_good_oracle_slot
+    );
+    assert!(now - prof.last_good_oracle_slot > 1_500, "setup: no fresh (un-held) mark for > 1,500 slots");
+    assert_eq!(c.s.env.eff_price(), p, "setup: the held pushes kept the mark at P_last");
+    c.s.env.set_spot(&c.pool, shock);
+    let lp = lp_of(&c.s);
+    let r = c.s.env.trade_with_tail(&t, &lp, -(q / 2), &proof);
+    expect_refused(&c.s.env, &r, C104, &t, q, "live keeper, held heartbeats only, spot -15%: wait holds");
+    // The keeper dies (no push at all) for > 1,500 slots: the wait lapses.
+    for _ in 0..1_600u64 {
+        c.s.env.next_slot();
+        for k in [c.lp.portfolio, t.portfolio] {
+            let _ = c.s.env.crank(k);
+        }
+    }
+    c.s.env.set_spot(&c.pool, shock);
+    let lp = lp_of(&c.s);
+    let r = c.s.env.trade_with_tail(&t, &lp, -(q / 2), &proof);
+    expect_fills(&c.s.env, &r, &t, q, -(q / 2), "dead keeper (no push > 1,500 slots): close fills");
+}
+
+/// RC27-1 boundary: the lapse counts from the LAST push of any kind. A held push 1,400 slots in
+/// restarts the 1,500-slot window; 1,499 slots after it the wait still holds, 1,501 after it lapses.
+#[test]
+fn lt1_held_push_restarts_lapse_window() {
+    println!("LT1 .so under test: {}", program_path().display());
+    let mut c = pinned("lt1-hbw");
+    let (t, q) = c.open(2 * OPEN_USD, true);
+    let p = c.p_last;
+    let low = pct(p, 98);
+    let proof = c.proof();
+    let crank2 = |c: &mut Pin, tp: Pubkey| {
+        for k in [c.lp.portfolio, tp] {
+            let _ = c.s.env.crank(k);
+        }
+    };
+    for _ in 0..1_400u64 {
+        c.s.env.next_slot();
+        crank2(&mut c, t.portfolio);
+    }
+    let m = c.s.env.eff_price();
+    c.s.env.push_held(m).expect("held push");
+    let held_at = c.s.env.slot;
+    while c.s.env.slot < held_at + 1_499 {
+        c.s.env.next_slot();
+        crank2(&mut c, t.portfolio);
+    }
+    c.s.env.set_spot(&c.pool, low);
+    let lp = lp_of(&c.s);
+    let r = c.s.env.trade_with_tail(&t, &lp, -(q / 2), &proof);
+    expect_refused(&c.s.env, &r, C104, &t, q, "1,499 slots after a held push: wait holds");
+    while c.s.env.slot < held_at + 1_501 {
+        c.s.env.next_slot();
+        crank2(&mut c, t.portfolio);
+    }
+    c.s.env.set_spot(&c.pool, low);
+    let lp = lp_of(&c.s);
+    let r = c.s.env.trade_with_tail(&t, &lp, -(q / 2), &proof);
+    expect_fills(&c.s.env, &r, &t, q, -(q / 2), "1,501 slots after the last held push: wait lapsed");
+}
