@@ -586,6 +586,28 @@ pub fn reserve_value_e6(
     }
 }
 
+/// D2: the +2% depth of a pinned pool from its trading reserves, `plus2pct_depth_e6` of
+/// `reserve_value_e6`. The ONE formula for both the stored PushAuthMark mode-2 reading and the
+/// live reading a spot proof carries (gate-840 round 3, D9 part 1). `None` = no reading.
+pub fn d2_depth_e6(
+    path: ValuePath,
+    base_atoms: u64,
+    quote_atoms: u64,
+    mark_e6: u64,
+    base_decimals: u8,
+    lot_exp: u8,
+) -> Option<u64> {
+    reserve_value_e6(path, base_atoms, quote_atoms, mark_e6, base_decimals, lot_exp).map(plus2pct_depth_e6)
+}
+
+/// D9 part 2: on a spot-gated asset an OPENING fill must pay at least the band per side:
+/// `fee_bps` (the fill's whole charge: market base + dynamic mark fee + the matcher's requested
+/// fee + the utilisation fee; the position books at `effective_price`, so this is the taker's
+/// entire per-side cost) `>= SPOT_GATE_BPS`. A lag trade can capture at most the band at entry.
+pub fn spot_fee_floor_ok(fee_bps: u64) -> bool {
+    fee_bps >= SPOT_GATE_BPS
+}
+
 // ── PushAuthMark depth-mode decode ─────────────────────────────────────────────────────────
 
 /// The decoded 44-byte depth tail of PushAuthMark (tag 63).

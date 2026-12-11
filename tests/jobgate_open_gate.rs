@@ -531,6 +531,11 @@ impl Env {
         let res = self.svm.send_transaction(tx);
         let (out, trace_res, cu) = match res {
             Ok(m) => {
+                if std::env::var_os("R3_LOGS").is_some() {
+                    for l in &m.logs {
+                        println!("R3_LOG {l}");
+                    }
+                }
                 cu_rec(&__d, m.compute_units_consumed);
                 self.last_cu = m.compute_units_consumed;
                 (Ok(()), "Ok".to_string(), m.compute_units_consumed)
@@ -1908,7 +1913,16 @@ impl Scn {
 /// pinned address. `pin_now` = pin + two mode-2 readings at once; else the market stays UNPINNED so a
 /// position can be opened with no proof (needed to test exits against the base binary).
 fn scn(kind: Kind, shallow: u64, pin_now: bool, label: &str) -> Scn {
-    let mut env = Env::new(growth_params());
+    scn_fee(kind, shallow, pin_now, label, SCN_FEE_BPS)
+}
+
+/// gate-840 round 3 (D9 part 2): the market trade fee of every `scn` market. A pinned market's
+/// opens must pay >= the band (`ds::SPOT_GATE_BPS`), so the fixture market charges exactly the band
+/// (the fee floor's own test uses `scn_fee` with a lower fee).
+const SCN_FEE_BPS: u64 = 30;
+
+fn scn_fee(kind: Kind, shallow: u64, pin_now: bool, label: &str, fee_bps: u64) -> Scn {
+    let mut env = Env::new(Params { fee_bps, ..growth_params() });
     let lp = env.bind(2_000);
     let admin = env.admin.insecure_clone();
     env.junior_deposit_as(&admin, lp.portfolio, 10_000_000_000).expect("junior $10k");
@@ -2804,7 +2818,7 @@ fn gate_batch_trade_cpi_open_gated_exit_allowed() {
         s.tick();
         s.env.set_spot(&pool, p_last);
         let proof = s.env.proof(&pool);
-        let r = s.env.batch_with_tail(&t, &lp, cand, 0, &proof);
+        let r = s.env.batch_with_tail(&t, &lp, cand, SCN_FEE_BPS, &proof);
         println!("GATE_BATCH probe leg ${}/{div} with proof, in band -> code {:?} position {}", 1, code_of(&r), s.env.position(t.portfolio));
         if code_of(&r) != Some(99) {
             q = cand;
@@ -2813,7 +2827,7 @@ fn gate_batch_trade_cpi_open_gated_exit_allowed() {
     }
     let pos0 = s.env.position(t.portfolio);
     println!("GATE_BATCH chosen leg q={q}; position after probe={pos0}");
-    for fee in [0u64] {
+    for fee in [SCN_FEE_BPS] {
         // (a) no proof, spot == P_last
         s.tick();
         s.env.set_spot(&pool, p_last);
@@ -2851,7 +2865,7 @@ fn gate_batch_trade_cpi_open_gated_exit_allowed() {
         // report whichever pre-existing rule fires, then retry with fee 0
         println!("GATE_BATCH reduce refused with Custom({c}) at growth fee; retrying fee 0");
     }
-    let r = if r.is_err() { s.tick(); s.env.set_spot(&pool, p_last * 11_000 / 10_000); s.env.batch_with_tail(&t_exit, &lp, -(q_exit / 2), 0, &[]) } else { r };
+    let r = if r.is_err() { s.tick(); s.env.set_spot(&pool, p_last * 11_000 / 10_000); s.env.batch_with_tail(&t_exit, &lp, -(q_exit / 2), SCN_FEE_BPS, &[]) } else { r };
     expect_fills(&s.env, &r, &t_exit, q_exit, -(q_exit / 2), "batch reduce-only leg, no proof, spot +10%");
 }
 
@@ -3356,4 +3370,319 @@ fn gate_close_past_tightened_inventory_cap_fills() {
     let lp_inv_after = s.env.position(lp.portfolio);
     println!("R2_LPCAP LP inventory after the close {lp_inv_after}");
     assert_eq!(lp_inv_after, lp_inv_before + ql, "the LP took the whole close");
+}
+
+// ---------------------------------------------------------------------------------------------------
+// gate-840 round 3 (council gate-840-r2 findings 1-4, lead decision D9)
+// ---------------------------------------------------------------------------------------------------
+
+/// The LP-withdrawal sandwich (r2 finding 1). One transaction: the pinned pool's LP pulls `phi` of
+/// BOTH reserves (spot unchanged), the attacker sells base into the now-thin pool until its spot is
+/// 2 bps inside the band, opens `size` at the lagging mark, buys the base back and the LP re-adds
+/// the same amounts. The swap fees stay in the pool (a cost to the attacker). Then the keeper mark
+/// catches up to the real +3% and the attacker closes. Returns `None` when the transaction is
+/// refused (nothing moved), else the attacker's P&L in collateral atoms (perp equity delta after
+/// perp fees + DEX legs).
+struct LpwOut {
+    label: String,
+    n_stored: u128,
+    n_live: u128,
+    live_depth: u64,
+    tx: Result<(), String>,
+    pnl: Option<i128>,
+}
+
+fn lp_withdraw_sandwich(pool_fee_bps: u64, phi_bps: u128, use_live_cap: bool) -> LpwOut {
+    let label = format!("r3-lpw-f{pool_fee_bps}-phi{phi_bps}{}", if use_live_cap { "-live" } else { "" });
+    let g = ds::SPOT_GATE_BPS;
+    let mut s = scn(Kind::RaydiumColl, 1, true, &label);
+    let lp = lp_of(&s);
+    let pool = s.pool;
+    let p0 = s.env.eff_price();
+    let att = s.trader();
+    s.tick();
+    s.tick();
+    // a real DEX move of +10%; the mark has not moved
+    let target = p0 * 11_000 / 10_000;
+    s.env.set_spot(&pool, target);
+    let amm = fresh_kp();
+    let (b0, q0) = (s.env.tok(pool.base_vault), s.env.tok(pool.quote_vault));
+    s.env.put_vault(pool.base_vault, pool.base_mint, amm.pubkey(), b0);
+    s.env.put_vault(pool.quote_vault, pool.quote_mint, amm.pubkey(), q0);
+    s.tick();
+    // STATE POKE: the stored depth = the pool's own D2 at these reserves, as after the 2x-per-epoch
+    // limiter has converged (~6 epochs of 9,000 slots from the T1/16 bootstrap, one crank per slot
+    // here). Without it the stored cap is the bootstrap floor (~$1.5k of depth) and the LP's
+    // withdrawal cannot bind. Fresh (this slot), DEX source, previous reading real, no TW window.
+    let d2 = ds::plus2pct_depth_e6(q0);
+    {
+        let mut g = growth_rec(&s.env).unwrap();
+        g.depth_e6 = d2;
+        g.depth_prev_e6 = d2;
+        g.depth_slot = s.env.slot;
+        g.depth_last_good_e6 = d2;
+        g.depth_last_good_slot = s.env.slot;
+        g.depth_source = (g.depth_source & (growth_v19::DEPTH_EVER | growth_v19::DEPTH_DEX_PINNED))
+            | growth_v19::DEPTH_SOURCE_DEX
+            | growth_v19::DEPTH_PREV_REAL;
+        g.depth_tw_cur_le = [0; 4];
+        g.depth_tw_prev_le = [0; 4];
+        g.depth_tw_bucket_le = [0; 2];
+        let mut acc = s.env.svm.get_account(&s.env.market).unwrap();
+        state::write_asset_growth(&mut acc.data, 0, &g, 1_000).unwrap();
+        s.env.svm.set_account(s.env.market, acc).unwrap();
+    }
+    let g8 = growth_rec(&s.env).unwrap();
+    let kappa = growth_v19::kappa_eff_bps(5_000, None);
+    let usable = g8.depth_e6.min(g8.depth_last_good_e6);
+    let n_stored = growth_v19::depth_cap_q_kappa(kappa, Some(usable), s.env.price, POS as u128);
+    assert!(n_stored > 0, "[{label}] setup: a positive stored kappa*depth headroom");
+    let le = s.env.lot_exp();
+    let (b, q) = (s.env.tok(pool.base_vault) as u128, s.env.tok(pool.quote_vault) as u128);
+    // the LP pulls phi of both sides (spot unchanged)
+    let (wb, wq) = (b * phi_bps / 10_000, q * phi_bps / 10_000);
+    let (bt, qt) = (b - wb, q - wq);
+    let spot_of = |bb: u128, qq: u128| qq * 10u128.pow(6 + le) / bb;
+    let p_last = s.env.eff_price() as u128;
+    let edge = p_last * (10_000 + g as u128 - 2) / 10_000;
+    let keep = 10_000 - pool_fee_bps as u128;
+    let out1 = |db: u128| qt * (db * keep / 10_000) / (bt + db * keep / 10_000);
+    let (mut lo, mut hi) = (0u128, bt);
+    while lo < hi {
+        let m = (lo + hi) / 2;
+        if spot_of(bt + m, qt - out1(m)) <= edge { hi = m } else { lo = m + 1 }
+    }
+    let db = lo;
+    let dq = out1(db);
+    let (b1, q1) = (bt + db, qt - dq);
+    // the live D2 the proof reads inside the transaction (quote = collateral; Raydium fees 0)
+    let live_depth = ds::plus2pct_depth_e6(q1 as u64);
+    let n_live = growth_v19::depth_cap_q_kappa(kappa, Some(live_depth.min(usable)), s.env.price, POS as u128);
+    let out2 = |x: u128| b1 * (x * keep / 10_000) / (q1 + x * keep / 10_000);
+    let mut x = db * q1 * 10_000 / ((b1 - db) * keep);
+    while out2(x) < db {
+        x += 1;
+    }
+    // the attacker sizes at the utilisation kink (50% of the cap: no utilisation fee) of the cap
+    // it targets -- the stored one, or (best response after the fix) the live one
+    let n = if use_live_cap { (n_live / 2) as i128 } else { (n_stored / 2) as i128 };
+    assert!(n > 0, "[{label}] setup: a positive open");
+    let att_base = s.env.token_account(pool.base_mint, att.kp.pubkey(), db as u64);
+    let att_quote = s.env.token_account(pool.quote_mint, att.kp.pubkey(), x as u64);
+    let lp_base = s.env.token_account(pool.base_mint, amm.pubkey(), 0);
+    let lp_quote = s.env.token_account(pool.quote_mint, amm.pubkey(), 0);
+    let tr = |src: Pubkey, dst: Pubkey, auth: Pubkey, amt: u128| {
+        spl_token::instruction::transfer(&spl_token::ID, &src, &dst, &auth, &[], amt as u64).unwrap()
+    };
+    let before = s.env.equity_of(att.portfolio);
+    let ixs = vec![
+        tr(pool.base_vault, lp_base, amm.pubkey(), wb),
+        tr(pool.quote_vault, lp_quote, amm.pubkey(), wq),
+        tr(att_base, pool.base_vault, att.kp.pubkey(), db),
+        tr(pool.quote_vault, att_quote, amm.pubkey(), dq),
+        s.env.trade_cpi_ix(&att, &lp, n, &s.env.proof(&pool)),
+        tr(att_quote, pool.quote_vault, att.kp.pubkey(), x),
+        tr(pool.base_vault, att_base, amm.pubkey(), db),
+        tr(lp_base, pool.base_vault, amm.pubkey(), wb),
+        tr(lp_quote, pool.quote_vault, amm.pubkey(), wq),
+    ];
+    let att_kp = att.kp.insecure_clone();
+    let tx = s.env.send_raw(ixs, &[&att_kp, &amm]);
+    println!(
+        "R3_LPW [{label}] reserves b={b} q={q} | LP pulls {phi_bps} bps: b={bt} q={qt} | sell {db} base -> {dq} quote (spot {} vs P_last {p_last}), buy back for {x} | stored depth {usable} N_stored={n_stored} | live depth {live_depth} N_live={n_live} | open {n} | tx={}",
+        spot_of(b1, q1),
+        err_string(&tx).chars().take(120).collect::<String>()
+    );
+    if tx.is_err() {
+        assert_eq!(s.env.position(att.portfolio), 0, "[{label}] a refused transaction moves nothing");
+        return LpwOut { label, n_stored, n_live, live_depth, tx, pnl: None };
+    }
+    let filled = s.env.position(att.portfolio);
+    let dex_net = dq as i128 - x as i128;
+    for _ in 0..400 {
+        s.env.next_slot();
+        s.env.push_dex_at(&pool, target).expect("keeper mark push (mode 2)");
+        s.crank_all();
+        if s.env.eff_price() == target {
+            break;
+        }
+    }
+    assert_eq!(s.env.eff_price(), target, "[{label}] mark caught up");
+    s.tick();
+    let r = s.env.trade_with_tail(&att, &lp, -filled, &[]);
+    assert!(r.is_ok(), "[{label}] close: {}", err_string(&r));
+    s.tick();
+    let perp_delta = s.env.equity_of(att.portfolio) - before;
+    let pnl = perp_delta + dex_net;
+    println!(
+        "R3_LPW [{label}] filled {filled}: perp equity delta {perp_delta} + DEX round trip {dex_net} = attacker P&L {pnl} atoms"
+    );
+    LpwOut { label, n_stored, n_live, live_depth, tx, pnl: Some(pnl) }
+}
+
+/// (pool fee bps, LP withdrawal bps). The council r2 pairs (90% at 25 bps, 50% at 5 bps, 17% at
+/// 3 bps) are break-even points (fee x (1 - phi) ~ 2.5 bps at the full N_cap) and lose on 26d33747
+/// too at half the cap (red-26d33747-r3-v4.log). These pairs profit on 26d33747: 90% at 5 bps and
+/// 50% at 2 bps. 17% at the 3 bps G-840-4 pin floor stays as a loses-on-both row: a 17% pull only
+/// profits on 26d33747 below ~1.5 bps, where an LP-free sandwich at the same size profits too
+/// (the pin-floor rule, not this finding).
+const R3_LPW_CASES: [(u64, u128); 3] = [(5, 9_000), (2, 5_000), (3, 1_700)];
+
+/// r2 finding 1 (D9 part 1), fail-first: the LP withdraws 90% / 50% / 17% of the pinned pool in the
+/// same transaction, then the attacker opens half the STORED N_cap at the lagging mark
+/// (`R3_LPW_CASES`). Claim: the open is refused (the cap uses min(stored, live)) or the
+/// attacker's P&L is <= 0. On 26d33747 the transaction lands and the P&L is positive.
+#[test]
+fn r3_lp_withdraw_sandwich_stored_cap_refused_or_loses() {
+    for (fee, phi) in R3_LPW_CASES {
+        let o = lp_withdraw_sandwich(fee, phi, false);
+        match o.pnl {
+            None => {
+                let e = err_string(&o.tx);
+                println!("R3_LPW_RESULT [{}] REFUSED {}", o.label, e.chars().take(120).collect::<String>());
+                assert!(
+                    e.contains(&code(PercolatorError::GrowthCapacityFull)),
+                    "[{}] refused by the live depth cap (GrowthCapacityFull), got {e}",
+                    o.label
+                );
+                assert!(o.n_live < o.n_stored, "[{}] live cap below stored", o.label);
+            }
+            Some(p) => {
+                println!("R3_LPW_RESULT [{}] FILLED pnl {p}", o.label);
+                assert!(p <= 0, "[{}] LP-withdrawal sandwich at the stored N_cap {} must not profit: P&L {p} atoms (live N_cap {})", o.label, o.n_stored, o.n_live);
+            }
+        }
+    }
+}
+
+/// r2 finding 1, the attacker's best response after the fix: open half the LIVE cap (the most the
+/// open gate lets through without a utilisation fee). The sandwich loses in every case.
+#[test]
+fn r3_lp_withdraw_sandwich_live_cap_loses() {
+    for (fee, phi) in R3_LPW_CASES {
+        let o = lp_withdraw_sandwich(fee, phi, true);
+        let p = o.pnl.unwrap_or_else(|| panic!("[{}] the open under the live cap must land: {}", o.label, err_string(&o.tx)));
+        println!("R3_LPW_RESULT [{}] FILLED at live cap {} (live depth {}) pnl {p}", o.label, o.n_live, o.live_depth);
+        assert!(p <= 0, "[{}] P&L {p} at the live cap must be <= 0", o.label);
+    }
+}
+
+/// r2 finding 2 (D9 part 2), fail-first: on a pinned market an OPEN must pay at least the band
+/// (30 bps) per fill: market base fee + the matcher's requested fee (its spread / fee / impact) + the
+/// utilisation fee. The position books at the mark (`FillRec.price_e6`), so that charge IS the
+/// taker's whole entry cost. Market base fee 0 here. With the auto-pinned matcher (fee 10 + spread
+/// 10 + impact, requested through the P2 channel) an open fills. After a LATER matcher change
+/// (tag 95, upgrade authority: kind 0, spread 0, fee 0) both exits fill at that matcher with no
+/// proof, and a fresh open at LP inventory 0 (so no utilisation fee: charge 0) is refused 162.
+/// On 26d33747 that fee-0 open fills.
+#[test]
+fn r3_spot_fee_floor_refuses_cheap_open_allows_exit() {
+    let mut s = scn_fee(Kind::RaydiumColl, 1, false, "r3-feefloor", 0);
+    let holder = open_unpinned(&mut s, OPEN_USD, true);
+    let pool = s.pool;
+    s.env.pin_with_depth(&pool, "r3-feefloor");
+    let t = s.trader();
+    s.tick();
+    let q = open_q(&s.env, OPEN_USD);
+    let lp = lp_of(&s);
+    let r = s.env.trade_with_tail(&t, &lp, q, &s.env.proof(&pool));
+    expect_fills(&s.env, &r, &t, 0, q, "auto-pinned matcher (requested fee): open fills");
+    // a later config change: the protocol re-sets the vault LP's matcher to spread 0 / fee 0
+    let admin = s.env.admin.insecure_clone();
+    let lpp = s.lp.portfolio;
+    let lp0 = s.env.vault_lp_set_matcher_spread_as(&admin, lpp, 0).expect("tag 95: matcher spread 0, fee 0");
+    // exits at the fee-0 matcher, no proof: both fill
+    s.tick();
+    let qh = s.env.position(holder.portfolio);
+    let r = s.env.trade_with_tail(&holder, &lp0, -qh, &[]);
+    expect_fills(&s.env, &r, &holder, qh, -qh, "holder exit at fee 0 on the pinned market fills");
+    s.tick();
+    let r = s.env.trade_with_tail(&t, &lp0, -q, &[]);
+    expect_fills(&s.env, &r, &t, q, -q, "trader exit at fee 0 on the pinned market fills");
+    assert_eq!(s.env.position(lpp), 0, "setup: LP inventory 0, so the next open pays no utilisation fee");
+    // a fresh open with a valid proof at the fee-0 matcher: its whole charge is 0 < 30
+    let t2 = s.trader();
+    s.tick();
+    let r = s.env.trade_with_tail(&t2, &lp0, q, &s.env.proof(&pool));
+    expect_refused(&s.env, &r, C_REFUSED_UNAVAILABLE, &t2, 0, "fill charge 0 < band 30: open refused 162");
+}
+
+/// r2 finding 3, fail-first: a tag-123 pin drops the asset's earlier (keeper-attested) depth, so the
+/// kappa cap reads only the pinned pool. Before the first mode-2 reading the cap is 0 (DEPTH_EVER
+/// kept): an open with a valid proof is refused. On 26d33747 the attested depth survives the pin
+/// and that open fills.
+#[test]
+fn r3_pin_resets_attested_depth() {
+    let mut s = scn(Kind::RaydiumColl, 1, false, "r3-pinreset");
+    s.attested = true;
+    s.tick();
+    s.tick();
+    let t = s.trader();
+    let g0 = growth_rec(&s.env).unwrap();
+    println!("R3_PINRESET before pin: depth_e6={} prev={} last_good={} src={:#x}", g0.depth_e6, g0.depth_prev_e6, g0.depth_last_good_e6, g0.depth_source);
+    assert!(g0.depth_e6 > 0 && growth_v19::depth_ever(g0.depth_source), "setup: attested depth in force");
+    let pool = s.pool;
+    s.env.pin(&pool).expect("tag 123 pin");
+    let g1 = growth_rec(&s.env).unwrap();
+    println!("R3_PINRESET after pin: depth_e6={} prev={} last_good={} src={:#x}", g1.depth_e6, g1.depth_prev_e6, g1.depth_last_good_e6, g1.depth_source);
+    assert_eq!((g1.depth_e6, g1.depth_prev_e6, g1.depth_last_good_e6), (0, 0, 0), "the pin clears the attested depth");
+    assert!(growth_v19::depth_ever(g1.depth_source) && growth_v19::depth_dex_pinned(g1.depth_source), "DEPTH_EVER and the pin bit kept");
+    // an open right after the pin, before any mode-2 reading, with a valid proof
+    s.attested = false;
+    s.env.next_slot();
+    s.env.push_mark_only(s.env.eff_price()).expect("mark-only push");
+    let lp = lp_of(&s);
+    let all: Vec<Pubkey> = std::iter::once(s.lp.portfolio).chain(s.known.iter().copied()).collect();
+    for k in all {
+        let _ = s.env.crank(k);
+    }
+    let q = open_q(&s.env, OPEN_USD);
+    let r = s.env.trade_with_tail(&t, &lp, q, &s.env.proof(&pool));
+    println!("R3_PINRESET open before the first mode-2 reading: {}", err_string(&r));
+    // refused, or clipped to a 0 fill by the (0, 0) matcher caps: either way no position
+    assert_eq!(s.env.position(t.portfolio), 0, "an open before the pinned pool's first reading must not open (cap 0): {}", err_string(&r));
+}
+
+/// r2 finding 4: an exit through the matcher fills when the off-band matcher caps are (0, 0) after
+/// the sticky depth decayed to 0. STATE POKE: the decay itself needs ~log2(depth) x 9,000 slots of
+/// accrued market time (one slot per crank here); the poke writes the decayed end state directly
+/// (DEPTH_EVER set, every depth reading 0), which `growth_matcher_caps_g8_dials` maps to (0, 0).
+#[test]
+fn r3_matcher_exit_fills_with_zero_offband_caps() {
+    let mut s = scn(Kind::RaydiumColl, 1, true, "r3-zerocaps");
+    let lp = lp_of(&s);
+    let pool = s.pool;
+    let t = s.trader();
+    s.tick();
+    let q = open_q(&s.env, OPEN_USD);
+    let r = s.env.trade_with_tail(&t, &lp, q, &s.env.proof(&pool));
+    expect_fills(&s.env, &r, &t, 0, q, "open with proof");
+    // STATE POKE (see doc): the decayed sticky depth
+    let mut g = growth_rec(&s.env).unwrap();
+    g.depth_e6 = 0;
+    g.depth_prev_e6 = 0;
+    g.depth_last_good_e6 = 0;
+    g.depth_source = (g.depth_source & (growth_v19::DEPTH_EVER | growth_v19::DEPTH_DEX_PINNED)) | growth_v19::DEPTH_SOURCE_NONE;
+    let mut acc = s.env.svm.get_account(&s.env.market).unwrap();
+    state::write_asset_growth(&mut acc.data, 0, &g, 1_000).unwrap();
+    s.env.svm.set_account(s.env.market, acc).unwrap();
+    let caps = growth_v19::growth_matcher_caps_g8_dials(
+        false, false, 10_000_000_000, g.lambda_bps, 0, growth_v19::kappa_eff_bps(5_000, None), Some(0), s.env.price, POS as u128, u128::MAX,
+    );
+    println!("R3_ZEROCAPS off-band caps at cap depth 0: {caps:?}");
+    assert_eq!(caps, (0, 0), "setup: the off-band matcher caps are (0, 0)");
+    // a further open is refused; the exit through the matcher (no proof) fills
+    s.env.next_slot();
+    s.env.push_mark_only(s.env.eff_price()).expect("mark-only push");
+    let all: Vec<Pubkey> = std::iter::once(s.lp.portfolio).chain(s.known.iter().copied()).collect();
+    for k in all {
+        let _ = s.env.crank(k);
+    }
+    let g2 = growth_rec(&s.env).unwrap();
+    println!("R3_ZEROCAPS before exit: depth_e6={} last_good={} src={:#x}", g2.depth_e6, g2.depth_last_good_e6, g2.depth_source);
+    let r = s.env.trade_with_tail(&t, &lp, q, &s.env.proof(&pool));
+    println!("R3_ZEROCAPS open at caps (0,0): {} position {}", err_string(&r), s.env.position(t.portfolio));
+    assert_eq!(s.env.position(t.portfolio), q, "an open at a 0 depth cap does not grow the position (refused or a 0 fill)");
+    let r = s.env.trade_with_tail(&t, &lp, -q, &[]);
+    expect_fills(&s.env, &r, &t, q, -q, "matcher exit at off-band caps (0, 0)");
 }
