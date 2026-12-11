@@ -231,7 +231,7 @@ echo "::endgroup::"
 # (tag 43 / tag 130, worst case at max held assets), printed on the exact head. Re-runs the two
 # already-built binaries with output shown; their pass/fail is still judged by the main run above.
 echo "::group::RC15-3 Recovery-exit accrual results and CU (r2_tag130_cross_margin_litesvm, r4_exit_accrual_hybrid_cu_litesvm)"
-grep -E "Running tests/(r2_tag130_cross_margin_litesvm|r4_exit_accrual_hybrid_cu_litesvm)\.rs|^test r(2|4)_wrapper_" /tmp/ci_test.plain.log || true
+grep -E "Running tests/(r2_tag130_cross_margin_litesvm|r4_exit_accrual_hybrid_cu_litesvm)\.rs|^test r(2|4|7)_wrapper_" /tmp/ci_test.plain.log || true
 cargo test --features devnet --test r2_tag130_cross_margin_litesvm --test r4_exit_accrual_hybrid_cu_litesvm -- --nocapture --test-threads=1 2>&1 | grep -F "[r4-cu]" || true
 echo "::endgroup::"
 # prog#840 r4 (r3 item 3): the gate golden test's own result lines (it panics in CI when the base/head
