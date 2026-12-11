@@ -191,7 +191,10 @@ cargo build-sbf --features devnet || exit 1
 # script on the base wrapper (GATE_BASE_WRAPPER, checked out by ci.yml) and on this head, with the
 # same toolchain. In CI the test FAILS when either binary is missing (it skips only locally).
 if [ -n "${GATE_BASE_DIR:-}" ]; then
-  ( cd "$GATE_BASE_DIR" && cargo build-sbf --features devnet ) || { echo "FATAL: gate base BPF build failed"; exit 1; }
+  # The base is built against THIS head's engine (ci.yml links gate-base/percolator to it), whose pin
+  # the head build above already enforced; the base's own older ENGINE_CI_SIBLING cannot match once the
+  # head moves the pin (prog#837 r5), so its build.rs pin check is skipped for this build only.
+  ( cd "$GATE_BASE_DIR" && PERCOLATOR_ENGINE_UNPINNED=1 cargo build-sbf --features devnet ) || { echo "FATAL: gate base BPF build failed"; exit 1; }
   export GATE_BASE_SO="$GATE_BASE_DIR/target/deploy/percolator_prog.so"
   export GATE_HEAD_SO="$PWD/target/deploy/percolator_prog.so"
   echo "gate golden: base $(git -C "$GATE_BASE_DIR" rev-parse HEAD) $(shasum -a 256 "$GATE_BASE_SO" | cut -d' ' -f1)"
@@ -223,6 +226,10 @@ echo "::endgroup::"
 # J1 (#838 r3 LOW): per-test result lines of the J1 / D8 suites, so the CI log of the exact head carries them.
 echo "::group::J1 per-test results (job1_held_mark_open, p2b_adl_wind_down)"
 grep -E "Running tests/(job1_held_mark_open|p2b_adl_wind_down)\.rs|^test (j1_d8_|job1_)" /tmp/ci_test.plain.log || true
+echo "::endgroup::"
+# A1-04 (#837 RC14, council rc-port74d-r3 Skeptic LOW): per-test lines of the S1(a) suites on the exact head.
+echo "::group::A1-04 S1(a) per-test results (rc9_, rc14_, f2_tag5_, d24_)"
+grep -E "^test (rc9_|rc14_|f2_tag5_|d24_|adl_shallow_)" /tmp/ci_test.plain.log || true
 echo "::endgroup::"
 # prog#840 r4 (r3 item 3): the gate golden test's own result lines (it panics in CI when the base/head
 # binaries are missing, so "ok" here means it ran on GATE_BASE_SO vs GATE_HEAD_SO).
