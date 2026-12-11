@@ -26023,7 +26023,9 @@ pub mod processor {
     ///   external feed: the crank would only re-stamp the stored price);
     /// * EWMA_MARK / AUTH_MARK, and a Hybrid feed past soft-stale: accrued from the stored target;
     /// * a Hybrid feed before soft-stale: accrued from its oracle accounts when the caller passes
-    ///   them as trailing accounts (found by the profile's first feed key), else skipped;
+    ///   them as trailing accounts (found by the profile's first feed key), else skipped. The
+    ///   caller of the exit decides whether to append them, so on tag 43 the owner chooses
+    ///   whether that asset is accrued (bounded residual, spec D14 item 5);
     /// * up to `RECOVERY_EXIT_ACCRUAL_PASSES` capped passes, until caught up;
     /// * any error: the asset's header / slot / config bytes are restored to what they were
     ///   before its accrual, and the next asset is tried. The engine settle still runs.

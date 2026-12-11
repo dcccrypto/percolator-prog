@@ -3,7 +3,10 @@
 //! * Hybrid other asset: before soft-stale it accrues only when the caller appends the oracle
 //!   account (its key = the profile's first leg feed) as accounts[3]; without it, it is skipped and
 //!   the exit still succeeds.
-//! * Worst-case CU: 16 held assets, one in Recovery, the other 15 each four capped slots behind.
+//! * Worst-case CU: 4 held assets (the wrapper's cap, WRAPPER_MAX_PORTFOLIO_ASSETS; the engine
+//!   allows 16), one in Recovery, the other 3 each four capped slots behind. The Hybrid tests also
+//!   print the exit CU with and without the Hybrid oracle parse (one Hybrid other asset). Lapsed
+//!   backing buckets are not in either print.
 //! Helpers are a trimmed copy of `tests/r2_tag130_cross_margin_litesvm.rs` (Env) and
 //! `tests/job1_held_mark_open.rs` (Hybrid / Pyth fixture).
 #![allow(dead_code)]
@@ -799,7 +802,9 @@ fn hybrid_other_asset(owner_forfeit: bool, with_oracle: bool) {
         code(&r),
         env.mark_of(0)
     );
-    r.expect("the exit clears the dead leg in one call");
+    let cu = r.expect("the exit clears the dead leg in one call");
+    let tag = if owner_forfeit { "tag43" } else { "tag130" };
+    println!("[r4-cu] {tag} hybrid_other_asset with_oracle_parse={with_oracle} CU={cu}");
     assert!(!env.has_leg_on(l, RA), "L's asset-1 leg closed");
     assert!(env.has_leg_on(l, 0), "L's asset-0 leg stays open");
     if with_oracle {
@@ -838,7 +843,7 @@ fn r4_wrapper_tag43_skips_hybrid_other_asset_without_trailing_oracle() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Test 2: worst-case CU, 16 held assets.
+// Test 2: worst-case CU at the wrapper's max held assets (4).
 // ---------------------------------------------------------------------------------------------
 
 const MAX_HELD: u16 = 4;
