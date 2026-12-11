@@ -8313,4 +8313,50 @@ fn sync_lean_f55ecf6_hybrid_soft_stale_matured_entry_ahead_of_crank_refused() {
     assert!(sa < 1_042_060_519, "the caught-up deposit prices the recovery (stale price minted 1,042,060,519): {sa}");
 }
 
+/// Council u11 r1 (risk, low): tag 112 bound RescueDeposit prices from the same better lag bound
+/// (`rescue_readings` -> `vault_lp_equity_lag_bounds_ro`), which on Hybrid reads the committed
+/// target. f55h world (impaired: draw outstanding, C cut), the feed publishes the recovery
+/// reading next slot. `crank_first`: the LP is cranked with the feed before the rescue.
+fn u11r_branch(crank_first: bool) -> Result<u128, String> {
+    let (mut env, lp, _t) = f55h_world();
+    env.slot += 1;
+    env.svm.warp_to_slot(env.slot);
+    env.write_feed(2_200_000); // partial recovery: the vault stays impaired after the crank
+    if crank_first {
+        env.f55h_crank_logs(lp.portfolio).expect("LP crank with the feed");
+    }
+    let r = env.new_depositor();
+    let mut accts = env.deposit_accounts(&r, Some(lp.portfolio));
+    let n = accts.len();
+    accts[n - 1] = AccountMeta::new(lp.portfolio, false);
+    let kp = r.kp.insecure_clone();
+    let amount = 1_000 * U;
+    let res = env
+        .f55h_send_logs(ProgInstruction::RescueDeposit { tranche: 0, amount, min_shares: 0 }, accts, &[&kp])
+        .map(|_| {
+            env.paid_in += amount as u128;
+            env.lp_shares(&r)
+        });
+    eprintln!("U11R[{}] 112 -> {res:?}", if crank_first { "crank->112" } else { "112 ahead" });
+    if res.is_ok() {
+        env.assert_conserved("u11r");
+    }
+    res
+}
+
+#[test]
+fn sync_lean_f55ecf6_hybrid_bound_rescue_ahead_of_crank_refused() {
+    // The rescue books any deficit at the committed price first (`vault_lp_draw_then_book`), so
+    // in this world it is not impaired after the crank (114): no value-gain RED could be built.
+    // This pins the gate: ahead of the crank 85 (crank first), crank-first never 85.
+    let a = u11r_branch(true);
+    assert!(!matches!(&a, Err(e) if e.starts_with("Custom(85)")), "crank-first is not refused by the live-mark gate: {a:?}");
+    let b = u11r_branch(false);
+    assert!(
+        matches!(&b, Err(e) if e.starts_with("Custom(85)")),
+        "a bound rescue ahead of the crank (favourable Hybrid reading not committed) must be refused 85; \
+         crank-first minted {a:?}: {b:?}"
+    );
+}
+
 mod exit_cap_accts;
