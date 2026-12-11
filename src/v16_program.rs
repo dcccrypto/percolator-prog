@@ -6970,6 +6970,7 @@ pub mod state {
             WrapperConfigV16,
             MarketModeV16,
             u64,
+            u64,
             alloc::vec::Vec<u64>,
             alloc::vec::Vec<u64>,
         ),
@@ -6999,6 +7000,9 @@ pub mod state {
             config,
             decode_market_mode(wire.mode)?,
             wire.current_slot.get(),
+            // INV-046 (ADOPT upstream d7e131c0): the market maximum, for BatchTradeCpi's
+            // pre-matcher fee bound.
+            engine_config.max_trading_fee_bps,
             prices,
             market_ids,
         ))
@@ -13958,6 +13962,105 @@ pub mod policy_v16 {
         None
     }
 
+    /// INV-046 clamp (r3, ADAPT upstream 248931b0 "cap no-CPI mark fee instead of rejecting" +
+    /// da010842 "clamp no-CPI EWMA movement to paid fee"): the same fixpoint as
+    /// `dynamic_fee_bps_with_externality_floor`, except that a required rate above the payer's
+    /// ceiling `cap_bps` is CHARGED AT the ceiling instead of refusing the fill. The caller then
+    /// moves the mark only as far as the fee actually collected pays for
+    /// (`collected_fee_supported_move_bps`), so charging less than the full quote never buys an
+    /// unpaid mark move. Every result is in `[base_fee_bps, cap_bps]`:
+    ///  - while every iterate stays <= `cap_bps` this returns exactly what the uncapped fixpoint
+    ///    returns (the iterates increase, so its result is <= `cap_bps` too);
+    ///  - an iterate above `cap_bps` returns `cap_bps` (the uncapped fixpoint returned a larger
+    ///    rate, or `None` above `MAX_DYNAMIC_TRADE_FEE_BPS`, and the fill was refused);
+    ///  - a zero trade notional (sub-atom fill) returns the base: nothing above the base is paid,
+    ///    so the collected-fee clamp lets the mark move 0 (the uncapped fixpoint divided by 0 and
+    ///    refused);
+    ///  - if 64 iterations do not settle, the last iterate (<= `cap_bps`) is returned rather than
+    ///    refusing; the collected-fee clamp bounds the move to what it pays for.
+    /// `None` only for `base_fee_bps > min(cap_bps, MAX_DYNAMIC_TRADE_FEE_BPS)` or arithmetic
+    /// overflow.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dynamic_fee_bps_with_externality_floor_capped(
+        base_fee_bps: u64,
+        old_mark_e6: u64,
+        clamped_exec_e6: u64,
+        halflife_slots: u64,
+        last_mark_slot: u64,
+        now_slot: u64,
+        trade_notional: u128,
+        mark_externality_notional: u128,
+        mark_min_fee: u64,
+        min_externality_bps: u64,
+        cap_bps: u64,
+    ) -> Option<u64> {
+        if base_fee_bps > MAX_DYNAMIC_TRADE_FEE_BPS || base_fee_bps > cap_bps {
+            return None;
+        }
+        if trade_notional == 0 {
+            return Some(base_fee_bps);
+        }
+        let mut fee_bps = base_fee_bps;
+        let mut i = 0;
+        while i < 64 {
+            let fee_paid = two_sided_trade_fee_paid_cap(trade_notional, fee_bps)?;
+            let next_mark = ewma_update(
+                old_mark_e6,
+                clamped_exec_e6,
+                halflife_slots,
+                last_mark_slot,
+                now_slot,
+                fee_paid,
+                mark_min_fee,
+            );
+            let mark_move_bps = price_move_bps_ceil(old_mark_e6, next_mark)?;
+            let charged_move_bps = core::cmp::max(mark_move_bps, min_externality_bps);
+            let base_paid = two_sided_trade_fee_paid_cap(trade_notional, base_fee_bps)? as u128;
+            let mark_fee = ceil_div_u128(
+                mark_externality_notional.checked_mul(charged_move_bps as u128)?,
+                10_000,
+            )?;
+            let required = base_paid.checked_add(mark_fee)?;
+            let denom = trade_notional.checked_mul(2)?;
+            let needed = ceil_div_u128(required.checked_mul(10_000)?, denom)?;
+            let needed = u64::try_from(needed).unwrap_or(u64::MAX);
+            if needed > cap_bps {
+                return Some(cap_bps);
+            }
+            if needed > MAX_DYNAMIC_TRADE_FEE_BPS {
+                return None;
+            }
+            if needed <= fee_bps {
+                return Some(fee_bps);
+            }
+            fee_bps = needed;
+            i += 1;
+        }
+        Some(fee_bps)
+    }
+
+    /// INV-046 clamp (r3, ADAPT upstream c8cf4de8 #198 `collected_fee_supported_mark` to this
+    /// tree's taker-only fees): the mark move, in bps, that the fee actually collected above the
+    /// base pays for, at the quote's externality notional (one side: max(side OI notional, trade
+    /// notional)). Upstream supports `2 x min(each side's fee above half the base)` over the
+    /// two-sided notional, because both sides pay there; here the maker pays 0 (taker-only, N1
+    /// fallback aside), so a literal port would freeze every trade-driven mark. The taker's
+    /// collected fee above the base is what pays for the move, over the same one-side notional
+    /// the quote charged it on. A zero notional supports no move (upstream returns the quoted mark
+    /// unchanged there; this is the stricter choice).
+    pub fn collected_fee_supported_move_bps(
+        collected_quote_fee: u128,
+        base_fee_paid: u128,
+        support_notional: u128,
+    ) -> Option<u64> {
+        if support_notional == 0 {
+            return Some(0);
+        }
+        let above_base = collected_quote_fee.saturating_sub(base_fee_paid);
+        let bps = above_base.checked_mul(10_000)? / support_notional;
+        Some(u64::try_from(bps).unwrap_or(u64::MAX))
+    }
+
     /// DEPRECATED (2026-07-19 fee-collection design): tolerance constant for
     /// `fee_split_floor_ok`, which no longer has any live call sites. Retained
     /// only so that function's existing Kani proofs and unit tests keep
@@ -18970,7 +19073,7 @@ pub mod processor {
     fn collect_batch_fills(
         out: &mut Vec<FillOut>,
         requests: &[TradeRequestV16],
-        leg_ctx: &[(usize, state::AssetOracleProfileV16, u64, u128, i128, i128)],
+        leg_ctx: &[(usize, state::AssetOracleProfileV16, u64, u128, i128, i128, u64)],
     ) {
         out.reserve(requests.len());
         for (request, ctx) in requests.iter().zip(leg_ctx.iter()) {
@@ -19213,11 +19316,11 @@ pub mod processor {
             if roles.forced_close && !b_is_bound_vault_lp {
                 return Err(PercolatorError::VaultLpNotBound.into());
             }
-            let base_fee_bps = if roles.forced_close {
+            let fee_quote = if roles.forced_close {
                 // A forced close charges nothing: the closed account loses only its position.
-                0
+                HybridTradeFeeQuote::base_only(0)
             } else {
-                hybrid_trade_fee_bps_view(
+                hybrid_trade_fee_quote_view(
                     &cfg,
                     &oracle_profile,
                     &group,
@@ -19227,6 +19330,8 @@ pub mod processor {
                     fee_bps,
                 )?
             };
+            let base_fee_bps = fee_quote.fee_bps;
+            let quote_supported_move_bps = fee_quote.supported_move_bps;
             let fee_bps = base_fee_bps
                 .checked_add(lp_requested_fee_bps)
                 .ok_or(PercolatorError::EngineArithmeticOverflow)?;
@@ -19409,10 +19514,11 @@ pub mod processor {
             // below. With the channel off `base_owed = u128::MAX` and this is the legacy split.
             // F-1 (security round 3): the base-fee four-way split, the P2 LP credit and the
             // accrual into cfg / this asset's profile run in their own frame (unchanged).
-            if single_trade_accrue_fee_split_view(
+            if single_trade_accrue_route_and_mark_view(
                 &mut cfg,
                 &mut oracle_profile,
                 &mut group,
+                &mut account_a,
                 &mut account_b,
                 &SingleTradeFeeIn {
                     fee_a: outcome.fee_a,
@@ -19421,35 +19527,15 @@ pub mod processor {
                     size_abs,
                     fee_basis_price,
                     base_fee_bps,
+                    quote_supported_move_bps,
+                    exec_price,
+                    backing_domain_fee,
+                    keys: (account_a_ai.key, account_b_ai.key),
+                    asset_index: asset_index as usize,
                 },
             )? {
                 cfg_after = Some(cfg);
             }
-            // v2.2 item 2: route the asset's unrouted rent to the bound vault LP (account_b on
-            // the CPI route; either side on NoCpi) and refresh its rent N_cap snapshot.
-            vault_lp_rent_route_and_snapshot_view(
-                &mut group,
-                &mut account_b,
-                account_b_ai.key,
-                asset_index as usize,
-            )?;
-            vault_lp_rent_route_and_snapshot_view(
-                &mut group,
-                &mut account_a,
-                account_a_ai.key,
-                asset_index as usize,
-            )?;
-            update_hybrid_mark_after_trade_view(
-                &mut oracle_profile,
-                &group,
-                asset_index as usize,
-                exec_price,
-                outcome
-                    .fee_a
-                    .checked_add(outcome.fee_b)
-                    .and_then(|v| v.checked_add(backing_domain_fee))
-                    .ok_or(PercolatorError::EngineArithmeticOverflow)?,
-            )?;
             write_oracle_profile_to_view(&mut group, asset_index as usize, &oracle_profile)?;
             if asset_index == 0 && oracle_v16::profile_is_price_managed(&oracle_profile) {
                 cfg.mark_ewma_e6 = oracle_profile.mark_ewma_e6;
@@ -19746,8 +19832,10 @@ pub mod processor {
             // the cached value, so `batch_leg_fee` still runs exactly once per leg.
             // w1-s3: two trailing `i128` fields carry each leg's PRE-trade signed position on
             // both accounts (account_a's, account_b's), needed by the source-domain admission
-            // gate below without re-reading the legs a second time.
-            let mut leg_ctx: Vec<(usize, state::AssetOracleProfileV16, u64, u128, i128, i128)> =
+            // gate below without re-reading the legs a second time. INV-046 r3 clamp: the last
+            // `u64` is the leg's supported mark move (`HybridTradeFeeQuote`; kept in this heap
+            // Vec, not a second one, so the pinned batch executor's frame does not grow).
+            let mut leg_ctx: Vec<(usize, state::AssetOracleProfileV16, u64, u128, i128, i128, u64)> =
                 Vec::with_capacity(legs.len());
             // The fee this batch owes in total, reconstructed leg by leg. This is the ceiling
             // the engine's two aggregates must respect (see `batch_fee_charge_within_owed`).
@@ -19825,7 +19913,7 @@ pub mod processor {
                     .asset
                     .effective_price
                     .get();
-                let fee_bps_eff = hybrid_trade_fee_bps_view(
+                let leg_quote = hybrid_trade_fee_quote_view(
                     &cfg,
                     &oracle_profile,
                     &group,
@@ -19834,6 +19922,7 @@ pub mod processor {
                     fee_basis_price,
                     leg.fee_bps,
                 )?;
+                let fee_bps_eff = leg_quote.fee_bps;
                 requests.push(TradeRequestV16 {
                     asset_index,
                     size_q: leg.size_q,
@@ -19871,6 +19960,9 @@ pub mod processor {
                     leg.size_q,
                     roles,
                 )?;
+                // INV-046 r3 clamp: a batch leg carries no P2 request, and the post-pass refuses
+                // the batch unless the engine collected exactly the sum of these leg fees, so the
+                // quote's supported move (the leg's fee fully collected) holds.
                 leg_ctx.push((
                     asset_index,
                     oracle_profile,
@@ -19878,6 +19970,7 @@ pub mod processor {
                     fee_leg,
                     account_a_position,
                     account_b_position,
+                    leg_quote.supported_move_bps,
                 ));
             }
             ensure_trade_portfolios_current_for_requests_view(
@@ -19925,6 +20018,7 @@ pub mod processor {
                     _fee_leg,
                     account_a_position,
                     account_b_position,
+                    _supported_move_bps,
                 ) in leg_ctx.iter()
                 {
                     let request = requests
@@ -20116,6 +20210,7 @@ pub mod processor {
                 fee_leg,
                 _account_a_position,
                 _account_b_position,
+                supported_move_bps,
             ) in leg_ctx.iter_mut()
             {
                 let fee_leg = *fee_leg;
@@ -20172,6 +20267,7 @@ pub mod processor {
                     *asset_index,
                     *reported_price,
                     fee_leg,
+                    *supported_move_bps,
                 )?;
                 write_oracle_profile_to_view(&mut group, *asset_index, oracle_profile)?;
                 if *asset_index == 0 && oracle_v16::profile_is_price_managed(oracle_profile) {
@@ -20306,7 +20402,8 @@ pub mod processor {
             return Err(PercolatorError::EngineLockActive.into());
         }
         // Both owners sign `fee_bps`; a later policy update cannot increase either owner's base
-        // fee. Dynamic mark-movement fees remain derived by the shared trade path.
+        // fee. Dynamic mark-movement fees remain derived by the shared trade path, and the base
+        // plus that fee is at most the signed `fee_bps` (INV-046 finding 6, upstream 5e286a61).
         if cfg_pre.trade_fee_base_bps > fee_bps {
             return Err(PercolatorError::InvalidInstruction.into());
         }
@@ -21536,6 +21633,19 @@ pub mod processor {
             &[asset_index],
             max_market_slots,
         )?;
+        // INV-046 finding 6 (ADOPT upstream 5e286a61): min(taker's signed rate, LP's matcher cap).
+        // Departure (no upstream equivalent): the taker's signed `fee_bps` also covers the P2
+        // requested + utilisation fee charged on top of this ceiling (checked above), so that part
+        // comes out of the taker's rate first. It is 0, and this is upstream's
+        // `min(fee_bps, lp_trade_fee_cap_bps)` exactly, only when the P2 channel is off AND the
+        // N-2 growth utilisation fee is 0 (it is charged on bound-vault-LP growth opens above the
+        // kink whether or not the P2 channel is on).
+        let cpi_fee_ceiling_bps = core::cmp::min(
+            fee_bps
+                .checked_sub(requested_fee_bps)
+                .ok_or(PercolatorError::InvalidInstruction)?,
+            u64::from(lp_trade_fee_cap_bps),
+        );
         let fill = handle_trade_nocpi_zero_copy(
             program_id,
             &Pubkey::new_from_array(account_a_owner),
@@ -21551,19 +21661,12 @@ pub mod processor {
             expected_market_id,
             ret.exec_size,
             ret.exec_price_e6,
-            // ADOPT upstream 42e70c84 (#489, wrapper-only, logic-only): account_b (the
-            // unsigned CPI/matcher-routed side) never signs `fee_bps`, and the matcher
-            // ABI carries no fee approval from it. Normally that's fine — the taker-only
-            // fee design means account_b pays nothing. But the engine's N1 maker-fallback
-            // (`charge_trade_fee_taker_only_not_atomic`) shifts the charge onto account_b
-            // whenever the taker's own charge resolves to a shortfall (negative-PnL
-            // waiver or capital exhaustion) — and that fallback amount was still derived
-            // from the taker's own floor-only-bounded `fee_bps`, letting a taker structure
-            // a losing/capital-exhausted leg to shift an inflated, self-chosen fee onto
-            // the never-signing counterparty. Pin the amount routed into the fee/fallback
-            // computation to the market's own `cfg_pre.trade_fee_base_bps` instead — the
-            // one fee figure account_b implicitly consents to by registering as an LP.
-            cfg_pre.trade_fee_base_bps,
+            // The fee ceiling (INV-046 finding 6, ADOPT upstream 5e286a61; it replaces the
+            // 42e70c84 pin to the base fee, which bounded only the base and let the mark fee
+            // reach the market maximum). The fill pays the market base plus any mark-movement
+            // fee, at most the taker's signed rate and at most the cap the unsigned LP configured
+            // for its matcher (the LP can pay under the engine's N1 maker fallback).
+            cpi_fee_ceiling_bps,
             // ADOPT upstream 2d9eb5e9: account_a's (the signing taker) own declared cap --
             // separate consent from account_b's below, and from the trade-fee floor above.
             Some(backing_fee_cap_bps),
@@ -22386,10 +22489,23 @@ pub mod processor {
         // freezes non-base legs too and a hostile matcher is never invoked once the market has
         // matured stale (previously this preflight had NO staleness gate at all; staleness was
         // only caught after the CPI returned, inside handle_batch_execute_zero_copy).
-        let (mode_pre, oracle_prices, stale_matured, trade_fee_base_bps_pre, leg_mark_slots) = {
+        let (
+            mode_pre,
+            oracle_prices,
+            stale_matured,
+            trade_fee_base_bps_pre,
+            leg_mark_slots,
+            fee_bounds_ok,
+        ) = {
             let market_data = market_ai.try_borrow_data()?;
-            let (cfg_pre, mode_pre, current_slot_pre, oracle_prices, market_ids) =
-                state::read_asset_effective_prices(&market_data, &asset_indices)?;
+            let (
+                cfg_pre,
+                mode_pre,
+                current_slot_pre,
+                max_trading_fee_bps,
+                oracle_prices,
+                market_ids,
+            ) = state::read_asset_effective_prices(&market_data, &asset_indices)?;
             if legs
                 .iter()
                 .zip(market_ids.iter())
@@ -22420,12 +22536,21 @@ pub mod processor {
                         .last_good_oracle_slot,
                 );
             }
+            // INV-046 (ADOPT upstream d7e131c0 "Reject overfee batch CPI before matcher", as at
+            // upstream 5e286a61): a leg whose signed rate (or the base) is above the market's
+            // maximum is refused BEFORE the matcher CPI, whatever the LP's cap, as TradeCpi
+            // refuses fee_bps > max up front. Without it such a leg reached the untrusted matcher
+            // and, with an LP cap <= max, filled at the cap.
+            let fee_bounds_ok = legs.iter().all(|leg| {
+                core::cmp::max(leg.fee_bps, cfg_pre.trade_fee_base_bps) <= max_trading_fee_bps
+            });
             (
                 mode_pre,
                 oracle_prices,
                 stale_matured,
                 cfg_pre.trade_fee_base_bps,
                 leg_mark_slots,
+                fee_bounds_ok,
             )
         };
         if mode_pre != MarketModeV16::Live {
@@ -22433,6 +22558,9 @@ pub mod processor {
         }
         if stale_matured {
             return Err(PercolatorError::OracleStale.into());
+        }
+        if !fee_bounds_ok {
+            return Err(PercolatorError::InvalidInstruction.into());
         }
         // The taker signs each leg's fee_bps independently of the LP's matcher capability cap
         // (mirrors handle_batch_trade_nocpi's and handle_trade_cpi's guards — adopts
@@ -22695,12 +22823,11 @@ pub mod processor {
                 market_id: leg.market_id,
                 size_q: ret.exec_size,
                 exec_price: ret.exec_price_e6,
-                // ADOPT upstream 42e70c84 (wrapper-only, logic-only): as in the single-CPI
-                // route above, account_b never signs `leg.fee_bps` and the matcher ABI
-                // carries no fee approval from it — pin the amount routed into the N1
-                // maker-fallback computation to the market's own base fee instead of the
-                // taker's caller-controlled, floor-only-bounded per-leg fee.
-                fee_bps: trade_fee_base_bps_pre,
+                // As in the single CPI route: the leg's fee ceiling is the smaller of the taker's
+                // signed rate and the LP's configured cap (INV-046 finding 6, ADOPT upstream
+                // 5e286a61; replaces the 42e70c84 pin to the base fee). No fee-request channel
+                // on the batch route, so nothing is charged on top.
+                fee_bps: core::cmp::min(leg.fee_bps, u64::from(lp_trade_fee_cap_bps)),
             });
         }
 
@@ -30780,7 +30907,7 @@ pub mod processor {
         //
         // This used to read asset 0's per-asset `insurance_authority` while writing
         // `cfg.trade_fee_base_bps`, which is NOT scoped to asset 0: it is the floor
-        // in `hybrid_trade_fee_bps_view` (`base = max(caller_fee_bps, ...)`) and in
+        // in `hybrid_trade_fee_quote_view` (every route's charged base) and in
         // `handle_trade_cpi` (`fee_floor_pre`), so it applies to every asset in the
         // market. A per-asset role therefore controlled a market-wide field.
         //
@@ -49806,13 +49933,19 @@ pub mod processor {
     }
 
     /// F-1 (security round 3): inputs of `single_trade_accrue_fee_split_view`.
-    struct SingleTradeFeeIn {
+    struct SingleTradeFeeIn<'a> {
         fee_a: u128,
         fee_b: u128,
         lp_requested_fee_bps: u64,
         size_abs: u128,
         fee_basis_price: u64,
         base_fee_bps: u64,
+        // Read by `single_trade_accrue_route_and_mark_view` only (one struct, one temp).
+        quote_supported_move_bps: u64,
+        exec_price: u64,
+        backing_domain_fee: u128,
+        keys: (&'a Pubkey, &'a Pubkey),
+        asset_index: usize,
     }
 
     /// F-1 (security round 3): the single executor's base-fee four-way split, P2 LP credit and
@@ -49824,7 +49957,7 @@ pub mod processor {
         oracle_profile: &mut state::AssetOracleProfileV16,
         group: &mut state::MarketViewMutV16<'_>,
         account_b: &mut percolator::PortfolioV16ViewMut<'_>,
-        f: &SingleTradeFeeIn,
+        f: &SingleTradeFeeIn<'_>,
     ) -> Result<bool, ProgramError> {
         let base_owed = if f.lp_requested_fee_bps == 0 {
             u128::MAX
@@ -51079,39 +51212,124 @@ pub mod processor {
         ))
     }
 
-    fn hybrid_trade_fee_bps_view(
+    /// INV-046 (r3, ADOPT upstream da010842's `HybridTradeFeeQuote`, adapted): the rate a fill
+    /// pays for base + mark, and the mark move (bps) that rate pays for once collected
+    /// (`policy_v16::collected_fee_supported_move_bps`; r3 clamp, ADAPT upstream c8cf4de8 #198).
+    /// `supported_move_bps == NO_MARK_CLAMP` when the quote priced no move (the fill cannot move
+    /// the mark, or a forced close): the post-trade mark update is then unchanged. Two u64s, so
+    /// the pinned trade executors carry no more than before (SBF frame gate).
+    #[derive(Clone, Copy)]
+    struct HybridTradeFeeQuote {
+        fee_bps: u64,
+        supported_move_bps: u64,
+    }
+
+    /// No collected-fee clamp on the post-trade mark update (see `HybridTradeFeeQuote`).
+    const NO_MARK_CLAMP: u64 = u64::MAX;
+
+    impl HybridTradeFeeQuote {
+        fn base_only(fee_bps: u64) -> Self {
+            Self {
+                fee_bps,
+                supported_move_bps: NO_MARK_CLAMP,
+            }
+        }
+    }
+
+    /// INV-046 r3 clamp, single-trade route: the quote's supported move holds only if the engine
+    /// collected the whole fee this fill owed (`fee_bps_total` = quote + P2 requested/util fee).
+    /// Upstream c8cf4de8 recomputes the support from the fee each side actually paid; here a
+    /// shortfall (engine fee loss) supports NO move, the stricter choice. Out of line so the
+    /// pinned executor's frame does not grow.
+    #[inline(never)]
+    fn collected_supported_move_bps(
+        quote: HybridTradeFeeQuote,
+        size_abs: u128,
+        fee_basis_price: u64,
+        fee_bps_total: u64,
+        fee_a: u128,
+        fee_b: u128,
+    ) -> Result<u64, ProgramError> {
+        if quote.supported_move_bps == NO_MARK_CLAMP {
+            return Ok(NO_MARK_CLAMP);
+        }
+        let owed = batch_leg_fee(size_abs, fee_basis_price, fee_bps_total)?;
+        let collected = fee_a
+            .checked_add(fee_b)
+            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+        Ok(if collected >= owed {
+            quote.supported_move_bps
+        } else {
+            0
+        })
+    }
+
+    fn hybrid_trade_fee_quote_view(
         cfg: &WrapperConfigV16,
         profile: &state::AssetOracleProfileV16,
         group: &state::MarketViewMutV16<'_>,
         asset_index: usize,
         size_q_abs: u128,
         exec_price: u64,
-        caller_fee_bps: u64,
-    ) -> Result<u64, ProgramError> {
-        let base = core::cmp::max(caller_fee_bps, cfg.trade_fee_base_bps);
-        let max_trading_fee_bps = group.header.config.max_trading_fee_bps.get();
+        fee_ceiling_bps: u64,
+    ) -> Result<HybridTradeFeeQuote, ProgramError> {
+        // INV-046 (second read, finding 6; ADOPT upstream 5e286a61): every route charges the
+        // market's base fee, and the base plus any mark-movement fee is at most the rate the
+        // payer authorized: the signed `fee_bps` on the no-CPI routes, the smaller of the taker's
+        // signed rate and the LP's configured cap on the CPI routes. A fill whose mark fee would
+        // exceed that is charged the ceiling and moves the average only as far as the fee
+        // actually collected pays for (r3: ADAPT upstream 248931b0 + da010842 + c8cf4de8 #198
+        // `collected_fee_supported_mark`, for taker-only fees; `HybridTradeFeeQuote`,
+        // `collected_supported_move_bps`, `update_hybrid_mark_after_trade_view`). So signing the
+        // market max always exits (a ceiling at or above the base always fills on fee grounds).
+        // The fee is valued at the engine's effective price (every caller passes it as
+        // `exec_price`, F-TRADENOCPI-FEE).
+        // Departures from upstream 5e286a61 still inside this quote (all pre-existing in this
+        // tree; full list with effects in docs/v22-inv046-fee-ceiling.md):
+        //  - the per-slot externality floor (`min_externality_bps`) is kept; upstream 9aa74ea0
+        //    removed it and quotes the post-trade mark move. With the clamp it can only raise a
+        //    charge up to the ceiling, never refuse;
+        //  - the move is priced toward the effective price (every caller passes it as
+        //    `exec_price`); upstream prices the move toward the accepted print (097bb451) and
+        //    values only the notional at the effective price;
+        //  - the fee notional rounds down (`trade_notional_floor`); upstream rounds up
+        //    (ff709511, `trade_fee_notional_ceil`);
+        //  - existing OI is valued at the effective price; upstream at
+        //    max(effective price, EWMA) (d3e7ae1f);
+        //  - the collected-fee clamp counts the taker's fee only (taker-only fees; see
+        //    `policy_v16::collected_fee_supported_move_bps`).
+        // See docs/v22-inv046-fee-ceiling.md.
+        let base = cfg.trade_fee_base_bps;
+        let market_max_fee_bps = group.header.config.max_trading_fee_bps.get();
+        // A signed rate above the market's maximum is refused, as it always was; within it, the
+        // signed rate is the payer's ceiling and the market's maximum still binds.
+        if fee_ceiling_bps > market_max_fee_bps {
+            return Err(PercolatorError::InvalidInstruction.into());
+        }
+        let max_trading_fee_bps = fee_ceiling_bps;
         if base > max_trading_fee_bps {
             return Err(PercolatorError::InvalidInstruction.into());
         }
         if !oracle_v16::profile_is_price_managed(profile) {
-            return Ok(base);
+            return Ok(HybridTradeFeeQuote::base_only(base));
         }
         if oracle_v16::profile_is_auth_mark(profile) {
-            return Ok(base);
+            return Ok(HybridTradeFeeQuote::base_only(base));
         }
         let now_slot = authenticated_market_slot_or_fallback_view(group);
         // ADOPT upstream aac89b9e (INV-046): a print that cannot move the mark (an unmatured
         // Hybrid, or any asset in Recovery) pays no mark-externality fee.
         if !trade_updates_mark_view(profile, group, asset_index, now_slot) {
-            return Ok(base);
+            return Ok(HybridTradeFeeQuote::base_only(base));
         }
         if asset_index >= group.header.config.max_market_slots.get() as usize
             || profile.mark_ewma_e6 == 0
         {
-            return Ok(base);
+            return Ok(HybridTradeFeeQuote::base_only(base));
         }
         let asset = group.markets[asset_index].engine.asset;
         let effective_price = asset.effective_price.get();
+        // Upstream ff709511 rounds this up (trade_fee_notional_ceil); kept as floor (departure).
         let trade_notional = trade_notional_floor(size_q_abs, exec_price)?;
         let clamped_exec = oracle_v16::clamp_toward_engine_dt(
             effective_price,
@@ -51120,14 +51338,24 @@ pub mod processor {
             1,
         );
         let max_side_oi_q = core::cmp::max(asset.oi_eff_long_q.get(), asset.oi_eff_short_q.get());
+        // Upstream d3e7ae1f values OI at max(effective_price, mark_ewma_e6); kept (departure).
         let max_side_notional = risk_notional_ceil(max_side_oi_q, effective_price)?;
         let mark_externality_notional = core::cmp::max(max_side_notional, trade_notional)
             .checked_mul(2)
             .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+        // The collected-fee clamp divides by the one-side notional on the engine's ceil fee
+        // notional (the notional the engine charges on, E4), so a rounding atom never widens the
+        // supported move beyond what the quote's own notional would allow.
+        let support_notional = core::cmp::max(
+            max_side_notional,
+            risk_notional_ceil(size_q_abs, exec_price)?,
+        );
         // Per-asset dt (not group dt): the externality floor must reflect only the
         // traded asset's own staleness, matching the engine accrual envelope and
         // the crank-price clamp. Group dt would over-charge / revert a fresh
         // asset's trade when an unrelated co-asset is stale.
+        // INV-046 departure (see the head of this fn): upstream 9aa74ea0 removed this floor; here it
+        // stays. With the r3 clamp it raises the charge at most to the payer's ceiling.
         let segment_dt = core::cmp::max(1, asset_segment_dt_view(group, asset_index, now_slot)?);
         let min_externality_bps = group
             .header
@@ -51136,7 +51364,9 @@ pub mod processor {
             .get()
             .checked_mul(segment_dt)
             .ok_or(PercolatorError::EngineArithmeticOverflow)?;
-        let required = policy_v16::dynamic_fee_bps_with_externality_floor(
+        // INV-046 r3 (ADAPT upstream 248931b0 / da010842): the rate is the fixpoint quote capped
+        // at the payer's ceiling, instead of refusing a fill whose quote is above it.
+        let fee = policy_v16::dynamic_fee_bps_with_externality_floor_capped(
             base,
             profile.mark_ewma_e6,
             clamped_exec,
@@ -51147,13 +51377,22 @@ pub mod processor {
             mark_externality_notional,
             profile.mark_min_fee,
             min_externality_bps,
+            max_trading_fee_bps,
         )
         .ok_or(PercolatorError::EngineInvalidConfig)?;
-        let fee = core::cmp::max(base, required);
-        if fee > max_trading_fee_bps {
-            return Err(PercolatorError::EngineInvalidConfig.into());
-        }
-        Ok(fee)
+        let fee_bps = core::cmp::max(base, fee);
+        // The move this rate pays for once collected, on the engine's fee (ceil notional, E4).
+        let supported_move_bps = policy_v16::collected_fee_supported_move_bps(
+            batch_leg_fee(size_q_abs, exec_price, fee_bps)?,
+            batch_leg_fee(size_q_abs, exec_price, base)?,
+            support_notional,
+        )
+        .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+        Ok(HybridTradeFeeQuote {
+            fee_bps,
+            // NO_MARK_CLAMP is u64::MAX; a real support that large is no clamp either.
+            supported_move_bps: core::cmp::min(supported_move_bps, NO_MARK_CLAMP - 1),
+        })
     }
 
     // ══════════════════════════════════════════════════════════════════════
@@ -52988,12 +53227,62 @@ pub mod processor {
             .map_err(|_| V16Error::InvalidConfig)
     }
 
+    /// The single executor's tail, moved out of `handle_trade_nocpi_zero_copy` in one piece
+    /// (SBF frame gate; same statements, same order): the fee accrual
+    /// (`single_trade_accrue_fee_split_view`), the rent route to each side, the INV-046 r3 clamp
+    /// (`collected_supported_move_bps`: the mark moves at most what the collected base + mark fee
+    /// pays for) and the post-trade mark update. Returns the accrual's "cfg dirtied" flag.
+    #[inline(never)]
+    fn single_trade_accrue_route_and_mark_view(
+        cfg: &mut WrapperConfigV16,
+        oracle_profile: &mut state::AssetOracleProfileV16,
+        group: &mut state::MarketViewMutV16<'_>,
+        account_a: &mut percolator::PortfolioV16ViewMut<'_>,
+        account_b: &mut percolator::PortfolioV16ViewMut<'_>,
+        f: &SingleTradeFeeIn<'_>,
+    ) -> Result<bool, ProgramError> {
+        let dirtied = single_trade_accrue_fee_split_view(cfg, oracle_profile, group, account_b, f)?;
+        // v2.2 item 2: route the asset's unrouted rent to the bound vault LP (account_b on
+        // the CPI route; either side on NoCpi) and refresh its rent N_cap snapshot.
+        vault_lp_rent_route_and_snapshot_view(group, account_b, f.keys.1, f.asset_index)?;
+        vault_lp_rent_route_and_snapshot_view(group, account_a, f.keys.0, f.asset_index)?;
+        let supported_move_bps = collected_supported_move_bps(
+            HybridTradeFeeQuote {
+                fee_bps: 0,
+                supported_move_bps: f.quote_supported_move_bps,
+            },
+            f.size_abs,
+            f.fee_basis_price,
+            // The total rate the caller built the trade request with (quote + P2 request, checked).
+            f.base_fee_bps.wrapping_add(f.lp_requested_fee_bps),
+            f.fee_a,
+            f.fee_b,
+        )?;
+        update_hybrid_mark_after_trade_view(
+            oracle_profile,
+            group,
+            f.asset_index,
+            f.exec_price,
+            f.fee_a
+                .checked_add(f.fee_b)
+                .and_then(|v| v.checked_add(f.backing_domain_fee))
+                .ok_or(PercolatorError::EngineArithmeticOverflow)?,
+            supported_move_bps,
+        )?;
+        Ok(dirtied)
+    }
+
+    /// `supported_move_bps` (INV-046 r3 clamp, ADAPT upstream c8cf4de8 #198): the average moves at
+    /// most that many bps from its old value, the move the collected base + mark fee pays for
+    /// (`HybridTradeFeeQuote`). `NO_MARK_CLAMP` (no quote priced a move: a forced close, or a fill
+    /// whose quote returned the base without pricing a move) leaves this unchanged.
     fn update_hybrid_mark_after_trade_view(
         profile: &mut state::AssetOracleProfileV16,
         group: &state::MarketViewMutV16<'_>,
         asset_index: usize,
         exec_price: u64,
         fee_paid: u128,
+        supported_move_bps: u64,
     ) -> Result<(), ProgramError> {
         let now_slot = authenticated_market_slot_or_fallback_view(group);
         // ADOPT upstream aac89b9e (INV-046): shutdown freezes a Recovery asset's mark, so a
@@ -53027,6 +53316,13 @@ pub mod processor {
             fee_paid,
             profile.mark_min_fee,
         );
+        // INV-046 r3 (ADAPT upstream c8cf4de8 #198 `collected_fee_supported_mark`): the average
+        // moves only as far as the collected fee above the base pays for.
+        let new_mark = if supported_move_bps == NO_MARK_CLAMP {
+            new_mark
+        } else {
+            oracle_v16::clamp_toward_engine_dt(old, new_mark, supported_move_bps, 1)
+        };
         if new_mark > percolator::MAX_ORACLE_PRICE {
             return Err(PercolatorError::OracleInvalid.into());
         }
