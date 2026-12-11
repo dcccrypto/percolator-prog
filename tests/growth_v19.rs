@@ -102,6 +102,21 @@ fn base_program_path() -> PathBuf {
     p
 }
 
+/// Matcher for an Env. The v2.1-layout (deployed-wrapper) run of the legacy parity test may use
+/// GROWTH_BASE_MATCHER_SO: the deployed v2.1 wrapper does not sign InitMatcherCtx, and a matcher
+/// carrying the ctx-signs-own-init fix (upstream match 2b47512) refuses that, so the reference run
+/// needs the matcher it was deployed with. Without the variable both runs use the sibling build.
+fn matcher_program_path_for(v21_layout: bool) -> PathBuf {
+    if v21_layout {
+        if let Some(p) = std::env::var_os("GROWTH_BASE_MATCHER_SO") {
+            let p = PathBuf::from(p);
+            assert!(p.exists(), "GROWTH_BASE_MATCHER_SO not found at {p:?}");
+            return p;
+        }
+    }
+    matcher_program_path()
+}
+
 fn matcher_program_path() -> PathBuf {
     let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     path.pop();
@@ -333,7 +348,7 @@ impl Env {
         let matcher_program = Pubkey::new_from_array([0xF0; 32]);
         svm.add_program(
             matcher_program,
-            &std::fs::read(matcher_program_path()).expect("read matcher BPF"),
+            &std::fs::read(matcher_program_path_for(v21_layout)).expect("read matcher BPF"),
         );
         let payer = seeded_keypair(1);
         let admin = seeded_keypair(2);
@@ -652,7 +667,7 @@ impl Env {
     fn lp(&mut self, deposit: u128) -> Lp {
         let owner = self.signer();
         let account = self.portfolio(&owner, deposit);
-        let ctx_kp = Keypair::new();
+        let ctx_kp = self.signer(); // seeded: byte-parity runs need identical keys (one step, as self.key() was)
         let ctx = ctx_kp.pubkey();
         let delegate = matcher_delegate_key(
             &self.program_id,
@@ -912,6 +927,11 @@ impl Env {
     fn crank(&mut self, portfolio: Pubkey) -> Result<u64, String> {
         let slot = self.svm.get_sysvar::<Clock>().slot + 1;
         self.svm.warp_to_slot(slot);
+        self.crank_at(portfolio, slot)
+    }
+
+    /// PermissionlessCrank at `slot` (no warp).
+    fn crank_at(&mut self, portfolio: Pubkey, slot: u64) -> Result<u64, String> {
         let (payer, m) = (self.payer.pubkey(), self.market);
         self.send(
             ProgInstruction::PermissionlessCrank {
@@ -1736,6 +1756,12 @@ fn legacy_parity_run(so: &PathBuf, deployed_layout: bool, with_cohort: bool) -> 
         // LP and x are settled by their own trade).
         let slot = env.svm.get_sysvar::<Clock>().slot + 1;
         env.svm.warp_to_slot(slot);
+        // U3 (INV-045, upstream f6d0bc57) setup: accrue to this slot first, so the later crank
+        // (one slot on, window 1) is within one window of the push and applies it. Without it the
+        // asset is never accrued before that crank (slot_last 0, two slots behind) and the v2.2
+        // crank holds the pushed target back -- the intended INV-045 change, not a legacy-parity
+        // property. Same step in the reference run.
+        steps.push(("crank_first", env.crank_at(xp, slot)));
         let s = seq(&env);
         let eff = state::read_market(&as_v22(deployed_layout, &env, env.svm.get_account(&env.market).unwrap().data)).unwrap().1.assets[0].effective_price;
         steps.push((
