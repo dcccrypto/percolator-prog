@@ -2376,6 +2376,47 @@ fn v22_band_floor_keeps_exits_open() {
 }
 
 
+/// RC27-4 (longtail LT-1): the LT-1 exit wait gets the same floor exemption as the band rule above.
+/// Same walk to the narrow-band floor, then the asset is marked DEX-pinned (STATE POKE of the growth
+/// record's depth_source bits DEPTH_EVER | DEPTH_DEX_PINNED, i.e. SpotGate::Required: LT-1 now
+/// applies to this asset's closes). With the target still behind P_last, LT-1's lag check alone would
+/// refuse the favourable close 104 (and no spot proof is passed); at the floor it must land.
+#[test]
+fn lt1_band_floor_stuck_pinned_exit_open() {
+    const D: u64 = 50;
+    let mut env = Env::new(Cfg { slots: 1, phase4: Some(phase4(D as u16, RENT_MAX)), r_gap: 0 });
+    env.auth_mark();
+    let lp = env.lp(10_000 * USD);
+    let long = env.trader(1_000 * USD);
+    env.poke_flat_asset_price(3_300);
+    env.crank(lp.account).ok();
+    env.trade_cpi(&long.0, long.1, &lp, 20_000 * POS_SCALE as i128).expect("open long ($33)");
+    let mut stuck = false;
+    for _ in 0..400 {
+        env.warp(1);
+        env.push(1);
+        let _ = env.crank(long.1);
+        let _ = env.crank(lp.account);
+        let a = env.engine_asset();
+        if !percolator::band_rent::band_width_ok(a.effective_price, D).unwrap() && a.band_pin_since_slot != 0 {
+            stuck = true;
+            break;
+        }
+    }
+    assert!(stuck, "reached the narrow-band floor with the pin clock running");
+    let mut acct = env.svm.get_account(&env.market).unwrap();
+    let r = state::asset_growth_range(&acct.data, 0).unwrap();
+    acct.data[r.start + 44] |= percolator_prog::growth_v19::DEPTH_EVER | percolator_prog::growth_v19::DEPTH_DEX_PINNED;
+    env.svm.set_account(env.market, acct).unwrap();
+    let a = env.engine_asset();
+    assert!(a.raw_oracle_target_price < a.effective_price, "still lagged");
+    let r = env.trade_cpi(&long.0, long.1, &lp, -20_000 * POS_SCALE as i128);
+    println!("LT1 floor (pinned) exit: {r:?}");
+    assert!(r.is_ok(), "pinned asset at the band floor: favourable exit lands: {r:?}");
+    assert_eq!(env.pos(long.1), 0);
+    env.assert_conservation();
+}
+
 /// N-2 companion: at d = 100 the width floor (1,600) is below the cap law's own dead zone
 /// (4 bps/slot is under one tick below 2,500), so one accrual segment cannot move the price
 /// there; exits must stay open there too. The crank no longer freezes in the dead zone: it
