@@ -33833,19 +33833,41 @@ pub mod processor {
                 if vault_lp_v18::senior_impaired(v, c_eff) {
                     return Err(PercolatorError::VaultLpSeniorImpaired.into());
                 }
-                vault_lp_v18::senior_shares_for_deposit(
+                let shares = vault_lp_v18::senior_shares_for_deposit(
                     amount,
                     registry.total_lp_shares_outstanding,
                     c_eff,
                 )
-                .ok_or(PercolatorError::EngineInvalidConfig)?
+                .ok_or(PercolatorError::EngineInvalidConfig)?;
+                // U12 (upstream percolator-lean 33d34cd, story 12 one-share truncation): same
+                // 1 bp (+1 atom) rounding rule as insurance top-ups, at the senior price.
+                if !vault_lp_v18::lp_mint_admissible(
+                    amount,
+                    shares,
+                    registry.total_lp_shares_outstanding,
+                    c_eff,
+                ) {
+                    return Err(PercolatorError::LpVaultZeroSharesMinted.into());
+                }
+                shares
             } else {
-                percolator::lp_vault::lp_shares_for_deposit(
+                let shares = percolator::lp_vault::lp_shares_for_deposit(
                     amount,
                     registry.total_lp_shares_outstanding,
                     nav,
                 )
-                .map_err(map_v16_error)?
+                .map_err(map_v16_error)?;
+                // U12: a non-bound entry is refused when floor truncation keeps more than 1 bp
+                // (+1 atom) of it (a 1.9-share deposit used to mint 1 share and give ~47% away).
+                if !vault_lp_v18::lp_mint_admissible(
+                    amount,
+                    shares,
+                    registry.total_lp_shares_outstanding,
+                    nav,
+                ) {
+                    return Err(PercolatorError::LpVaultZeroSharesMinted.into());
+                }
+                shares
             }
         };
         // Note 1: never silently mint 0 and absorb the deposit.

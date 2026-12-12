@@ -136,6 +136,28 @@ pub fn senior_shares_for_deposit(
     mul_div_floor(amount, total_shares, senior_value)
 }
 
+/// U12 (upstream percolator-lean 33d34cd, README story 12): an Earn entry (tag 75) of `amount`
+/// atoms that mints `minted` shares against `(total_shares, price_value)` (pre-deposit) is
+/// admitted only if the shares are worth at least `amount - floor(amount / 10_000) - 1` at that
+/// price: floor truncation may keep at most 1 bp (+1 atom), the rule insurance top-ups already
+/// apply (`p4_rescue_ins::ins_mint_admissible`). Genesis (`total_shares == 0`) mints 1:1 and is
+/// governed by the dead-share floor instead. `minted == 0` is refused by the caller already.
+pub fn lp_mint_admissible(
+    amount: u128,
+    minted: u128,
+    total_shares: u128,
+    price_value: u128,
+) -> bool {
+    if total_shares == 0 || amount == 0 {
+        return true;
+    }
+    let value = match mul_div_floor(minted, price_value, total_shares) {
+        Some(v) => v,
+        None => return false,
+    };
+    amount.saturating_sub(value) <= amount / 10_000 + 1
+}
+
 /// Earn redemption payout: `floor(shares * senior / S)`. `shares > S` or `S == 0` fails closed.
 pub fn senior_atoms_for_redemption(
     shares: u128,
@@ -1038,6 +1060,25 @@ pub fn senior_capital_halt(lp_conservative_equity: u128, floor: u128) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn u12_lp_mint_admissible_bounds() {
+        // price 1e6 atoms/share (T = 2,000, value 2e9): 1.9e6 -> 1 share loses 0.9e6: refused
+        assert!(!lp_mint_admissible(1_900_000, 1, 2_000, 2_000_000_000));
+        // exact multiple: no loss
+        assert!(lp_mint_admissible(2_000_000, 2, 2_000, 2_000_000_000));
+        // 2e10 -> 20,000 shares minus < 1 share: loss < 1 bp
+        assert!(lp_mint_admissible(20_000_999_999, 20_000, 2_000, 2_000_000_000));
+        // boundary at 2,000 atoms/share (T = 1, value 2,000): x = 10,002 mints 5 shares worth
+        // 10,000, loss 2 = floor(x/1e4) + 1: admitted; x = 10,003, loss 3: refused
+        assert!(lp_mint_admissible(10_002, 5, 1, 2_000));
+        assert!(!lp_mint_admissible(10_003, 5, 1, 2_000));
+        // price ~1 atom/share: any deposit admitted (loss <= 1 atom)
+        assert!(lp_mint_admissible(12_345, 12_344, 1_000_001, 1_000_002));
+        // genesis and zero amount untouched
+        assert!(lp_mint_admissible(5, 5, 0, 0));
+        assert!(lp_mint_admissible(0, 0, 10, 10));
+    }
 
     #[test]
     fn q2_senior_floor_code() {
