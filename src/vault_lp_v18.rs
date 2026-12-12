@@ -142,6 +142,8 @@ pub fn senior_shares_for_deposit(
 /// price: floor truncation may keep at most 1 bp (+1 atom), the rule insurance top-ups already
 /// apply (`p4_rescue_ins::ins_mint_admissible`). Genesis (`total_shares == 0`) mints 1:1 and is
 /// governed by the dead-share floor instead. `minted == 0` is refused by the caller already.
+// Frame gate (audit2 413d): inlined, the two u128 mul_divs grew handle_deposit_to_lp_vault 3776 -> 3968 B.
+#[inline(never)]
 pub fn lp_mint_admissible(
     amount: u128,
     minted: u128,

@@ -16292,6 +16292,22 @@ pub mod processor {
         collect_maintenance_fee_before_value_debit_view(cfg, fee_carry, group, portfolio)
     }
 
+    /// Both trade sides, in order (a then b): one out-of-line call keeps the two fee collections'
+    /// temporaries out of the pinned trade executors' frames (frame gate, audit2 413d; the
+    /// 4760ce35 split-carry port grew handle_trade_nocpi_zero_copy 3776 -> 3840 B).
+    #[inline(never)]
+    fn collect_maintenance_fees_before_trade_pair_view(
+        cfg: &WrapperConfigV16,
+        fee_carry: &mut state::MaintenanceFeeSplitCarry<'_>,
+        group: &mut state::MarketViewMutV16<'_>,
+        account_a: &mut percolator::PortfolioV16ViewMut<'_>,
+        account_b: &mut percolator::PortfolioV16ViewMut<'_>,
+    ) -> ProgramResult {
+        collect_maintenance_fee_before_trade_view(cfg, fee_carry, group, account_a)?;
+        collect_maintenance_fee_before_trade_view(cfg, fee_carry, group, account_b)?;
+        Ok(())
+    }
+
     /// Item 7 precision floor on EVERY ConfigureAuthMark of a growth asset (security review
     /// R2-1: a "launch only" proxy was bypassable by one permissionless InitPortfolio, after which
     /// the oracle authority could re-anchor to an untrackable micro-price). Only
@@ -18921,8 +18937,7 @@ pub mod processor {
             // below, so that snapshot (and the value debit further down) reflect
             // post-fee-crystallization state; a revert here (including `EngineBStale`) is
             // acceptable on this user-initiated path -- the caller cranks first, then retries.
-            collect_maintenance_fee_before_trade_view(&cfg, &mut fee_carry, &mut group, &mut account_a)?;
-            collect_maintenance_fee_before_trade_view(&cfg, &mut fee_carry, &mut group, &mut account_b)?;
+            collect_maintenance_fees_before_trade_pair_view(&cfg, &mut fee_carry, &mut group, &mut account_a, &mut account_b)?;
             // P3 senior draw: fund an insolvent vault LP from the vault's pots before the fill.
             let vault_lp_trade = vault_lp_trade_pre_draw(
                 program_id,
@@ -19545,8 +19560,7 @@ pub mod processor {
             // immediately below for the same reason as the single-trade path; a revert here
             // (including `EngineBStale`) is acceptable on this user-initiated path -- the
             // caller cranks first, then retries.
-            collect_maintenance_fee_before_trade_view(&cfg, &mut fee_carry, &mut group, &mut account_a)?;
-            collect_maintenance_fee_before_trade_view(&cfg, &mut fee_carry, &mut group, &mut account_b)?;
+            collect_maintenance_fees_before_trade_pair_view(&cfg, &mut fee_carry, &mut group, &mut account_a, &mut account_b)?;
             // P3 senior draw: fund an insolvent vault LP from the vault's pots before the batch.
             let vault_lp_trade = vault_lp_trade_pre_draw(
                 program_id,
