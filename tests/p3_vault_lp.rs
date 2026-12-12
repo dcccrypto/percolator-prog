@@ -8656,3 +8656,80 @@ fn v22apply_95c_hybrid_mid_ramp_deposit_does_not_dilute_seniors() {
     );
     assert!(d0_mid + 2 >= d0_caught, "incumbent senior lost value: MID {d0_mid} < CAUGHT {d0_caught}");
 }
+
+// ─────────────────────────────────────────────────────────────────────────────────────────────
+// audit2/v22-apply (12 Dec 2026): exit-side twin of #95-C / U11 (audit2/upstream U11-X).
+// Hybrid bound vault, seniors d0 10,000 + Bob 2,000, junior 2,000, the vault LP short 1,900 vs a
+// trader at $1. Bob's request has matured. The Pyth feed publishes an adverse $2.50 (LP loss
+// 2,850 > junior 2,000: seniors impaired by ~850 once booked). EXIT_FIRST: Bob executes tag 77
+// before anyone cranks. CRANK_FIRST: the LP is cranked with the feed (reading staged, mark one
+// step), then Bob executes. Property: Bob's payout must not depend on whether he moved ahead of the
+// permissionless crank (EXIT_FIRST <= CRANK_FIRST + rounding); a refusal of EXIT_FIRST satisfies it.
+const V22X_ADVERSE_PX: u64 = 2_500_000;
+
+fn v22x_branch(exit_first: bool) -> (Result<u64, String>, u128) {
+    let tag = if exit_first { "EXIT_FIRST" } else { "CRANK_FIRST" };
+    let (mut env, lp, d0) = p2b_world(Params { hybrid: true, move_bps: 950, ..Params::default() }, 10_000, 2_000);
+    let bob = env.new_depositor();
+    env.earn_deposit(&bob, 2_000 * U, Some(lp.portfolio)).expect("Bob bound 75");
+    let t = env.new_trader(5_000 * U);
+    env.trade(&t, &lp, 1_000 * UQ).expect("open 1");
+    env.svm.expire_blockhash();
+    env.trade(&t, &lp, 900 * UQ).expect("open 2");
+    let shares = env.lp_shares(&bob);
+    env.earn_request(&bob, shares);
+    for _ in 0..env.cooldown {
+        env.slot += 1;
+        env.svm.warp_to_slot(env.slot);
+        env.write_feed(PRICE);
+        env.f55h_crank_logs(lp.portfolio).expect("cooldown LP crank");
+    }
+    // adverse reading published in the next slot
+    env.slot += 1;
+    env.svm.warp_to_slot(env.slot);
+    env.write_feed(V22X_ADVERSE_PX);
+    if !exit_first {
+        env.crank(t.portfolio).expect("trader crank with the feed");
+        env.f55h_crank_logs(lp.portfolio).expect("LP crank with the feed");
+        let (_, g) = env.market_state();
+        assert_eq!(g.assets[0].raw_oracle_target_price, V22X_ADVERSE_PX, "CRANK_FIRST: reading staged");
+    } else {
+        let (_, g) = env.market_state();
+        assert_ne!(g.assets[0].raw_oracle_target_price, V22X_ADVERSE_PX, "EXIT_FIRST: reading not committed");
+    }
+    env.f55h_dump(&format!("v22x {tag} before 77"), lp.portfolio);
+    let paid = env.earn_execute_nowarp(&bob, Some(lp.portfolio));
+    eprintln!("V22X[{tag}] 77 -> {paid:?} for {} paid in", 2_000 * U);
+    // catch up and book, then value the remaining senior d0
+    let errs = env.hybrid_move(V22X_ADVERSE_PX, &[t.portfolio, lp.portfolio]);
+    eprintln!("V22X[{tag}] catch-up errs {errs:?}");
+    let s3 = env.new_depositor();
+    let mut accts = env.deposit_accounts(&s3, Some(lp.portfolio));
+    let n = accts.len();
+    accts[n - 1] = AccountMeta::new(lp.portfolio, false);
+    let kp3 = s3.kp.insecure_clone();
+    let book = env.f55h_send_logs(ProgInstruction::DepositToLpVault { amount: (10 * U) as u128, domain: DOMAIN }, accts, &[&kp3]);
+    if book.is_ok() {
+        env.paid_in += (10 * U) as u128;
+    }
+    eprintln!("V22X[{tag}] booking 75 -> {book:?}");
+    env.f55h_dump(&format!("v22x {tag} after"), lp.portfolio);
+    let (c, s) = (env.vlp().senior_claim_atoms, env.registry_state().total_lp_shares_outstanding);
+    let d0_value = if s == 0 { 0 } else { env.lp_shares(&d0) * c / s };
+    eprintln!("V22X[{tag}] d0 value {d0_value} (C {c} S {s})");
+    (paid, d0_value)
+}
+
+#[test]
+fn v22apply_u11x_hybrid_bound_exit_ahead_of_uncranked_adverse_reading() {
+    let (crank_first, d0_cf) = v22x_branch(false);
+    let (exit_first, d0_ef) = v22x_branch(true);
+    eprintln!("V22X SUMMARY CRANK_FIRST {crank_first:?} d0 {d0_cf} | EXIT_FIRST {exit_first:?} d0 {d0_ef}");
+    let cf = crank_first.expect("CRANK_FIRST exit executes (impaired value)");
+    if let Ok(ef) = exit_first {
+        assert!(
+            ef <= cf + 2,
+            "exit ahead of the uncranked adverse reading paid more: EXIT_FIRST {ef} > CRANK_FIRST {cf} (remaining senior {d0_ef} vs {d0_cf})"
+        );
+    }
+}
