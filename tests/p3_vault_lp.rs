@@ -8452,3 +8452,31 @@ fn sync_lean_f55ecf6_hybrid_held_crank_then_trade_accrual_refused() {
 }
 
 mod exit_cap_accts;
+/// U12 bound path (variant of upstream percolator-lean 33d34cd story 12, one-share truncation):
+/// a bound Earn entry is priced at par against the senior claim C (`senior_shares_for_deposit`).
+/// C grows with every harvested LP fee leg while the share count only grows with deposits, so a
+/// thinly held bound vault reaches a high price per share. STATE POKE (as `poke_senior_claim`
+/// documents): C is set to 2e9 directly over 2,000 shares, standing for harvested fees; the
+/// junior covers it so the senior is not impaired. On 452e48f7 a 1,900,000-atom entry minted ONE
+/// share (worth ~1e6); expected: refused, nothing minted; an exact two-share entry is admitted.
+#[test]
+fn sync_lean_33d34cd_bound_tag75_one_share_truncation_refused() {
+    let mut env = Env::new(Params::default());
+    let lp = env.bind(1_000);
+    let admin = env.admin.insecure_clone();
+    let d1 = env.new_depositor();
+    env.earn_deposit(&d1, 2_000, Some(lp.portfolio)).expect("genesis");
+    assert_eq!(env.registry_state().total_lp_shares_outstanding, 2_000);
+    env.junior_deposit_as(&admin, lp.portfolio, 4_000_000_000).expect("junior");
+    poke_senior_claim(&mut env, 2_000_000_000);
+    let t = env.registry_state().total_lp_shares_outstanding;
+    let d2 = env.new_depositor();
+    let r = env.earn_deposit(&d2, 1_900_000, Some(lp.portfolio));
+    let minted = env.lp_shares(&d2);
+    println!("bound 1.9-share entry: {r:?} minted={minted}");
+    assert!(r.is_err(), "bound tag 75 accepted 1,900,000 atoms for {minted} share(s) of T={t}");
+    assert_eq!(minted, 0);
+    assert_eq!(env.registry_state().total_lp_shares_outstanding, t);
+    env.earn_deposit(&d2, 2_000_000, Some(lp.portfolio)).expect("exact 2 shares: no loss");
+    assert_eq!(env.lp_shares(&d2), 2);
+}
