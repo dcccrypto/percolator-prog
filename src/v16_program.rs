@@ -894,10 +894,29 @@ pub mod constants {
     /// (carried by every profile rebuild). See `insurance_auth_freeze_v22`.
     pub const P4_FLAG_INSURANCE_AUTH_FROZEN: u8 =
         crate::insurance_auth_freeze_v22::P4_FLAG_INSURANCE_AUTH_FROZEN;
+    /// U11 r3 (upstream percolator-lean f55ecf6 strict live mark): bit5 = a Hybrid crank read a
+    /// FRESH feed reading but the INV-045 hold-back kept the old target (the reading is not
+    /// staged). Set and cleared only by the crank (`crank_accrue_asset_view`): cleared when a
+    /// crank stages a fresh reading. While set, tag 75 / bound tag 112 priced from the better
+    /// lag bound refuse 85 (`require_hybrid_live_mark_view`). A trade-time zero-move accrual
+    /// never clears it, so it cannot carry `slot_last` to now at the held target and pass.
+    /// Carried by a profile rebuild (fail-closed).
+    pub const P4_FLAG_HYBRID_READING_HELD: u8 = 1 << 5;
     pub const P4_FLAGS_KNOWN_MASK: u8 = P4_FLAG_INS_UNITS_REQUIRED
         | P4_FLAG_EXIT_REQUIRES_LOSS_CURRENT
         | P4_FLAG_CREATOR_FEE_PAYEE
-        | P4_FLAG_INSURANCE_AUTH_FROZEN;
+        | P4_FLAG_INSURANCE_AUTH_FROZEN
+        | P4_FLAG_HYBRID_READING_HELD;
+    const _: () = assert!(
+        P4_FLAG_HYBRID_READING_HELD.count_ones() == 1
+            && P4_FLAG_HYBRID_READING_HELD
+                & (P4_FLAG_INS_UNITS_REQUIRED
+                    | (1 << 1)
+                    | P4_FLAG_EXIT_REQUIRES_LOSS_CURRENT
+                    | P4_FLAG_CREATOR_FEE_PAYEE
+                    | P4_FLAG_INSURANCE_AUTH_FROZEN)
+                == 0
+    );
     const _: () = assert!(
         P4_FLAG_INSURANCE_AUTH_FROZEN.count_ones() == 1
             && P4_FLAG_INSURANCE_AUTH_FROZEN
@@ -15470,7 +15489,13 @@ pub mod processor {
         // reads the feed (last_good = now) but holds the changed target back (INV-045 hold-back
         // in `crank_accrue_asset_view`) and accrues one window, so it always leaves
         // slot_last < now. Only a crank that reached `now` within one window staged the reading.
-        if profile.last_good_oracle_slot != now || slot_last != now {
+        // U11 r3: and no fresh reading held back since the last staged one. A held crank sets
+        // last_good = now; a trade-time zero-move accrual can then carry slot_last to now at the
+        // OLD target (council u11 r2), so the two slots alone do not prove the reading is staged.
+        if profile.last_good_oracle_slot != now
+            || slot_last != now
+            || state::profile_p4_flags(&profile) & crate::constants::P4_FLAG_HYBRID_READING_HELD != 0
+        {
             return Err(PercolatorError::VaultLpValuationStale.into());
         }
         Ok(())
@@ -51629,12 +51654,22 @@ pub mod processor {
             .asset
             .raw_oracle_target_price
             .get();
-        if staged_target != 0
+        let read_was_fresh = fresh_oracle_read;
+        let held = staged_target != 0
             && target != staged_target
             && !oracle_v16::profile_hybrid_soft_stale_matured(profile, now_slot)
             && asset_has_effective_open_interest_view(group, asset_index)
-            && !asset_accrual_within_one_window_view(group, asset_index, now_slot)
-        {
+            && !asset_accrual_within_one_window_view(group, asset_index, now_slot);
+        // U11 r3: record whether this Hybrid crank's fresh reading was staged or held back.
+        if oracle_v16::profile_is_hybrid(profile) {
+            let flags = &mut profile._padding0[crate::constants::PROFILE_P4_FLAGS_IDX];
+            if held && read_was_fresh {
+                *flags |= crate::constants::P4_FLAG_HYBRID_READING_HELD;
+            } else if !held && read_was_fresh {
+                *flags &= !crate::constants::P4_FLAG_HYBRID_READING_HELD;
+            }
+        }
+        if held {
             target = staged_target;
             fresh_oracle_read = false;
             // U9: an AuthMark profile keeps the pushed reading recorded. Its target must equal
