@@ -8746,3 +8746,60 @@ fn v22apply_u11x_hybrid_bound_exit_ahead_of_uncranked_adverse_reading() {
     );
     assert!(d0_ef + 2 >= d0_cf, "remaining senior lost value: EXIT_FIRST {d0_ef} < CRANK_FIRST {d0_cf}");
 }
+
+// upstream percolator-lean b0a15c8 (#113) round 2, from the Fable U11X seat (~/audit2/verify/
+// upstream-U11X.out): e140dc2e only needs SOME reading newer than the last committed one staged
+// this slot, and the exiter picks which. Keeper-stall form: the last commit is at T, 30 s pass
+// (staleness 60 s), the adverse reading exists off-chain; the exiter cranks an old-price reading
+// published at T+1 and executes 77. Before: paid at the old price (par). After: 85 (staged
+// reading older than the live-mark age bound), and the same exit bundled behind a fresh reading
+// pays no more than the crank-first value. Residual (accepted, same as upstream's pinned feed):
+// a reading inside the age bound can still be chosen.
+#[test]
+fn sync_lean_b0a15c8_hybrid_exit_with_old_chosen_reading_refused() {
+    let (cf, _) = v22x_branch(false);
+    let cf = cf.expect("CRANK_FIRST exit executes");
+    let (mut env, lp, _d0) = p2b_world(Params { hybrid: true, move_bps: 950, ..Params::default() }, 10_000, 2_000);
+    let bob = env.new_depositor();
+    env.earn_deposit(&bob, 2_000 * U, Some(lp.portfolio)).expect("Bob bound 75");
+    let t = env.new_trader(5_000 * U);
+    env.trade(&t, &lp, 1_000 * UQ).expect("open 1");
+    env.svm.expire_blockhash();
+    env.trade(&t, &lp, 900 * UQ).expect("open 2");
+    let shares = env.lp_shares(&bob);
+    env.earn_request(&bob, shares);
+    for _ in 0..env.cooldown {
+        env.slot += 1;
+        env.svm.warp_to_slot(env.slot);
+        env.write_feed(PRICE);
+        env.f55h_crank_logs(lp.portfolio).expect("cooldown LP crank");
+    }
+    env.slot += 1;
+    env.svm.warp_to_slot(env.slot);
+    // R1: old price, published one second after the last commit.
+    env.write_feed(PRICE);
+    // Keeper stall: 30 s pass; the adverse reading is public but nobody has posted/cranked it.
+    let stall_ts = env.pyth_ts + 30;
+    let mut clock = env.svm.get_sysvar::<solana_sdk::clock::Clock>();
+    clock.unix_timestamp = stall_ts;
+    env.svm.set_sysvar(&clock);
+    let c1 = env.crank(t.portfolio);
+    let c2 = env.f55h_crank_logs(lp.portfolio);
+    eprintln!("B0A1 old-reading cranks -> trader {:?} lp {:?}", c1.as_ref().map(|_| ()), c2.as_ref().map(|_| ()));
+    let (_, g) = env.market_state();
+    assert_eq!(g.assets[0].raw_oracle_target_price, PRICE, "the chosen old reading is what is committed");
+    let r = env.earn_execute_nowarp(&bob, Some(lp.portfolio));
+    eprintln!("B0A1 77 after cranking the old chosen reading -> {r:?} (crank-first value {cf})");
+    assert!(
+        matches!(&r, Err(e) if e.contains(&code(PercolatorError::VaultLpValuationStale))),
+        "exit priced on an old chosen reading must be refused 85, got {r:?} (crank-first value {cf})"
+    );
+    // Liveness control: post the fresh (adverse) reading at the stall clock, crank, exit.
+    env.pyth_ts = stall_ts - 1;
+    env.write_feed(V22X_ADVERSE_PX);
+    env.crank(t.portfolio).expect("trader crank with the fresh reading");
+    env.f55h_crank_logs(lp.portfolio).expect("LP crank with the fresh reading");
+    let paid = env.earn_execute_nowarp(&bob, Some(lp.portfolio)).expect("77 behind a fresh reading executes");
+    eprintln!("B0A1 77 behind the fresh reading -> {paid} (crank-first value {cf})");
+    assert!(paid <= cf + 2, "fresh-reading exit paid {paid} > crank-first value {cf}");
+}
