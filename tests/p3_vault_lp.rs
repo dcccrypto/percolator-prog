@@ -8698,8 +8698,21 @@ fn v22x_branch(exit_first: bool) -> (Result<u64, String>, u128) {
         assert_ne!(g.assets[0].raw_oracle_target_price, V22X_ADVERSE_PX, "EXIT_FIRST: reading not committed");
     }
     env.f55h_dump(&format!("v22x {tag} before 77"), lp.portfolio);
-    let paid = env.earn_execute_nowarp(&bob, Some(lp.portfolio));
-    eprintln!("V22X[{tag}] 77 -> {paid:?} for {} paid in", 2_000 * U);
+    let first = env.earn_execute_nowarp(&bob, Some(lp.portfolio));
+    eprintln!("V22X[{tag}] 77 -> {first:?} for {} paid in", 2_000 * U);
+    // A refusal must be the crank-first one (85), and the same exit bundled behind a crank in the
+    // same slot must then execute (liveness control).
+    let paid = match first {
+        Err(e) => {
+            assert!(e.contains(&code(PercolatorError::VaultLpValuationStale)), "{tag}: unexpected 77 refusal {e}");
+            env.crank(t.portfolio).expect("retry: trader crank with the feed");
+            env.f55h_crank_logs(lp.portfolio).expect("retry: LP crank with the feed");
+            let r = env.earn_execute_nowarp(&bob, Some(lp.portfolio));
+            eprintln!("V22X[{tag}] 77 retried after the crank -> {r:?}");
+            Ok(r.expect("77 bundled behind the crank executes"))
+        }
+        ok => ok,
+    };
     // catch up and book, then value the remaining senior d0
     let errs = env.hybrid_move(V22X_ADVERSE_PX, &[t.portfolio, lp.portfolio]);
     eprintln!("V22X[{tag}] catch-up errs {errs:?}");
@@ -8726,10 +8739,10 @@ fn v22apply_u11x_hybrid_bound_exit_ahead_of_uncranked_adverse_reading() {
     let (exit_first, d0_ef) = v22x_branch(true);
     eprintln!("V22X SUMMARY CRANK_FIRST {crank_first:?} d0 {d0_cf} | EXIT_FIRST {exit_first:?} d0 {d0_ef}");
     let cf = crank_first.expect("CRANK_FIRST exit executes (impaired value)");
-    if let Ok(ef) = exit_first {
-        assert!(
-            ef <= cf + 2,
-            "exit ahead of the uncranked adverse reading paid more: EXIT_FIRST {ef} > CRANK_FIRST {cf} (remaining senior {d0_ef} vs {d0_cf})"
-        );
-    }
+    let ef = exit_first.expect("EXIT_FIRST pays (directly or after the crank-first retry)");
+    assert!(
+        ef <= cf + 2,
+        "exit ahead of the uncranked adverse reading paid more: EXIT_FIRST {ef} > CRANK_FIRST {cf} (remaining senior {d0_ef} vs {d0_cf})"
+    );
+    assert!(d0_ef + 2 >= d0_cf, "remaining senior lost value: EXIT_FIRST {d0_ef} < CRANK_FIRST {d0_cf}");
 }
