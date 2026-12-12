@@ -902,6 +902,14 @@ pub mod constants {
     /// never clears it, so it cannot carry `slot_last` to now at the held target and pass.
     /// Carried by a profile rebuild (fail-closed).
     pub const P4_FLAG_HYBRID_READING_HELD: u8 = 1 << 5;
+    /// upstream percolator-lean b0a15c8 (#113) round 2 (Fable U11X seat): the Hybrid live-mark
+    /// gate (`require_hybrid_live_mark_view`, tags 75 / 77 / bound 112) also needs the STAGED
+    /// reading's publish time within this many seconds of the clock. The crank accepts any reading
+    /// newer than the last committed one and younger than `max_staleness_secs` (up to 24 h), and
+    /// the caller chooses which; without an age bound a holder could stage an old pre-move reading
+    /// after a keeper stall and exit (or enter) at it. Inside the bound the choice is limited to
+    /// the move over these seconds (the same oracle-latency residual as upstream's pinned feed).
+    pub const HYBRID_LIVE_MARK_MAX_AGE_SECS: i64 = 10;
     pub const P4_FLAGS_KNOWN_MASK: u8 = P4_FLAG_INS_UNITS_REQUIRED
         | P4_FLAG_EXIT_REQUIRES_LOSS_CURRENT
         | P4_FLAG_CREATOR_FEE_PAYEE
@@ -15476,7 +15484,8 @@ pub mod processor {
         if !oracle_v16::profile_is_hybrid(&profile) {
             return Ok(());
         }
-        let now = Clock::get()?.slot;
+        let clock = Clock::get()?;
+        let now = clock.slot;
         let slot_last = group
             .markets
             .get(asset_index)
@@ -15495,6 +15504,10 @@ pub mod processor {
         if profile.last_good_oracle_slot != now
             || slot_last != now
             || state::profile_p4_flags(&profile) & crate::constants::P4_FLAG_HYBRID_READING_HELD != 0
+            // b0a15c8 r2: the staged reading itself must be recent, not merely newer than the
+            // last commit (the caller picks which posted reading the crank stages).
+            || clock.unix_timestamp.saturating_sub(profile.oracle_target_publish_time)
+                > crate::constants::HYBRID_LIVE_MARK_MAX_AGE_SECS
         {
             return Err(PercolatorError::VaultLpValuationStale.into());
         }
