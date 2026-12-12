@@ -1089,3 +1089,69 @@ fn sec_91_still_moves_into_a_non_over_impaired_destination() {
 }
 
 mod exit_cap_accts;
+// ───────────── upstream percolator-lean 33d34cd variant: one-share truncation on tag 75 ─────────────
+//
+// Upstream's docs correction (33d34cd, README story 12) restates that a pool deposit which mints
+// only k shares loses up to 1/(k+1) of its value to floor truncation, and that the optional
+// `minShares` floor is the only on-chain guard. Our insurance top-ups refuse any mint that loses
+// more than 1 bp (+1 atom) to rounding (`p4_rescue_ins::ins_mint_admissible`, W-1/S-1), and tags
+// 108/112 carry `min_shares`, but tag 75 refused only `shares == 0`. The LP fee share accrues to
+// NAV with market volume, not with the vault's own size, so a thinly held vault (here the genesis
+// 1,000 dead shares + 1,000 held) reaches a high price per share without any donation path.
+
+/// Genesis 2,000 atoms (1,000 dead + 1,000 held, T = 2,000), then `fees` harvestable LP fees
+/// accrue (the same accrual shape `sec_harvestable_fees_count_toward_the_collapse_threshold`
+/// uses). Returns (env, vault, a fresh depositor).
+fn thin_vault_with_fees(fees: u128) -> (Env, Vault, Vault) {
+    let mut env = setup();
+    let v = vault(&mut env);
+    deposit(&mut env, &v, 2_000, DOMAIN);
+    assert_eq!(registry_shares(&env, &v), 2_000);
+    let mut acct = env.svm.get_account(&env.market).expect("market");
+    let (mut cfg, mut g) = state::read_market(&acct.data).expect("read market");
+    cfg.lp_fee_accrued_atoms += fees;
+    g.insurance += fees;
+    g.vault += fees;
+    state::write_market(&mut acct.data, &cfg, &g).expect("write market");
+    env.svm.set_account(env.market, acct).unwrap();
+    let bal = token_amount(&env.svm, env.vault_token);
+    let (mint, va) = (env.collateral_mint, vault_authority(&env));
+    set_token(&mut env.svm, env.vault_token, mint, va, bal + fees as u64);
+    let who = new_actor(&mut env, &v);
+    (env, v, who)
+}
+
+const THIN_FEES: u128 = 2_000_000_000; // 2,000 tokens of LP fee share on a 2,000-atom vault
+
+/// RED on 452e48f7: a 1.9-share deposit mints ONE share and silently gives ~47% of its value to
+/// the incumbents (mostly the dead supply). Expected: refused, nothing moves.
+#[test]
+fn sync_lean_33d34cd_tag75_one_share_truncation_refused() {
+    let (mut env, v, who) = thin_vault_with_fees(THIN_FEES);
+    let t = registry_shares(&env, &v);
+    let src = token_amount(&env.svm, who.source);
+    // price per share ~ (2,000 + harvestable) / 2,000 ~ 1e6 atoms
+    let amount = 1_900_000u128;
+    let r = try_deposit(&mut env, &who, amount, DOMAIN);
+    let minted = shares_of(&env, who.lp_ata);
+    assert!(
+        r.is_err(),
+        "tag 75 accepted {amount} atoms for {minted} share(s) out of T={t}: truncation loss > 1 bp"
+    );
+    assert_eq!(registry_shares(&env, &v), t, "no shares minted");
+    assert_eq!(minted, 0);
+    assert_eq!(token_amount(&env.svm, who.source), src, "no tokens moved");
+}
+
+/// Control (must pass before and after the port): the same thin vault still admits a deposit
+/// large enough that one share is under 1 bp of it, and prices it at floor(amount * T / nav).
+#[test]
+fn sync_lean_33d34cd_tag75_large_deposit_on_thin_vault_still_admitted() {
+    let (mut env, v, who) = thin_vault_with_fees(THIN_FEES);
+    let t = registry_shares(&env, &v);
+    let amount = 20_000_000_000u128; // ~20,000 shares at ~1e6 atoms/share
+    try_deposit(&mut env, &who, amount, DOMAIN).expect("1-share loss < 1 bp: admitted");
+    let minted = shares_of(&env, who.lp_ata);
+    assert!(minted >= 10_000, "minted {minted}");
+    assert_eq!(registry_shares(&env, &v), t + minted);
+}
