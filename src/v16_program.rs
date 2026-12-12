@@ -35131,6 +35131,20 @@ pub mod processor {
         // effective price whenever that is worse for the vault LP: the deficit it would
         // realise (beyond the junior's pot surplus) comes off the claim now, exactly as the
         // draw would book it (`vault_lp_senior_pricing_claim`, the booking rule).
+        // audit2/v22-apply U11-X (exit twin of upstream percolator-lean 9b5196f #95-C / f55ecf6):
+        // the worse bound reads the COMMITTED target, which on a Hybrid profile hides a published
+        // feed reading nobody has cranked, so a matured redeemer could exit at par ahead of an
+        // adverse reading and leave the loss to the remaining seniors. While the vault LP holds
+        // inventory, a Live exit on a Hybrid asset needs this slot's reading staged (the tag 75
+        // gate; bundle the crank, else 85). Flat LP: no mark exposure, no gate. Liveness: a dead
+        // feed waits for the feed or the permissionless resolve (Resolved exits are ungated).
+        if !resolved
+            && with_portfolio_header_ro(lp_ai, |h| {
+                Ok(!percolator::active_bitmap_is_empty(h.active_bitmap.map(percolator::V16PodU64::get)))
+            })?
+        {
+            require_hybrid_live_mark_view(group, cfg_nav, st.asset_index as usize)?;
+        }
         let lp_equity_worse = if resolved {
             0
         } else {
