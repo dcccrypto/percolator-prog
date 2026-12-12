@@ -853,9 +853,17 @@ fn inflating_nav_before_the_victim_costs_the_attacker_more_than_it_takes() {
     let attacker = deposit(&mut env, 1_001);
     let inflate = 1_000 * U;
     seed_earnings(&mut env, 2 * inflate); // NAV = 1,000,001,001 over S = 1,001 (LP half)
-    let victim_in = 1_000 * U;
-    let victim = deposit(&mut env, victim_in);
     let (s, nav) = (1_001u128, 1_001 + inflate);
+    // U12 (upstream percolator-lean 33d34cd story 12): a 1,000-token entry would mint 1,000
+    // shares worth 999,001,000 atoms and leave ~999,000 atoms (~0.1%, one share's price) to
+    // truncation. Tag 75 now refuses any entry that truncation shortchanges by more than 1 bp
+    // (+1 atom), so the victim is refused (Custom 41) and nothing moves ...
+    let e = try_deposit(&mut env, 1_000 * U).err().expect("0.1% truncation loss is refused");
+    assert!(e.contains("Custom(41)"), "{e}");
+    assert_eq!(reg(&env).total_lp_shares_outstanding, s);
+    // ... and an entry sized to whole shares (what a client quotes: ceil(k * nav / s)) is admitted.
+    let victim_in = (1_000 * nav).div_ceil(s);
+    let victim = deposit(&mut env, victim_in);
     let victim_shares = tok(&env.svm, victim.lp_ata) as u128;
     assert_eq!(victim_shares, victim_in * s / nav);
     assert_eq!(victim_shares, 1_000);
@@ -867,6 +875,8 @@ fn inflating_nav_before_the_victim_costs_the_attacker_more_than_it_takes() {
     // the victim's rounding loss is bounded by one share's price (~0.1% here), not its deposit
     assert!(victim_in - victim_out <= (nav + victim_in) / (s + victim_shares) + 1, "victim lost {}", victim_in - victim_out);
     assert!(victim_out * 1_000 >= victim_in * 998, "victim keeps >= 99.8%: {victim_out}");
+    // U12: whole-share entry, so the round trip loses at most the redemption floor (2 atoms)
+    assert!(victim_in - victim_out <= 2, "victim lost {}", victim_in - victim_out);
 }
 
 // ── 5. redeem rounding ───────────────────────────────────────────────────────────────────────
