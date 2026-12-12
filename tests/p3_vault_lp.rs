@@ -8051,7 +8051,7 @@ fn f55h_world() -> (Env, Lp, Trader) {
     // move_bps 950 (1,000 is refused at InitMarket): one favourable slot step of 9.5% brings an
     // equity-0 short back above 10% maintenance, so a crank re-certifies the LP instead of
     // liquidating it flat.
-    let (mut env, lp, _d) = p2b_world(Params { hybrid: true, move_bps: 950, ..Params::default() }, 10_000, 2_000);
+    let (mut env, lp, _d) = p2b_world(Params { hybrid: true, move_bps: 950, funding: U11_FUNDING.with(|c| c.get()), ..Params::default() }, 10_000, 2_000);
     let t = env.new_trader(5_000 * U);
     env.trade(&t, &lp, 1_000 * UQ).expect("open 1");
     env.svm.expire_blockhash();
@@ -8357,6 +8357,98 @@ fn sync_lean_f55ecf6_hybrid_bound_rescue_ahead_of_crank_refused() {
         "a bound rescue ahead of the crank (favourable Hybrid reading not committed) must be refused 85; \
          crank-first minted {a:?}: {b:?}"
     );
+}
+
+/// Council u11 r2 ATTACKER break attempt: reach the gate's predicate (last_good == now AND
+/// slot_last == now) WITHOUT staging the feed reading. A held crank (asset > 1 window behind,
+/// INV-045 hold-back) sets last_good = now; then a trade's zero-move accrual
+/// (`stored_mark_target_for_zero_move_accrual_view` -> committed raw target) carries slot_last to
+/// now at the OLD target. mode 0: deposit right after; mode 1: catch-up LP cranks first (honest).
+thread_local! { static U11_FUNDING: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+fn atk_branch(mode: u8) -> (Result<u128, String>, (u64, u64, u64), u64) {
+    let fu = 1_000u64; // funded config (single-slot P3 growth markets need funding > 0)
+    U11_FUNDING.with(|c| c.set(fu));
+    let (mut env, lp, t) = f55h_world();
+    U11_FUNDING.with(|c| c.set(0));
+    eprintln!("ATK[{mode}] funding cap {fu}");
+    env.slot += 8;
+    env.svm.warp_to_slot(env.slot);
+    env.write_feed(F55H_RECOVERY_PX);
+    env.svm.expire_blockhash();
+    let l = env.f55h_crank_logs(lp.portfolio);
+    eprintln!("ATK[{mode}] held crank -> {:?}", l.as_ref().map(|_| "ok"));
+    let (_, g) = env.market_state();
+    eprintln!("ATK[{mode}] after held crank: last_good {} now {} raw target {} eff {} slot_last {}",
+        u11s_profile(&env).0, env.slot, g.assets[0].raw_oracle_target_price, g.assets[0].effective_price, g.assets[0].slot_last);
+    // Held cranks until the asset is exactly one window (1 slot) behind: every one of them is
+    // more than one window behind, so INV-045 holds the reading back.
+    for i in 0..40 {
+        if env.market_state().1.assets[0].slot_last + 1 >= env.slot {
+            break;
+        }
+        env.svm.expire_blockhash();
+        let l = env.f55h_crank_logs(lp.portfolio);
+        assert!(l.is_ok(), "held crank {i}: {l:?}");
+    }
+    let (_, g) = env.market_state();
+    eprintln!("ATK[{mode}] after held cranks: last_good {} now {} raw target {} eff {} slot_last {}",
+        u11s_profile(&env).0, env.slot, g.assets[0].raw_oracle_target_price, g.assets[0].effective_price, g.assets[0].slot_last);
+    env.svm.expire_blockhash();
+    let mut tr = env.trade(&t, &lp, UQ as i128);
+    eprintln!("ATK[{mode}] trade +1 -> {tr:?}");
+    if tr.is_err() {
+        env.svm.expire_blockhash();
+        tr = env.trade(&t, &lp, -(UQ as i128));
+        eprintln!("ATK[{mode}] trade -1 -> {tr:?}");
+    }
+    let (_, g) = env.market_state();
+    eprintln!("ATK[{mode}] after trade: last_good {} now {} raw target {} eff {} slot_last {}",
+        u11s_profile(&env).0, env.slot, g.assets[0].raw_oracle_target_price, g.assets[0].effective_price, g.assets[0].slot_last);
+    if mode == 1 {
+        for i in 0..40 {
+            env.svm.expire_blockhash();
+            let l = env.f55h_crank_logs(lp.portfolio);
+            assert!(l.is_ok(), "catch-up crank {i}: {l:?}");
+            let (_, g) = env.market_state();
+            if g.assets[0].slot_last == env.slot && g.assets[0].raw_oracle_target_price == F55H_RECOVERY_PX {
+                break;
+            }
+        }
+    }
+    let (_, g) = env.market_state();
+    let st = (u11s_profile(&env).0, g.assets[0].raw_oracle_target_price, g.assets[0].slot_last);
+    eprintln!("ATK[{mode}] before 75: now {} (last_good, raw target, slot_last) {st:?} eff {} outstanding {}",
+        env.slot, g.assets[0].effective_price, env.vlp().senior_draw_outstanding_atoms);
+    let d = env.new_depositor();
+    let accts = env.deposit_accounts(&d, Some(lp.portfolio));
+    let kp = d.kp.insecure_clone();
+    let r = env
+        .f55h_send_logs(ProgInstruction::DepositToLpVault { amount: (1_000 * U) as u128, domain: DOMAIN }, accts, &[&kp])
+        .map(|_| {
+            env.paid_in += (1_000 * U) as u128;
+            env.lp_shares(&d)
+        });
+    eprintln!("ATK[{mode}] 75 -> {r:?}");
+    (r, st, env.slot)
+}
+
+/// From the council u11 r2 attacker (seats/attacker-artifacts/atk-test.patch), made fail-first:
+/// held crank(s) set last_good = now, a reducing trade's zero-move accrual carries slot_last to
+/// now at the OLD target; tag 75 must still be refused 85 (the reading was held, never staged).
+/// Honest path (catch-up cranks stage the reading) is accepted.
+#[test]
+fn sync_lean_f55ecf6_hybrid_held_crank_then_trade_accrual_refused() {
+    let (a, st_a, now_a) = atk_branch(0);
+    let (h, st_h, now_h) = atk_branch(1);
+    eprintln!("ATK SUMMARY attack {a:?} st {st_a:?} now {now_a} | honest {h:?} st {st_h:?} now {now_h}");
+    assert!(st_a.0 == now_a && st_a.2 == now_a && st_a.1 != F55H_RECOVERY_PX,
+        "vacuity: the attack reached last_good == slot_last == now with the reading not staged: {st_a:?} now {now_a}");
+    assert!(matches!(&a, Err(e) if e.starts_with("Custom(85)")),
+        "deposit after held cranks + trade-time accrual (reading not staged) must be refused 85: {a:?}");
+    assert_eq!((st_h.1, st_h.2), (F55H_RECOVERY_PX, now_h), "vacuity: honest catch-up staged the reading");
+    // The honest deposit may still be refused by the #570 entry rule (74, senior impaired at the
+    // worse price after the funded trade); it must not be refused by the live-mark gate.
+    assert!(!matches!(&h, Err(e) if e.starts_with("Custom(85)")), "honest crank-first deposit is not refused by the gate: {h:?}");
 }
 
 mod exit_cap_accts;
