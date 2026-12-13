@@ -4107,7 +4107,8 @@ struct GriefRun {
 /// g1-1 script: a new growth market, vault LP bound and funded by the junior (tag 96), NOT pinned yet,
 /// with a keeper-attested depth reading (so on the mainnet gates an unpinned asset refuses opens). An
 /// outsider tries to get in first with dust: a bond (108; the tranche is created first, as the launch
-/// bundle does), an Earn deposit (75) and a rescue (112). The junior seeds its own Earn shares. The UA
+/// bundle does), an Earn deposit (75) and a rescue (112). The junior seeds its own Earn shares. A trader
+/// tries an open with no proof on the unpinned asset. The UA
 /// then pins with the junior's LP account as the sole-holder proof, two mode-2 readings follow, and a
 /// trader tries an in-band open with the spot proof. Nothing asserted here: the callers do.
 fn g1_1_grief(label: &str) -> GriefRun {
@@ -4123,20 +4124,19 @@ fn g1_1_grief(label: &str) -> GriefRun {
     s.tick();
     s.tick();
     assert!(growth_rec(&s.env).unwrap().depth_source & growth_v19::DEPTH_EVER != 0, "setup: the asset has had depth");
-    let t0 = s.trader();
-    s.tick();
-    let q = open_q(&s.env, OPEN_USD);
-    let unpinned_open_before = code_of(&s.env.trade_with_tail(&t0, &l, q, &[]));
     let dust = 1_000_000; // $1
     let bond = code_of(&s.env.try_bond(&outsider, dust));
     let earn = code_of(&s.env.earn_deposit(&outsider, dust, lp));
     let rescue = code_of(&s.env.try_rescue(&outsider, dust));
     let outsider_shares = s.env.lp_shares(&outsider);
     let bond_shares = s.env.bond_shares_total();
-    // a fresh mark + crank of the LP (and of t0): on devnet t0's open filled, so the vault LP carries a
-    // position and a deposit needs its fresh valuation (85 VaultLpValuationStale otherwise)
-    s.tick();
     s.env.earn_deposit(&seeder, EARN, lp).expect("the junior owner seeds its own vault");
+    // an open with no proof on the still-unpinned asset (after the deposits: on devnet it fills and leaves the
+    // vault LP with a position, after which a deposit needs a fresh LP valuation, 85)
+    let t0 = s.trader();
+    s.tick();
+    let q = open_q(&s.env, OPEN_USD);
+    let unpinned_open_before = code_of(&s.env.trade_with_tail(&t0, &l, q, &[]));
     s.env.poke_pin_fee_floor();
     let p = s.pool;
     s.env.next_slot();
