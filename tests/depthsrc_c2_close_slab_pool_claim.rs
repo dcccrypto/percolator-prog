@@ -524,6 +524,15 @@ impl Harness {
         if let Some(op) = old_pool {
             accounts.push(AccountMeta::new(self.claim_pda(&op), false));
         }
+        // longtail RC27-3 (#841): tag 123 op 1 carries the market's LP-vault registry, vault-LP state
+        // and bond-tranche PDAs after [10] (uninitialised here: no vault).
+        for a in [
+            state::derive_lp_vault_registry(&self.program_id, market).0,
+            state::derive_vault_lp_state(&self.program_id, market).0,
+            state::derive_bond_tranche(&self.program_id, market).0,
+        ] {
+            accounts.push(AccountMeta::new_readonly(a, false));
+        }
         self.send(
             ProgInstruction::SetDepthSource {
                 op: constants::DEPTH_SOURCE_OP_SET,
