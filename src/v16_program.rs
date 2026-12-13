@@ -53359,17 +53359,24 @@ pub mod processor {
     }
 
     /// RC27-3 (Khubair 13 Dec 2026: exclude the shared-vault configuration on long-tail markets).
-    /// Whether asset `asset_index` has its depth pinned to a DEX pool (tag 123, `DEPTH_DEX_PINNED`;
-    /// spot gate `Required` or `Closed`). The market must be writable (every caller's is).
+    /// Whether asset `asset_index`'s LP vault is closed to outside money
+    /// (`growth_v19::longtail_vault_closed`): its depth is pinned to a DEX pool (tag 123,
+    /// `DEPTH_DEX_PINNED`), or (council rc-longtail-g1 finding 1) it is a growth asset on a build where
+    /// a growth asset cannot open without a pin (`SPOT_GATE_REQUIRED_ON_EVERY_DEPTH_ASSET`, mainnet),
+    /// pinned or not yet, so no outside money can block the pin. No growth record: open (unchanged).
+    /// The market must be writable (every caller's is).
     #[inline(never)]
-    fn asset_depth_dex_pinned(market_ai: &AccountInfo<'_>, asset_index: usize) -> Result<bool, ProgramError> {
+    fn asset_vault_closed_to_outside_money(market_ai: &AccountInfo<'_>, asset_index: usize) -> Result<bool, ProgramError> {
         let mut data = market_ai.try_borrow_mut_data()?;
         let (_cfg, group) = state::market_view_mut(&mut data)?;
         if asset_index >= group.markets.len() {
             return Ok(false);
         }
         Ok(match asset_growth_view(&group, asset_index)? {
-            Some(g) => growth_v19::depth_dex_pinned(g.depth_source),
+            Some(g) => growth_v19::longtail_vault_closed(
+                g.depth_source,
+                constants::SPOT_GATE_REQUIRED_ON_EVERY_DEPTH_ASSET,
+            ),
             None => false,
         })
     }
@@ -53391,7 +53398,8 @@ pub mod processor {
         junior_owner.is_some_and(|j| j == *holder) && holder_lp_balance as u128 >= above_floor
     }
 
-    /// RC27-3, bind side (council rc-longtail-f3): tag 94 on a DEX-pinned asset refuses
+    /// RC27-3, bind side (council rc-longtail-f3): tag 94 on a DEX-pinned asset (on mainnet builds:
+    /// any growth asset, `asset_vault_closed_to_outside_money`) refuses
     /// (`LpVaultPaused`, 32) while the vault has any Earn shares above the dead-share floor. On an
     /// unbound vault those shares are not the binder's junior money, and binding would make them the
     /// senior claim of a pinned asset's vault LP. With tags 75 / 112 closed on an unbound pinned
@@ -53403,7 +53411,7 @@ pub mod processor {
         registry: &state::LpVaultRegistryV16,
         asset_index: usize,
     ) -> ProgramResult {
-        if !asset_depth_dex_pinned(market_ai, asset_index)? {
+        if !asset_vault_closed_to_outside_money(market_ai, asset_index)? {
             return Ok(());
         }
         if registry.total_lp_shares_outstanding <= crate::constants::LP_VAULT_MINIMUM_LIQUIDITY {
@@ -53417,7 +53425,8 @@ pub mod processor {
     }
 
     /// RC27-3 (S8, shared Earn vault on a volatile pinned token; the tag-79 pause is unreachable
-    /// once StakeInitPool moves marketauth to the stake pool PDA). On a DEX-pinned asset the LP vault
+    /// once StakeInitPool moves marketauth to the stake pool PDA). On a DEX-pinned asset (on mainnet
+    /// builds: any growth asset, pinned or not yet; council rc-longtail-g1 finding 1) the LP vault
     /// is closed to outside money: tags 75 / 112 mint shares only to the vault's sole holder
     /// (`vault_sole_holder_ok`: the bound vault LP's junior owner, holding every outstanding share
     /// above the floor; the first deposit of an empty bound vault included; an unbound vault takes
@@ -53432,7 +53441,7 @@ pub mod processor {
         holder: &Pubkey,
         holder_lp_balance: u64,
     ) -> ProgramResult {
-        if !asset_depth_dex_pinned(market_ai, registry.domain as usize / 2)? {
+        if !asset_vault_closed_to_outside_money(market_ai, registry.domain as usize / 2)? {
             return Ok(());
         }
         if vault_sole_holder_ok(registry, junior_owner, &holder.to_bytes(), holder_lp_balance) {
@@ -53448,10 +53457,10 @@ pub mod processor {
     }
 
     /// RC27-3: bond deposits (tag 108) are outside money in the vault LP's capital; refused
-    /// (`LpVaultPaused`, 32) on a DEX-pinned asset.
+    /// (`LpVaultPaused`, 32) on a DEX-pinned asset (on mainnet builds: any growth asset, g1-1).
     #[inline(never)]
     fn reject_pinned_asset_bond_deposit(market_ai: &AccountInfo<'_>, asset_index: usize) -> ProgramResult {
-        if asset_depth_dex_pinned(market_ai, asset_index)? {
+        if asset_vault_closed_to_outside_money(market_ai, asset_index)? {
             solana_program::log::sol_log("rc27_3_pinned_vault_closed bond");
             return Err(PercolatorError::LpVaultPaused.into());
         }
