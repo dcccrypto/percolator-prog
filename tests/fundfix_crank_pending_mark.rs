@@ -579,6 +579,8 @@ fn fundfix_1_overcharge_dt30_crank_matches_per_slot_and_trade_path() {
         crank_to(&mut per_slot, s);
     }
     let single_calls = crank_to(&mut single, 31);
+    // ceil(lag / max_accrual_dt) is 1 here; the pending-mark stop makes it exactly 2 calls.
+    assert_eq!(single_calls, 2, "single caller must need exactly 2 cranks across the pending mark");
     // Trade-time zero-move path: a 1-lot reduce at 31 settles [1, 31] (all worlds do the same
     // reduce, so positions stay identical; in the crank worlds it accrues nothing).
     reduce(&mut per_slot, 1, par, 31);
@@ -640,6 +642,8 @@ fn fundfix_2_overcharge_dt500_single_caller_matches_stepped() {
     crank_to(&mut stepped, 2);
     crank_to(&mut stepped, 501);
     let single_calls = crank_to(&mut single, 501);
+    // ceil(lag / max_accrual_dt) is 1 here; the pending-mark stop makes it exactly 2 calls.
+    assert_eq!(single_calls, 2, "single caller must need exactly 2 cranks across the pending mark");
 
     let (a, b) = (snap(&stepped), snap(&single));
     eprintln!("T2 stepped (2 then 501): {a:?}");
@@ -692,6 +696,8 @@ fn fundfix_3_erasure_single_caller_matches_stepped() {
     crank_to(&mut stepped, 2);
     crank_to(&mut stepped, 31);
     let single_calls = crank_to(&mut single, 31);
+    // ceil(lag / max_accrual_dt) is 1 here; the pending-mark stop makes it exactly 2 calls.
+    assert_eq!(single_calls, 2, "single caller must need exactly 2 cranks across the pending mark");
 
     let (a, b) = (snap(&stepped), snap(&single));
     eprintln!("T3 stepped (2 then 31): {a:?}");
@@ -733,6 +739,8 @@ fn fundfix_4_control_r1_every_slot_two_step_single_agree() {
     crank_to(&mut two, 2);
     crank_to(&mut two, 11);
     let single_calls = crank_to(&mut single, 11);
+    // ceil(lag / max_accrual_dt) is 1 here; the pending-mark stop makes it exactly 2 calls.
+    assert_eq!(single_calls, 2, "single caller must need exactly 2 cranks across the pending mark");
 
     let (a, b, c) = (snap(&every), snap(&two), snap(&single));
     eprintln!("T4 every-slot 2..=11: {a:?}");
@@ -778,6 +786,8 @@ fn fundfix_5_push_then_crank_same_slot_matches_trade_path() {
     let mut crank_w = w.clone();
     let mut trade_w = w;
     let calls = crank_to(&mut crank_w, n);
+    // The pending mark activates AT the crank slot (not strictly inside the segment), so no stop: exactly 1 call.
+    assert_eq!(calls, 1, "push+crank in one slot must need exactly 1 crank");
     reduce(&mut crank_w, 1, eff, n);
     reduce(&mut trade_w, 1, eff, n);
 
@@ -797,4 +807,95 @@ fn fundfix_5_push_then_crank_same_slot_matches_trade_path() {
         assert_eq!(al + bo, (2 * dep) as i128, "T5 {name}: alice+bob equity not conserved");
     }
     assert_eq!(eb, ea, "T5 crank equities differ from the trade-time path");
+}
+
+// ---------------------------------------------------------------------------------------------
+// 6. Client catch-up plan: the exact call count, and why a blind "+2" is NOT safe.
+// ---------------------------------------------------------------------------------------------
+
+fn try_crank_asset0(w: &mut World, slot: u64) -> Result<(), ProgramError> {
+    set_slot(slot);
+    run_ix(
+        Instruction::PermissionlessCrank {
+            now_slot: slot,
+            observations: vec![CrankObservationHint {
+                asset_index: 0,
+                oracle_accounts: 0,
+            }],
+        },
+        &mut [&mut w.bob_owner, &mut w.market, &mut w.bob_pf],
+    )
+}
+
+/// The client-side model of the crank schedule (app self-heal.ts `catchUpCranksFor`, SDK
+/// `buildCatchUpAndRefreshIxsV22`, keeper `catchupCranksFor`): one call per `max_dt` window, and a
+/// call ends early at the first pending mark strictly inside its segment.
+fn model_calls(slot_last: u64, now: u64, dt: u64, stops: &[u64]) -> u32 {
+    let (mut slot, mut calls, mut i) = (slot_last, 0u32, 0usize);
+    while slot < now {
+        while i < stops.len() && stops[i] <= slot {
+            i += 1;
+        }
+        let end = (slot + dt).min(now);
+        slot = match stops.get(i) {
+            Some(&p) if p > slot && p < end => p,
+            _ => end,
+        };
+        calls += 1;
+    }
+    calls
+}
+
+/// A crank at `slot_last == now` is refused (EngineNonProgress, 22), so a client must not pad
+/// `ceil(lag / dt)` cranks blindly inside one transaction: the first surplus crank reverts it.
+/// The exact count comes from the model above, which matches the program for every pending-mark
+/// scenario in this file (T1/T2/T3/T4: 2 calls, T5: 1 call).
+#[test]
+fn fundfix_6_surplus_crank_is_refused_and_the_model_matches_the_program() {
+    let size_lots = 100i128;
+    let dep = 50_000_000u128;
+    let mut w = setup_world(1_000_000, 10, 50, 10_000, size_lots, dep);
+    crank_to(&mut w, 1);
+    push_auth_mark(&mut w.admin, &mut w.market, 2, 1_200_000);
+
+    assert_eq!(model_calls(1, 31, 50, &[2]), 2);
+    assert_eq!(model_calls(1, 31, 50, &[]), 1, "no pending mark: ceil(lag/dt)");
+    assert_eq!(model_calls(1, 11, 20, &[11]), 1, "mark activating AT now is not inside the segment");
+    let mut ceil_only = w.clone();
+    try_crank_asset0(&mut ceil_only, 31).unwrap();
+    assert!(slot_last(&ceil_only) < 31, "ceil(lag/dt) = 1 crank falls short across the pending mark");
+
+    let calls = crank_to(&mut w, 31);
+    assert_eq!(calls, model_calls(1, 31, 50, &[2]));
+    let before = snap(&w);
+    let err = try_crank_asset0(&mut w, 31).expect_err("a crank with nothing to accrue must be refused");
+    assert_eq!(err, ProgramError::Custom(22), "surplus crank: EngineNonProgress");
+    assert_eq!(snap(&w), before, "the refused crank changed nothing");
+}
+
+/// A second push while the first mark is still pending keeps the first boundary and re-arms a
+/// second one at promotion (`advance_funding_mark_checkpoint_view`), so a lag with two pushes
+/// costs 2 extra calls: the bound named in the doc comment on `crank_single_segment_end_slot_view`.
+#[test]
+fn fundfix_7_two_pushes_in_the_lag_cost_two_extra_calls() {
+    let size_lots = 100i128;
+    let dep = 50_000_000u128;
+    let mut w = setup_world(1_000_000, 10, 50, 10_000, size_lots, dep);
+    crank_to(&mut w, 1);
+    push_auth_mark(&mut w.admin, &mut w.market, 2, 1_200_000);
+    push_auth_mark(&mut w.admin, &mut w.market, 5, 1_100_000);
+    let s = snap(&w);
+    eprintln!("T7 after pushes @2,@5: {s:?}");
+    assert_eq!((s.pending_e6, s.pending_slot), (1_200_000, 2), "first boundary retained");
+
+    let expected = model_calls(1, 31, 50, &[2, 5]);
+    assert_eq!(expected, 3, "ceil(lag/dt) = 1, plus 2 stops");
+    let mut stepped = w.clone();
+    let calls = crank_to(&mut w, 31);
+    assert_eq!(calls, expected, "program call count must match the client model");
+
+    crank_to(&mut stepped, 2);
+    crank_to(&mut stepped, 5);
+    crank_to(&mut stepped, 31);
+    assert_same_accrual("T7 single caller vs stepped", &snap(&stepped), &snap(&w));
 }

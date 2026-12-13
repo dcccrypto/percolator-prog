@@ -16036,9 +16036,13 @@ pub mod processor {
     /// `buildCatchUpAndRefreshIxsV22`):
     /// 1. Each accrual is capped at `max_accrual_dt_slots` per instruction (the per-instruction
     ///    solvency envelope; the crank's GATE-2 stops after one capped segment and commits it).
-    ///    So send `ceil((now - slot_last) / max_accrual_dt_slots)` observe-cranks: tag 5
-    ///    `PermissionlessCrank` with an observation hint for the asset (and its oracle accounts
-    ///    for a Hybrid/external oracle), each of which returns `Ok` after committing one segment.
+    ///    So send observe-cranks: tag 5 `PermissionlessCrank` with an observation hint for the
+    ///    asset (and its oracle accounts for a Hybrid/external oracle), each of which returns
+    ///    `Ok` after committing one segment. `ceil((now - slot_last) / max_accrual_dt_slots)`
+    ///    is only the MINIMUM: a funding-bearing segment also stops at a pending funding mark
+    ///    inside it (`crank_single_segment_end_slot_view`), so up to 2 more calls can be needed
+    ///    per crank slot (the code allows 3 in theory; see that function). Plan
+    ///    `ceil(lag / max_accrual_dt_slots) + 2`, or better loop until `slot_last == now`.
     /// 2. Then, in the SAME transaction as the last observe-crank (so no slot passes between
     ///    them), the refresh / liquidation crank of the target portfolio with the same hint. A
     ///    Hybrid asset additionally needs an authenticated report IN THAT SLOT
@@ -53735,6 +53739,13 @@ pub mod processor {
     /// Returns that slot when it lies strictly inside the segment `(slot_last, slot_last +
     /// min(now - slot_last, max_accrual_dt_slots))`, else `now_slot` (unchanged behaviour).
     /// Only a funding-bearing profile is split; without funding the mark switch moves nothing.
+    ///
+    /// Catch-up count: each stop is one extra crank call on top of the `max_accrual_dt_slots`
+    /// cap, so `ceil(lag / max_accrual_dt_slots)` calls can fall short. There is one pending
+    /// slot per profile; the stop promotes it (`advance_funding_mark_checkpoint_view`) and a
+    /// mark re-pushed in the same crank slot can become pending again, so the bound is up to
+    /// 2 extra calls per crank slot (3 is reachable only by the code path, not seen in tests).
+    /// Callers must not assume `ceil(lag / dt)` cranks reach `slot_last == now`.
     fn crank_single_segment_end_slot_view(
         profile: &state::AssetOracleProfileV16,
         group: &state::MarketViewMutV16<'_>,
