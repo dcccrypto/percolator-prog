@@ -150,13 +150,16 @@ shares; tag 123 op 1 refuses (129) a vault with outside Earn or bond shares. Exi
 - **Stated residuals (not closed by the program).** (a) The junior owner can move its own LP
   shares to anyone with a plain SPL transfer (C15). (b) The junior owner can be a PDA of any
   program (written at tag 94, v16_program.rs:41411 at 7ac98e29 + #841; :41388 at 41916315),
-  which can pool outside users' money behind the sole holder through CPI 75: the same class as (a), a choice of the junior (council g1 note 4).
-  (c) Tag 111 G9 backstop. Insurance can hold outside money (not only the operator's), and G9 can move that money into a pinned single-LP vault's
-  capital (`g9_vault_eligible`, v16_program.rs:44217-44368 at 7ac98e29 + #841), up to the epoch
-  cap (`G9_EPOCH_CAP_BPS` = 2,000 bps of the base). RC27-3 only gates Earn and bond deposits (75 / 112 / 108); it does
-  not look at where insurance money goes, so a pinned vault can end up with outside money behind
-  it by this route. Not closed in this change (no program change in this lane): a stated residual
-  (council g1 note 5, g2 note 5). (d) The sole-holder read is one token account (f3-4).
+  which can pool outside users' money behind the sole holder through CPI 75: the same class as
+  (a), a choice of the junior (council g1 note 4).
+  (c) Tag 111 G9 backstop. Insurance can hold outside money (not only the operator's), and G9
+  can move that money into a pinned single-LP vault's capital (`g9_vault_eligible`,
+  v16_program.rs:44217-44368 at 7ac98e29 + #841), up to the epoch cap (`G9_EPOCH_CAP_BPS` =
+  2,000 bps of insurance gross + outstanding per ~1-day epoch). RC27-3 only gates Earn and bond
+  deposits (75 / 112 / 108); it does not look at where insurance money goes, so a pinned vault
+  can end up with outside money behind it by this route. Not closed in this change (no program
+  change in this lane): a stated residual (council g1 note 5, g2 note 5).
+  (d) The sole-holder read is one token account (f3-4).
 - **What the tests cover (council g2 note 6).** The pre-pin rule (RC27-3 from creation on every
   growth asset) is exercised only on the `devnet,test-mainnet-gates` build, where
   `SPOT_GATE_REQUIRED_ON_EVERY_DEPTH_ASSET` (v16_program.rs:741-742) is forced true. That constant
