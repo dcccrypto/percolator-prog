@@ -2838,6 +2838,37 @@ fn gate_golden_unpinned_attested_depth_note() {
 
 // ---- BatchTradeCpi (tag 67) ----
 impl Env {
+    /// math-C-7: BatchTradeCpi refuses (code 99) a leg whose asset offers the P2 fee-request channel
+    /// (ext mode V1 and `max_requested_fee_bps != 0`, which the creator bind turns on by default):
+    /// the batch executor has no LP fee credit, so tag 67 must not be a way to dodge the LP's requested
+    /// fee. A test that needs the BATCH route to reach the spot gate therefore runs on a market with the
+    /// channel off: tag 93 (upgrade authority = admin, ProgramData mock from `bind`) keeps every stored
+    /// limit and sets only `max_requested_fee_bps = 0`. Nothing else in the fixture changes.
+    fn set_fee_request_channel_off(&mut self) {
+        let stored = state::read_asset_risk_limits(&self.svm.get_account(&self.market).unwrap().data, 0).unwrap();
+        let admin = self.admin.insecure_clone();
+        let program_data =
+            Pubkey::find_program_address(&[self.pid.as_ref()], &solana_sdk::bpf_loader_upgradeable::ID).0;
+        self.send(
+            ProgInstruction::SetAssetRiskLimits {
+                asset_index: 0,
+                exec_band_bps: stored.exec_band_bps,
+                lp_exposure_k_bps: stored.lp_exposure_k_bps,
+                lp_floor_atoms: stored.lp_floor_atoms,
+                side_oi_cap_q: stored.side_oi_cap_q,
+                matcher_ext_mode: stored.matcher_ext_mode,
+                max_requested_fee_bps: 0,
+            },
+            vec![
+                AccountMeta::new(admin.pubkey(), true),
+                AccountMeta::new_readonly(program_data, false),
+                AccountMeta::new(self.market, false),
+            ],
+            &[&admin],
+        )
+        .expect("tag 93: fee-request channel off");
+    }
+
     fn batch_with_tail(&mut self, t: &Trader, lp: &Lp, size_q: i128, fee_bps: u64, extra: &[Pubkey]) -> Result<(), String> {
         let (a_id, _, a_epoch) = self.identity(t.portfolio);
         let (b_id, b_seq, b_epoch) = self.identity(lp.portfolio);
@@ -2881,6 +2912,8 @@ fn code_of(r: &Result<(), String>) -> Option<u32> {
 #[test]
 fn gate_batch_trade_cpi_open_gated_exit_allowed() {
     let mut s = scn(Kind::RaydiumColl, 1, false, "t-batch");
+    // math-C-7: the batch route needs the P2 fee-request channel off to be reachable (see helper).
+    s.env.set_fee_request_channel_off();
     let lp = lp_of(&s);
     let pool = s.pool;
     let p_last = s.env.eff_price();
