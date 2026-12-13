@@ -334,6 +334,18 @@ pub fn step_imr_bps(lp_net_abs_q: u128, cap_q: u128, base_imr_bps: u64, max_imr_
     }
 }
 
+/// flipfix round 3: the exposure the step-down prices a taker open on: the users' OI on the
+/// taker's side after the fill (the LP's worst case once the other side's exempt closes land),
+/// and |LP after| when the fill grows the LP. `max`, so with `step_imr_bps` monotone the step
+/// is never below the old `|LP after|` one.
+pub fn step_exposure_q(lp_grows: bool, lp_after_abs_q: u128, users_taker_side_q: u128) -> u128 {
+    if lp_grows && lp_after_abs_q > users_taker_side_q {
+        lp_after_abs_q
+    } else {
+        users_taker_side_q
+    }
+}
+
 /// `|pos_q| * price_e6 / pos_scale` in atoms, `None` on overflow or a zero scale.
 pub fn notional_atoms(pos_abs_q: u128, price_e6: u64, pos_scale: u128) -> Option<u128> {
     mul_div_floor(pos_abs_q, price_e6 as u128, pos_scale)
@@ -1245,6 +1257,11 @@ mod tests {
         assert_eq!(step_imr_bps(300, 1_000, 1_000, 5_000), 3_000);
         assert_eq!(step_imr_bps(900, 1_000, 1_000, 5_000), 5_000);
         assert_eq!(step_imr_bps(900, 0, 1_000, 5_000), 1_000);
+        // flipfix round 3: the priced exposure is never below |LP after| on a growing fill.
+        assert_eq!(step_exposure_q(true, 30, 10), 30);
+        assert_eq!(step_exposure_q(true, 10, 30), 30);
+        assert_eq!(step_exposure_q(false, 30, 10), 10);
+        assert_eq!(step_exposure_q(false, 0, 0), 0);
         assert!(leverage_gate_ok(300, 1_000, 3_000));
         assert!(!leverage_gate_ok(299, 1_000, 3_000));
         assert!(!leverage_gate_ok(u128::MAX, 1, 10_001));

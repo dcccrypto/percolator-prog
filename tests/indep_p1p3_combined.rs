@@ -1187,11 +1187,22 @@ fn p3_leverage_step_down_tightens_crowd_joining_opens_only() {
     w.trade_vs_lp(&big, bp, 9 * U).expect("big trader long 9 (step IMR 50% on 20M is fine)");
     let lpn = w.pos(w.lp);
     eprintln!("lp_net after crowding: {}", lpn / U);
-    // Thin side: 1M equity shorts 8 units (LP -10 -> -2, REDUCES |lp_net|): needs base 10% = 0.8M.
+    // Thin side: 1M equity shorts 8 units (LP -10 -> -2, REDUCES |lp_net|). flipfix round 3
+    // (PR #857, council flipfix-pr857-r2 veto): closes are exempt, so once the 10 longs close
+    // the LP holds this whole short side (+8 = 4x N_cap). A thin-side open is therefore priced
+    // on the users' OI on its own side (8 > N_cap 2 -> step IMR 50% = 4M > 1M): refused 78.
     let (t2, tp2) = w.trader(1_000_000);
     let r2 = w.trade_vs_lp(&t2, tp2, -8 * U);
     eprintln!("thin-side short 8 on 1.0M -> {:?}, pos {}", r2.as_ref().map_err(|e| code(e)), w.pos(tp2) / U);
-    assert!(r2.is_ok() && w.pos(tp2) == -8 * U, "thin-side (LP-reducing) trade must keep base leverage: {:?}", r2.as_ref().map_err(|e| code(e)));
+    assert_eq!(r2.as_ref().err().and_then(|e| code(e)), Some(78), "thin-side short 8 (its side 4x N_cap) on 1.0M must pay the step IMR");
+    assert_eq!(w.pos(tp2), 0, "refused thin-side open leaves no position");
+    // Control: the same thin-side short lands for a trader that posts the 50% step (6M >= 4M),
+    // so the refusal above is the step-down, not the side or the book.
+    let (t3, tp3) = w.trader(6_000_000);
+    let r3 = w.trade_vs_lp(&t3, tp3, -8 * U);
+    eprintln!("thin-side short 8 on 6.0M -> {:?}, pos {}", r3.as_ref().map_err(|e| code(e)), w.pos(tp3) / U);
+    assert!(r3.is_ok() && w.pos(tp3) == -8 * U, "thin-side short 8 with the step IMR posted must land: {:?}", r3.as_ref().map_err(|e| code(e)));
+    assert_eq!(w.pos(w.lp), lpn + 8 * U, "LP moved toward flat by the control");
 }
 
 /// §0.2 deposit price: genesis senior deposit refused while H (harvestable LP fees) > 0 on a

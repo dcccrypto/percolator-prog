@@ -1294,8 +1294,14 @@ fn stepdown_taker_flip_sequence(mut c: C4Env, use_batch: bool) {
     expect_code_pos(&c, r, PE::VaultLpLeverageStepDown, "SD2 control: direct open 0 -> +20", bp);
     assert_eq!(c.pos_q(bp), 0);
 
-    // Bob -20 moves the LP toward flat (-20 -> 0): lands.
+    // Bob -20 moves the LP toward flat (-20 -> 0). Since round 3 that open is priced on the
+    // users' short side (20 = lev_cap -> 100% of $200 > $150: 78, pinned here), so Bob opens it
+    // with the step-down off and the step-down is set again for the flips.
+    let r = c.trade(&bob, bp, -q20);
+    expect_code_pos(&c, r, PE::VaultLpLeverageStepDown, "SD2 r3: $150 thin side -20 = lev_cap", bp);
+    c.set_risk(0, 0, 0, 0).expect("99 clear step-down");
     c.trade(&bob, bp, -q20).expect("Bob -20 toward flat (LP 0)");
+    c.set_risk(q20 as u128, 10_000, 0, 0).expect("99 set step-down again");
     assert_eq!(c.pos_q(c.lp), 0);
     assert_eq!(c.pos_q(bp), -q20);
 
@@ -1318,11 +1324,11 @@ fn stepdown_taker_flip_sequence(mut c: C4Env, use_batch: bool) {
     assert_eq!(c.pos_q(bp), 0);
     c.assert_vault_conservation();
 
-    // Control (c): back to Bob -20 / LP 0, clear the step-down (tag 99 lev_cap_q 0); the
+    // Control (c): clear the step-down (tag 99 lev_cap_q 0), back to Bob -20 / LP 0; the
     // identical flip lands, so the refusals above were the step-down.
+    c.set_risk(0, 0, 0, 0).expect("99 clear step-down");
     c.trade(&bob, bp, -q20).expect("Bob -20 toward flat again");
     assert_eq!(c.pos_q(c.lp), 0);
-    c.set_risk(0, 0, 0, 0).expect("99 clear step-down");
     flip(&mut c, &bob, bp, 2 * q20).expect("SD2 (c) identical taker flip lands with no step-down");
     assert_eq!(c.pos_q(bp), q20);
     assert_eq!(c.pos_q(c.lp), -2 * q20);
@@ -1350,11 +1356,13 @@ fn r2_stepdown_taker_flip_refused() {
     {
         let mut r = C4Env::new(0, 1_000, 1_000, 500, 1_000, 4, 0, 0);
         let q20 = q_at_10(200);
-        r.set_risk(q20 as u128, 10_000, 0, 0).expect("99 set step-down");
         let (alice, ap) = r.trader(5_000);
         let (bob, bp) = r.trader(150);
         r.trade(&alice, ap, q20).expect("Alice +20");
+        // Round 3: a $150 thin side of 20 = lev_cap pays 100% under the step-down, so Bob opens
+        // it before the step-down is set (as in the main sequence).
         r.trade(&bob, bp, -q20).expect("Bob -20 (LP 0)");
+        r.set_risk(q20 as u128, 10_000, 0, 0).expect("99 set step-down");
         r.trade(&bob, bp, 2 * q20).expect("TradeCpi flip request lands as its closing part");
         assert_eq!(r.pos_q(bp), 0, "single TradeCpi clipped the taker flip to its close");
         assert_eq!(r.pos_q(r.lp), -q20, "LP only took the closing part");
@@ -1571,4 +1579,117 @@ fn r2_nongrowth_h2_cap_close_ratchet_evidence() {
     assert_eq!(c.pos_q(c.lp), -2 * cq);
     let _ = (&alice, ap);
     c.assert_vault_conservation();
+}
+
+// ---------------------------------------------------------------------------------------------
+// flipfix round 3 (council flipfix-pr857-r2 finding 1, veto): step-down 78 ratchet with no flip.
+// Closes are exempt from 78, so pricing a taker open on |LP after| alone let a thin side net the
+// book toward (or past) flat, joiners open at a low step, and the thin side's exempt close leave
+// the LP holding the whole joiners' side past lev_cap. Round 3 prices every taker open on
+// max(|LP after| when it grows, the users' OI on the taker's side after the fill).
+// ---------------------------------------------------------------------------------------------
+
+/// The council attacker's sequence (wt-flipfix857r2-attacker): Alice +10, Bob -10 thin (LP 0),
+/// Carol $70 +10 at LP 0 (old: 50% IMR on |LP| 10 = $50, lands), Bob closes (LP -20), Bob -20
+/// thin, Dave $70 +10, Bob closes -> LP -30 = 1.5x lev_cap. Now Carol's open is priced on the
+/// users' long side (20 = lev_cap -> 100% of $100 > $70): refused 78, and so is Dave's.
+fn r3_thin_side_ratchet(mut c: C4Env) {
+    let q20 = q_at_10(200); // 20 tokens = lev_cap_q
+    let q10 = q20 / 2;
+    c.set_risk(q20 as u128, 10_000, 0, 0).expect("99 set step-down (lev_cap 20, max IMR 100%)");
+    let (alice, ap) = c.trader(5_000);
+    let (bob, bp) = c.trader(5_000);
+    let (carol, cp) = c.trader(70);
+    let (dave, dp) = c.trader(70);
+    c.trade(&alice, ap, q10).expect("Alice +10 (LP -10)");
+    c.trade(&bob, bp, -q10).expect("Bob -10 thin (LP 0)");
+    assert_eq!(c.pos_q(c.lp), 0);
+    // REGRESSION 1: Carol $70 +10 at LP 0 -> -10. Users long after = 20 -> 100% of $100 > $70.
+    let r = c.trade(&carol, cp, q10);
+    expect_code_pos(&c, r, PE::VaultLpLeverageStepDown, "R3 Carol +10 at LP 0 (users long 20)", cp);
+    assert_eq!(c.pos_q(cp), 0);
+    // Bob's close lands (exempt): LP -10, only Alice's side.
+    c.trade(&bob, bp, q10).expect("R3 (a) Bob's close lands");
+    assert_eq!(c.pos_q(c.lp), -q10);
+    // Ratchet round 2: Bob -20 thin (LP -10 -> +10), Dave $70 +10 (LP +10 -> 0, toward flat).
+    c.trade(&bob, bp, -q20).expect("Bob -20 thin (LP +10)");
+    assert_eq!(c.pos_q(c.lp), q10);
+    // REGRESSION 2: Dave's open moves the LP TOWARD flat (old code: never priced, 10% IMR);
+    // users long after = 20 -> 100% of $100 > $70.
+    let r = c.trade(&dave, dp, q10);
+    expect_code_pos(&c, r, PE::VaultLpLeverageStepDown, "R3 Dave +10 toward flat (users long 20)", dp);
+    assert_eq!(c.pos_q(dp), 0);
+    c.trade(&bob, bp, q20).expect("R3 (a) Bob's close -20 -> 0 lands");
+    assert_eq!(c.pos_q(c.lp), -q10, "LP holds only Alice's +10 (within lev_cap)");
+    c.assert_vault_conservation();
+
+    // Honest controls on the fix:
+    // (b) a thin-side open whose own side stays small: Erin $70 -5 at LP -10 (users short 5 ->
+    //     25% IMR of $50 = $12.5 <= $70) lands.
+    let (erin, ep) = c.trader(70);
+    c.trade(&erin, ep, -q10 / 2).expect("R3 (b) small thin-side open lands");
+    // (c) a joiner that posts the stepped IMR: Frank $150 +10 (users long 20 -> 100% of $100).
+    let (frank, fp) = c.trader(150);
+    c.trade(&frank, fp, q10).expect("R3 (c) joiner with 100% IMR lands");
+    assert_eq!(c.pos_q(fp), q10);
+    // (a) closes are never priced: Erin and Frank close.
+    c.trade(&erin, ep, q10 / 2).expect("R3 (a) Erin's close lands");
+    c.trade(&frank, fp, -q10).expect("R3 (a) Frank's close lands");
+    assert_eq!(c.pos_q(c.lp), -q10);
+    // (d) step-down cleared: Carol's identical open lands, so the refusals above were 78.
+    c.set_risk(0, 0, 0, 0).expect("99 clear step-down");
+    c.trade(&carol, cp, q10).expect("R3 (d) Carol's identical open lands with no step-down");
+    assert_eq!(c.pos_q(cp), q10);
+    let _ = (&alice, ap);
+    c.assert_vault_conservation();
+}
+
+#[test]
+fn r3_stepdown_thin_side_ratchet_refused() {
+    r3_thin_side_ratchet(C4Env::new(0, 1_000, 1_000, 500, 1_000, 4, 0, 0));
+}
+
+#[test]
+fn r3_stepdown_thin_side_ratchet_refused_nongrowth() {
+    let c = C4Env::new_kind(false, 0, 1_000, 1_000, 500, 1_000, 4, 0, 0);
+    assert_eq!(c.growth_version(), 0, "NON-growth bound vault-LP asset");
+    r3_thin_side_ratchet(c);
+}
+
+/// Past-flat variant (no LP-growing joiner at all): a rich Bob -30 takes the LP from -10 to +20
+/// (Bob posts 100%); Carol and Dave ($70 each) open +10 TOWARD flat (old: never priced, 10% IMR);
+/// Bob closes (exempt) -> LP -30 = 1.5x lev_cap with Carol and Dave at base IMR. Now each joiner
+/// is priced on the users' long side after its fill (20, then 30): refused 78.
+fn r3_past_flat_ratchet(mut c: C4Env) {
+    let q20 = q_at_10(200);
+    let q10 = q20 / 2;
+    c.set_risk(q20 as u128, 10_000, 0, 0).expect("99 set step-down (lev_cap 20, max IMR 100%)");
+    let (alice, ap) = c.trader(5_000);
+    let (bob, bp) = c.trader(5_000);
+    let (carol, cp) = c.trader(70);
+    let (dave, dp) = c.trader(70);
+    c.trade(&alice, ap, q10).expect("Alice +10 (LP -10)");
+    c.trade(&bob, bp, -3 * q10).expect("Bob -30 (LP -10 -> +20; Bob posts 100%)");
+    assert_eq!(c.pos_q(c.lp), q20);
+    let r = c.trade(&carol, cp, q10);
+    expect_code_pos(&c, r, PE::VaultLpLeverageStepDown, "R3 past-flat Carol +10 (LP +20 -> +10)", cp);
+    let r = c.trade(&dave, dp, q10);
+    expect_code_pos(&c, r, PE::VaultLpLeverageStepDown, "R3 past-flat Dave +10 (LP +20 -> +10)", dp);
+    c.trade(&bob, bp, 3 * q10).expect("R3 past-flat: Bob's close lands");
+    assert_eq!(c.pos_q(c.lp), -q10, "LP holds only Alice's +10");
+    assert_eq!((c.pos_q(cp), c.pos_q(dp)), (0, 0));
+    let _ = (&alice, ap);
+    c.assert_vault_conservation();
+}
+
+#[test]
+fn r3_stepdown_past_flat_ratchet_refused() {
+    r3_past_flat_ratchet(C4Env::new(0, 1_000, 1_000, 500, 1_000, 4, 0, 0));
+}
+
+#[test]
+fn r3_stepdown_past_flat_ratchet_refused_nongrowth() {
+    let c = C4Env::new_kind(false, 0, 1_000, 1_000, 500, 1_000, 4, 0, 0);
+    assert_eq!(c.growth_version(), 0, "NON-growth bound vault-LP asset");
+    r3_past_flat_ratchet(c);
 }

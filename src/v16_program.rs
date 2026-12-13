@@ -22254,7 +22254,15 @@ pub mod processor {
                     vault_lp_users_side_cap_check(&group, idx, lp_after, lp_equity, lev, price)?;
                 }
             }
-            if rec.lev_cap_q != 0 && lp_grows {
+            // flipfix round 3: every taker open is priced, not only one that grows the LP, and
+            // on max(|LP after| when it grows, the users' OI on the taker's side after the
+            // fill). Closes are exempt, so |LP| alone ratcheted with no flip: a thin side
+            // opens toward (or past) flat, joiners open at a low step, the thin side closes
+            // and leaves the LP holding the whole joiners' side. That side is the LP's
+            // worst-case exposure to the taker's side (the bound vault LP is every user's
+            // counterparty), the D / N-1 measure. Tighten-only: the step is monotone in the
+            // exposure and a close or reduce is never priced.
+            if rec.lev_cap_q != 0 {
                 let taker_after = if growth_asset {
                     effective_signed_position_for_asset_view(&group, &a, idx)?
                 } else {
@@ -22264,8 +22272,16 @@ pub mod processor {
                 // part faces the LP like a direct open); |taker_after| > |taker_before| alone
                 // let an equal or smaller flip skip the step-down.
                 if growth_v19::taker_risk_increasing(taker_before, taker_after) {
+                    let exposure = vault_lp_step_exposure_view(
+                        &group,
+                        idx,
+                        lp_grows,
+                        lp_after,
+                        rec.lp_net_q,
+                        taker_after,
+                    )?;
                     let imr = vault_lp_v18::step_imr_bps(
-                        lp_after.unsigned_abs(),
+                        exposure,
                         rec.lev_cap_q,
                         base_imr,
                         rec.lev_max_imr_bps,
@@ -22293,6 +22309,27 @@ pub mod processor {
             write_asset_vault_lp_to_view(&mut group, idx, &rec)?;
         }
         Ok(())
+    }
+
+    /// flipfix round 3: the step-down exposure for a taker open (`taker_after_q` nonzero):
+    /// max(|LP after| if the fill grows the LP, the users' ADL-effective OI on the taker's side).
+    #[inline(never)]
+    fn vault_lp_step_exposure_view(
+        group: &state::MarketViewMutV16<'_>,
+        idx: usize,
+        lp_grows: bool,
+        lp_after_q: i128,
+        lp_eff_after_q: i128,
+        taker_after_q: i128,
+    ) -> Result<u128, ProgramError> {
+        let (oi_long, oi_short) = side_oi_snapshot_view(group, idx)?;
+        let taker_long = taker_after_q > 0;
+        let users = growth_v19::users_side_oi_q(
+            if taker_long { oi_long } else { oi_short },
+            lp_eff_after_q,
+            taker_long,
+        );
+        Ok(vault_lp_v18::step_exposure_q(lp_grows, lp_after_q.unsigned_abs(), users))
     }
 
     /// cover-C-4 D: users' ADL-effective OI on the side opposite the vault LP's post-fill
