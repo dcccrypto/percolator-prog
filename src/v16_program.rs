@@ -41218,6 +41218,8 @@ pub mod processor {
             return Err(PercolatorError::VaultLpMatcherNotApproved.into());
         }
         let asset_index = registry.domain as usize / 2;
+        // RC27-3: no bind of a pinned asset's vault that already holds Earn shares.
+        reject_bind_of_pinned_vault_with_shares(market_ai, &registry, asset_index)?;
         // F14-Q2: single-ASSET markets only (the terminal residual is market-wide and is
         // credited to this one vault): exactly one configured asset slot. A second asset can
         // never be activated afterwards (handle_update_asset_lifecycle refuses it).
@@ -53213,8 +53215,10 @@ pub mod processor {
     }
 
     /// RC27-3: whether `holder` (owner of a token account with `holder_lp_balance` LP shares) is the
-    /// vault's only possible holder: it holds every share above the dead-share floor and, on a bound
-    /// vault, it is the vault LP's junior owner (the seeding LP, the stayer of last resort).
+    /// vault's only possible holder: the vault LP is bound, `holder` is its junior owner (the seeding
+    /// LP, the stayer of last resort) and it holds every share above the dead-share floor. An UNBOUND
+    /// vault has no sole holder (council rc-longtail-f3: a first depositor there becomes outside money
+    /// once marketauth binds with tag 94), so on a pinned asset it takes no deposit at all.
     fn vault_sole_holder_ok(
         registry: &state::LpVaultRegistryV16,
         junior_owner: Option<[u8; 32]>,
@@ -53224,14 +53228,40 @@ pub mod processor {
         let above_floor = registry
             .total_lp_shares_outstanding
             .saturating_sub(crate::constants::LP_VAULT_MINIMUM_LIQUIDITY);
-        junior_owner.map_or(true, |j| j == *holder) && holder_lp_balance as u128 >= above_floor
+        junior_owner.is_some_and(|j| j == *holder) && holder_lp_balance as u128 >= above_floor
+    }
+
+    /// RC27-3, bind side (council rc-longtail-f3): tag 94 on a DEX-pinned asset refuses
+    /// (`LpVaultPaused`, 32) while the vault has any Earn shares above the dead-share floor. On an
+    /// unbound vault those shares are not the binder's junior money, and binding would make them the
+    /// senior claim of a pinned asset's vault LP. With tags 75 / 112 closed on an unbound pinned
+    /// vault and tag 123 refusing to pin an unbound vault with shares, this state is unreachable;
+    /// the check keeps the bind safe on its own.
+    #[inline(never)]
+    fn reject_bind_of_pinned_vault_with_shares(
+        market_ai: &AccountInfo<'_>,
+        registry: &state::LpVaultRegistryV16,
+        asset_index: usize,
+    ) -> ProgramResult {
+        if !asset_depth_dex_pinned(market_ai, asset_index)? {
+            return Ok(());
+        }
+        if registry.total_lp_shares_outstanding <= crate::constants::LP_VAULT_MINIMUM_LIQUIDITY {
+            return Ok(());
+        }
+        solana_program::log::sol_log(&alloc::format!(
+            "rc27_3_bind_refused outstanding={}",
+            registry.total_lp_shares_outstanding
+        ));
+        Err(PercolatorError::LpVaultPaused.into())
     }
 
     /// RC27-3 (S8, shared Earn vault on a volatile pinned token; the tag-79 pause is unreachable
     /// once StakeInitPool moves marketauth to the stake pool PDA). On a DEX-pinned asset the LP vault
     /// is closed to outside money: tags 75 / 112 mint shares only to the vault's sole holder
     /// (`vault_sole_holder_ok`: the bound vault LP's junior owner, holding every outstanding share
-    /// above the floor; the first deposit of an empty vault included). Anyone else gets
+    /// above the floor; the first deposit of an empty bound vault included; an unbound vault takes
+    /// none). Anyone else gets
     /// `LpVaultPaused` (32), what a tag-79 pause after seeding gave. Exits (76 / 77 / 81) are never
     /// gated. Unpinned assets: unchanged.
     #[inline(never)]

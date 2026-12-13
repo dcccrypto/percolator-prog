@@ -3414,3 +3414,403 @@ fn rc27_3_pin_refused_on_unbound_vault_with_shares() {
         env.next_slot();
     }
 }
+
+// =====================================================================================================
+// RC27-3 round f3 (council rc-longtail-f3 finding 1, attacker + risk veto): pin BEFORE bind. An empty,
+// UNBOUND vault could be pinned (tag 123), any outsider could then make the first tag-75 deposit, and
+// marketauth's tag-94 bind turned that money into the senior claim of a pinned asset's vault LP. Fix: an
+// unbound vault has no sole holder, so tags 75 / 112 refuse every deposit on an unbound pinned vault, and
+// tag 94 refuses (32) on a pinned asset while the vault has Earn shares above the floor.
+// =====================================================================================================
+
+/// Pinnable growth market with an empty, UNBOUND vault (the order the f3 seat PoCs used).
+fn rc27_3_unbound_world() -> (Env, Pool) {
+    let mut env = Env::new(growth_params());
+    let admin = env.admin.insecure_clone();
+    let a = admin.pubkey();
+    env.set_program_data_authority(&a);
+    env.set_ts(TS0);
+    let p_last = env.eff_price();
+    let pool = env.new_pool(Kind::RaydiumColl, 1, p_last);
+    env.poke_pin_fee_floor();
+    assert_eq!(env.registry_state().total_lp_shares_outstanding, 0, "setup: empty unbound vault");
+    (env, pool)
+}
+
+impl Env {
+    /// Tag 94 (bind + auto-pin matcher) by the admin (marketauth), as `bind`, returning the refusal.
+    fn try_bind(&mut self, floor_bps: u16) -> Result<Lp, String> {
+        let admin = self.admin.insecure_clone();
+        let m = self.matcher;
+        let r = self.init_vault_lp_full(&admin, floor_bps, m, &[]);
+        let a = admin.pubkey();
+        self.set_program_data_authority(&a);
+        r
+    }
+
+    fn vault_bound(&self) -> bool {
+        state::registry_vault_lp_bound(&self.registry_state()).unwrap()
+    }
+
+    fn dex_pinned(&self) -> bool {
+        growth_rec(self).is_some_and(|g| percolator_prog::growth_v19::depth_dex_pinned(g.depth_source))
+    }
+
+    /// Tag 123 op 0 (clear the pin; `[5]` the pinned pool's claim PDA).
+    fn unpin(&mut self, p: &Pool) -> Result<(), String> {
+        let admin = self.admin.insecure_clone();
+        let program_data =
+            Pubkey::find_program_address(&[self.pid.as_ref()], &solana_sdk::bpf_loader_upgradeable::ID).0;
+        let claim = state::derive_pool_claim(&self.pid, &p.pool.to_bytes()).0;
+        let accounts = vec![
+            AccountMeta::new(admin.pubkey(), true),
+            AccountMeta::new_readonly(program_data, false),
+            AccountMeta::new(self.market, false),
+            AccountMeta::new(self.pda(), false),
+            AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
+            AccountMeta::new(claim, false),
+        ];
+        self.send(ProgInstruction::SetDepthSource { op: 0, asset_index: 0, market_id: 1 }, accounts, &[&admin])
+    }
+
+    /// Tag 76 request (non-panicking `earn_request`).
+    fn try_earn_request(&mut self, d: &Depositor, shares: u128) -> Result<(), String> {
+        let kp = d.kp.insecure_clone();
+        self.send(
+            ProgInstruction::RequestRedeemLpSharesV22 { shares, min_payout_atoms: 1, keeper_ok: 0 },
+            vec![
+                AccountMeta::new(d.kp.pubkey(), true),
+                AccountMeta::new(self.registry, false),
+                AccountMeta::new(self.lp_mint, false),
+                AccountMeta::new(d.lp_ata, false),
+                AccountMeta::new(self.escrow, false),
+                AccountMeta::new(d.redemption, false),
+                AccountMeta::new_readonly(spl_token::ID, false),
+                AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
+            ],
+            &[&kp],
+        )
+    }
+
+    /// SPL transfer of `amount` LP shares from `from` to `to`'s LP token account (the C9 residual: the
+    /// program cannot see token transfers).
+    fn transfer_lp(&mut self, from: &Depositor, to: &Depositor, amount: u64) -> Result<(), String> {
+        let ix = spl_token::instruction::transfer(&spl_token::ID, &from.lp_ata, &to.lp_ata, &from.kp.pubkey(), &[], amount)
+            .unwrap();
+        self.svm.expire_blockhash();
+        let tx = Transaction::new_signed_with_payer(
+            &[ix],
+            Some(&self.payer.pubkey()),
+            &[&self.payer, &from.kp],
+            self.svm.latest_blockhash(),
+        );
+        self.svm.send_transaction(tx).map(|_| ()).map_err(|e| format!("{e:?}"))
+    }
+
+    /// Tag 112 rescue by `d`; bound tail only when the vault LP is bound.
+    fn try_rescue(&mut self, d: &Depositor, amount: u64) -> Result<(), String> {
+        let tail = if self.vault_bound() { Some(Pubkey::new_from_array(self.vlp().lp_portfolio)) } else { None };
+        let mut accts = self.deposit_accounts(d, tail);
+        accts.truncate(13);
+        let kp = d.kp.insecure_clone();
+        self.send(ProgInstruction::RescueDeposit { tranche: 0, amount, min_shares: 1 }, accts, &[&kp])
+    }
+
+    fn bond_tranche_key(&self) -> Pubkey {
+        state::derive_bond_tranche(&self.pid, &self.market).0
+    }
+
+    fn bond_shares_total(&self) -> u128 {
+        match self.svm.get_account(&self.bond_tranche_key()) {
+            Some(a) if !a.data.is_empty() && a.owner == self.pid => {
+                let mut d = a.data.clone();
+                let full = state::bond_tranche_account_len();
+                if d.len() < full {
+                    d.resize(full, 0);
+                }
+                state::read_bond_tranche(&d).unwrap().b_shares_total
+            }
+            _ => 0,
+        }
+    }
+
+    /// Tag 107 (once, by the admin) then tag 108 by `d` (its own bond position PDA); bound vault only.
+    fn try_bond(&mut self, d: &Depositor, amount: u64) -> Result<(), String> {
+        if !self.vault_bound() {
+            return Err("unbound: no tranche".into());
+        }
+        let tranche = self.bond_tranche_key();
+        let ext = state::derive_vault_lp_ext(&self.pid, &self.market).0;
+        let pd = Pubkey::find_program_address(&[self.pid.as_ref()], &solana_sdk::bpf_loader_upgradeable::ID).0;
+        if self.svm.get_account(&tranche).is_none_or(|a| a.data.is_empty()) {
+            let admin = self.admin.insecure_clone();
+            let payer = self.payer.pubkey();
+            self.send(
+                ProgInstruction::InitBondTranche { coupon_bps: 800, util_bonus_bps: 0, cooldown_slots: 9_000, cap_bps: 5_000 },
+                vec![
+                    AccountMeta::new_readonly(admin.pubkey(), true),
+                    AccountMeta::new_readonly(self.market, false),
+                    AccountMeta::new(self.registry, false),
+                    AccountMeta::new_readonly(self.vault_lp, false),
+                    AccountMeta::new(ext, false),
+                    AccountMeta::new(tranche, false),
+                    AccountMeta::new(payer, true),
+                    AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
+                    AccountMeta::new_readonly(pd, false),
+                ],
+                &[&admin],
+            )?;
+        }
+        let lp = Pubkey::new_from_array(self.vlp().lp_portfolio);
+        let position = state::derive_bond_position(&self.pid, &self.market, &d.kp.pubkey()).0;
+        let kp = d.kp.insecure_clone();
+        self.send(
+            ProgInstruction::BondDeposit { amount, min_shares: 1 },
+            vec![
+                AccountMeta::new(d.kp.pubkey(), true),
+                AccountMeta::new(self.market, false),
+                AccountMeta::new_readonly(self.registry, false),
+                AccountMeta::new(self.vault_lp, false),
+                AccountMeta::new(lp, false),
+                AccountMeta::new(self.ledger, false),
+                AccountMeta::new(self.sibling, false),
+                AccountMeta::new(tranche, false),
+                AccountMeta::new(position, false),
+                AccountMeta::new(d.source, false),
+                AccountMeta::new(self.vault_token, false),
+                AccountMeta::new_readonly(spl_token::ID, false),
+                AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
+                AccountMeta::new(ext, false),
+                AccountMeta::new(state::derive_lev_guard(&self.pid, &self.market).0, false),
+            ],
+            &[&kp],
+        )
+    }
+}
+
+/// f3 finding 1, the seat PoC as a fail-first test: pin an empty UNBOUND vault, then an outsider tries
+/// to be its first Earn depositor (refused 32), and so does marketauth before binding (an unbound vault
+/// has no sole holder). Positive path: the pinned empty vault is still bound by marketauth (tag 94) and
+/// seeded / topped up by the junior owner; outsiders stay refused. RED on 30542b14: the outsider's
+/// deposit fills (999,999,000 shares) and the bind then makes it the senior claim.
+#[test]
+fn rc27_3_f3_pin_before_bind_outsider_refused() {
+    println!("RC27-3 f3 .so under test: {}", program_path().display());
+    let (mut env, pool) = rc27_3_unbound_world();
+    let admin = env.admin.insecure_clone();
+    env.pin_with(&pool, &[]).expect("step 1: pin of the empty unbound vault lands");
+    assert!(env.dex_pinned(), "asset 0 is DEX-pinned");
+    let outsider = env.new_depositor();
+    let r = env.earn_deposit(&outsider, EARN, None);
+    println!("RC27-3 f3 outsider first deposit on the pinned unbound vault -> {:?}", code_of(&r));
+    err_has(&r, PercolatorError::LpVaultPaused);
+    assert_eq!(env.lp_shares(&outsider), 0, "outsider: no shares");
+    let seeder = env.depositor_for(&admin);
+    let r = env.earn_deposit(&seeder, EARN, None);
+    err_has(&r, PercolatorError::LpVaultPaused);
+    let r = env.try_rescue(&outsider, EARN);
+    println!("RC27-3 f3 outsider rescue on the pinned unbound vault -> {:?}", code_of(&r));
+    assert!(r.is_err(), "no rescue shares on an unbound pinned vault");
+    assert_eq!(env.registry_state().total_lp_shares_outstanding, 0, "still no shares");
+    // positive: bind the pinned empty vault, the junior seeds and tops up, outsiders stay out
+    let lp = env.try_bind(2_000).expect("tag 94 binds the pinned EMPTY vault");
+    assert_eq!(env.junior_owner(), admin.pubkey());
+    assert!(env.dex_pinned(), "still pinned after the bind");
+    env.earn_deposit(&seeder, EARN, Some(lp.portfolio)).expect("the junior owner seeds the pinned bound vault");
+    let s1 = env.lp_shares(&seeder);
+    assert!(s1 > 0);
+    env.earn_deposit(&seeder, EARN, Some(lp.portfolio)).expect("the sole holder tops up");
+    assert!(env.lp_shares(&seeder) > s1);
+    let r = env.earn_deposit(&outsider, EARN, Some(lp.portfolio));
+    err_has(&r, PercolatorError::LpVaultPaused);
+    assert_eq!(env.lp_shares(&outsider), 0, "no outside Earn money in the pinned bound vault");
+    assert_eq!(
+        env.registry_state().total_lp_shares_outstanding,
+        env.lp_shares(&seeder) + percolator_prog::constants::LP_VAULT_MINIMUM_LIQUIDITY,
+        "every share above the floor is the junior owner's"
+    );
+}
+
+/// f3 finding 1, bind side on its own: tag 94 on a pinned asset whose UNBOUND vault already has Earn
+/// shares is refused (32). The fixed program cannot reach that state (no pin of an unbound vault with
+/// shares, no deposit into an unbound pinned vault), so it is built by a STATE POKE of the growth
+/// record's pin bit after an unpinned outsider deposit (the depth_source bit only; vault, shares and
+/// registry are real). Control: the same vault unpinned binds. RED on 30542b14: the pinned bind lands.
+#[test]
+fn rc27_3_f3_bind_refused_on_pinned_vault_with_shares() {
+    println!("RC27-3 f3 .so under test: {}", program_path().display());
+    for pin in [false, true] {
+        let (mut env, _pool) = rc27_3_unbound_world();
+        let outsider = env.new_depositor();
+        env.earn_deposit(&outsider, EARN, None).expect("unpinned unbound vault: outsider deposits");
+        assert!(env.lp_shares(&outsider) > 0);
+        if pin {
+            let mut acc = env.svm.get_account(&env.market).unwrap();
+            let mut g = state::read_asset_growth(&acc.data, 0, 1_000).unwrap().expect("growth on");
+            g.set_dex_pinned(true);
+            state::write_asset_growth(&mut acc.data, 0, &g, 1_000).unwrap();
+            env.svm.set_account(env.market, acc).unwrap();
+            assert!(env.dex_pinned());
+        }
+        let r = env.try_bind(2_000);
+        println!("RC27-3 f3 bind pinned={pin} with outsider shares -> {:?}", r.as_ref().err().map(|e| e.chars().take(90).collect::<String>()));
+        if pin {
+            let r = r.map(|_| ());
+            err_has(&r, PercolatorError::LpVaultPaused);
+            assert!(!env.vault_bound(), "no bind");
+        } else {
+            r.expect("unpinned control: tag 94 binds (unchanged)");
+            assert!(env.vault_bound());
+        }
+    }
+}
+
+/// f3 finding 1: bounded sequence exploration over {pin, unpin, 75, 76, 77, 94, 112, 108, LP-share
+/// transfer} with 3 actors (J = admin / marketauth, the would-be junior owner; O1, O2 outsiders). After
+/// EVERY step (landed or refused) it asserts the RC27-3 invariant:
+///   (I0) bookkeeping: shares above the floor == sum of the actors' LP balances + their pending 76
+///        escrow (every share is accounted to an actor);
+///   (I1) pinned && unbound  => no Earn shares above the floor;
+///   (I2) pinned && bound    => the outsiders' shares (balances + pending escrow) <= G, where G is what
+///        the junior owner itself transferred to them since the pin (the stated C9 residual: the
+///        holder's own shares, given by choice; no outside money);
+///   (I3) pinned             => no bond shares.
+/// Exhaustive over every length-3 sequence of a 9-action alphabet (729), plus 150 seeded random
+/// sequences of length 8 over the full 17-action alphabet. RED on 30542b14: [pin, 75 O1, 94] breaks I2.
+#[test]
+fn rc27_3_f3_sequence_exploration() {
+    println!("RC27-3 f3 .so under test: {}", program_path().display());
+    #[derive(Clone, Copy, Debug)]
+    enum A {
+        Pin,
+        Unpin,
+        Dep(usize),
+        Req(usize),
+        Exec(usize),
+        Bind,
+        Rescue(usize),
+        Bond(usize),
+        Xfer(usize, usize),
+    }
+    let full: Vec<A> = vec![
+        A::Pin, A::Unpin, A::Bind,
+        A::Dep(0), A::Dep(1), A::Dep(2),
+        A::Req(0), A::Req(1), A::Exec(0), A::Exec(1),
+        A::Rescue(0), A::Rescue(1), A::Bond(1),
+        A::Xfer(0, 1), A::Xfer(1, 2), A::Xfer(1, 0), A::Bond(0),
+    ];
+    let small: Vec<A> = vec![A::Pin, A::Unpin, A::Bind, A::Dep(0), A::Dep(1), A::Req(1), A::Xfer(0, 1), A::Rescue(1), A::Bond(1)];
+    let floor = percolator_prog::constants::LP_VAULT_MINIMUM_LIQUIDITY;
+    let run = |seq: &[A]| -> Result<(usize, usize), String> {
+        let (mut env, pool) = rc27_3_unbound_world();
+        let admin = env.admin.insecure_clone();
+        let actors = [env.depositor_for(&admin), env.new_depositor(), env.new_depositor()];
+        let mut pending = [0u128; 3];
+        let mut g: u128 = 0;
+        let mut landed = 0usize;
+        for (i, a) in seq.iter().enumerate() {
+            let bound = env.vault_bound();
+            let tail = if bound { Some(Pubkey::new_from_array(env.vlp().lp_portfolio)) } else { None };
+            let r: Result<(), String> = match *a {
+                A::Pin => {
+                    let proof: Vec<Pubkey> = actors.iter().map(|d| d.lp_ata).collect();
+                    env.pin_with(&pool, &proof)
+                }
+                A::Unpin => env.unpin(&pool),
+                A::Dep(x) => env.earn_deposit(&actors[x], EARN, tail),
+                A::Req(x) => {
+                    let s = env.lp_shares(&actors[x]);
+                    let r = if s == 0 { Err("no shares".into()) } else { env.try_earn_request(&actors[x], s) };
+                    if r.is_ok() {
+                        pending[x] += s;
+                    }
+                    r
+                }
+                A::Exec(x) => {
+                    let r = env.earn_execute(&actors[x], tail).map(|_| ());
+                    if r.is_ok() {
+                        pending[x] = 0;
+                    }
+                    r
+                }
+                A::Bind => env.try_bind(2_000).map(|_| ()),
+                A::Rescue(x) => env.try_rescue(&actors[x], EARN),
+                A::Bond(x) => env.try_bond(&actors[x], EARN),
+                A::Xfer(f, t) => {
+                    let amt = env.lp_shares(&actors[f]) as u64 / 2;
+                    let r = if amt == 0 { Err("nothing".into()) } else { env.transfer_lp(&actors[f], &actors[t], amt) };
+                    if r.is_ok() && f == 0 && t != 0 && env.dex_pinned() && env.vault_bound() {
+                        g += amt as u128;
+                    }
+                    r
+                }
+            };
+            if r.is_ok() {
+                landed += 1;
+                if matches!(a, A::Pin) {
+                    g = 0;
+                }
+            }
+            env.next_slot();
+            // invariant
+            let pinned = env.dex_pinned();
+            let bound = env.vault_bound();
+            let above = env.registry_state().total_lp_shares_outstanding.saturating_sub(floor);
+            let bal: Vec<u128> = actors.iter().map(|d| env.lp_shares(d)).collect();
+            let held: u128 = bal.iter().sum::<u128>() + pending.iter().sum::<u128>();
+            let ctx = || format!("step {i} {a:?} ({}) in {seq:?}: pinned={pinned} bound={bound} above={above} bal={bal:?} pending={pending:?} G={g}", if r.is_ok() { "landed" } else { "refused" });
+            if above != held {
+                return Err(format!("I0 bookkeeping {}", ctx()));
+            }
+            if pinned && !bound && above != 0 {
+                return Err(format!("I1 pinned unbound vault holds Earn shares: {}", ctx()));
+            }
+            if pinned && bound {
+                let j = env.junior_owner();
+                let outside: u128 = (0..3).filter(|&k| actors[k].kp.pubkey() != j).map(|k| bal[k] + pending[k]).sum();
+                if outside > g {
+                    return Err(format!("I2 outside Earn money in a pinned bound vault (outside={outside}): {}", ctx()));
+                }
+            }
+            if pinned && env.bond_shares_total() != 0 {
+                return Err(format!("I3 bond shares on a pinned asset: {}", ctx()));
+            }
+        }
+        Ok((landed, seq.len()))
+    };
+    let mut seqs: Vec<Vec<A>> = Vec::new();
+    for a in &small {
+        for b in &small {
+            for c in &small {
+                seqs.push(vec![*a, *b, *c]);
+            }
+        }
+    }
+    let mut rng: u64 = 0x5eed_f3_27_3;
+    for _ in 0..150 {
+        let mut s = Vec::new();
+        for _ in 0..8 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            s.push(full[(rng % full.len() as u64) as usize]);
+        }
+        seqs.push(s);
+    }
+    let (mut landed, mut steps, mut fails) = (0usize, 0usize, Vec::new());
+    for s in &seqs {
+        match run(s) {
+            Ok((l, n)) => {
+                landed += l;
+                steps += n;
+            }
+            Err(e) => fails.push(e),
+        }
+    }
+    println!("RC27-3 f3 exploration: {} sequences, {steps} steps checked, {landed} steps landed, {} violations", seqs.len(), fails.len());
+    for f in fails.iter().take(5) {
+        println!("RC27-3 f3 VIOLATION {f}");
+    }
+    assert!(landed > steps / 10, "the exploration must exercise landed steps, not only refusals");
+    assert!(fails.is_empty(), "{} RC27-3 invariant violations; first: {}", fails.len(), fails[0]);
+}
