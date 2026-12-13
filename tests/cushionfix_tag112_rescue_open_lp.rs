@@ -590,13 +590,13 @@ fn cushionfix_c4a_stale_cert_still_refused_before_transfer() {
     let rescuer = Keypair::new();
     let err = e.rescue_deposit(&rescuer, 100 * U, false).unwrap_err();
     assert!(err.contains("Custom(85)"), "stale certificate refused: {err}");
-    // ... and the writable form re-certifies in the draw step and succeeds
-    rescue_checked(&mut e, 100 * U, true, "second rescue, [12] writable, no crank");
     let logs = last_logs();
     assert!(
         !logs.iter().any(|l| l.contains("Instruction: Transfer")),
         "refused before the SPL transfer: {logs:?}"
     );
+    // ... and the writable form re-certifies in the draw step and succeeds
+    rescue_checked(&mut e, 100 * U, true, "second rescue, [12] writable, no crank");
 }
 
 /// REGRESSION C-4 B (RED on 7e9c1b65: stored floor stayed ~200 USDC, the trade passed): after a
