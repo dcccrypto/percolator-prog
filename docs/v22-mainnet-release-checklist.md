@@ -128,8 +128,11 @@ shares; tag 123 op 1 refuses (129) a vault with outside Earn or bond shares. Exi
   any money: before the launch bundle (74 / 94 / 107) where the operator controls the launch, and
   at the latest before any tag 75 / 96 deposit. Op 1 accepts an uninitialised registry (no vault).
   Mainnet builds enforce this themselves (no outsider can hold shares before the pin, so nobody
-  can block it). On devnet (pin optional) an outsider's deposit on an unpinned asset makes the pin
-  wait (129) until that outsider has redeemed; opens are not affected there (gate `Off`).
+  can block it). On devnet (pin optional) an outsider's Earn or bond deposit on an unpinned asset
+  BLOCKS the pin (129) for as long as that outsider holds the shares: the outsider decides when
+  the block ends (by redeeming), the operator cannot lift it. Opens are not affected there (gate
+  `Off`), so nothing freezes and no funds are at risk, but a devnet market whose pin matters must
+  be pinned before 74 / 94 / 75 (above), not after.
 - **Only growth assets can be pinned.** Op 1 refuses (129) an asset with no growth record (growth
   off, or an index past the growth slots; council g1 finding 2): such a pin would be inert.
 - **Tooling.** Tag 123 op 1 carries, after `[10]` (and `[11]` when the pin moves pool), the
@@ -138,16 +141,33 @@ shares; tag 123 op 1 refuses (129) a vault with outside Earn or bond shares. Exi
   account when the vault has Earn shares. SDK: `buildSetDepthSourceIxV22` (sdk#769) appends them.
 - **Pre-upgrade audit (council g1 note 3).** Pins made before this upgrade are not re-checked, and
   a legacy pin without the bit gains it at its first PushAuthMark mode-2 reading
-  (`set_dex_pinned(true)`, v16_program.rs:32419 at 41916315) without an RC27-3 check. Before the
+  (`set_dex_pinned(true)`, v16_program.rs:32442 at 7ac98e29 + #841; :32419 at 41916315)
+  without an RC27-3 check. Before the
   upgrade, list every `["depth_src", market]` PDA of the program; for each ACTIVE pin, check its
   asset's vault: Earn shares above the 1,000 floor only in one token account of the bound junior
   owner, and no bond shares. If not, clear it (op 0) and re-pin after the outsiders have redeemed,
   or record the exception. Devnet today: 0 of 6 live markets pinned (operator RPC read, REPORT 6.6).
 - **Stated residuals (not closed by the program).** (a) The junior owner can move its own LP
   shares to anyone with a plain SPL transfer (C15). (b) The junior owner can be a PDA of any
-  program (written at tag 94, v16_program.rs:41388), which can pool outside users' money behind
-  the sole holder through CPI 75: the same class as (a), a choice of the junior (council g1 note 4).
-  (c) Tag 111 G9 backstop can lend asset-0 insurance into a pinned single-LP vault's capital
-  (`g9_vault_eligible`, v16_program.rs:44194-44345): insurance money, not depositor money, bounded
-  by the epoch cap and outside the RC27-3 definition (council g1 note 5). (d) The sole-holder read
-  is one token account (f3-4).
+  program (written at tag 94, v16_program.rs:41411 at 7ac98e29 + #841; :41388 at 41916315),
+  which can pool outside users' money behind the sole holder through CPI 75: the same class as (a), a choice of the junior (council g1 note 4).
+  (c) Tag 111 G9 backstop. Insurance can hold outside money (not only the operator's), and G9 can move that money into a pinned single-LP vault's
+  capital (`g9_vault_eligible`, v16_program.rs:44217-44368 at 7ac98e29 + #841), up to the epoch
+  cap (`G9_EPOCH_CAP_BPS` = 2,000 bps of the base). RC27-3 only gates Earn and bond deposits (75 / 112 / 108); it does
+  not look at where insurance money goes, so a pinned vault can end up with outside money behind
+  it by this route. Not closed in this change (no program change in this lane): a stated residual
+  (council g1 note 5, g2 note 5). (d) The sole-holder read is one token account (f3-4).
+- **What the tests cover (council g2 note 6).** The pre-pin rule (RC27-3 from creation on every
+  growth asset) is exercised only on the `devnet,test-mainnet-gates` build, where
+  `SPOT_GATE_REQUIRED_ON_EVERY_DEPTH_ASSET` (v16_program.rs:741-742) is forced true. That constant
+  is the only difference from a real mainnet build; no test runs a mainnet-ids `.so`, so the
+  rule on the real release `.so` rests on that single constant (section 3 gates run on the
+  test build).
+- **Mainnet product consequence (council g2 note 7).** On a mainnet build every growth-asset vault
+  is junior-only from creation: only its sole holder (the bound vault LP's junior owner) can
+  deposit (75 / 112); everyone else gets `LpVaultPaused` (32). Bonds (108) are refused (32) on
+  every growth asset there, so bonds are dead on mainnet for growth assets, and the shared Earn
+  vault is not offered to outside depositors. Exits (76 / 77 / 81) are never gated. App and
+  launch copy must not offer "Earn" or "bond" on a mainnet growth asset and must show 32 as
+  "this vault only takes deposits from its creator". Devnet keeps Earn and bonds on unpinned
+  assets.

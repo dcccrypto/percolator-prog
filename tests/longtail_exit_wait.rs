@@ -4180,7 +4180,7 @@ fn g1_1_mainnet_gates_outsider_dust_cannot_block_pin() {
 }
 
 /// g1 finding 1 on the DEVNET build (pin optional): the same script. The outsider's Earn dust and bond
-/// still land on an unpinned asset (devnet rule unchanged) and the pin waits (129), but nothing freezes:
+/// still land on an unpinned asset (devnet rule unchanged) and the pin is BLOCKED (129) for as long as the outsider holds (the name says "delays"; it blocks until the outsider redeems), but nothing freezes:
 /// an unpinned devnet asset's gate is `Off`, so opens fill with no proof before and after the refused
 /// pin. The launch flow avoids even the wait by pinning before 74/94/75 (`rc27_3_f3_pin_before_bind_outsider_refused`).
 /// Same result on acb6642b and on the fix (no devnet behaviour change).
