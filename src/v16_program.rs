@@ -38130,8 +38130,9 @@ pub mod processor {
             (0, available, r)
         };
         t.coupon_arrears_atoms = r_after;
-        // a payment funds the current shares' unfunded coupon first (frees their cap headroom)
-        t.coupon_unfunded_atoms = u.saturating_sub(coupon);
+        // a payment funds the current shares' unfunded coupon first (frees their cap headroom);
+        // a cleared receivable clears the meter (gaudit-1213 math C-1)
+        t.coupon_unfunded_atoms = bond_v20::coupon_meter_after_payment(u, coupon, r_after);
         t.coupon_paid_total_atoms = t
             .coupon_paid_total_atoms
             .saturating_add(u64::try_from(coupon).unwrap_or(u64::MAX));
@@ -46470,6 +46471,14 @@ pub mod processor {
         Ok((registry, registry_pda, st, t))
     }
 
+    /// `bond_v20::coupon_meter_capped` of the tranche as written (claim `K` already updated), at
+    /// the base rate (as `bond_settle_coupon_to`; the utilisation bonus is forced 0, L-2).
+    fn bond_meter_capped(t: &state::BondTrancheV20) -> Result<u128, ProgramError> {
+        let rate = bond_v20::bond_coupon_rate_bps(t.coupon_bps_per_year, t.coupon_util_bonus_bps, 0);
+        bond_v20::coupon_meter_capped(t.c_b_atoms, t.coupon_unfunded_atoms, rate)
+            .ok_or_else(|| PercolatorError::EngineArithmeticOverflow.into())
+    }
+
     /// GH#571 (att649 F2): `bond_v20::coupon_gate_seen` of the vault-LP state.
     fn bond_gate_seen(st: &state::VaultLpStateV18, open_now: bool) -> u64 {
         bond_v20::coupon_gate_seen(st.senior_drawn_atoms, open_now)
@@ -46671,6 +46680,9 @@ pub mod processor {
             .c_b_atoms
             .checked_add(amount)
             .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+        // the cap U <= coupon_due(K - U, rate, 1y) holds after the label's rounding; a dust claim
+        // carries no meter (gaudit-1213 math C-1 / cover C-2A)
+        t.coupon_unfunded_atoms = bond_meter_capped(&t)?;
         t.b_shares_total = t
             .b_shares_total
             .checked_add(minted)
@@ -46793,6 +46805,10 @@ pub mod processor {
         let minted = bond_v20::bond_shares_for_deposit(amount, t.b_shares_total, split.bond)
             .ok_or(PercolatorError::BondTrancheImpaired)?;
         if minted == 0 || minted < min_shares {
+            return Err(PercolatorError::BondSlippage.into());
+        }
+        // at most 1 bp (+1 atom) of the deposit lost to the share floor (gaudit-1213 cover C-2B)
+        if !bond_v20::bond_mint_admissible(amount, minted, t.b_shares_total, split.bond) {
             return Err(PercolatorError::BondSlippage.into());
         }
         group.deposit_not_atomic(&mut lp, amount).map_err(map_v16_error)?;
@@ -47011,6 +47027,10 @@ pub mod processor {
         // the cap meter leaves with the shares (the stayers' per-share headroom is unchanged)
         t.coupon_unfunded_atoms = bond_v20::coupon_meter_after_redemption(t.coupon_unfunded_atoms, shares, total)
             .ok_or(PercolatorError::EngineCounterUnderflow)?;
+        // the floor slices can leave 1 atom of meter on a remainder of a few atoms (a 50% ratio
+        // every later deposit inherits): re-apply the cap, and a dust claim carries no meter
+        // (gaudit-1213 math C-1 / cover C-2A)
+        t.coupon_unfunded_atoms = bond_meter_capped(&t)?;
         t.b_shares_total = total
             .checked_sub(shares)
             .ok_or(PercolatorError::EngineCounterUnderflow)?;
