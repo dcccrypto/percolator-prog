@@ -4,6 +4,14 @@
 //! raised in the market account. Upstream expects EngineInvalidConfig and an exact rollback; the
 //! assertion here is "fails and leaves the market, long and short account bytes unchanged", the
 //! error code seen is printed (and its match with EngineInvalidConfig reported, not asserted).
+//!
+//! Re-spec for our engine's #431 S1(a) (`kernel_s1a_unilateral_close_admitted`): a solvent
+//! unilateral close at unit A is admitted only when it drains the opposite side's whole
+//! effective OI (or the asset is reduce-only / the close bankrupt). A partial `OPEN_Q / 4`
+//! reduce is refused NonProgress (22) by S1(a) on BOTH the canonical and the broken header, so
+//! neither half meant anything. The reduce is the full `OPEN_Q` (the short's whole effective OI,
+//! an S1(a)-admitted close) in both halves, and the broken-header refusal of the reduce is
+//! asserted to be EngineInvalidConfig (the shape check), not NonProgress (S1(a)).
 
 use super::*;
 use solana_sdk::clock::Clock as SysClock;
@@ -57,7 +65,8 @@ fn v16_program_crank_and_rebalance_reduce_cannot_commit_a_header_that_fails_a_sh
             portfolio_id,
             position_epoch,
             asset_index: 0,
-            reduce_q: OPEN_Q / 4,
+            // S1(a)-admitted: drains the opposite (short) side's whole effective OI.
+            reduce_q: OPEN_Q,
         }
     };
     let reduce_accounts = |env: &V16CuEnv| {
@@ -103,8 +112,16 @@ fn v16_program_crank_and_rebalance_reduce_cannot_commit_a_header_that_fails_a_sh
         }
         let after = [env.market, long, short].map(|key| env.svm.get_account(&key));
         println!("RESULT {label}: accounts byte-identical after = {}", after == before);
-        result.expect_err(&format!("{label} must not commit the fixture"));
+        let err = result.expect_err(&format!("{label} must not commit the fixture"));
         assert_eq!(after, before, "{label} must roll back exactly");
+        if !is_crank {
+            assert!(
+                err.contains(&expected),
+                "{label}: the refusal must come from the header shape check ({expected}), not S1(a) \
+                 (NonProgress Custom({})): {err}",
+                PercolatorError::EngineNonProgress as u32
+            );
+        }
     }
 
     // Control: both succeed on the canonical market.
@@ -117,4 +134,6 @@ fn v16_program_crank_and_rebalance_reduce_cannot_commit_a_header_that_fails_a_sh
     let (ix, accounts) = (reduce(&env), reduce_accounts(&env));
     env.send(ix, accounts, &[&long_owner]).expect("rebalance reduce on the canonical market");
     assert_eq!(header_shape(&env), Ok(()));
+    let (_, group) = env.market_state();
+    assert_eq!(group.assets[0].oi_eff_short_q, 0, "the control reduce drained the short side");
 }

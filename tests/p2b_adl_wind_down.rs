@@ -347,6 +347,29 @@ impl Fork {
         self.send(ix)
     }
 
+    /// Observation cranks naming `k` until the asset has accrued to `upto` (bounded).
+    fn crank_until(&mut self, upto: u64, k: &Pubkey) {
+        for _ in 0..4_096 {
+            if self.group().assets[0].slot_last >= upto {
+                return;
+            }
+            self.crank(k).expect("keeper observation crank");
+        }
+        panic!("keeper catch-up to slot {upto} did not finish");
+    }
+
+    /// INV-045 (upstream f6d0bc57) honest keeper push, one transaction in production (here
+    /// consecutive transactions in the same slot): crank until the asset is at most one accrual
+    /// window (`max_accrual_dt_slots`) behind the clock (the push gate: EngineStale 19 otherwise),
+    /// push, then crank once more, which applies the pushed mark to that last window.
+    fn keeper_push_flagged(&mut self, mark: u64, flag: u8, k: &Pubkey) {
+        let now = self.clock.slot;
+        let window = self.group().config.max_accrual_dt_slots;
+        self.crank_until(now.saturating_sub(window), k);
+        self.push_mark_flagged(mark, flag);
+        self.crank_until(now, k);
+    }
+
     fn finalize_resets(&mut self) {
         for side in 0..2u8 {
             let ix = Instruction {
@@ -850,10 +873,14 @@ fn j1_d8_tag104_during_a_held_run() {
     assert_eq!(hold.leg(&target), leg0, "nothing moved");
 
     // (b) HELD pushes of a NEW mark (one unit lower each time) every 50 slots: tag 104 runs.
+    // INV-045 (upstream f6d0bc57): each changed push is the honest keeper's push
+    // (`keeper_push_flagged`: crank to within one accrual window, push, crank once more).
     let mut stair = fork_clone_state(&f);
+    // (c) below replays the same run with the keeper cranking to the CLOCK before each push.
+    let mut to_clock = fork_clone_state(&f);
     for k in 1..=4u64 {
         stair.warp(50);
-        stair.push_mark_flagged(px - k, 1);
+        stair.keeper_push_flagged(px - k, 1, &target);
     }
     assert_eq!(stair.last_good_oracle_slot(), unheld, "HELD left the slot");
     assert!(stair.clock.slot - unheld > 150, "past the open bound");
@@ -865,6 +892,23 @@ fn j1_d8_tag104_during_a_held_run() {
     }
     stair.wind_down_settled(&target).expect("tag 104 runs at a HELD new mark");
     assert!(stair.leg(&target).is_none(), "closed at the HELD mark");
+
+    // (c) INV-045 keeper order, measured: cranking to the CLOCK before the push leaves the push
+    // staged with dt = 0, so in the push slot the engine price still lags the HELD mark and tag 104
+    // refuses (EngineLockActive, the lag / pending-mark guard); one slot later its own refresh
+    // applies the HELD mark and it runs. Nothing moves in the refused slot.
+    for k in 1..=4u64 {
+        to_clock.warp(50);
+        to_clock.crank_until(to_clock.clock.slot, &target);
+        to_clock.push_mark_flagged(px - k, 1);
+    }
+    assert_eq!(to_clock.last_good_oracle_slot(), unheld, "HELD left the slot");
+    let r = to_clock.wind_down_settled(&target);
+    assert_eq!(custom(&r), Some(E_LOCK_ACTIVE), "crank-to-clock push: refused in the push slot: {r:?}");
+    assert_eq!(to_clock.leg(&target), leg0, "nothing moved");
+    to_clock.warp(1);
+    to_clock.wind_down_settled(&target).expect("one slot later tag 104 runs at the HELD mark");
+    assert!(to_clock.leg(&target).is_none(), "closed at the HELD mark one slot later");
 }
 
 /// A second fork carrying the CURRENT state of `f` (accounts, clock, obs sequence).

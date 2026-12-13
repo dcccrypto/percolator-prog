@@ -59,6 +59,9 @@ mod sync_prog_f6d0bc57_idle_catchup;
 #[path = "invariants/cu/sync_prog_fdd2519c_header_check.rs"]
 mod sync_prog_fdd2519c_header_check;
 
+#[path = "invariants/cu/inv045_keeper_crank_before_push.rs"]
+mod inv045_keeper_crank_before_push;
+
 
 thread_local! {
     /// v2.2 fill events: logs of the last transaction (success or failure) sent by this test thread.
@@ -32885,22 +32888,48 @@ fn v16_bpf_hybrid_split_catchup_omitted_refresh_rejects_partial_price() {
     )
     .expect("open victim long vs maker short at the opening mark");
 
-    // Idle past the bounded-catch-up horizon, then commit the full downward target via a fresh
-    // authenticated Pyth report.
-    let attack_slot = 2 + ROW461_IDLE_GAP_SLOTS;
-    set_test_clock(&mut env, attack_slot, 101 + ROW461_IDLE_GAP_SLOTS as i64);
+    // INV-045 re-spec: a crank on an exposed asset more than one window behind holds a CHANGED
+    // target back, so a fresh report can no longer commit the downward target in the same crank
+    // as a long catch-up. Commit it first while the asset is within one window (slot 3, lag 1):
+    // the crank stages the full downward target and moves the price one bounded step.
+    let keeper_owner = Keypair::new();
+    let keeper = env.create_portfolio(&keeper_owner);
+    set_test_clock(&mut env, 3, 102);
+    let committed_early = env.set_pyth_price(&feed, ROW461_COMMITTED_TARGET_E6 as i64, -6, 102);
+    env.crank_with_oracle_tail(
+        keeper,
+        ProgInstruction::PermissionlessCrank {
+            now_slot: 3,
+            observations: vec![CrankObservationHint {
+                asset_index: 0,
+                oracle_accounts: 1,
+            }],
+        },
+        std::slice::from_ref(&committed_early),
+    );
+    {
+        let (_, group) = env.market_state();
+        assert_eq!(
+            group.assets[0].raw_oracle_target_price, ROW461_COMMITTED_TARGET_E6,
+            "a crank within one window must stage the downward target"
+        );
+        assert_eq!(group.assets[0].slot_last, 3, "the within-window crank reaches the clock");
+    }
+
+    // Idle past the bounded-catch-up horizon, then a fresh authenticated Pyth report of the SAME
+    // downward target (unchanged against the staged one, so INV-045 does not hold it back).
+    let attack_slot = 3 + ROW461_IDLE_GAP_SLOTS;
+    set_test_clock(&mut env, attack_slot, 102 + ROW461_IDLE_GAP_SLOTS as i64);
     let committed = env.set_pyth_price(
         &feed,
         ROW461_COMMITTED_TARGET_E6 as i64,
         -6,
-        101 + ROW461_IDLE_GAP_SLOTS as i64,
+        102 + ROW461_IDLE_GAP_SLOTS as i64,
     );
 
     // One hinted crank: it performs only the bounded catch-up and returns early, but it has already
     // set last_good_oracle_slot = now and overwritten mark_ewma_e6 with the partial effective
     // price, while raw_oracle_target_price carries the full committed target.
-    let keeper_owner = Keypair::new();
-    let keeper = env.create_portfolio(&keeper_owner);
     env.crank_with_oracle_tail(
         keeper,
         ProgInstruction::PermissionlessCrank {
@@ -33200,12 +33229,26 @@ fn v16_bpf_risk_seat_short_mirror_catchup_omitted_rejects_then_converges() {
         -(POS_SCALE as i128), ROW461_PRICE_E6, 0)
         .expect("open victim SHORT vs maker long");
     let up_target: u64 = 1_150_000;
-    let attack_slot = 2 + ROW461_IDLE_GAP_SLOTS;
-    let ts = 101 + ROW461_IDLE_GAP_SLOTS as i64;
-    set_test_clock(&mut env, attack_slot, ts);
-    let committed = env.set_pyth_price(&feed, up_target as i64, -6, ts);
+    // INV-045 re-spec: a changed target is held back on an exposed asset more than one window
+    // behind. Stage the upward target while within one window (slot 3, lag 1), then idle and
+    // re-report the same (unchanged, so not held) target at the attack slot.
     let keeper_owner = Keypair::new();
     let keeper = env.create_portfolio(&keeper_owner);
+    set_test_clock(&mut env, 3, 102);
+    let committed_early = env.set_pyth_price(&feed, up_target as i64, -6, 102);
+    env.crank_with_oracle_tail(keeper, ProgInstruction::PermissionlessCrank {
+        now_slot: 3,
+        observations: vec![CrankObservationHint { asset_index: 0, oracle_accounts: 1 }],
+    }, std::slice::from_ref(&committed_early));
+    {
+        let (_, g0) = env.market_state();
+        assert_eq!(g0.assets[0].raw_oracle_target_price, up_target, "within-window crank stages the target");
+        assert_eq!(g0.assets[0].slot_last, 3, "the within-window crank reaches the clock");
+    }
+    let attack_slot = 3 + ROW461_IDLE_GAP_SLOTS;
+    let ts = 102 + ROW461_IDLE_GAP_SLOTS as i64;
+    set_test_clock(&mut env, attack_slot, ts);
+    let committed = env.set_pyth_price(&feed, up_target as i64, -6, ts);
     env.crank_with_oracle_tail(keeper, ProgInstruction::PermissionlessCrank {
         now_slot: attack_slot,
         observations: vec![CrankObservationHint { asset_index: 0, oracle_accounts: 1 }],

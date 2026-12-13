@@ -1355,6 +1355,20 @@ impl Env {
         )
     }
 
+    /// INV-045 setup: crank asset 0 (through `p`) until its accrual reaches the clock (bounded;
+    /// each crank call accrues at most one window).
+    fn crank_to_clock(&mut self, p: Pubkey) {
+        for _ in 0..8 {
+            if self.market_state().1.assets[0].slot_last >= self.slot {
+                return;
+            }
+            let r = self.crank(p);
+            assert!(r.is_ok() || r.as_ref().unwrap_err().contains("Custom(22)"), "crank_to_clock: {r:?}");
+        }
+        let a0 = self.market_state().1.assets[0];
+        assert!(a0.slot_last >= self.slot, "asset 0 at slot_last {} vs slot {}", a0.slot_last, self.slot);
+    }
+
     fn next_slot(&mut self) {
         self.slot += 1;
         self.svm.warp_to_slot(self.slot);
@@ -1498,6 +1512,10 @@ fn j45_offband_depth_cap_and_lag_gate() {
 
     // ---- 2. mark +10%; lag gate ---------------------------------------------------------------
     let target = entry_price + entry_price / 10;
+    // INV-045 setup: a changed push needs the asset at most one window (max_accrual_dt_slots = 1)
+    // behind, and the same-mark pushes and the open above did not accrue it. Crank it to the clock
+    // at the open's slot (price unchanged), so the +10% push one slot later is one window behind.
+    env.crank_to_clock(lp.portfolio);
     env.next_slot();
     env.push_mark_only(target).expect("push +10% mark");
     env.crank(lp.portfolio).expect("crank lp");

@@ -1520,11 +1520,9 @@ impl World {
             let s = self.slot_at(e.t_ms);
             self.env.warp(s);
             let before = self.env.last_good_oracle_slot();
-            let r = if e.held {
-                self.env.push_auth_mark_held(tr.mark(e.price_e6))
-            } else {
-                self.env.push_auth_mark(tr.mark(e.price_e6))
-            };
+            // INV-045: every trace push is the honest keeper's push (observation cranks around it,
+            // `Env::keeper_push`); the trace records pushes only, the cranks are implied.
+            let r = self.env.keeper_push(tr.mark(e.price_e6), e.held);
             r.unwrap_or_else(|er| panic!("{}: push at t={} (held {}) failed: {er}", tr.name, e.t_ms, e.held));
             // D8: a HELD push moves the mark, never the open-freshness slot.
             assert_eq!(self.env.last_good_oracle_slot(), if e.held { before } else { s });
@@ -1532,6 +1530,40 @@ impl World {
         self.next_t = upto + 1;
         let s = self.slot_at(upto);
         self.env.warp(s);
+    }
+    /// INV-045 re-spec: the honest market before a trade. The keeper has cranked the asset to the
+    /// clock and refreshed every positioned portfolio. A crank that moves the price starts a new K/F
+    /// cohort (`kernel_mark_kf_stale_cohorts`), and until every positioned account on the side is
+    /// settled a risk-increasing trade (e.g. the LP side of A's reduce) is refused EngineLossStale
+    /// (121); before INV-045 these tests never cranked, so the engine price never moved. 22 = nothing
+    /// to do. Does not touch `last_good_oracle_slot` (the open bound).
+    fn refresh(&mut self) {
+        let now = self.env.slot();
+        self.env.keeper_crank_until(now);
+        // Measured: the refresh of one account can answer EngineLockActive (21) until another
+        // positioned account has been refreshed first (staircase k = 9: A before the LP / B side);
+        // the keeper retries those after the others. Every account must end current (Ok / 22).
+        let mut pending: Vec<(usize, Pubkey)> =
+            [self.a, self.b_short, self.fb, self.lp.account].into_iter().enumerate().collect();
+        for _pass in 0..4 {
+            let mut deferred = vec![];
+            for (i, p) in pending {
+                match self.env.crank_hybrid_portfolio(p, None) {
+                    Ok(_) => {}
+                    Err(e) if e.contains("Custom(22)") => {}
+                    Err(e) if e.contains("Custom(21)") => {
+                        println!("refresh at slot {now}: portfolio #{i} (a, b_short, fb, lp) answered 21, retried after the others");
+                        deferred.push((i, p));
+                    }
+                    Err(e) => panic!("refresh crank of positioned portfolio #{i} (a, b_short, fb, lp) at slot {now}: {e}"),
+                }
+            }
+            pending = deferred;
+            if pending.is_empty() {
+                return;
+            }
+        }
+        panic!("refresh at slot {now}: portfolios {pending:?} still answer EngineLockActive (21)");
     }
     fn open_b_cpi(&mut self) -> Result<u64, String> {
         let (tfb, fb) = (self.tfb.insecure_clone(), self.fb);
@@ -1588,6 +1620,7 @@ fn assert_head_at(tr: &Trace, probe: u64, matcher_age: u16) {
         "{} probe t={probe} matcher_age={matcher_age}: mark age {age} slots (last push t={last})",
         tr.name
     );
+    w.refresh();
     let r = w.open_b_cpi();
     expect_refused(&r, &format!("{} t={probe}: B open via TradeCpi", tr.name));
     let r = w.open_b_nocpi();
@@ -1618,6 +1651,7 @@ fn assert_base_at(tr: &Trace, probe: u64, matcher_age: u16) {
     let age = w.env.slot() - w.env.last_good_oracle_slot();
     println!("{} probe t={probe} matcher_age={matcher_age}: mark age {age} slots", tr.name);
     assert!(age <= OPEN_BOUND_SLOTS, "{}: base keeps the mark fresh, age {age}", tr.name);
+    w.refresh();
     let r = w.open_b_cpi();
     println!("{} t={probe}: B open via TradeCpi: {r:?}", tr.name);
     r.unwrap_or_else(|e| panic!("{} t={probe}: base open must fill: {e}", tr.name));
@@ -1642,12 +1676,14 @@ fn assert_head_boundary(tr: &Trace) {
     let last = w.env.last_good_oracle_slot();
     assert_eq!(last, w.slot_at(last_t));
     w.env.warp(last + OPEN_BOUND_SLOTS);
+    w.refresh();
     let r = w.open_b_cpi();
     println!("{} age 150: {r:?}", tr.name);
     r.unwrap_or_else(|e| panic!("{}: age exactly 150 must fill: {e}", tr.name));
     assert_eq!(w.env.pos(w.fb), Q);
     assert_eq!(w.env.last_good_oracle_slot(), last, "a fill does not refresh the bound");
     w.env.warp(last + OPEN_BOUND_SLOTS + 1);
+    w.refresh();
     let r = w.open_b_cpi();
     expect_refused(&r, &format!("{} age 151: B open", tr.name));
     assert_eq!(w.env.pos(w.fb), Q);
@@ -1659,10 +1695,12 @@ fn assert_head_snap_reopens(tr: &Trace) {
     let snap = tr.next_push_after(last_t).expect("trace has a snap push");
     let mut w = world(0);
     w.replay_to(tr, snap - 1);
+    w.refresh();
     let r = w.open_b_cpi();
     expect_refused(&r, &format!("{} just before the snap: B open", tr.name));
     w.replay_to(tr, snap);
     assert_eq!(w.env.last_good_oracle_slot(), w.slot_at(snap));
+    w.refresh();
     let r = w.open_b_cpi();
     println!("{} after snap t={snap}: {r:?}", tr.name);
     r.unwrap_or_else(|e| panic!("{}: after the snap push the open must fill: {e}", tr.name));
@@ -1797,7 +1835,7 @@ fn job1_d6_liquidation_during_a_hold_is_allowed() {
     // longer liquidated (22), so the edge is 150x and the hold liquidates a bankrupt B.
     let s = w.env.slot() + 20;
     w.env.warp(s);
-    w.env.push_auth_mark(150 * PRICE).expect("the pushed clamp edge");
+    w.env.keeper_push(150 * PRICE, false).expect("the pushed clamp edge");
     let last = w.env.last_good_oracle_slot();
     // The hold: no push for 400 slots, well past the 150-slot open bound.
     w.env.warp(last + 400);
@@ -1853,15 +1891,18 @@ fn job1_d6_clamp_edge_push_rearms_opens_for_at_most_150_slots() {
     let last = w.env.last_good_oracle_slot();
     assert_eq!(last, w.slot_at(edge1), "the edge push refreshed the open bound");
     assert_eq!(w.env.mark_ewma().0, tr.mark(70_000_000), "the mark stepped to the band edge");
+    w.refresh();
     let r = w.open_b_cpi();
     r.unwrap_or_else(|e| panic!("open right after a pushed clamp edge must fill (residual): {e}"));
     assert_eq!(w.env.pos(w.fb), Q);
     w.env.warp(last + OPEN_BOUND_SLOTS);
+    w.refresh();
     let r = w.open_b_cpi();
     r.unwrap_or_else(|e| panic!("open at age exactly 150 must fill: {e}"));
     assert_eq!(w.env.pos(w.fb), 2 * Q);
     assert_eq!(w.env.last_good_oracle_slot(), last, "fills do not refresh the bound");
     w.env.warp(last + OPEN_BOUND_SLOTS + 1);
+    w.refresh();
     let r = w.open_b_cpi();
     expect_refused(&r, "age 151 after the clamp edge push");
     assert_eq!(w.env.pos(w.fb), 2 * Q);
@@ -1872,15 +1913,18 @@ fn job1_d6_clamp_edge_push_rearms_opens_for_at_most_150_slots() {
     w.replay_to(&tr, edge1);
     w.env.warp(w.slot_at(edge2) - 1);
     assert!(w.env.slot() - w.env.last_good_oracle_slot() > OPEN_BOUND_SLOTS);
+    w.refresh();
     let r = w.open_b_cpi();
     expect_refused(&r, "hold between the two edges");
     w.env.warp(w.slot_at(edge2));
-    w.env.push_auth_mark(tr.mark(49_000_000)).expect("the second, NEW edge");
+    w.env.keeper_push(tr.mark(49_000_000), false).expect("the second, NEW edge");
     assert_eq!(w.env.last_good_oracle_slot(), w.slot_at(edge2));
+    w.refresh();
     let r = w.open_b_cpi();
     r.unwrap_or_else(|e| panic!("open right after the second clamp edge must fill: {e}"));
     assert_eq!(w.env.pos(w.fb), Q);
     w.env.warp(w.env.last_good_oracle_slot() + OPEN_BOUND_SLOTS + 1);
+    w.refresh();
     let r = w.open_b_cpi();
     expect_refused(&r, "age 151 after the second edge");
 }
@@ -1934,6 +1978,48 @@ impl Env {
         let admin = self.admin.insecure_clone();
         self.push_auth_mark_flag_as(mark, 1, &admin)
     }
+    /// INV-045 (upstream f6d0bc57): the asset's accrual window (`max_accrual_dt_slots`, 1 here).
+    fn accrual_window(&self) -> u64 {
+        state::read_market(&self.svm.get_account(&self.market).unwrap().data).unwrap().1.config.max_accrual_dt_slots
+    }
+    /// The keeper's own flat portfolio, named by its observation cranks (so no trader is touched).
+    fn keeper_crank_portfolio(&mut self) -> Pubkey {
+        if let Some(kp) = self.keeper_portfolio {
+            return kp;
+        }
+        let owner = Keypair::new();
+        let kp = self.portfolio(&owner, 0);
+        self.keeper_portfolio = Some(kp);
+        kp
+    }
+    /// Keeper observation cranks (no oracle tail) until the asset has accrued to `upto`.
+    fn keeper_crank_until(&mut self, upto: u64) {
+        let kp = self.keeper_crank_portfolio();
+        let mut cranks = 0u32;
+        while self.asset_slot_last() < upto {
+            cranks += 1;
+            assert!(cranks < 5_000, "keeper catch-up did not finish");
+            self.crank_hybrid_portfolio(kp, None)
+                .unwrap_or_else(|e| panic!("keeper observation crank at slot {}: {e}", self.slot()));
+        }
+    }
+    /// INV-045 honest keeper push (one transaction in production; here consecutive transactions in
+    /// the same slot): (1) observation cranks until the asset is at most one accrual window behind
+    /// the clock (the push gate, EngineStale 19 otherwise); (2) the push (`held` = the D8 flag byte);
+    /// (3) one more observation crank, which applies the pushed mark to that last window, so the
+    /// new mark is the engine's price in the push slot.
+    /// `held = false` sends the 35-byte form (as `push_auth_mark`), `held = true` the HELD flag byte.
+    fn keeper_push(&mut self, mark: u64, held: bool) -> Result<u64, String> {
+        self.keeper_push_with(|env| if held { env.push_auth_mark_held(mark) } else { env.push_auth_mark(mark) })
+    }
+    fn keeper_push_with(&mut self, push: impl FnOnce(&mut Self) -> Result<u64, String>) -> Result<u64, String> {
+        let now = self.slot();
+        let window = self.accrual_window();
+        self.keeper_crank_until(now.saturating_sub(window));
+        let r = push(self)?;
+        self.keeper_crank_until(now);
+        Ok(r)
+    }
     fn cfg_last_good_oracle_slot(&self) -> u64 {
         state::read_market_config_mode_and_capacity(&self.svm.get_account(&self.market).unwrap().data)
             .unwrap()
@@ -1970,12 +2056,13 @@ fn j1_d8_staircase_held_edges_refuse_opens_after_150_slots_exits_succeed() {
             w.env.warp(s);
             let edge = d8_stair_edge(k);
             w.env
-                .push_auth_mark_held(edge)
+                .keeper_push(edge, true)
                 .unwrap_or_else(|e| panic!("HELD edge push {k} at slot {s} refused: {e}"));
             assert_eq!(w.env.mark_ewma(), (edge, s), "push {k}: the HELD push wrote the mark and its slot");
             assert_eq!(w.env.last_good_oracle_slot(), unheld, "push {k}: HELD left the profile slot");
             assert_eq!(w.env.cfg_last_good_oracle_slot(), cfg_unheld, "push {k}: HELD left the config slot");
             let age = w.env.slot() - unheld;
+            w.refresh();
             let r = w.open_b_cpi();
             if age > OPEN_BOUND_SLOTS {
                 // Via the matcher: the wrapper's 140, or (matcher mark-age check on) the matcher's own stale-mark
@@ -2000,6 +2087,7 @@ fn j1_d8_staircase_held_edges_refuse_opens_after_150_slots_exits_succeed() {
         assert!(refused >= 50, "most of the clamp lies past the 150-slot bound: {refused}");
         assert!(last_ok_open_age <= OPEN_BOUND_SLOTS);
         // Exits during the HELD run, at the stepped mark.
+        w.refresh();
         w.a_cpi(-3 * Q).unwrap_or_else(|e| panic!("A reduce during the HELD run refused: {e}"));
         assert_eq!(w.env.pos(w.a), 2 * Q);
         w.a_cpi(-2 * Q).unwrap_or_else(|e| panic!("A close during the HELD run refused: {e}"));
@@ -2027,9 +2115,10 @@ fn j1_d8_staircase_held_edges_refuse_opens_after_150_slots_exits_succeed() {
         // The snap: the next UNHELD push re-arms opens.
         let s = w.env.slot() + 1;
         w.env.warp(s);
-        w.env.push_auth_mark(PRICE / 10).expect("unheld snap push");
+        w.env.keeper_push(PRICE / 10, false).expect("unheld snap push");
         assert_eq!(w.env.last_good_oracle_slot(), s);
         assert_eq!(w.env.cfg_last_good_oracle_slot(), s);
+        w.refresh();
         w.open_b_cpi().unwrap_or_else(|e| panic!("open after the unheld snap must fill: {e}"));
     }
 }
@@ -2044,13 +2133,15 @@ fn j1_d8_one_held_push_does_not_extend_the_open_window() {
     w.env.warp(s0);
     w.env.push_auth_mark(PRICE).expect("fresh push");
     w.env.warp(s0 + 100);
-    w.env.push_auth_mark_held(PRICE * 70 / 100).expect("HELD push 100 slots later");
+    w.env.keeper_push(PRICE * 70 / 100, true).expect("HELD push 100 slots later");
     assert_eq!(w.env.last_good_oracle_slot(), s0);
     assert_eq!(w.env.mark_ewma(), (PRICE * 70 / 100, s0 + 100));
     w.env.warp(s0 + OPEN_BOUND_SLOTS);
+    w.refresh();
     w.open_b_cpi().unwrap_or_else(|e| panic!("age 150 from the fresh push must fill: {e}"));
     assert_eq!(w.env.pos(w.fb), Q);
     w.env.warp(s0 + OPEN_BOUND_SLOTS + 1);
+    w.refresh();
     let r = w.open_b_cpi();
     expect_refused(&r, "age 151 from the fresh push, 51 after a HELD push");
     let r = w.open_b_nocpi();
@@ -2064,10 +2155,13 @@ fn j1_d8_one_held_push_does_not_extend_the_open_window() {
     w.env.push_auth_mark(PRICE).expect("fresh push");
     w.env.warp(s0 + 100);
     let admin = w.env.admin.insecure_clone();
-    w.env.push_auth_mark_flag_as(PRICE * 70 / 100, 0, &admin).expect("flag 0 push");
+    w.env
+        .keeper_push_with(|env| env.push_auth_mark_flag_as(PRICE * 70 / 100, 0, &admin))
+        .expect("flag 0 push");
     assert_eq!(w.env.last_good_oracle_slot(), s0 + 100, "flag 0 advances the slot like the 35-byte form");
     assert_eq!(w.env.cfg_last_good_oracle_slot(), s0 + 100);
     w.env.warp(s0 + OPEN_BOUND_SLOTS + 1);
+    w.refresh();
     w.open_b_cpi().unwrap_or_else(|e| panic!("control: an unheld push re-arms opens: {e}"));
 }
 
@@ -2203,7 +2297,7 @@ fn j1_d8_liquidation_runs_during_a_held_run() {
     for k in 1..=75u64 {
         s += 11;
         w.env.warp(s);
-        w.env.push_auth_mark_held(PRICE * (1 + 2 * k)).expect("HELD edge");
+        w.env.keeper_push(PRICE * (1 + 2 * k), true).expect("HELD edge");
     }
     assert_eq!(w.env.last_good_oracle_slot(), unheld);
     assert!(w.env.slot() - unheld > OPEN_BOUND_SLOTS);

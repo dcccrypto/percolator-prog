@@ -308,7 +308,7 @@ jobs:
   test:
     name: build + test
     runs-on: ubuntu-latest
-    timeout-minutes: 90  # day1 2026-10-28: + building the test-only reference programs (~10 min)
+    timeout-minutes: 120  # day1 2026-10-28: + building the test-only reference programs (~10 min). inv045 2026-12-13: job1 trace replay now cranks before each changed push (+~5 min); the job ran 84 of 90 min on 5d5453ae
     strategy:
       fail-fast: false
       # ONE NFT PIN, as of 2026-08-29.
