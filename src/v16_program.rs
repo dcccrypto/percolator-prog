@@ -38212,8 +38212,9 @@ pub mod processor {
             (0, available, r)
         };
         t.coupon_arrears_atoms = r_after;
-        // a payment funds the current shares' unfunded coupon first (frees their cap headroom)
-        t.coupon_unfunded_atoms = u.saturating_sub(coupon);
+        // a payment funds the current shares' unfunded coupon first (frees their cap headroom);
+        // a cleared receivable clears the meter (gaudit-1213 math C-1)
+        t.coupon_unfunded_atoms = bond_v20::coupon_meter_after_payment(u, coupon, r_after);
         t.coupon_paid_total_atoms = t
             .coupon_paid_total_atoms
             .saturating_add(u64::try_from(coupon).unwrap_or(u64::MAX));
@@ -38361,8 +38362,10 @@ pub mod processor {
     /// `cushion_split` routes up to `cushion_share` of the leg to the junior cushion until the
     /// junior is at `cushion_target * C_eff`, the rest to the seniors. The cushion part stays in
     /// the pots as junior value (never credited to C) and is locked against 97 up to the target.
-    /// If the vault LP cannot be valued now (stale certificate with inventory) the WHOLE leg goes
-    /// to the seniors (fail-soft toward seniors; the fee crank never blocks). Also maintains the
+    /// The vault LP is valued on the CURRENT engine state: a stale certificate with inventory is
+    /// re-certified first (`p2b_certify_vault_lp_if_stale`, [8] writable), else tag 78 fails
+    /// closed (order C-5: the old fail-soft sent the whole leg to the seniors on every crank with
+    /// an open vault LP, because 78's own harvest advances `risk_epoch`). Also maintains the
     /// asset's creator-fee vesting bit (tag 90 refuses while the cushion is below target).
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
@@ -38408,12 +38411,10 @@ pub mod processor {
         expect_owner(lp_ai, program_id)?;
         let own_ledger_ai = account(accounts, 3)?;
         let sibling_ledger_ai = account(accounts, 4)?;
+        p2b_certify_vault_lp_if_stale(market_ai, lp_ai)?;
         let mut market_data = market_ai.try_borrow_mut_data()?;
         let (cfg, mut group) = state::market_view_mut(&mut market_data)?;
-        let Ok(lp_value) = with_portfolio_header_ro(lp_ai, |h| vault_lp_value_atoms(&group, h)) else {
-            solana_program::log::sol_log("p2b_cushion skipped: vault LP valuation stale");
-            return Ok(base);
-        };
+        let lp_value = with_portfolio_header_ro(lp_ai, |h| vault_lp_value_atoms(&group, h))?;
         let nav = {
             let own = own_ledger_ai.try_borrow_data()?;
             let sib = sibling_ledger_ai.try_borrow_data()?;
@@ -38488,6 +38489,40 @@ pub mod processor {
             .checked_add(cushion)
             .ok_or(PercolatorError::EngineArithmeticOverflow)?;
         Ok((senior, junior))
+    }
+
+    /// order C-5: the G6 waterfall's vault-LP valuation on the CURRENT engine state. Tag 78's own
+    /// harvest (`lp_vault_crank_fees_book` -> `add_fresh_counterparty_backing_view`) advances
+    /// `risk_epoch`, so with inventory a certificate taken before the instruction is always stale
+    /// by the time the waterfall runs. A current certificate or a flat LP is used as is; otherwise
+    /// the vault LP is re-certified exactly as `bond_value_before_leg` (N-1) and permissionless
+    /// tag 5 do, which needs [8] WRITABLE (read-only: `VaultLpValuationStale`). Any error fails
+    /// tag 78 closed; nothing is harvested with the cushion skipped.
+    #[inline(never)]
+    fn p2b_certify_vault_lp_if_stale<'a>(
+        market_ai: &AccountInfo<'a>,
+        lp_ai: &AccountInfo<'a>,
+    ) -> ProgramResult {
+        let max_market_slots =
+            state::read_market_config_mode_and_capacity(&market_ai.try_borrow_data()?)?.2;
+        let mut market_data = market_ai.try_borrow_mut_data()?;
+        let (_cfg, mut group) = state::market_view_mut(&mut market_data)?;
+        match with_portfolio_header_ro(lp_ai, |h| vault_lp_value_atoms(&group, h)) {
+            Ok(_) => return Ok(()),
+            Err(e) if e != ProgramError::from(PercolatorError::VaultLpValuationStale) => return Err(e),
+            Err(_) => {}
+        }
+        if !lp_ai.is_writable {
+            return Err(PercolatorError::VaultLpValuationStale.into());
+        }
+        ensure_portfolio_storage_for_market_slots(lp_ai, max_market_slots)?;
+        {
+            let mut lp_data = lp_ai.try_borrow_mut_data()?;
+            let mut lp = state::portfolio_view_mut_for_market_slots(&mut lp_data, max_market_slots)?;
+            expect_portfolio_view_account_key(&lp, lp_ai.key)?;
+            group.full_account_refresh_not_atomic(&mut lp).map_err(map_v16_error)?;
+        }
+        group.validate_shape().map_err(map_v16_error)
     }
 
     /// Phase 2b G6: tag 90 refuses an asset's creator-fee withdrawal while Live and the
@@ -42698,7 +42733,7 @@ pub mod processor {
 
     /// Q2: recompute and store the senior floor `T = C - nav` (saturating) for the vault's
     /// asset. Called after every instruction that can raise T relative to the LP's capital
-    /// (103, 102, draw booking / recovery) and after 98 (keeps it tight).
+    /// (103, 102, 112, draw booking / recovery) and after 98 (keeps it tight).
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn p2b_refresh_senior_floor<'a>(
@@ -44602,7 +44637,11 @@ pub mod processor {
         bound: Option<(&AccountInfo<'_>, &state::VaultLpStateV18)>,
         own_ledger: &[u8],
         sib_ledger: &[u8],
-    ) -> Result<(u128, u128, u128), ProgramError> {
+        // order C-4 A: Phase 3b passes Phase 1's vault-LP reading (`better`). The deposit moves
+        // only the pots, but its fresh backing advances `risk_epoch`, so a re-read of the LP
+        // certificate there was always stale with inventory (85 after the SPL transfer).
+        pinned_lp_better: Option<i128>,
+    ) -> Result<(u128, u128, u128, i128), ProgramError> {
         match bound {
             Some((lp_ai, st)) => {
                 let nav = lp_vault_combined_nav_parts_p3(
@@ -44615,15 +44654,17 @@ pub mod processor {
                     sib_ledger,
                 )?
                 .1;
-                let better =
-                    with_portfolio_header_ro(lp_ai, |h| vault_lp_equity_lag_bounds_ro(group, h))?.1;
+                let better = match pinned_lp_better {
+                    Some(b) => b,
+                    None => with_portfolio_header_ro(lp_ai, |h| vault_lp_equity_lag_bounds_ro(group, h))?.1,
+                };
                 let (v_raw, v) = crate::p4_rescue_ins::rescue_bound_readings(
                     st.senior_claim_atoms,
                     nav,
                     better,
                     st.backstop_outstanding_atoms as u128,
                 );
-                Ok((v_raw, v, st.senior_claim_atoms))
+                Ok((v_raw, v, st.senior_claim_atoms, better))
             }
             None => {
                 let v = lp_vault_combined_nav_atoms(
@@ -44655,7 +44696,7 @@ pub mod processor {
                     sib_ledger,
                 )?;
                 let v = v.checked_add(m).ok_or(PercolatorError::EngineArithmeticOverflow)?;
-                Ok((v, v, par))
+                Ok((v, v, par, 0))
             }
         }
     }
@@ -44938,7 +44979,7 @@ pub mod processor {
             )?;
         }
         // ── Phase 1: certified readings + admission (no mutation). ──
-        let (v_raw_before, v, par) = {
+        let (v_raw_before, v, par, lp_better) = {
             let mut market_data = market_ai.try_borrow_mut_data()?;
             let (cfg_v, group) = state::market_view_mut(&mut market_data)?;
             // v2.2 D-1 (combined release): the rescue prices from the certified vault value at
@@ -44976,6 +45017,7 @@ pub mod processor {
                     .and_then(|(_, lp, st)| lp.map(|l| (l, st))),
                 &ledger_data,
                 &sibling_ledger_data,
+                None,
             )?
         };
         match crate::p4_rescue_ins::rescue_admitted(amount, v, par, shares_before) {
@@ -44989,7 +45031,8 @@ pub mod processor {
         transfer_tokens(token_program, source_token, vault_token, rescuer, amount_u64)?;
         // ── Phase 3: backing + ledger principal (identical to tag 75 phase 3, own pot). ──
         rescue_pot_deposit(market_ai, ledger_ai, &registry_pda, registry.domain, amount)?;
-        // ── Phase 3b: the value the deposit actually added, on the SAME reading. ──
+        // ── Phase 3b: the value the deposit actually added, on the SAME reading (Phase 1's
+        //    vault-LP value: Phase 3 moved only the pots; order C-4 A). ──
         let v_raw_after = {
             let mut market_data = market_ai.try_borrow_mut_data()?;
             let (_cfg_v, group) = state::market_view_mut(&mut market_data)?;
@@ -45005,6 +45048,7 @@ pub mod processor {
                     .and_then(|(_, lp, st)| lp.map(|l| (l, st))),
                 &ledger_data,
                 &sibling_ledger_data,
+                Some(lp_better),
             )?
             .0
         };
@@ -45042,6 +45086,9 @@ pub mod processor {
                 .checked_add(dc)
                 .ok_or(PercolatorError::EngineArithmeticOverflow)?;
             state::write_vault_lp_state(&mut vault_lp_ai.try_borrow_mut_data()?, &st)?;
+            // order C-4 B: dC > x while impaired, so T = C - nav rises; refresh the Q2 floor or the
+            // trade-path halt reads the old, lower T.
+            p2b_refresh_senior_floor(market_ai, &registry, &registry_pda, &st, ledger_ai, sibling_ledger_ai)?;
         }
         solana_program::log::sol_log(&alloc::format!(
             "p4_rescue x={} x_eff={} v={} par={} S={} minted={} dC={}",
@@ -46564,6 +46611,14 @@ pub mod processor {
         Ok((registry, registry_pda, st, t))
     }
 
+    /// `bond_v20::coupon_meter_capped` of the tranche as written (claim `K` already updated), at
+    /// the base rate (as `bond_settle_coupon_to`; the utilisation bonus is forced 0, L-2).
+    fn bond_meter_capped(t: &state::BondTrancheV20) -> Result<u128, ProgramError> {
+        let rate = bond_v20::bond_coupon_rate_bps(t.coupon_bps_per_year, t.coupon_util_bonus_bps, 0);
+        bond_v20::coupon_meter_capped(t.c_b_atoms, t.coupon_unfunded_atoms, rate)
+            .ok_or_else(|| PercolatorError::EngineArithmeticOverflow.into())
+    }
+
     /// GH#571 (att649 F2): `bond_v20::coupon_gate_seen` of the vault-LP state.
     fn bond_gate_seen(st: &state::VaultLpStateV18, open_now: bool) -> u64 {
         bond_v20::coupon_gate_seen(st.senior_drawn_atoms, open_now)
@@ -46767,6 +46822,9 @@ pub mod processor {
             .c_b_atoms
             .checked_add(amount)
             .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+        // the cap U <= coupon_due(K - U, rate, 1y) holds after the label's rounding; a dust claim
+        // carries no meter (gaudit-1213 math C-1 / cover C-2A)
+        t.coupon_unfunded_atoms = bond_meter_capped(&t)?;
         t.b_shares_total = t
             .b_shares_total
             .checked_add(minted)
@@ -46889,6 +46947,10 @@ pub mod processor {
         let minted = bond_v20::bond_shares_for_deposit(amount, t.b_shares_total, split.bond)
             .ok_or(PercolatorError::BondTrancheImpaired)?;
         if minted == 0 || minted < min_shares {
+            return Err(PercolatorError::BondSlippage.into());
+        }
+        // at most 1 bp (+1 atom) of the deposit lost to the share floor (gaudit-1213 cover C-2B)
+        if !bond_v20::bond_mint_admissible(amount, minted, t.b_shares_total, split.bond) {
             return Err(PercolatorError::BondSlippage.into());
         }
         group.deposit_not_atomic(&mut lp, amount).map_err(map_v16_error)?;
@@ -47107,6 +47169,10 @@ pub mod processor {
         // the cap meter leaves with the shares (the stayers' per-share headroom is unchanged)
         t.coupon_unfunded_atoms = bond_v20::coupon_meter_after_redemption(t.coupon_unfunded_atoms, shares, total)
             .ok_or(PercolatorError::EngineCounterUnderflow)?;
+        // the floor slices can leave 1 atom of meter on a remainder of a few atoms (a 50% ratio
+        // every later deposit inherits): re-apply the cap, and a dust claim carries no meter
+        // (gaudit-1213 math C-1 / cover C-2A)
+        t.coupon_unfunded_atoms = bond_meter_capped(&t)?;
         t.b_shares_total = total
             .checked_sub(shares)
             .ok_or(PercolatorError::EngineCounterUnderflow)?;
@@ -53378,7 +53444,9 @@ pub mod processor {
 
     /// Round 3 item 7 (design GAP-15): the graduation RATCHET alone (no rent routing, no rent
     /// snapshot) at a site that has just certified the bound vault LP: the keeper's tag-5 crank
-    /// of the vault LP (after its refresh) and tag 78 (the fee crank, LP passed read-only). Before
+    /// of the vault LP (after its refresh) and tag 78 (the fee crank; with the G6 cushion on, or a
+    /// live bond gate, the LP at [8] was re-certified earlier in the same instruction, order C-5;
+    /// otherwise an LP with inventory reads stale here and the touch is a no-op). Before
     /// round 3 the ceiling climbed only when the LP was touched by a fill / 103 / 106 (D6). A
     /// no-op unless `lp_ai` IS the bound vault LP of a clamp-enforced growth asset; the same
     /// writer rule as `vault_lp_rent_route_and_snapshot_view` (rise <= +1x per epoch, fall to the

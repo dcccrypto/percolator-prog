@@ -186,6 +186,27 @@ pub fn bond_shares_for_deposit(amount: u128, total_shares: u128, bond_value: u12
     mul_div_floor(amount, total_shares, bond_value)
 }
 
+/// Tag 108 rounding guard (as `p4_rescue_ins::ins_mint_admissible`): a deposit of `amount` that
+/// mints `minted` shares against `(B, bond_value)` (before the deposit) is admitted only if the
+/// minted shares are worth at least `amount` less 1 bp (+1 atom):
+/// `amount - floor(minted * bond_value / B) <= floor(amount / 10_000) + 1`. Genesis (`B == 0`,
+/// 1:1) always passes. Without it a 1-share tranche lets the holder pump `K / B` with
+/// minted-1 self-deposits at no loss, and a later depositor loses up to one share price (~50%)
+/// to the floor in `bond_shares_for_deposit` (gaudit-1213 cover C-2B).
+pub fn bond_mint_admissible(amount: u128, minted: u128, total_shares: u128, bond_value: u128) -> bool {
+    if total_shares == 0 {
+        return true;
+    }
+    if minted == 0 {
+        return false;
+    }
+    let value = match mul_div_floor(minted, bond_value, total_shares) {
+        Some(v) => v,
+        None => return false,
+    };
+    amount.saturating_sub(value) <= amount / BPS + 1
+}
+
 /// Bond redemption payout `floor(shares * bond_value / B)` (the caller passes the value at the
 /// price worse for the vault). `shares > B` or `B == 0` fails closed.
 pub fn bond_atoms_for_redemption(shares: u128, total_shares: u128, bond_value: u128) -> Option<u128> {
@@ -294,18 +315,24 @@ pub fn bond_cooldown_elapsed(now_slot: u64, request_slot: u64, cooldown_slots: u
 //   decision 2026-11-01, att649 R2-A). Cumulative unreimbursed fronting (`R`) is therefore not
 //   bounded by one year; it is repaid by fee legs at <= 1/2 of each leg.
 // * Payment (tag 78): `min(R, floor(leg / 2))` (M-2 unchanged) is paid off the top of the fee leg:
-//   `R` drops by the coupon and `U` by `min(U, coupon)`, `K` does NOT change, so the coupon atoms
+//   `R` drops by the coupon and `U` by `min(U, coupon)`, and `U := 0` once `R` is 0
+//   (`coupon_meter_after_payment`: nothing is unfunded, so the label deposits put on new shares
+//   while `R > 0` cannot outlive it; gaudit-1213 math C-1). `K` does NOT change, so the coupon atoms
 //   land in the junior's residual: the junior is reimbursed. Paid while Live with no senior draw outstanding and the tranche whole;
 //   ALSO when the tranche is empty (`K == 0`): the receivable outlives the last bond.
 // * Deposit (108): settles to now (`rem` zeroed: the INCUMBENTS forfeit < 1 atom, the newcomer
 //   never shares their unsettled interval), mints `floor(d * B / K)`, `K += d`,
-//   `U += ceil(d * U / K)` (the new shares carry the pool's ratio); `R` unchanged.
+//   `U += ceil(d * U / K)` (the new shares carry the pool's ratio); `R` unchanged. The mint must
+//   lose at most 1 bp + 1 atom to the floor (`bond_mint_admissible`, gaudit-1213 cover C-2B).
 // * Exit (110): settles to now, pays `floor(sh * layer(K) / B)`, removes `floor(sh * K / B)` from
 //   `K` (`bond_claim_after_redemption`, the pre-#571 slice) and `floor(sh * U / B)` from `U`; `R`
 //   is NOT touched. A deposit/redeem round trip is therefore neutral (att649 F1): it cannot turn
 //   the receivable into funded claim, cannot cancel the junior's reimbursement and cannot reset
 //   the per-share cap while bonds stay outstanding (the ratio `U / K` is preserved; its rounding
 //   goes toward the junior: ceil on entry, floor on exit).
+// * After 108 and 110 the meter is re-capped, `U := min(U, cap)` (`coupon_meter_capped`), and is 0
+//   while `K < BOND_METER_DUST_ATOMS` (a dust claim restarts like an empty tranche, R2-A): one atom
+//   of rounding on a claim of a few atoms was a 50% ratio that every later deposit inherited.
 // * Rounding: always against the actor (108 mint floor, 110 payout floor, 78 coupon floor);
 //   accrual floors only the final sub-atom (carried).
 // * Seniority: `K` sits in the bond layer of `tranche_split3`, JUNIOR to the Earn seniors and the
@@ -329,7 +356,11 @@ pub fn bond_cooldown_elapsed(now_slot: u64, request_slot: u64, cooldown_slots: u
 //     junior, ended up losing. Bounded by `min(R, slice - payout)` per impaired exit.
 //   - R2-C: the meter's rounding (ceil in, floor out) moves `U` up by <= 1 atom per tiny
 //     deposit/exit round trip: in the junior's favour (the stayers lose <= 1 atom of headroom per
-//     loop, each loop costing a cooldown and fees).
+//     loop, each loop costing a cooldown and fees). Since gaudit-1213 bounded by the re-cap, the
+//     dust reset (<= 1 ppm of `K` per operation above `BOND_METER_DUST_ATOMS`) and cleared when `R`
+//     reaches 0. The re-cap can lower `U` by <= 1 atom when the label's ceil passes the cap (the
+//     bonds' favour), and a dust reset gives a claim below `BOND_METER_DUST_ATOMS` a fresh year
+//     (as R2-A, on <= 1 token).
 //   - R2-D: `coupon_gate_seen` keeps only the low 63 bits of `senior_drawn_atoms`; draws totalling
 //     an exact multiple of 2^63 atoms inside one interval would be missed (unreachable at USDC
 //     scale: > 9.2e18 atoms; the counter never decreases).
@@ -538,6 +569,39 @@ pub fn coupon_meter_after_redemption(unfunded: u128, shares: u128, total_shares:
         return None;
     }
     unfunded.checked_sub(mul_div_floor(shares, unfunded, total_shares)?)
+}
+
+/// Below this claim `K` the tranche carries no cap meter (`U := 0` on 108 / 110), as an EMPTY
+/// tranche does (R2-A). One token at 6 decimals, as `INS_UNITS_GENESIS_MIN_ATOMS`. The meter's
+/// rounding (ceil in, floor out) moves `U` by <= 1 atom per operation; on a claim of a few atoms
+/// that one atom is a ratio of up to 50%, which every later deposit would inherit
+/// (gaudit-1213 math C-1 / cover C-2A). Above the threshold one atom is <= 1 ppm of the claim.
+pub const BOND_METER_DUST_ATOMS: u128 = 1_000_000;
+
+/// Tags 108 / 110: the meter written after the claim changed to `bond_claim`: 0 for a dust claim
+/// (`BOND_METER_DUST_ATOMS`), else `min(U, coupon_arrears_cap(K - U, rate))`, so the documented
+/// cap `U <= coupon_due(K - U, rate, 1y)` holds after every operation (the result satisfies it:
+/// lowering `U` raises `K - U`). Only bites when rounding pushed `U` past the cap.
+pub fn coupon_meter_capped(bond_claim: u128, unfunded: u128, rate_bps: u32) -> Option<u128> {
+    if bond_claim < BOND_METER_DUST_ATOMS {
+        return Some(0);
+    }
+    let cap = coupon_arrears_cap(bond_funded_claim(bond_claim, unfunded), rate_bps)?;
+    Some(if unfunded < cap { unfunded } else { cap })
+}
+
+/// Tag 78: the meter after a payment of `coupon` that leaves the receivable at
+/// `receivable_after`: `U - coupon`, and 0 once the receivable is 0. `R == 0` means every settled
+/// coupon has been funded by the fee legs, so the current shares carry no unfunded coupon; any
+/// `U` left is the label deposits put on new shares while `R > 0` (`coupon_meter_after_deposit`),
+/// which no payment could retire (`coupon <= R`) and which would block accrual for good
+/// (gaudit-1213 math C-1). Without deposits `U <= R` holds anyway, so this changes nothing there.
+pub fn coupon_meter_after_payment(unfunded: u128, coupon: u128, receivable_after: u128) -> u128 {
+    if receivable_after == 0 {
+        0
+    } else {
+        unfunded.saturating_sub(coupon)
+    }
 }
 
 /// GH#571, tag 78: may this crank PAY the receivable? Live and no senior draw outstanding
