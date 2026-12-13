@@ -21,6 +21,7 @@ so the vault LP is the only counterparty. What that costs the depositors (all of
    default 9,000 slots). After the bound anyone may force-close the asset's remaining non-deficit legs at
    the mark with no fee, LP leg included. One small bankruptcy can therefore end the LP's book on that
    asset once per episode; it re-quotes after the side resets. No value is taken beyond the mark.
+   The cost to start an episode on a busy market has not been measured (see `v22-adl-wind-down.md`).
 5. An underwater LP is skipped. If the LP's own equity is negative at the mark it is not used as the
    counterparty (audit3 C2) and the crank prefers another leg (engine RC14 6), so a losing LP is never
    made to absorb more.

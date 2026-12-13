@@ -17,7 +17,7 @@ effective price. The base + mark fee is at most the payer's **ceiling**:
 |---|---|
 | TradeNoCpi, BatchTradeNoCpi | the signed `fee_bps` |
 | TradeCpi | `min(fee_bps - requested_fee_bps - util_fee_bps, LP matcher cap)` |
-| BatchTradeCpi | `min(leg.fee_bps, LP matcher cap)` (no P2 channel, no util fee on this route) |
+| BatchTradeCpi | `min(leg.fee_bps, LP matcher cap)` (no P2 channel, no util fee on this route; a leg whose asset offers the P2 channel, ext mode V1 and `max_requested_fee_bps != 0`, is refused with code 99, so tag 67 cannot dodge the LP's requested fee; math-C-7) |
 
 **Clamp (round 3, orchestrator call: STEER of 8 Dec ~15:43 London).** A fill whose quote is above
 its ceiling is **charged the ceiling** and still fills. After the trade, the EWMA mark moves at most

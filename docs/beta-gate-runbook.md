@@ -19,10 +19,15 @@ top; round 5 moved it in from the out-of-repo `dev-gate-abi.md`). Written by sea
 - Fees only go down once a market has traded (150). Once a market holds user money or a
   position, the fee split (tag 86), the fee redirect and the vault-LP risk dials (tag 99) only
   move in the LPs' / traders' favour (150).
+- **Creation bond: devnet beta setting; mainnet bond economics not decided.** See the summary at the
+  top of `docs/beta-gate-abi.md`. In short: a keeper outage never forfeits. For a creator-pushed
+  oracle, abandonment forfeits only when the market's resolve horizon is set (tag 38), and every
+  market starts at 0, so by default it does not. EVICT forfeits, but a market with an LP vault
+  (permanent dead-share floor) or one atom of user capital cannot be evicted.
 - A market gives its slot back when it is Resolved (tag 127 op 6 RELEASE, anyone) or evicted
   (op 7 EVICT, anyone: a LIVE market with no position and no user money that is at least its
   idle horizon old, default 1,512,000 slots, about 7 days). RELEASE refunds the bond on a clean
-  close and forfeits it otherwise; EVICT always forfeits it. Insurance (tag 9 / 56 donations, the
+  close and forfeits it when it is unclean (winners not paid at par, or abandoned as defined above); EVICT always forfeits it. Insurance (tag 9 / 56 donations, the
   activation fee) never blocks EVICT; it stays in the resolved market for its insurance authority
   (tag 41 / 57). A market whose oracle the protocol keeper pushes never forfeits because the
   keeper stopped (round 5 devnet default).

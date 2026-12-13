@@ -182,11 +182,12 @@ impl Pool {
         let mut next = self.clone();
         next.settle_z(now, true);
         let m = bond_shares_for_deposit(amount, next.b, next.k).unwrap();
-        if m == 0 {
+        if m == 0 || !bond_mint_admissible(amount, m, next.b, next.k) {
             return 0;
         }
         next.u = coupon_meter_after_deposit(next.u, next.k, amount).unwrap();
         next.k += amount;
+        next.u = coupon_meter_capped(next.k, next.u, next.rate).unwrap();
         next.b += m;
         *self = next;
         m
@@ -196,7 +197,7 @@ impl Pool {
         self.settle(now);
         let (coupon, _rest, r2) = coupon_pay_from_leg(leg, self.r);
         self.r = r2;
-        self.u = self.u.saturating_sub(coupon);
+        self.u = coupon_meter_after_payment(self.u, coupon, r2);
         coupon
     }
     /// tag 110 (settle, pay the whole-tranche value of `sh`, remove its slice of K; R untouched).
@@ -205,6 +206,7 @@ impl Pool {
         let pay = bond_atoms_for_redemption(sh, self.b, self.k).unwrap();
         self.k = bond_claim_after_redemption(self.k, sh, self.b).unwrap();
         self.u = coupon_meter_after_redemption(self.u, sh, self.b).unwrap();
+        self.u = coupon_meter_capped(self.k, self.u, self.rate).unwrap();
         self.b -= sh;
         pay
     }
@@ -433,5 +435,185 @@ proptest! {
         let (x, rem) = coupon_settle(k, r, rem0, rate, dt, true, k).unwrap();
         let exact = k * rate as u128 * dt as u128 + rem0 as u128;
         prop_assert!(x * D + rem as u128 <= exact);
+    }
+}
+
+// ── gaudit-1213 math C-1 / cover C-2: the meter cannot strand, the mint cannot inflate ──────
+
+const USDC: u128 = 1_000_000;
+
+/// cap(K - U) = one year of coupon on the funded claim (the documented I-T7 cap).
+fn cap_of(p: &Pool) -> u128 {
+    coupon_arrears_cap(p.k.saturating_sub(p.u), p.rate).unwrap()
+}
+
+/// Case A on the processor model: a sole holder exits all but 1 share (K=2, B=1, U=1 before the
+/// fix) and re-deposits 100 atoms; an honest $2,000 depositor follows; a fat leg pays R to 0.
+/// The honest holder must then earn the configured rate (the base made it 0 for good).
+#[test]
+fn bondfix_case_a_dust_exit_cannot_brick_the_coupon() {
+    let mut p = Pool { rate: 2_000, ..Default::default() };
+    let att = p.deposit(0, USDC);
+    let t1 = 9_000u64;
+    p.settle(t1);
+    assert!(p.u >= 1, "the attacker accrued unfunded coupon: {}", p.u);
+    p.redeem(t1, att - 1);
+    assert!(p.k < BOND_METER_DUST_ATOMS);
+    assert_eq!(p.u, 0, "a dust remainder carries no meter (was 1 of K=2: 50%)");
+    assert!(p.u <= cap_of(&p));
+    assert!(p.deposit(t1, 100) > 0);
+    let honest = p.deposit(t1, 2_000 * USDC);
+    assert!(honest > 0);
+    assert!(p.u <= cap_of(&p), "cap holds after 108");
+    p.crank(t1 + 1, 1_000 * USDC);
+    assert_eq!(p.r, 0);
+    assert_eq!(p.u, 0, "R == 0 => U == 0");
+    let v0 = p.value_of(honest);
+    // a year of quarterly fat legs
+    for q in 1..=4u64 {
+        p.crank(t1 + 1 + q * Y / 4, 1_000 * USDC);
+    }
+    let v1 = p.value_of(honest);
+    let earned = v1 - v0;
+    // 20% of 2,000 USDC = 400 USDC; simple per-quarter settlement compounds slightly above
+    assert!(earned >= 399 * USDC && earned <= 440 * USDC, "honest holder earns ~20%/yr: {}", earned);
+}
+
+/// Case B (organic): Alice $100, quiet year, Bob $1,200 while R > 0, a fat leg pays R to 0. The
+/// base left U = 200M stranded (year-2 accrual capped at 24M); now U == 0 and year 2 accrues
+/// the full rate on the whole claim, the same rate as without Bob.
+#[test]
+fn bondfix_case_b_organic_deposit_does_not_strand_the_meter() {
+    let run = |bob: bool| {
+        let mut p = Pool { rate: 2_000, ..Default::default() };
+        p.deposit(0, 100 * USDC);
+        p.settle(Y);
+        if bob {
+            assert!(p.deposit(Y, 1_200 * USDC) > 0);
+            assert!(p.u > p.r, "the deposit labelled the new shares above R: U {} R {}", p.u, p.r);
+        }
+        p.crank(Y + 1, 10_000 * USDC);
+        assert_eq!(p.r, 0);
+        assert_eq!(p.u, 0, "R == 0 => U == 0 (bob={})", bob);
+        let k0 = p.k;
+        // quiet year 2 (no leg until the end): the cap must not bind early
+        p.crank(2 * Y + 1, 0);
+        (k0, p.k - k0)
+    };
+    let (k_alone, acc_alone) = run(false);
+    let (k_bob, acc_bob) = run(true);
+    let rate_alone = acc_alone as f64 / k_alone as f64;
+    let rate_bob = acc_bob as f64 / k_bob as f64;
+    assert!((rate_alone - 0.2).abs() < 1e-6, "{}", rate_alone);
+    assert!((rate_bob - rate_alone).abs() < 1e-6, "Bob's deposit costs nobody headroom: {} vs {}", rate_bob, rate_alone);
+}
+
+/// The tag 78 payment rule in isolation.
+#[test]
+fn bondfix_payment_clears_meter_with_receivable() {
+    assert_eq!(coupon_meter_after_payment(220, 20, 0), 0);
+    assert_eq!(coupon_meter_after_payment(220, 10, 10), 210);
+    assert_eq!(coupon_meter_after_payment(5, 10, 3), 0);
+    assert_eq!(coupon_meter_after_payment(0, 0, 0), 0);
+}
+
+/// C-2B on the processor model: from a 1-share tranche, minted-1 self-deposits that donate up to
+/// one share price are refused, so K/B cannot be pumped; a whole-share deposit still mints.
+#[test]
+fn bondfix_c2b_mint_guard_blocks_share_inflation() {
+    let mut p = Pool { rate: 800, ..Default::default() };
+    let att = p.deposit(0, 100 * USDC);
+    p.settle(9_000);
+    p.redeem(9_000, att - 1);
+    let (k0, b0) = (p.k, p.b);
+    assert_eq!(b0, 1);
+    // the cover test's pump: amount = floor((2K - 1) / B) minting 1 share
+    for _ in 0..40 {
+        let amt = (2 * p.k - 1) / p.b;
+        let m = p.deposit(9_000, amt);
+        assert!(m == 0 || amt - p.value_of(m).min(amt) <= amt / 10_000 + 1, "admitted only within 1bp+1");
+    }
+    // at most 1 atom of slack per admitted deposit: the price grows at most harmonically
+    let price = p.k as f64 / p.b as f64;
+    assert!(price <= k0 as f64 / b0 as f64 + 6.0, "K/B pumped: {} from {}", price, k0 as f64 / b0 as f64);
+    // the victim deposit 2P - 1 with min_shares = 1: refused (lost ~25% at the base)
+    let pr = p.k / p.b;
+    let victim = 2 * pr - 1; // not a whole number of shares
+    let before = p.clone();
+    let m = p.deposit(9_001, victim);
+    if m > 0 {
+        let lost = victim - p.value_of(m).min(victim);
+        assert!(lost <= victim / 10_000 + 1, "victim lost {} of {}", lost, victim);
+    } else {
+        assert_eq!(p.k, before.k, "a refused deposit changes nothing");
+    }
+    // a 1 USDC deposit at a near-par price mints and loses at most 1bp + 1
+    let m = p.deposit(9_002, USDC);
+    assert!(m > 0);
+    assert!(USDC - p.value_of(m) <= USDC / 10_000 + 1);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(20_000))]
+
+    /// bond_mint_admissible: admitted <=> minted > 0 and loss <= floor(amount/1e4) + 1 (genesis
+    /// always), and every admitted deposit's shares are worth at least amount - 1bp - 1.
+    #[test]
+    fn bondfix_mint_admissible_law(b in 1u128..=1_000, px in 1u128..=(SPL / 4_000), m0 in 0u128..=3, r0 in 0u128..=u64::MAX as u128) {
+        // a small mint at an arbitrary price K/B >= 1, the regime where the floor can lose a lot
+        let k = b * px + r0 % b.max(1);
+        let d = m0 * (k / b) + r0 % (k / b + 1);
+        let m = bond_shares_for_deposit(d, b, k).unwrap();
+        let ok = bond_mint_admissible(d, m, b, k);
+        let value = if m == 0 { 0 } else { (m * k) / b };
+        if m > 0 {
+            prop_assert_eq!(ok, d.saturating_sub(value) <= d / 10_000 + 1);
+            if ok { prop_assert!(value + d / 10_000 + 1 >= d, "admitted shares worth >= d - 1bp - 1"); }
+        } else {
+            prop_assert!(!ok);
+        }
+        prop_assert!(bond_mint_admissible(d, d, 0, 0), "genesis mints 1:1");
+    }
+
+    /// coupon_meter_capped: never raises U; the result satisfies the documented cap; dust => 0;
+    /// a meter already within the cap is unchanged.
+    #[test]
+    fn bondfix_meter_capped_law(k in 0u128..=SPL, u0 in 0u128..=SPL, rate in 0u32..=2_000) {
+        let u = u0.min(k);
+        let c = coupon_meter_capped(k, u, rate).unwrap();
+        prop_assert!(c <= u);
+        prop_assert!(c <= coupon_arrears_cap(k - c, rate).unwrap(), "documented cap holds");
+        if k < BOND_METER_DUST_ATOMS { prop_assert_eq!(c, 0); }
+        if k >= BOND_METER_DUST_ATOMS && u <= coupon_arrears_cap(k - u, rate).unwrap() { prop_assert_eq!(c, u); }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(3_000))]
+
+    /// On random op sequences (incl. dust exits and same-slot deposits) the model keeps
+    /// U <= cap(K - U) after every op and U == 0 whenever R == 0.
+    #[test]
+    fn bondfix_meter_invariants_on_random_sequences(ops in prop::collection::vec(op(), 1..40), rate in 1u32..=2_000) {
+        let mut p = Pool { rate, ..Default::default() };
+        let mut now = 0u64;
+        let mut shares = [0u128; 4];
+        for o in ops {
+            match o {
+                Op::Wait(dt) => now += dt,
+                Op::Deposit(h, x) => { shares[h] += p.deposit(now, x as u128); }
+                Op::Crank(leg) => { p.crank(now, leg as u128); }
+                Op::Redeem(h, frac) => {
+                    // frac 10_000 = all; 9_999.. near-all leaves dust
+                    let sh = if frac >= 9_990 { shares[h].saturating_sub(1) } else { shares[h] * frac as u128 / 10_000 };
+                    if sh == 0 { continue; }
+                    p.redeem(now, sh);
+                    shares[h] -= sh;
+                }
+            }
+            prop_assert!(p.u <= cap_of(&p) || p.k == 0, "U {} > cap {} (K {})", p.u, cap_of(&p), p.k);
+            prop_assert!(p.r != 0 || p.u == 0, "R == 0 but U == {}", p.u);
+            prop_assert!(p.u <= p.k);
+        }
     }
 }

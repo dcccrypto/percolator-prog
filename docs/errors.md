@@ -9,7 +9,7 @@ Only the codes whose meaning depends on the instruction are listed; the rest are
 | 22 | `EngineNonProgress` | Tag 5 crank on a solvent liquidatable account with no usable bound vault LP (S1a-4) | keeper only: the account waits; alert gate (3) |
 | 22 | `EngineNonProgress` | Any crank or close with nothing to do this call | retry later |
 | 18 | `EngineInvalidLeg` | Tag 5 refused-plan guard: a refused Liquidate plan moved value (S1a-6). Never expected; a bug | report |
-| 120 | `AdlReduceOnly` | Open on an asset inside an ADL episode (S1a-7: at most the episode bound, then tag 104) | "This market is winding down; opens resume after <slots>" |
+| 120 | `AdlReduceOnly` | Open on an asset inside an ADL episode (S1a-7: at most the episode bound, default 9,000 slots; then anyone can force-close the remaining legs at the mark with tag 104, see `v22-adl-wind-down.md`) | "This market is winding down; opens resume after <slots>" |
 
 RC14 5 (council rc-port74d-r3 note 5). The SDK error map and the app copy for Custom 22 at unit `A`, and
 the matcher routing of that close, are follow-ups in percolator-sdk / percolator-launch; until they ship
