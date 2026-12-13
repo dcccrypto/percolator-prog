@@ -5819,7 +5819,7 @@ fn lev_guard_young_token_dump_term_lowers_leverage() {
     env.trade_cpi(&t.0, t.1, &lp, lgt::usd_q(2_900)).expect("unguarded: 2.9x lands");
 }
 
-/// D-l + G4: under 7 d the users' short book is capped at longs·min(1, MMR/1) + 0.1·C_m (m = 100 %).
+/// D-l + G4: under 7 d the users' short book is capped at 0.1·C_m (m = 100 %), gross (levfix C-6 C).
 /// SYBIL: splitting the short across accounts gains nothing (the cap is on the aggregate). After
 /// 30 d (m_tail 50 %, β 0.5) the same book fits.
 #[test]
@@ -5827,7 +5827,7 @@ fn lev_guard_short_side_dump_cap_young_and_sybil() {
     use percolator_prog::lev_guard_v22 as lg;
     let (mut env, lp) = lgt::world(lg::AGE_DAY_SLOTS);
     let c_m = 10_000 * USD;
-    let cap_usd = (lg::short_users_cap_notional(0, c_m, MMR, lg::AgeBand::Week, 0) / USD) as i128;
+    let cap_usd = (lg::short_users_cap_notional(c_m, lg::AgeBand::Week, 0) / USD) as i128;
     assert_eq!(cap_usd, 1_000, "0.1 · $10k");
     // five sybils at $240 each: four land ($960), the fifth would make $1,200 > $1,000
     let mut landed = 0i128;
@@ -5847,10 +5847,14 @@ fn lev_guard_short_side_dump_cap_young_and_sybil() {
     let w = env.trader(5_000 * USD);
     let r = lgt::tg(&mut env, &w, &lp, -lgt::usd_q(100));
     assert!(lgt::has(&r, lgt::REFUSED), "whale over cap: {r:?}");
-    // longs raise the room by longs·min(1, MMR/m) = 5 % of the long notional
+    // levfix (math-C-6 C): longs give NO room (the cap is gross). The sims rule credited
+    // longs·min(1, MMR/m) = 5 % of $2k = $100 here, but a long may close at any time, so that
+    // credit let a short sit past N_dump with no long behind it.
     let l = env.trader(5_000 * USD);
     lgt::tg(&mut env, &l, &lp, lgt::usd_q(2_000)).expect("long $2k");
-    lgt::tg(&mut env, &w, &lp, -lgt::usd_q(90)).expect("room from the long offset (5 % of $2k = $100)");
+    let r = lgt::tg(&mut env, &w, &lp, -lgt::usd_q(90));
+    assert!(lgt::has(&r, lgt::REFUSED), "no room from longs: {r:?}");
+    assert!(r.unwrap_err().contains("short_dump_cap"));
     // mature token: β 0.5, m_tail 50 % -> cap = C_m ($10k): a $1,200 short book fits
     let (mut env, lp) = lgt::world(lg::AGE_MONTH_SLOTS);
     let s = env.trader(1_000 * USD);
