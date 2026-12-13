@@ -1,0 +1,964 @@
+//! gaudit-1213 cover C-7 regression (lane nosenior): one "no real seniors" rule for a bound Earn
+//! vault, and no deposit before a crank can change how a pending fee leg is split.
+//!
+//! Fix under test:
+//!  - tag 75 on a bound vault refuses while `harvestable != 0` (VaultLpHarvestPending); the
+//!    client bundles tag 78 first, as tag 77 already requires (P3-K1).
+//!  - tag 78 uses `vault_lp_v18::no_real_seniors(S)`: fewer than `MIN_REAL_SENIOR_SHARES` minted
+//!    shares above the dead floor = no real seniors, the whole leg goes to the junior.
+//!
+//! Fixture (helpers below copied unchanged from the finder's harness
+//! ~/gaudit-1213/cover/harness/cover_c7_dead_share_fee_entombment_and_waterfall_overprice.rs):
+//! bound vault, Alice $100 senior, junior $500 (or $15 with the default G6 cushion on), LP fees
+//! accrued by matcher round trips (5% fee, 60% LP share).
+#![cfg(not(kani))]
+#![allow(dead_code, unused_imports, unused_variables, unused_mut, clippy::all)]
+
+mod indep_harness;
+
+use indep_harness::*;
+use percolator::POS_SCALE;
+use percolator_prog::{
+    ix::{CrankObservationHint, Instruction as ProgInstruction},
+    state,
+};
+use solana_sdk::{
+    account::Account,
+    instruction::{AccountMeta, Instruction},
+    program_option::COption,
+    program_pack::Pack,
+    pubkey::Pubkey,
+    signature::{Keypair, Signer},
+    system_program,
+};
+use spl_token::state::{Account as TokenAccount, AccountState, Mint};
+
+const PRICE: u64 = 10_000_000; // $10.00 (e6)
+const U: u64 = 1_000_000; // 1 USDC = 10^6 atoms
+const UQ: i128 = POS_SCALE as i128; // 1e6 Q = 1 token
+const BOUND_COOLDOWN: u64 = percolator_prog::constants::MIN_BOUND_VAULT_REDEMPTION_COOLDOWN_SLOTS;
+
+const fn q_at_10(usd: i128) -> i128 {
+    usd * (UQ / 10)
+}
+
+fn devnet_so() -> std::path::PathBuf {
+    std::env::var_os("INDEP_WRAPPER_SO")
+        .map(Into::into)
+        .unwrap_or_else(|| {
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("target/deploy/percolator_prog.so")
+        })
+}
+
+fn raw(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut v = vec![tag];
+    v.extend_from_slice(body);
+    v
+}
+
+fn token_balance(env: &V16CuEnv, pk: &Pubkey) -> u64 {
+    let acc = env.svm.get_account(pk).expect("token account exists");
+    TokenAccount::unpack(&acc.data).expect("unpack token").amount
+}
+
+fn mint_supply(env: &V16CuEnv, pk: &Pubkey) -> u64 {
+    let acc = env.svm.get_account(pk).expect("mint account exists");
+    Mint::unpack(&acc.data).expect("unpack mint").supply
+}
+
+struct C7Env {
+    env: V16CuEnv,
+    matcher: Pubkey,
+    upgrade: Keypair,
+    program_data: Pubkey,
+    registry: Pubkey,
+    lp_mint: Pubkey,
+    escrow: Pubkey,
+    ledger0: Pubkey,
+    ledger1: Pubkey,
+    state_pda: Pubkey,
+    ext_pda: Pubkey,
+    ext_enabled: bool,
+    lp: Pubkey,
+    ctx: Pubkey,
+    delegate: Pubkey,
+    alice: (Keypair, Pubkey, Pubkey), // (kp, lp_ata, usdc_ata)
+    slot: u64,
+    price: u64,
+    obs_seq: u64,
+}
+
+impl C7Env {
+    fn new(alice_usd: u64, junior_usd: u64) -> Self {
+        std::env::set_var("INDEP_WRAPPER_SO", devnet_so());
+        let mut env = V16CuEnv::new_with_init_params(V16CuMarketParams {
+            max_portfolio_assets: 1,
+            initial_price: PRICE,
+            ..V16CuMarketParams::default()
+        });
+        let matcher = Pubkey::new_from_array(
+            percolator_prog::constants::CANONICAL_VAULT_LP_MATCHER_PROGRAM.to_bytes(),
+        );
+        let matcher_bytes = std::fs::read(matcher_program_path()).expect("matcher so");
+        env.svm.add_program(matcher, &matcher_bytes);
+
+        let pid = env.program_id;
+        let market_kp = Keypair::new();
+        let market = market_kp.pubkey();
+        let mut mint_data = vec![0u8; Mint::LEN];
+        Mint::pack(
+            Mint {
+                mint_authority: COption::None,
+                supply: 0,
+                decimals: 6,
+                is_initialized: true,
+                freeze_authority: COption::None,
+            },
+            &mut mint_data,
+        )
+        .unwrap();
+        env.svm
+            .set_account(
+                env.mint,
+                Account {
+                    lamports: 1_000_000_000,
+                    data: mint_data,
+                    owner: spl_token::ID,
+                    executable: false,
+                    rent_epoch: 0,
+                },
+            )
+            .unwrap();
+        let market_len = state::market_account_len_for_capacity(1).unwrap();
+        env.svm
+            .set_account(
+                market,
+                Account {
+                    lamports: 10_000_000_000,
+                    data: vec![0; market_len],
+                    owner: pid,
+                    executable: false,
+                    rent_epoch: 0,
+                },
+            )
+            .unwrap();
+        let (vault_authority, _) =
+            Pubkey::find_program_address(&[b"vault", market.as_ref()], &pid);
+        let ata_program: Pubkey = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL".parse().unwrap();
+        let vault = Pubkey::find_program_address(
+            &[vault_authority.as_ref(), spl_token::ID.as_ref(), env.mint.as_ref()],
+            &ata_program,
+        )
+        .0;
+        let mut vault_data = vec![0u8; TokenAccount::LEN];
+        TokenAccount::pack(
+            TokenAccount {
+                mint: env.mint,
+                owner: vault_authority,
+                amount: 0,
+                delegate: COption::None,
+                state: AccountState::Initialized,
+                is_native: COption::None,
+                delegated_amount: 0,
+                close_authority: COption::None,
+            },
+            &mut vault_data,
+        )
+        .unwrap();
+        env.svm
+            .set_account(
+                vault,
+                Account {
+                    lamports: 1_000_000_000,
+                    data: vault_data,
+                    owner: spl_token::ID,
+                    executable: false,
+                    rent_epoch: 0,
+                },
+            )
+            .unwrap();
+        env.market = market;
+        env.vault = vault;
+        env.vault_authority = vault_authority;
+
+        let slot = 100u64;
+        env.svm.warp_to_slot(slot);
+        let admin = env.admin.insecure_clone();
+        env.send(
+            ProgInstruction::InitMarket {
+                max_portfolio_assets: 1,
+                h_min: 0,
+                h_max: 10,
+                initial_price: PRICE,
+                min_nonzero_mm_req: 10,
+                min_nonzero_im_req: 20,
+                maintenance_margin_bps: 500,
+                initial_margin_bps: 1_000,
+                max_trading_fee_bps: 10_000,
+                trade_fee_base_bps: 500, // 5% base fee so LP fee leg is clean & prominent
+                liquidation_fee_bps: 0,
+                liquidation_fee_cap: 0,
+                min_liquidation_abs: 0,
+                max_price_move_bps_per_slot: 300,
+                max_accrual_dt_slots: 1,
+                max_abs_funding_e9_per_slot: 0,
+                min_funding_lifetime_slots: 1,
+                max_account_b_settlement_chunks: 1,
+                max_bankrupt_close_chunks: 1,
+                max_bankrupt_close_lifetime_slots: 1_000_000,
+                maintenance_fee_per_slot: 0,
+            },
+            vec![
+                AccountMeta::new(admin.pubkey(), true),
+                AccountMeta::new(market, true),
+                AccountMeta::new_readonly(env.mint, false),
+            ],
+            &[&admin, &market_kp],
+        )
+        .expect("InitMarket");
+
+        env.configure_auth_mark_for_asset_as_admin(0, slot, PRICE);
+
+        // 60% LP / 20% insurance / 0% creator (+ 20% protocol = 100%).
+        env.send(
+            ProgInstruction::UpdateFeeSplit {
+                creator_share_bps: 0,
+                lp_share_bps: 6_000,
+                insurance_share_bps: 2_000,
+                authority_epoch: 0,
+            },
+            vec![
+                AccountMeta::new(admin.pubkey(), true),
+                AccountMeta::new(market, false),
+            ],
+            &[&admin],
+        )
+        .expect("86 UpdateFeeSplit");
+
+        let upgrade = Keypair::new();
+        env.svm.airdrop(&upgrade.pubkey(), 10_000_000_000).unwrap();
+        let program_data = Pubkey::find_program_address(
+            &[pid.as_ref()],
+            &solana_sdk::bpf_loader_upgradeable::id(),
+        )
+        .0;
+        let mut pd = vec![0u8; 45];
+        pd[0..4].copy_from_slice(&3u32.to_le_bytes());
+        pd[12] = 1;
+        pd[13..45].copy_from_slice(upgrade.pubkey().as_ref());
+        env.svm
+            .set_account(
+                program_data,
+                Account {
+                    lamports: 1_000_000_000,
+                    data: pd,
+                    owner: solana_sdk::bpf_loader_upgradeable::id(),
+                    executable: false,
+                    rent_epoch: 0,
+                },
+            )
+            .unwrap();
+
+        let (registry, _) = state::derive_lp_vault_registry(&pid, &market);
+        let (lp_mint, _) = state::derive_lp_vault_mint(&pid, &market);
+        let (escrow, _) = state::derive_lp_escrow(&pid, &market);
+        let ledger0 = state::derive_lp_backing_ledger(&pid, &market, 0).0;
+        let ledger1 = state::derive_lp_backing_ledger(&pid, &market, 1).0;
+        let state_pda = Pubkey::find_program_address(&[b"vault_lp", market.as_ref()], &pid).0;
+        let ext_pda = state::derive_vault_lp_ext(&pid, &market).0;
+
+        let mut this = Self {
+            env,
+            matcher,
+            upgrade,
+            program_data,
+            registry,
+            lp_mint,
+            escrow,
+            ledger0,
+            ledger1,
+            state_pda,
+            ext_pda,
+            ext_enabled: false,
+            lp: Pubkey::default(),
+            ctx: Pubkey::default(),
+            delegate: Pubkey::default(),
+            alice: (Keypair::new(), Pubkey::default(), Pubkey::default()),
+            slot,
+            price: PRICE,
+            obs_seq: 10,
+        };
+        this.setup_bound_vault(alice_usd, junior_usd);
+        this
+    }
+
+    fn send(
+        &mut self,
+        ix: ProgInstruction,
+        metas: Vec<AccountMeta>,
+        signers: &[&Keypair],
+    ) -> Result<u64, String> {
+        self.env.svm.expire_blockhash();
+        self.env.send(ix, metas, signers)
+    }
+
+    fn send_raw(
+        &mut self,
+        program_id: Pubkey,
+        data: Vec<u8>,
+        metas: Vec<AccountMeta>,
+        signers: &[&Keypair],
+    ) -> Result<u64, String> {
+        self.env.svm.expire_blockhash();
+        let ix = Instruction {
+            program_id,
+            accounts: metas,
+            data,
+        };
+        send_raw_tx(&mut self.env.svm, &self.env.payer.insecure_clone(), ix, signers)
+    }
+
+    fn setup_bound_vault(&mut self, alice_usd: u64, junior_usd: u64) {
+        let admin = self.env.admin.insecure_clone();
+        let pid = self.env.program_id;
+
+        // 1. CreateLpVault (tag 74)
+        self.send(
+            ProgInstruction::CreateLpVault {
+                fee_share_bps: 0,
+                redemption_cooldown_slots: BOUND_COOLDOWN,
+                oi_reservation_threshold_bps: 0,
+                domain: 0,
+            },
+            vec![
+                AccountMeta::new(admin.pubkey(), true),
+                AccountMeta::new(self.env.market, false),
+                AccountMeta::new(self.registry, false),
+                AccountMeta::new(self.lp_mint, false),
+                AccountMeta::new_readonly(system_program::ID, false),
+                AccountMeta::new_readonly(spl_token::ID, false),
+                AccountMeta::new_readonly(self.env.mint, false),
+            ],
+            &[&admin],
+        )
+        .expect("74 CreateLpVault");
+
+        // 2. Genesis Earn Senior Alice deposits before bind (tag 75)
+        let alice = Keypair::new();
+        self.env.ensure_signer_account(alice.pubkey());
+        let alice_lp_ata = self.env.token_account_for_mint(self.lp_mint, alice.pubkey(), 0);
+        let alice_usdc_ata =
+            self.env
+                .token_account_for_mint(self.env.mint, alice.pubkey(), alice_usd * U);
+        self.send(
+            ProgInstruction::DepositToLpVault {
+                amount: (alice_usd * U) as u128,
+                domain: 0,
+            },
+            vec![
+                AccountMeta::new(alice.pubkey(), true),
+                AccountMeta::new(self.env.market, false),
+                AccountMeta::new(self.registry, false),
+                AccountMeta::new(self.lp_mint, false),
+                AccountMeta::new(alice_lp_ata, false),
+                AccountMeta::new(alice_usdc_ata, false),
+                AccountMeta::new(self.env.vault, false),
+                AccountMeta::new(self.ledger0, false),
+                AccountMeta::new_readonly(spl_token::ID, false),
+                AccountMeta::new_readonly(system_program::ID, false),
+                AccountMeta::new(self.ledger1, false),
+            ],
+            &[&alice],
+        )
+        .expect("75 DepositToLpVault genesis Alice");
+        self.alice = (alice, alice_lp_ata, alice_usdc_ata);
+
+        // 3. InitVaultLp (tag 94)
+        let lp_kp = Keypair::new();
+        let lp = lp_kp.pubkey();
+        self.env
+            .svm
+            .set_account(
+                lp,
+                Account {
+                    lamports: 1_000_000_000,
+                    data: vec![0; self.env.portfolio_account_len],
+                    owner: pid,
+                    executable: false,
+                    rent_epoch: 0,
+                },
+            )
+            .unwrap();
+        let ctx = Pubkey::new_unique();
+        self.env
+            .svm
+            .set_account(
+                ctx,
+                Account {
+                    lamports: 1_000_000_000,
+                    data: vec![0; 320],
+                    owner: self.matcher,
+                    executable: false,
+                    rent_epoch: 0,
+                },
+            )
+            .unwrap();
+        let delegate = Pubkey::find_program_address(
+            &[
+                b"matcher",
+                self.env.market.as_ref(),
+                lp.as_ref(),
+                self.registry.as_ref(),
+                self.matcher.as_ref(),
+                ctx.as_ref(),
+            ],
+            &pid,
+        )
+        .0;
+        self.env
+            .svm
+            .set_account(
+                delegate,
+                Account {
+                    lamports: 1_000_000_000,
+                    data: vec![],
+                    owner: Pubkey::default(),
+                    executable: false,
+                    rent_epoch: 0,
+                },
+            )
+            .unwrap();
+        self.lp = lp;
+        self.ctx = ctx;
+        self.delegate = delegate;
+
+        self.send_raw(
+            pid,
+            raw(94, &1_000u16.to_le_bytes()), // junior_floor_bps = 10%
+            vec![
+                AccountMeta::new(admin.pubkey(), true),
+                AccountMeta::new(self.env.market, false),
+                AccountMeta::new(self.registry, false),
+                AccountMeta::new(self.state_pda, false),
+                AccountMeta::new(lp, true),
+                AccountMeta::new_readonly(system_program::ID, false),
+                AccountMeta::new(self.ledger0, false),
+                AccountMeta::new(self.ledger1, false),
+                AccountMeta::new_readonly(self.matcher, false),
+                AccountMeta::new(ctx, false),
+                AccountMeta::new_readonly(delegate, false),
+            ],
+            &[&admin, &lp_kp],
+        )
+        .expect("94 InitVaultLp");
+
+        // 4. DepositJuniorTranche (tag 96)
+        let j_src = self
+            .env
+            .token_account_for_mint(self.env.mint, admin.pubkey(), junior_usd * U);
+        self.send_raw(
+            pid,
+            raw(96, &((junior_usd * U) as u128).to_le_bytes()),
+            vec![
+                AccountMeta::new(admin.pubkey(), true),
+                AccountMeta::new(self.env.market, false),
+                AccountMeta::new(self.state_pda, false),
+                AccountMeta::new(self.lp, false),
+                AccountMeta::new(j_src, false),
+                AccountMeta::new(self.env.vault, false),
+                AccountMeta::new_readonly(spl_token::ID, false),
+            ],
+            &[&admin],
+        )
+        .expect("96 DepositJuniorTranche");
+    }
+
+    fn enable_default_g6_cushion(&mut self) {
+        let upgrade = self.upgrade.insecure_clone();
+        self.send(
+            ProgInstruction::SetVaultLpRiskV19 {
+                asset_index: 0,
+                skew_slope_e9: 0,
+                skew_max_e9: 0,
+                lev_cap_q: 0,
+                lev_max_imr_bps: 0,
+                vault_lp_max_lev_bps: 0,
+                approved_matcher_program: self.matcher.to_bytes(),
+                alloc_alpha_bps: 5_000,
+                alloc_buffer_bps: 3_000,
+                // Exact protocol defaults from vault_lp_v18.rs:946-947!
+                cushion_target_bps: percolator_prog::vault_lp_v18::CUSHION_TARGET_DEFAULT_BPS, // 2_000 (20%)
+                cushion_share_bps: percolator_prog::vault_lp_v18::CUSHION_SHARE_DEFAULT_BPS,   // 5_000 (50%)
+            },
+            vec![
+                AccountMeta::new(upgrade.pubkey(), true),
+                AccountMeta::new_readonly(self.program_data, false),
+                AccountMeta::new(self.env.market, false),
+                AccountMeta::new(self.registry, false),
+                AccountMeta::new(self.ext_pda, false),
+                AccountMeta::new_readonly(system_program::ID, false),
+            ],
+            &[&upgrade],
+        )
+        .expect("99 SetVaultLpRiskV19 default G6 cushion");
+        self.ext_enabled = true;
+    }
+
+    fn deposit_senior_bound(&mut self, user: &Keypair, lp_ata: Pubkey, usdc_ata: Pubkey, amount: u128) -> Result<u64, String> {
+        self.send(
+            ProgInstruction::DepositToLpVault { amount, domain: 0 },
+            vec![
+                AccountMeta::new(user.pubkey(), true),
+                AccountMeta::new(self.env.market, false),
+                AccountMeta::new(self.registry, false),
+                AccountMeta::new(self.lp_mint, false),
+                AccountMeta::new(lp_ata, false),
+                AccountMeta::new(usdc_ata, false),
+                AccountMeta::new(self.env.vault, false),
+                AccountMeta::new(self.ledger0, false),
+                AccountMeta::new_readonly(spl_token::ID, false),
+                AccountMeta::new_readonly(system_program::ID, false),
+                AccountMeta::new(self.ledger1, false),
+                AccountMeta::new(self.state_pda, false),
+                AccountMeta::new_readonly(self.lp, false),
+            ],
+            &[user],
+        )
+    }
+
+    fn redeem_all_senior(&mut self, user: &Keypair, lp_ata: Pubkey, usdc_ata: Pubkey) -> u64 {
+        let shares = token_balance(&self.env, &lp_ata);
+        assert!(shares > 0, "expected nonzero senior LP shares to redeem");
+        let before_usdc = token_balance(&self.env, &usdc_ata);
+        let (redemption_pda, _) =
+            state::derive_lp_redemption(&self.env.program_id, &self.registry, &user.pubkey());
+
+        // Tag 76: RequestRedeemLpSharesV22 (AUD-S1-18 requires 9-byte trailer with non-zero floor)
+        self.send(
+            ProgInstruction::RequestRedeemLpSharesV22 {
+                shares: shares as u128,
+                min_payout_atoms: 1,
+                keeper_ok: 1,
+            },
+            vec![
+                AccountMeta::new(user.pubkey(), true),
+                AccountMeta::new_readonly(self.registry, false),
+                AccountMeta::new_readonly(self.lp_mint, false),
+                AccountMeta::new(lp_ata, false),
+                AccountMeta::new(self.escrow, false),
+                AccountMeta::new(redemption_pda, false),
+                AccountMeta::new_readonly(spl_token::ID, false),
+                AccountMeta::new_readonly(system_program::ID, false),
+            ],
+            &[user],
+        )
+        .expect("76 RequestRedeemLpShares");
+
+        // Warp past bound cooldown + push fresh mark so oracle isn't stale
+        self.slot += BOUND_COOLDOWN + 2;
+        self.env.svm.warp_to_slot(self.slot);
+        self.push_mark_only(self.price);
+
+        // Tag 77: ExecuteRedemption
+        let cranker = user.insecure_clone();
+        self.send(
+            ProgInstruction::ExecuteRedemption { domain: 0 },
+            vec![
+                AccountMeta::new(cranker.pubkey(), true),
+                AccountMeta::new(self.env.market, false),
+                AccountMeta::new(self.registry, false),
+                AccountMeta::new(redemption_pda, false),
+                AccountMeta::new(self.lp_mint, false),
+                AccountMeta::new(self.escrow, false),
+                AccountMeta::new(self.env.vault, false),
+                AccountMeta::new_readonly(self.env.vault_authority, false),
+                AccountMeta::new(self.ledger0, false),
+                AccountMeta::new(usdc_ata, false),
+                AccountMeta::new_readonly(spl_token::ID, false),
+                AccountMeta::new(self.ledger1, false),
+                AccountMeta::new(user.pubkey(), false),
+                AccountMeta::new(self.state_pda, false),
+                AccountMeta::new_readonly(self.lp, false),
+            ],
+            &[&cranker],
+        )
+        .expect("77 ExecuteRedemption");
+
+        token_balance(&self.env, &usdc_ata) - before_usdc
+    }
+
+    fn push_mark_only(&mut self, next_price: u64) {
+        self.obs_seq += 1;
+        let admin = self.env.admin.insecure_clone();
+        self.send(
+            ProgInstruction::PushAuthMark {
+                asset_index: 0,
+                market_id: 1,
+                now_slot: self.slot,
+                mark_e6: next_price,
+                observation_sequence: self.obs_seq,
+            },
+            vec![
+                AccountMeta::new_readonly(admin.pubkey(), true),
+                AccountMeta::new(self.env.market, false),
+            ],
+            &[&admin],
+        )
+        .expect("63 PushAuthMark");
+        self.price = next_price;
+    }
+
+    fn new_trader(&mut self, usd: u64) -> (Keypair, Pubkey, Pubkey) {
+        let user = Keypair::new();
+        self.env.ensure_signer_account(user.pubkey());
+        let pf = self.env.create_portfolio(&user);
+        let ata = self.env.deposit(&user, pf, (usd * U) as u128);
+        (user, pf, ata)
+    }
+
+    fn trade(&mut self, user: &Keypair, pf: Pubkey, size_q: i128) {
+        let (lp_id, lp_ms, lp_ep) = self.env.portfolio_identity(self.lp);
+        let (u_id, _, u_ep) = self.env.portfolio_identity(pf);
+        let limit = if size_q > 0 { u64::MAX } else { 1 };
+        let ix = ProgInstruction::TradeCpi {
+            account_a_portfolio_id: u_id,
+            account_a_position_epoch: u_ep,
+            account_b_portfolio_id: lp_id,
+            account_b_position_epoch: lp_ep,
+            account_b_matcher_sequence: lp_ms,
+            asset_index: 0,
+            market_id: 1,
+            size_q,
+            fee_bps: 1_000,
+            limit_price: limit,
+            backing_fee_cap_bps: 0,
+        };
+        let metas = vec![
+            AccountMeta::new_readonly(user.pubkey(), true),
+            AccountMeta::new(self.env.market, false),
+            AccountMeta::new(pf, false),
+            AccountMeta::new(self.lp, false),
+            AccountMeta::new_readonly(self.matcher, false),
+            AccountMeta::new(self.ctx, false),
+            AccountMeta::new_readonly(self.delegate, false),
+        ];
+        self.send(ix, metas, &[user]).expect("TradeCpi");
+    }
+
+    fn accrue_lp_fees_by_round_trips(&mut self, notional_usd: i128, trips: usize) -> u128 {
+        let (trader, pf, ata) = self.new_trader(200);
+        for _ in 0..trips {
+            self.trade(&trader, pf, q_at_10(notional_usd));
+            self.trade(&trader, pf, -q_at_10(notional_usd));
+        }
+        // Trader withdraws remaining balance & closes portfolio cleanly so market stays tidy
+        let rem = self.env.portfolio_state(pf).capital;
+        if rem > 0 {
+            self.env.withdraw(&trader, pf, rem);
+        }
+        self.env.close_portfolio_with_cu(&trader, pf);
+        self.read_harvestable()
+    }
+
+    fn call_tag78(&mut self) -> Result<u64, String> {
+        let cranker = Keypair::new();
+        self.env.ensure_signer_account(cranker.pubkey());
+        let mut metas = vec![
+            AccountMeta::new(cranker.pubkey(), true),
+            AccountMeta::new(self.env.market, false),
+            AccountMeta::new(self.registry, false),
+            AccountMeta::new(self.ledger0, false),
+            AccountMeta::new(self.ledger1, false),
+            AccountMeta::new_readonly(system_program::ID, false),
+            AccountMeta::new(self.state_pda, false),
+        ];
+        if self.ext_enabled {
+            metas.push(AccountMeta::new(self.ext_pda, false));
+            metas.push(AccountMeta::new_readonly(self.lp, false));
+        }
+        self.send(
+            ProgInstruction::LpVaultCrankFees { domain: 0 },
+            metas,
+            &[&cranker],
+        )
+    }
+
+    fn resolve_and_settle_vault_lp(&mut self) {
+        self.slot += 1;
+        self.env.svm.warp_to_slot(self.slot);
+        self.env.resolve();
+
+        let admin = self.env.admin.insecure_clone();
+        let j_dest = self.env.token_account_for_mint(self.env.mint, admin.pubkey(), 0);
+        let pid = self.env.program_id;
+        self.send_raw(
+            pid,
+            raw(101, &[0u8]),
+            vec![
+                AccountMeta::new(admin.pubkey(), true),
+                AccountMeta::new(self.env.market, false),
+                AccountMeta::new_readonly(self.registry, false),
+                AccountMeta::new(self.state_pda, false),
+                AccountMeta::new(self.lp, false),
+                AccountMeta::new(self.ledger0, false),
+                AccountMeta::new(self.ledger1, false),
+                AccountMeta::new(j_dest, false),
+                AccountMeta::new(self.env.vault, false),
+                AccountMeta::new_readonly(self.env.vault_authority, false),
+                AccountMeta::new_readonly(spl_token::ID, false),
+                AccountMeta::new_readonly(system_program::ID, false),
+            ],
+            &[&admin],
+        )
+        .expect("101 VaultLpSettleResolved");
+
+        let cranker = Keypair::new();
+        self.env.ensure_signer_account(cranker.pubkey());
+        let (portfolio_id, expected_sequence, position_epoch) =
+            self.env.portfolio_identity(self.lp);
+        self.send(
+            ProgInstruction::ClosePortfolio {
+                portfolio_id,
+                expected_sequence,
+                position_epoch,
+            },
+            vec![
+                AccountMeta::new(cranker.pubkey(), true),
+                AccountMeta::new(self.env.market, false),
+                AccountMeta::new(self.lp, false),
+                AccountMeta::new(self.registry, false),
+            ],
+            &[&cranker],
+        )
+        .expect("8 ClosePortfolio LP");
+    }
+
+    fn try_tag102_release(&mut self, amount: u128) -> Result<u64, String> {
+        let admin = self.env.admin.insecure_clone();
+        let j_dest = self.env.token_account_for_mint(self.env.mint, admin.pubkey(), 0);
+        let mut data102 = vec![102u8];
+        data102.extend_from_slice(&amount.to_le_bytes());
+        data102.extend_from_slice(&0u16.to_le_bytes());
+        self.send_raw(
+            self.env.program_id,
+            data102,
+            vec![
+                AccountMeta::new_readonly(admin.pubkey(), true),
+                AccountMeta::new(self.env.market, false),
+                AccountMeta::new_readonly(self.registry, false),
+                AccountMeta::new(self.state_pda, false),
+                AccountMeta::new_readonly(self.lp, false),
+                AccountMeta::new(self.ledger0, false),
+                AccountMeta::new(self.ledger1, false),
+                AccountMeta::new(j_dest, false),
+                AccountMeta::new(self.env.vault, false),
+                AccountMeta::new_readonly(self.env.vault_authority, false),
+                AccountMeta::new_readonly(spl_token::ID, false),
+            ],
+            &[&admin],
+        )?;
+        Ok(token_balance(&self.env, &j_dest))
+    }
+
+    fn read_registry_and_state(&self) -> (u128, u128, u64) {
+        let reg = state::read_lp_vault_registry(&self.env.svm.get_account(&self.registry).unwrap().data).unwrap();
+        let st = state::read_vault_lp_state(&self.env.svm.get_account(&self.state_pda).unwrap().data).unwrap();
+        let supply = mint_supply(&self.env, &self.lp_mint);
+        (reg.total_lp_shares_outstanding, st.senior_claim_atoms, supply)
+    }
+
+    fn read_harvestable(&self) -> u128 {
+        let mut data = self.env.svm.get_account(&self.env.market).unwrap().data;
+        let (cfg, _group) = state::market_view_mut(&mut data).unwrap();
+        cfg.lp_fee_accrued_atoms - cfg.lp_fee_withdrawn_atoms
+    }
+
+    fn read_physical_b0(&self) -> u128 {
+        let mut data = self.env.svm.get_account(&self.env.market).unwrap().data;
+        let (_cfg, group) = state::market_view_mut(&mut data).unwrap();
+        group.markets[0].engine.backing_long.try_to_runtime().unwrap().fresh_unliened_backing_num
+            / percolator::BOUND_SCALE
+    }
+}
+
+
+const HARVEST_PENDING: u32 = percolator_prog::error::PercolatorError::VaultLpHarvestPending as u32;
+const MIN_REAL: u128 = percolator_prog::vault_lp_v18::MIN_REAL_SENIOR_SHARES;
+
+fn is_custom(err: &str, code: u32) -> bool {
+    err.contains(&format!("Custom({code})"))
+}
+
+/// Alice ($100 senior) redeems everything: only the 1_000 dead shares remain (S = C = 1_000).
+fn after_alice_exit(junior_usd: u64) -> C7Env {
+    let mut e = C7Env::new(100, junior_usd);
+    let alice = e.alice.0.insecure_clone();
+    let (alice_lp, alice_usdc) = (e.alice.1, e.alice.2);
+    assert_eq!(e.redeem_all_senior(&alice, alice_lp, alice_usdc), 99_999_000);
+    let (s, c, sup) = e.read_registry_and_state();
+    assert_eq!((s, c, sup), (1_000, 1_000, 0), "only the dead floor remains");
+    e
+}
+
+fn funded(e: &mut C7Env, atoms: u64) -> (Keypair, Pubkey, Pubkey) {
+    let kp = Keypair::new();
+    e.env.ensure_signer_account(kp.pubkey());
+    let lp = e.env.token_account_for_mint(e.lp_mint, kp.pubkey(), 0);
+    let usdc = e.env.token_account_for_mint(e.env.mint, kp.pubkey(), atoms);
+    (kp, lp, usdc)
+}
+
+/// Resolve, settle the vault LP, and let the junior take everything over C (tag 102).
+/// Returns what the junior received; one more atom must be refused.
+fn junior_full_exit(e: &mut C7Env) -> u64 {
+    let (_, c, _) = e.read_registry_and_state();
+    e.resolve_and_settle_vault_lp();
+    let phys = e.read_physical_b0();
+    let got = e.try_tag102_release(phys - c).expect("102 junior exit");
+    assert!(e.try_tag102_release(1).is_err(), "nothing above C is left");
+    got
+}
+
+/// C-7 A, flipped: with the junior's 18.0M leg pending and only dead shares outstanding, a
+/// deposit before the crank (attacker dust OR an honest $100) is refused, so it cannot flip the
+/// split. After the bundled crank the honest deposit goes through at par and the junior keeps
+/// all of its fees. RED on 6dc0c019: the deposit is accepted and 18.0M ends in the dead floor.
+#[test]
+fn n7a_deposit_before_crank_refused_junior_keeps_pending_leg() {
+    let mut e = after_alice_exit(500);
+    let h = e.accrue_lp_fees_by_round_trips(100, 3);
+    assert_eq!(h, 18_000_000);
+
+    let (rando, r_lp, r_usdc) = funded(&mut e, 18_001);
+    let err = e.deposit_senior_bound(&rando, r_lp, r_usdc, 18_001).expect_err(
+        "C-7 A: a deposit while the junior's fee leg is pending must be refused",
+    );
+    assert!(is_custom(&err, HARVEST_PENDING), "want VaultLpHarvestPending, got {err}");
+    let (bob, b_lp, b_usdc) = funded(&mut e, 100 * U);
+    let err = e
+        .deposit_senior_bound(&bob, b_lp, b_usdc, 100 * U as u128)
+        .expect_err("C-7 A: an honest deposit before the crank must be refused too");
+    assert!(is_custom(&err, HARVEST_PENDING), "want VaultLpHarvestPending, got {err}");
+    assert_eq!(e.read_registry_and_state(), (1_000, 1_000, 0), "refusals changed nothing");
+
+    // The client's bundle: 78 first (all of H to the junior: no real seniors), then 75 at par.
+    e.call_tag78().expect("78");
+    assert_eq!(e.read_harvestable(), 0);
+    assert_eq!(e.read_registry_and_state(), (1_000, 1_000, 0), "C untouched by the junior's leg");
+    e.deposit_senior_bound(&bob, b_lp, b_usdc, 100 * U as u128).expect("75 after 78");
+    assert_eq!(token_balance(&e.env, &b_lp), 100 * U, "par mint: C/S == 1");
+    let bob_got = e.redeem_all_senior(&bob, b_lp, b_usdc);
+    assert_eq!(bob_got, 100 * U, "Bob gets his principal back, no more, no less");
+
+    let junior_got = junior_full_exit(&mut e);
+    eprintln!("[N7A] h={h} bob_got={bob_got} junior_got={junior_got}");
+    assert_eq!(junior_got as u128, 500_000_000 + h, "junior keeps $500 + all 18.0M of its fees");
+}
+
+/// Honest control (finder's c7b, unchanged): crank first, no deposit. Same on tip and fix.
+#[test]
+fn n7b_control_crank_first_junior_keeps_pending_leg() {
+    let mut e = after_alice_exit(500);
+    let h = e.accrue_lp_fees_by_round_trips(100, 3);
+    assert_eq!(h, 18_000_000);
+    e.call_tag78().expect("78");
+    assert_eq!(e.read_registry_and_state(), (1_000, 1_000, 0));
+    let junior_got = junior_full_exit(&mut e);
+    assert_eq!(junior_got as u128, 518_000_000);
+}
+
+/// C-7 B, flipped: a 1-atom deposit while nothing is pending still mints 1 share, but 1 real
+/// share is below `MIN_REAL_SENIOR_SHARES`, so the vault still has no real seniors: the next 18.0M
+/// leg goes to the junior, not 99.9% into the dead floor. The dust holder gets its 1 atom back.
+/// RED on 6dc0c019: 17.98M entombed, the dust share redeems ~17,983 atoms.
+#[test]
+fn n7c_dust_share_does_not_flip_no_real_seniors() {
+    let mut e = after_alice_exit(500);
+    assert_eq!(e.read_harvestable(), 0);
+    let (rando, r_lp, r_usdc) = funded(&mut e, 1);
+    e.deposit_senior_bound(&rando, r_lp, r_usdc, 1).expect("75 1-atom, H == 0");
+    assert_eq!(token_balance(&e.env, &r_lp), 1);
+
+    let h = e.accrue_lp_fees_by_round_trips(100, 3);
+    assert_eq!(h, 18_000_000);
+    e.call_tag78().expect("78");
+    let (s, c, _) = e.read_registry_and_state();
+    assert_eq!((s, c), (1_001, 1_001), "C-7 B: dust must not pull the junior's leg into C");
+
+    let rando_got = e.redeem_all_senior(&rando, r_lp, r_usdc);
+    assert_eq!(rando_got, 1, "the dust share is worth its 1 atom");
+    let junior_got = junior_full_exit(&mut e);
+    eprintln!("[N7C] h={h} rando_got={rando_got} junior_got={junior_got}");
+    assert_eq!(junior_got as u128, 500_000_000 + h);
+}
+
+/// Threshold boundary, both sides. One share short of `MIN_REAL_SENIOR_SHARES` real shares: no
+/// real seniors (the leg goes to the junior). Exactly `MIN_REAL_SENIOR_SHARES`: real seniors, the
+/// leg goes to C as before, and the dead floor's slice is under 0.1% of the leg.
+#[test]
+fn n7c2_min_real_senior_shares_boundary() {
+    for (real, seniors) in [(MIN_REAL - 1, false), (MIN_REAL, true)] {
+        let mut e = after_alice_exit(500);
+        let (sen, s_lp, s_usdc) = funded(&mut e, real as u64);
+        e.deposit_senior_bound(&sen, s_lp, s_usdc, real).expect("75 at par");
+        assert_eq!(token_balance(&e.env, &s_lp) as u128, real);
+        let h = e.accrue_lp_fees_by_round_trips(100, 3);
+        e.call_tag78().expect("78");
+        let (s, c, _) = e.read_registry_and_state();
+        assert_eq!(s, 1_000 + real);
+        let got = e.redeem_all_senior(&sen, s_lp, s_usdc) as u128;
+        let (_, c_left, _) = e.read_registry_and_state();
+        eprintln!("[N7C2] real={real} h={h} C={c} senior_got={got} dead_floor_c={c_left}");
+        if seniors {
+            assert_eq!(c, 1_000 + real + h, "real seniors: the whole leg credits C");
+            assert!(got > real, "the real senior earns the leg");
+            // dead slice = c_left - 1_000 (its own 1_000 atoms of principal)
+            assert!((c_left - 1_000) * 1_000 <= h, "dead floor slice <= 0.1% of the leg");
+        } else {
+            assert_eq!(c, 1_000 + real, "below the floor: the leg is the junior's");
+            assert_eq!(got, real);
+            assert_eq!(c_left, 1_000);
+        }
+    }
+}
+
+/// C-7 C, flipped: Alice is a real senior, the default G6 cushion is on and 33.6M is pending.
+/// Bob's deposit before the crank is refused; after the bundled crank he enters at the
+/// post-waterfall C and loses nothing. RED on 6dc0c019: Bob is accepted and redeems -7.19%.
+#[test]
+fn n7d_deposit_priced_after_waterfall_no_entry_loss() {
+    let mut e = C7Env::new(100, 15);
+    e.enable_default_g6_cushion();
+    let h = e.accrue_lp_fees_by_round_trips(14, 40);
+    assert_eq!(h, 33_600_000);
+    let (bob, b_lp, b_usdc) = funded(&mut e, 100 * U);
+    let err = e
+        .deposit_senior_bound(&bob, b_lp, b_usdc, 100 * U as u128)
+        .expect_err("C-7 C: Bob before the crank must be refused, not overcharged");
+    assert!(is_custom(&err, HARVEST_PENDING), "want VaultLpHarvestPending, got {err}");
+
+    e.call_tag78().expect("78 with G6 ext");
+    let (s1, c1, _) = e.read_registry_and_state();
+    e.deposit_senior_bound(&bob, b_lp, b_usdc, 100 * U as u128).expect("75 after 78");
+    let bob_got = e.redeem_all_senior(&bob, b_lp, b_usdc);
+    let alice = e.alice.0.insecure_clone();
+    let (alice_lp, alice_usdc) = (e.alice.1, e.alice.2);
+    let alice_got = e.redeem_all_senior(&alice, alice_lp, alice_usdc);
+    eprintln!("[N7D] h={h} S1={s1} C1={c1} bob_got={bob_got} alice_got={alice_got}");
+    assert!(bob_got + 1 >= 100 * U, "Bob loses at most 1 atom of rounding, got {bob_got}");
+    assert!(bob_got <= 100 * U, "Bob gains nothing from fees earned before he entered");
+    // Alice keeps her senior part of the leg (C1 = her claim + dead floor's).
+    assert!(alice_got as u128 > 100 * U as u128, "Alice earned the senior part of the leg");
+}
+
+/// The one rule, at its edges (pure; the SBF tests above exercise it through tag 78).
+#[test]
+fn n7_rule_edges() {
+    use percolator_prog::vault_lp_v18::no_real_seniors;
+    assert!(no_real_seniors(0), "never deposited");
+    assert!(no_real_seniors(1_000), "dead floor only");
+    assert!(no_real_seniors(1_000 + MIN_REAL - 1));
+    assert!(!no_real_seniors(1_000 + MIN_REAL));
+    assert!(!no_real_seniors(u128::MAX));
+}

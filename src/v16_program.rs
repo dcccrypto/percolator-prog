@@ -1142,6 +1142,8 @@ pub mod constants {
     /// deliberate defense-in-depth on top of this, not the sole mitigation —
     /// see percolator/src/v16.rs lp_vault module doc).
     pub const LP_VAULT_MINIMUM_LIQUIDITY: u128 = 1_000;
+    const _: () =
+        assert!(crate::vault_lp_v18::SENIOR_DEAD_SHARES == LP_VAULT_MINIMUM_LIQUIDITY);
 
     /// H-1 (security review 2026-10-03): a NON-bound Earn deposit (tag 75) is refused
     /// (Custom 91) when `nav * LP_VAULT_MAX_PRICE_COLLAPSE < total_lp_shares_outstanding`,
@@ -35054,14 +35056,17 @@ pub mod processor {
                 return Err(PercolatorError::LpVaultTargetPotImpaired.into());
             }
             if let Some((_, Some(lp_ai), st)) = bound_tail.as_ref() {
-                // P3-L1: the genesis senior deposit mints 1:1, so it must not be able to buy a
-                // pre-existing fee backlog (on a bound vault with no senior shares, tag 78 now
-                // credits that backlog to the junior instead).
-                if registry.total_lp_shares_outstanding == 0 && harvestable != 0 {
+                // P3-L1 / gaudit-1213 cover C-7: a bound deposit requires the harvest first
+                // (bundle tag 78 before 75, as tag 77 does, P3-K1). Tag 78 splits a leg by the
+                // share count AT THE CRANK (`vault_lp_v18::no_real_seniors`) and through the bond
+                // coupon and the G6 cushion, so no entry price can be right for a pending leg: a
+                // deposit before the crank flipped a junior-owned leg to the seniors (most of it
+                // into the dead floor) and was charged C + 100% of H for a leg the seniors only
+                // partly get. With H == 0 the price below is exactly C.
+                if harvestable != 0 {
                     return Err(PercolatorError::VaultLpHarvestPending.into());
                 }
-                // P3: price against the senior tranche, C_eff = C + senior share of the
-                // harvestable leg (same #411 rule as above, applied to the senior claim).
+                // P3: price against the senior tranche (C_eff == C here: harvestable is 0).
                 let c_eff = vault_lp_v18::effective_senior_claim(
                     st.senior_claim_atoms,
                     harvestable,
@@ -37672,8 +37677,6 @@ pub mod processor {
         {
             return Err(PercolatorError::LpVaultZeroSharesMinted.into());
         }
-        let no_real_seniors =
-            registry.total_lp_shares_outstanding <= crate::constants::LP_VAULT_MINIMUM_LIQUIDITY;
 
         // Sync the ledger from the live bucket, persist, read current earnings,
         // and compute/consume the wrapper-side LP fee claim.
@@ -37708,7 +37711,7 @@ pub mod processor {
         state::write_wrapper_config(&mut market_ai.try_borrow_mut_data()?, &cfg_after)?;
         if let Some((_, _, st)) = bound_tail.as_ref() {
             // Phase 2b G6 + the senior credit, out of line (this frame is pinned, ci/sbf-frame-baseline.txt).
-            let _ = no_real_seniors;
+            // The "no real seniors" split (`vault_lp_v18::no_real_seniors`) is decided in there.
             p2b_credit_bound_fee_leg(program_id, accounts, st, available)?;
         }
         Ok(())
@@ -38052,8 +38055,7 @@ pub mod processor {
         // [6] vault_lp_state (key-checked by tag 78's bound tail) and [2] the registry.
         let vault_lp_ai = account(accounts, 6)?;
         let registry = state::read_lp_vault_registry(&account(accounts, 2)?.try_borrow_data()?)?;
-        let no_real_seniors =
-            registry.total_lp_shares_outstanding <= crate::constants::LP_VAULT_MINIMUM_LIQUIDITY;
+        let no_real_seniors = vault_lp_v18::no_real_seniors(registry.total_lp_shares_outstanding);
         let mut st = *st;
         // Phase 4 item 3: the bond coupon comes off the TOP of the leg (before the junior
         // cushion, the seniors and the creator's vesting); `(0, available)` without a tranche.
