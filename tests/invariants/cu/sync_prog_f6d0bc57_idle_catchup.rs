@@ -7,10 +7,14 @@
 //! (`max_accrual_dt_slots`) of capped steps in the push / reading slot, by at most one step in each
 //! later slot (ours: one step of the CURRENT mark, because off the canonical path our v2.2 wrapper
 //! re-anchors the cap at the mark; upstream keeps a fixed anchor), and the short loses at most one
-//! window plus the later steps. Upstream's mechanism assertions
-//! (push refused with EngineStale while more than one window behind; staged-target intermediate
-//! state) are SOFT here: they are printed, not asserted, because this fork may bound the move by
-//! a different mechanism.
+//! window plus the later steps. Upstream's mechanism assertions are ASSERTED now that INV-045 is
+//! adopted (prog#848, council inv045-pr848-r1 finding 7): the push is refused with EngineStale
+//! (19) while the asset is more than one window behind, and the refusal writes nothing; the
+//! catch-up accrues toward the target in force; each crank call more than one window behind holds
+//! a changed reading back. One upstream intermediate check differs in this fork and is asserted in
+//! its fork form: upstream's push stages the engine's `raw_oracle_target_price` at once, ours
+//! records the mark in the oracle profile and the next crank stages it (the price moves only by
+//! accrual, so the bound is the same).
 
 use super::*;
 
@@ -92,9 +96,10 @@ fn v16_attack_authority_target_after_idle_slots_catches_up_at_most_one_window() 
     let slot = env.market_state().1.assets[0].slot_last + idle;
     env.svm.warp_to_slot(slot);
 
-    // SOFT check (reported, not asserted): upstream refuses the push with EngineStale while the
-    // asset is more than one window behind. Send the raw push without any catch-up crank.
+    // Upstream refuses the push with EngineStale while the asset is more than one window behind
+    // (INV-045, asserted). Send the raw push without any catch-up crank.
     let observation_sequence = env.control_sequences(0).oracle_observation + 1;
+    let market_before_raw_push = env.svm.get_account(&env.market).unwrap().data;
     let raw_push = send_tx(
         &mut env.svm,
         env.program_id,
@@ -131,26 +136,70 @@ fn v16_attack_authority_target_after_idle_slots_catches_up_at_most_one_window() 
         "after raw push: raw_oracle_target_price={} effective_price={} slot_last={}",
         idle_asset.raw_oracle_target_price, idle_asset.effective_price, idle_asset.slot_last
     );
+    assert!(
+        !push_accepted,
+        "INV-045: a changed authority mark on an exposed asset {idle} slots behind (window \
+         {window}) must be refused, not accepted"
+    );
+    assert!(
+        raw_push.as_ref().unwrap_err().contains(&stale_code),
+        "INV-045: the refusal must be EngineStale {stale_code}: {raw_push:?}"
+    );
+    assert_eq!(
+        env.svm.get_account(&env.market).unwrap().data,
+        market_before_raw_push,
+        "INV-045: the refused push writes nothing (refused before any write)"
+    );
+    assert_eq!(
+        (idle_asset.raw_oracle_target_price, idle_asset.effective_price),
+        (p0, p0),
+        "the refused push leaves the target and the mark untouched"
+    );
 
-    if !push_accepted {
-        // Refused: accrue the older slots toward the target in force, then push within a window.
-        let calls = crank_to(&mut env, long, slot - window);
-        let within_window = env.market_state().1.assets[0];
-        println!(
-            "caught up to slot {} in {calls} crank calls; effective_price={} (soft: expect {p0})",
-            slot - window,
-            within_window.effective_price
-        );
-        env.push_auth_mark_with_cu(slot, 2 * p0);
-    }
+    // Refused: accrue the older slots toward the target in force, then push within a window.
+    let calls = crank_to(&mut env, long, slot - window);
+    let within_window = env.market_state().1.assets[0];
     println!(
-        "profile after push: raw_oracle_target_price={} (soft: expect {})",
-        env.market_state().1.assets[0].raw_oracle_target_price,
-        2 * p0
+        "caught up to slot {} in {calls} crank calls; effective_price={}",
+        slot - window,
+        within_window.effective_price
+    );
+    assert!(
+        within_window.slot_last >= slot - window && within_window.slot_last < slot,
+        "the catch-up brings the asset within one window of the push slot, not to it: {}",
+        within_window.slot_last
+    );
+    assert_eq!(
+        (within_window.raw_oracle_target_price, within_window.effective_price),
+        (p0, p0),
+        "the older slots accrue toward the target in force: no movement before the push"
+    );
+    env.push_auth_mark_with_cu(slot, 2 * p0);
+    let pushed_profile =
+        state::read_asset_oracle_profile(&env.svm.get_account(&env.market).unwrap().data, 0)
+            .unwrap();
+    let after_push = env.market_state().1.assets[0];
+    println!(
+        "after push: raw_oracle_target_price={} profile mark_ewma_e6={} oracle_target_price_e6={}",
+        after_push.raw_oracle_target_price, pushed_profile.mark_ewma_e6, pushed_profile.oracle_target_price_e6
+    );
+    // Fork form of upstream's staged-target check (upstream: raw target == 2 * p0 right after
+    // the push). Ours records the pushed mark in the profile; the engine target and the mark
+    // are untouched until the next crank stages it.
+    assert_eq!(
+        (pushed_profile.mark_ewma_e6, pushed_profile.oracle_target_price_e6),
+        (2 * p0, 2 * p0),
+        "the push within one window is accepted and records the pushed mark"
+    );
+    assert_eq!(
+        (after_push.raw_oracle_target_price, after_push.effective_price, after_push.slot_last),
+        (p0, p0, within_window.slot_last),
+        "the push itself neither accrues nor moves the mark"
     );
     let mark_before_push_slot = env.market_state().1.assets[0].effective_price;
     let calls = crank_to(&mut env, long, slot);
     let push_slot = env.market_state().1.assets[0];
+    assert_eq!(push_slot.raw_oracle_target_price, 2 * p0, "the crank within one window stages the pushed mark");
     let moved = push_slot.effective_price as i128 - mark_before_push_slot as i128;
     println!(
         "PUSH SLOT: mark {mark_before_push_slot} -> {} moved={moved} step={step} window={window} \
@@ -274,17 +323,38 @@ fn v16_attack_fresh_reading_after_idle_slots_catches_up_at_most_one_window() {
     set_test_clock(&mut env, slot, now);
     let fresh = env.set_pyth_price_with_conf(&feed, (2 * P0) as i64, -6, 0, now);
     let mut calls = 0;
+    let mut held_calls = 0;
     while env.market_state().1.assets[0].slot_last < slot {
         assert!(calls < 16, "the idle slots are accrued by bounded crank calls");
+        let lag_before = slot - env.market_state().1.assets[0].slot_last;
         hybrid_crank(&mut env, portfolios[0], fresh, slot);
         calls += 1;
         let asset = env.market_state().1.assets[0];
         println!(
-            "crank call {calls}: slot_last={} effective_price={} raw_oracle_target_price={} \
-             (soft, upstream: ({P0},{P0}) while slot_last + window < slot)",
+            "crank call {calls}: lag_before={lag_before} slot_last={} effective_price={} \
+             raw_oracle_target_price={}",
             asset.slot_last, asset.effective_price, asset.raw_oracle_target_price
         );
+        if lag_before > window {
+            // Upstream's held-state check (INV-045, asserted): a call more than one window behind
+            // accrues exactly one window toward the target in force and holds the fresh 2x
+            // reading back.
+            held_calls += 1;
+            assert_eq!(
+                asset.slot_last,
+                slot - lag_before + window,
+                "a held crank call accrues exactly one window"
+            );
+            assert_eq!(
+                (asset.effective_price, asset.raw_oracle_target_price),
+                (P0, P0),
+                "INV-045: a crank call more than one window behind holds the changed reading back"
+            );
+        } else {
+            assert_eq!(asset.slot_last, slot, "the call within one window reaches the clock");
+        }
     }
+    assert!(held_calls > 0, "the idle stretch makes at least one crank call hold the reading back");
     let caught_up = env.market_state().1.assets[0];
     println!(
         "READING SLOT: target={} mark {P0} -> {} step={step} window={window} window*step={}",
@@ -389,4 +459,126 @@ fn v16_attack_authority_push_then_idle_crank_holds_back_without_bricking() {
     assert_eq!(caught.raw_oracle_target_price, 2 * p0, "the pushed reading stayed recorded and is applied");
     assert!(caught.effective_price > p0, "the mark moves toward the pushed target");
     assert!(caught.effective_price - p0 <= window * step, "by at most one window of capped steps");
+}
+
+/// A bare PushEwmaMark (no catch-up crank first), as an outside pusher would send it.
+fn raw_push_ewma_mark(env: &mut V16CuEnv, now_slot: u64, mark_e6: u64) -> Result<u64, String> {
+    env.svm.expire_blockhash();
+    let observation_sequence = env.control_sequences(0).oracle_observation + 1;
+    send_tx(
+        &mut env.svm,
+        env.program_id,
+        &env.payer,
+        ProgInstruction::PushEwmaMark {
+            market_id: 1,
+            asset_index: 0,
+            now_slot,
+            mark_e6,
+            observation_sequence,
+        },
+        vec![
+            AccountMeta::new(env.admin.pubkey(), true),
+            AccountMeta::new(env.market, false),
+        ],
+        &[&env.admin],
+    )
+}
+
+/// INV-045 on PushEwmaMark (council inv045-pr848-r1 finding 8; only PushAuthMark was tested).
+/// Alice (long) and Bob (short) hold a pair on an EWMA_MARK asset; nobody cranks for 200 slots
+/// (window 6). The authority then pushes a doubled mark. While the asset is more than one window
+/// behind, that changed mark is refused with EngineStale (19) and writes nothing, so it cannot
+/// reach back over the idle slots. A push of the mark already in force is not a changed target and
+/// is accepted at the same lag. Once cranks bring the asset to exactly one window behind, the same
+/// doubled push is accepted, and the crank in the push slot moves the mark by at most one window of
+/// capped steps.
+#[test]
+fn v16_attack_ewma_mark_push_after_idle_slots_refused_until_within_one_window() {
+    let p0: u64 = 1_000_000;
+    let cap_bps: u64 = 24;
+    let window: u64 = 6;
+    let idle: u64 = 200;
+    let step = p0 * cap_bps / 10_000;
+    let mut env = V16CuEnv::new_with_init_params(V16CuMarketParams {
+        initial_price: p0,
+        max_price_move_bps_per_slot: cap_bps,
+        max_accrual_dt_slots: window,
+        min_funding_lifetime_slots: 6,
+        maintenance_margin_bps: 500,
+        initial_margin_bps: 1_000,
+        ..V16CuMarketParams::default()
+    });
+    env.svm.warp_to_slot(0);
+    env.configure_ewma_mark_with_cu(0, p0, 1, 0);
+    let owners = [Keypair::new(), Keypair::new()];
+    let long = funded_actor(&mut env, &owners[0], 1_000_000_000_000);
+    let short = funded_actor(&mut env, &owners[1], 1_000_000_000_000);
+    let fee = env.market_max_fee_bps();
+    env.trade_with_cu(&owners[0], long, &owners[1], short, POS_SCALE as i128, p0, fee);
+    let opened = env.market_state().1.assets[0];
+    assert!(opened.oi_eff_long_q != 0 && opened.oi_eff_short_q != 0, "an exposed pair");
+    let slot = opened.slot_last + idle;
+    env.svm.warp_to_slot(slot);
+    let stale_code = format!("Custom({})", PercolatorError::EngineStale as u32);
+
+    // Changed mark, more than one window behind: refused 19, nothing written.
+    let before = env.svm.get_account(&env.market).unwrap().data;
+    let refused = raw_push_ewma_mark(&mut env, slot, 2 * p0);
+    println!("EWMA push {idle} slots behind (window {window}): {refused:?}");
+    assert!(
+        refused.as_ref().is_err_and(|e| e.contains(&stale_code)),
+        "INV-045: a changed EWMA mark on an exposed asset more than one window behind must be \
+         refused with EngineStale {stale_code}: {refused:?}"
+    );
+    assert_eq!(
+        env.svm.get_account(&env.market).unwrap().data,
+        before,
+        "INV-045: the refused EWMA push writes nothing"
+    );
+
+    // Control: the mark already in force is not a changed target, so the same lag admits it.
+    let unchanged = raw_push_ewma_mark(&mut env, slot, p0);
+    println!("unchanged EWMA push at the same lag: {unchanged:?}");
+    assert!(unchanged.is_ok(), "an unchanged EWMA mark is not refused: {unchanged:?}");
+    assert_eq!(env.market_state().1.assets[0].slot_last, opened.slot_last, "a push does not accrue");
+
+    // Catch up to exactly one window behind: the older slots accrue toward the mark in force.
+    crank_to(&mut env, long, slot - window);
+    let within = env.market_state().1.assets[0];
+    assert!(within.slot_last >= slot - window && within.slot_last < slot, "within one window");
+    assert_eq!(
+        (within.raw_oracle_target_price, within.effective_price),
+        (p0, p0),
+        "no movement toward the refused mark over the idle slots"
+    );
+
+    // Same changed push, now within one window: accepted and recorded.
+    let accepted = raw_push_ewma_mark(&mut env, slot, 2 * p0);
+    println!("EWMA push one window behind: {accepted:?}");
+    assert!(accepted.is_ok(), "within one window the changed EWMA mark is accepted: {accepted:?}");
+    let profile =
+        state::read_asset_oracle_profile(&env.svm.get_account(&env.market).unwrap().data, 0)
+            .unwrap();
+    println!("after accepted push: mark_ewma_e6={}", profile.mark_ewma_e6);
+    assert!(
+        profile.mark_ewma_e6 > p0 && profile.mark_ewma_e6 <= 2 * p0,
+        "the accepted push moves the EWMA mark toward the pushed price"
+    );
+    assert_eq!(profile.oracle_target_price_e6, profile.mark_ewma_e6);
+
+    // The crank in the push slot applies it to the last window only.
+    crank_to(&mut env, long, slot);
+    let caught = env.market_state().1.assets[0];
+    println!(
+        "push slot: raw_target={} effective_price={} step={step} window*step={}",
+        caught.raw_oracle_target_price,
+        caught.effective_price,
+        window * step
+    );
+    assert_eq!(caught.raw_oracle_target_price, profile.mark_ewma_e6, "the crank stages the pushed mark");
+    assert!(caught.effective_price > p0, "the mark moves toward the pushed target");
+    assert!(
+        caught.effective_price - p0 <= window * step,
+        "the push slot moves the mark by at most one window of capped steps"
+    );
 }

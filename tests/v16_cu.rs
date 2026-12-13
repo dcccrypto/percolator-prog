@@ -8264,8 +8264,19 @@ ProgInstruction::PermissionlessCrank {
 // a trade, with no further crank of ANY kind (liquidation or refresh),
 // demonstrating that the position-changing route itself now settles the
 // deterministic zero-move funding that accrued in the interim.
+// INV-045 re-spec (prog#848, council inv045-pr848-r1 finding 1; was #[ignore]d in a7d8c676):
+// the rc23 setup pushed the changed mark at slot 51 while the pair was already open (slot_last 0,
+// window 50). INV-045 refuses that push (EngineStale, the asset is exposed and 51 > one window
+// behind), and the push helper's catch-up crank then leaves slot_last 51 >= the push slot, so the
+// pending checkpoint the property needs was never built. The ignore reason ("a checkpoint still
+// pending after a crank cannot be built") holds only for an EXPOSED asset: INV-045 refuses only
+// with effective open interest. So the pair is flattened (same slot 0) before the push, the push
+// and the setup crank run on a flat asset exactly as before (slot_last capped at 50, price
+// converged, checkpoint pending at 51), and the pair re-opens at slot 51 before any further crank;
+// a no-OI open settles nothing (`zero_move_funding_path_for_profile_view` needs OI on both
+// sides), so the close below meets the identical state: slot_last 50, pending 51, price at the
+// mark, checkpoint at the old mark. Every rc23 assertion and constant is unchanged.
 #[test]
-#[ignore = "precondition unreachable after the INV-045 port (upstream f6d0bc57, audit2 U3): the setup pushes a changed mark at slot 51 on an exposed asset at slot_last 0 with window 50 and relies on the setup crank reaching back 50 slots to it; that push is now refused (EngineStale). After any in-window push at P (P <= slot_last + window) a crank leaves slot_last >= P, so a checkpoint still pending after a crank cannot be built. Pending-without-crank funding is covered by the engine path tests; redesign tracked in ~/audit2/upstream/FINDINGS.md (U3 test dispositions)"]
 fn v16_bpf_zero_move_funding_accrues_across_trade_without_crank() {
     const INITIAL_PRICE: u64 = 1_000_000;
     // A modest 10% premium: the solvency-envelope validator
@@ -8350,6 +8361,24 @@ fn v16_bpf_zero_move_funding_accrues_across_trade_without_crank() {
     assert_eq!(group_after_open.assets[0].slot_last, 0);
     assert_eq!(group_after_open.assets[0].effective_price, INITIAL_PRICE);
 
+    // INV-045 re-spec: flatten in the same slot so the push below lands on an asset with no
+    // effective open interest (INV-045 admits it at any lag); the pair re-opens after the setup
+    // crank.
+    env.svm.expire_blockhash();
+    env.trade_with_cu(
+        &long_owner,
+        long_account,
+        &short_owner,
+        short_account,
+        -(POS_SCALE as i128),
+        INITIAL_PRICE,
+        env.market_max_fee_bps(),
+    );
+    let (_, group_flat) = env.market_state();
+    assert_eq!(group_flat.assets[0].oi_eff_long_q, 0);
+    assert_eq!(group_flat.assets[0].oi_eff_short_q, 0);
+    assert_eq!(group_flat.assets[0].slot_last, 0);
+
     // Push the mark ABOVE the entry price, at the slot the setup crank below
     // will also run at (51) -- deliberately beyond what that crank will
     // advance the asset's own clock to (50), so `record_funding_mark_
@@ -8414,6 +8443,38 @@ ProgInstruction::PermissionlessCrank {
         group_after_setup_crank.assets[0].f_long_num, 0,
         "no funding index movement from the setup crank itself"
     );
+    // INV-045 re-spec, added checks: the precondition the property needs, stated directly.
+    let setup_profile =
+        state::read_asset_oracle_profile(&env.svm.get_account(&env.market).unwrap().data, 0)
+            .unwrap();
+    assert_eq!(setup_profile.funding_mark_pending_slot, PUSH_SLOT, "checkpoint pending at the push slot");
+    assert!(setup_profile.funding_mark_pending_slot > SETUP_CRANK_SLOT_LAST, "pending ahead of slot_last");
+    assert_eq!(setup_profile.funding_mark_e6, INITIAL_PRICE, "active checkpoint still the old mark");
+    assert_eq!(converged_price, setup_profile.mark_ewma_e6, "price fully converged to the pushed mark");
+
+    // INV-045 re-spec: re-open the same pair (same size and price as the slot-0 open) before
+    // any further crank. No OI existed before this trade, so it settles nothing.
+    env.svm.expire_blockhash();
+    env.trade_with_cu(
+        &long_owner,
+        long_account,
+        &short_owner,
+        short_account,
+        POS_SCALE as i128,
+        INITIAL_PRICE,
+        env.market_max_fee_bps(),
+    );
+    let (_, group_reopened) = env.market_state();
+    let reopened_profile =
+        state::read_asset_oracle_profile(&env.svm.get_account(&env.market).unwrap().data, 0)
+            .unwrap();
+    assert_eq!(group_reopened.assets[0].slot_last, SETUP_CRANK_SLOT_LAST, "the re-open did not accrue");
+    assert_eq!(group_reopened.assets[0].effective_price, converged_price);
+    assert_eq!(group_reopened.assets[0].f_long_num, 0);
+    assert_eq!(group_reopened.funding_epoch, 0);
+    assert_eq!(reopened_profile.funding_mark_pending_slot, PUSH_SLOT, "still pending");
+    assert_eq!(reopened_profile.funding_mark_e6, INITIAL_PRICE);
+    assert_eq!(reopened_profile.mark_ewma_e6, setup_profile.mark_ewma_e6, "the re-open did not move the mark");
 
     // NOW: no crank of any kind runs again for the rest of this test. `slot_last`
     // is frozen at 50 (only an accrual can move it), while `mark_ewma_e6` /
@@ -8550,6 +8611,23 @@ struct AccrualCarryWorld {
     wash_long_account: Pubkey,
     wash_short_owner: Keypair,
     wash_short_account: Pubkey,
+    wash_open_size: i128,
+}
+
+impl AccrualCarryWorld {
+    /// INV-045 re-spec: opens the wash pair at the current slot (see `setup_accrual_carry_world`).
+    fn open_wash_pair(&mut self, initial_price: u64) {
+        self.env.svm.expire_blockhash();
+        self.env.trade_with_cu(
+            &self.wash_long_owner,
+            self.wash_long_account,
+            &self.wash_short_owner,
+            self.wash_short_account,
+            self.wash_open_size,
+            initial_price,
+            0,
+        );
+    }
 }
 
 /// Also opens a SEPARATE "wash" long/short pair alongside the main position --
@@ -8605,29 +8683,18 @@ fn setup_accrual_carry_world(
     env.deposit(&wash_long_owner, wash_long_account, deposit);
     env.deposit(&wash_short_owner, wash_short_account, deposit);
 
-    // Open both pairs at slot 0. No open interest existed before these
-    // trades, so the zero-move hook is a strict no-op here regardless of
-    // mark/price state.
-    env.trade_with_cu(
-        &long_owner,
-        long_account,
-        &short_owner,
-        short_account,
-        POS_SCALE as i128,
-        initial_price,
-        0,
-    );
-    env.svm.expire_blockhash();
-    env.trade_with_cu(
-        &wash_long_owner,
-        wash_long_account,
-        &wash_short_owner,
-        wash_short_account,
-        wash_open_size,
-        initial_price,
-        0,
-    );
-
+    // INV-045 re-spec: rc23 opened both pairs here, at slot 0, before the push. INV-045 refuses a
+    // changed mark on an EXPOSED asset more than one window behind (slot 51, window 50), and the
+    // push helper's catch-up crank would leave slot_last at 51 (no pending checkpoint). With no
+    // open interest the push is admitted at any lag, so the push and the setup crank run on the
+    // flat asset; the main pair opens after the crank (below) and the wash pair is opened by the
+    // caller (`open_wash_pair`) at the slot its schedule needs. With the main pair already
+    // open, the stepped world's wash OPEN is the call that settles the first one-slot step, and
+    // the funding it books is an unsettled K/F amount on the main legs: the engine refuses that
+    // risk-increasing trade 121 (LossStale) unless insurance covers it
+    // (`asset_hidden_kf_loss_is_insurance_covered`). Insurance enters no funding rate, price or
+    // K/F index, so both worlds get the same top-up.
+    env.top_up_insurance(deposit);
     env.svm.warp_to_slot(push_and_setup_crank_slot);
     env.push_auth_mark_with_cu(push_and_setup_crank_slot, pushed_mark);
 
@@ -8671,6 +8738,33 @@ fn setup_accrual_carry_world(
         setup_profile.funding_mark_pending_slot,
         setup_profile.mark_ewma_e6,
     );
+    // INV-045 re-spec, added checks: the precondition, stated directly.
+    assert_eq!(group_after_setup_crank.assets[0].effective_price, pushed_mark, "price converged to the mark");
+    assert_eq!(setup_profile.funding_mark_e6, initial_price, "active checkpoint still the old mark");
+    assert_eq!(setup_profile.funding_mark_pending_e6, pushed_mark);
+    assert_eq!(setup_profile.funding_mark_pending_slot, push_and_setup_crank_slot);
+    assert!(setup_profile.funding_mark_pending_slot > max_accrual_dt_slots, "pending ahead of slot_last");
+
+    // INV-045 re-spec: the main pair opens now, before any further crank. No open interest
+    // existed before this trade, so the zero-move hook is a strict no-op (asserted).
+    env.svm.expire_blockhash();
+    env.trade_with_cu(
+        &long_owner,
+        long_account,
+        &short_owner,
+        short_account,
+        POS_SCALE as i128,
+        initial_price,
+        0,
+    );
+    let (_, group_after_main_open) = env.market_state();
+    let main_open_profile =
+        state::read_asset_oracle_profile(&env.svm.get_account(&env.market).unwrap().data, 0)
+            .unwrap();
+    assert_eq!(group_after_main_open.assets[0].slot_last, max_accrual_dt_slots, "the main open did not accrue");
+    assert_eq!(group_after_main_open.assets[0].f_long_num, 0);
+    assert_eq!(group_after_main_open.funding_epoch, 0);
+    assert_eq!(main_open_profile.funding_mark_pending_slot, push_and_setup_crank_slot, "still pending");
 
     AccrualCarryWorld {
         env,
@@ -8682,6 +8776,7 @@ fn setup_accrual_carry_world(
         wash_long_account,
         wash_short_owner,
         wash_short_account,
+        wash_open_size,
     }
 }
 
@@ -8716,8 +8811,17 @@ fn setup_accrual_carry_world(
 /// stepped calls compute one at a time -- so total funding transferred, the
 /// terminal effective price, and the terminal `price_move_remainder_bps_num`
 /// carry are IDENTICAL regardless of call-boundary placement.
+///
+/// INV-045 re-spec (prog#848, council inv045-pr848-r1 finding 1; was #[ignore]d in a7d8c676):
+/// see `setup_accrual_carry_world`. Both pairs used to be open before the push, which INV-045
+/// refuses (exposed asset more than one window behind). The push and setup crank now run on a
+/// flat asset; the main pair opens at slot 51 (settles nothing: no OI before it). Coalesced: the
+/// main close at slot 55 is still the ONE call that settles 50 -> 55. Stepped: the wash pair
+/// opens at slot 51 (this call settles the straddled slot 50 -> 51, asserted), then the
+/// unchanged five wash reduces at 51..=55 settle 52..55 one slot each (the one at 51 has dt 0).
+/// Same interval, same pending boundary, one call vs five one-slot calls; every rc23 assertion
+/// is unchanged.
 #[test]
-#[ignore = "precondition unreachable after the INV-045 port (upstream f6d0bc57, audit2 U3): the setup pushes a changed mark at slot 51 on an exposed asset at slot_last 0 with window 50 and relies on the setup crank reaching back 50 slots to it; that push is now refused (EngineStale). After any in-window push at P (P <= slot_last + window) a crank leaves slot_last >= P, so a checkpoint still pending after a crank cannot be built. Pending-without-crank funding is covered by the engine path tests; redesign tracked in ~/audit2/upstream/FINDINGS.md (U3 test dispositions)"]
 fn v16_bpf_canonical_accrual_path_matches_regardless_of_call_split_across_pending_mark_transition()
 {
     const INITIAL_PRICE: u64 = 1_000_000;
@@ -8734,10 +8838,11 @@ fn v16_bpf_canonical_accrual_path_matches_regardless_of_call_split_across_pendin
     const WASH_STEP_Q: i128 = 200_000;
     const WASH_OPEN_SIZE: i128 = WASH_STEP_Q * STEPS as i128;
 
-    // Coalesced world: the wash pair opens but is never touched again -- the
-    // MAIN position's single close at FINAL_SLOT is the only call that ever
-    // settles the elapsed interval, as ONE segment_dt = FINAL_SLOT - 50 = 5
-    // call.
+    // Coalesced world: the MAIN position's single close at FINAL_SLOT is the
+    // only call that ever settles the elapsed interval, as ONE segment_dt =
+    // FINAL_SLOT - 50 = 5 call. (INV-045 re-spec: the wash pair is not opened
+    // here; at the main close both worlds hold the main pair only, since the
+    // stepped world's wash pair is fully reduced by then.)
     let mut coalesced = setup_accrual_carry_world(
         INITIAL_PRICE,
         PUSHED_MARK,
@@ -8777,6 +8882,22 @@ fn v16_bpf_canonical_accrual_path_matches_regardless_of_call_split_across_pendin
         PUSH_AND_SETUP_CRANK_SLOT,
         WASH_OPEN_SIZE,
     );
+    // INV-045 re-spec: the wash pair opens at slot 51; with the main pair already open, this
+    // call settles the first one-slot step 50 -> 51 (the one straddling the pending mark).
+    stepped.open_wash_pair(INITIAL_PRICE);
+    let (_, stepped_after_wash_open) = stepped.env.market_state();
+    let stepped_wash_open_profile = state::read_asset_oracle_profile(
+        &stepped.env.svm.get_account(&stepped.env.market).unwrap().data,
+        0,
+    )
+    .unwrap();
+    assert_eq!(
+        stepped_after_wash_open.assets[0].slot_last, PUSH_AND_SETUP_CRANK_SLOT,
+        "the wash open settled exactly one slot"
+    );
+    assert_eq!(stepped_wash_open_profile.funding_mark_pending_e6, 0, "the pending mark activated at slot 51");
+    assert_eq!(stepped_wash_open_profile.funding_mark_e6, PUSHED_MARK);
+    assert_ne!(stepped_after_wash_open.assets[0].f_long_num, 0, "the straddled slot carried funding");
     for slot in PUSH_AND_SETUP_CRANK_SLOT..=FINAL_SLOT {
         stepped.env.svm.warp_to_slot(slot);
         stepped.env.svm.expire_blockhash();
