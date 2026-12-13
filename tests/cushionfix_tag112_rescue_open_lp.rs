@@ -578,8 +578,9 @@ fn cushionfix_c4a_flat_lp_control_unchanged() {
     rescue_checked(&mut e, 100 * U, true, "flat LP");
 }
 
-/// A stale certificate is still refused BEFORE any money moves (Phase 1 is unchanged): no
-/// crank after the vault LP's state moved -> 85, rescuer balance untouched.
+/// A stale certificate is still refused BEFORE any money moves (Phase 1 is unchanged). With
+/// [12] writable the draw step re-certifies an LP with inventory first, so the refusal is
+/// pinned on the read-only form: no crank after the first rescue's epoch bump -> 85, no transfer.
 #[test]
 fn cushionfix_c4a_stale_cert_still_refused_before_transfer() {
     let mut e = RescueEnv::new();
@@ -587,8 +588,10 @@ fn cushionfix_c4a_stale_cert_still_refused_before_transfer() {
     rescue_checked(&mut e, 100 * U, true, "first rescue");
     // no re-crank: the first rescue advanced risk_epoch, so the LP certificate is stale now
     let rescuer = Keypair::new();
-    let err = e.rescue_deposit(&rescuer, 100 * U, true).unwrap_err();
+    let err = e.rescue_deposit(&rescuer, 100 * U, false).unwrap_err();
     assert!(err.contains("Custom(85)"), "stale certificate refused: {err}");
+    // ... and the writable form re-certifies in the draw step and succeeds
+    rescue_checked(&mut e, 100 * U, true, "second rescue, [12] writable, no crank");
     let logs = last_logs();
     assert!(
         !logs.iter().any(|l| l.contains("Instruction: Transfer")),
