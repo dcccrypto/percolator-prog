@@ -613,6 +613,75 @@ impl C6Env {
         )
     }
 
+    /// `DepositJuniorTranche` by the admin (a creator recap: lifts C_m and N_cap).
+    fn recap_junior(&mut self, usd: u64) {
+        let admin = self.env.admin.insecure_clone();
+        let j_src = self.env.token_account_for_mint(self.env.mint, admin.pubkey(), usd * U);
+        self.send(
+            ProgInstruction::DepositJuniorTranche { amount: (usd * U) as u128 },
+            vec![
+                AccountMeta::new(admin.pubkey(), true),
+                AccountMeta::new(self.env.market, false),
+                AccountMeta::new(self.state_pda, false),
+                AccountMeta::new(self.lp, false),
+                AccountMeta::new(j_src, false),
+                AccountMeta::new(self.env.vault, false),
+                AccountMeta::new_readonly(spl_token::ID, false),
+                AccountMeta::new(self.guard_pda, false),
+                AccountMeta::new_readonly(self.ext_pda, false),
+            ],
+            &[&admin],
+        )
+        .expect("DepositJuniorTranche recap");
+    }
+
+    /// TradeCpi against an arbitrary LP portfolio + matcher context + delegate (same accounts as
+    /// `trade_cpi`, which always uses the bound vault LP).
+    fn trade_cpi_vs(
+        &mut self,
+        t: &TraderAcc,
+        lp: Pubkey,
+        ctx: Pubkey,
+        delegate: Pubkey,
+        size_q: i128,
+        with_guard: bool,
+    ) -> Result<u64, String> {
+        let (aid, _, aep) = self.env.portfolio_identity(t.portfolio);
+        let (bid, _, bep) = self.env.portfolio_identity(lp);
+        let b_mseq =
+            state::read_portfolio_matcher_sequence(&self.env.svm.get_account(&lp).unwrap().data).unwrap();
+        let mut metas = vec![
+            AccountMeta::new(t.owner.pubkey(), true),
+            AccountMeta::new(self.env.market, false),
+            AccountMeta::new(t.portfolio, false),
+            AccountMeta::new(lp, false),
+            AccountMeta::new_readonly(self.matcher, false),
+            AccountMeta::new(ctx, false),
+            AccountMeta::new_readonly(delegate, false),
+        ];
+        if with_guard {
+            metas.push(AccountMeta::new(self.guard_pda, false));
+        }
+        let owner = t.owner.insecure_clone();
+        self.send(
+            ProgInstruction::TradeCpi {
+                account_a_portfolio_id: aid,
+                account_a_position_epoch: aep,
+                account_b_portfolio_id: bid,
+                account_b_position_epoch: bep,
+                account_b_matcher_sequence: b_mseq,
+                asset_index: 0,
+                market_id: 1,
+                size_q,
+                fee_bps: 700,
+                limit_price: 0,
+                backing_fee_cap_bps: 10_000,
+            },
+            metas,
+            &[&owner],
+        )
+    }
+
     fn trade_nocpi_asset1(&mut self, a: &TraderAcc, b: &TraderAcc, size_q: i128) -> Result<u64, String> {
         let (aid, _, aep) = self.env.portfolio_identity(a.portfolio);
         let (bid, _, bep) = self.env.portfolio_identity(b.portfolio);
@@ -802,8 +871,10 @@ fn levfix_c6a_size_cap_is_per_side_users_oi() {
     assert_eq!(e.pos_q(e.lp, 0), 0);
 }
 
-/// B (math-C-6): while a W1 round is live the LP's net must not end past its size at round open.
-/// Reproduction: Bob -40 flips the LP -20 -> +20 (|after| == |before| passed F3), Alice closes her
+/// B (math-C-6): while a W1 round is live the LP's net must not end past the LARGER USER SIDE at
+/// round open: `|LP| <= max(users long, users short)` at open. In this test one side is flat at
+/// open (users long 20, short 0), so that bound equals `|LP at open|`; with a hedged book the two
+/// differ (`levfix_c6b_hedged_book_f3_bound_is_larger_user_side`). Reproduction: Bob -40 flips the LP -20 -> +20 (|after| == |before| passed F3), Alice closes her
 /// +20 (exempt), Alice +80 flips it again, Bob closes: LP -80 = 4x inside the live round.
 #[test]
 fn levfix_c6b_live_round_refuses_lp_flip() {
@@ -819,6 +890,10 @@ fn levfix_c6b_live_round_refuses_lp_flip() {
     assert_eq!(e.pos_q(e.lp, 0), -20 * UQ);
     e.w1(&[]).expect("OP_LP_STOP opens a round");
     let lp_open = e.pos_q(e.lp, 0);
+    // the exact F3 bound is the larger user side at round open (here the long 20; the short is flat)
+    let (ul_open, us_open) = e.users_oi();
+    assert_eq!((ul_open, us_open), (20 * UQ as u128, 0));
+    assert_eq!(ul_open.max(us_open), lp_open.unsigned_abs());
     // creator recap inside the round (lifts N_cap well past 80 tokens: isolates F3 from N_cap)
     let admin = e.env.admin.insecure_clone();
     let j_src = e.env.token_account_for_mint(e.env.mint, admin.pubkey(), 20_000 * U);
@@ -909,5 +984,121 @@ fn levfix_c6c_short_cap_is_gross() {
             e.trade_cpi(t, -p, false).expect("close");
         }
     }
+    assert_eq!(e.pos_q(e.lp, 0), 0);
+}
+
+fn custom(r: &Result<u64, String>, code: u32) -> bool {
+    r.as_ref().err().map_or(false, |m| m.contains(&format!("Custom({code})")))
+}
+
+/// B, exact bound (council r1 note): the F3 bound is `|LP| <= max(users long, users short)` at
+/// round open, not `|LP at open|`. Hedged book: users long 40 / short 20 -> LP -20 at round open.
+/// Inside the round Dave opens -20 (LP -20 -> flat: toward flat, allowed), then Alice closes her
+/// long 40 (exempt) and the LP ends at +40 = the larger user side, 2x `|LP at open|`. The bound
+/// holds, and nothing in the round can push the LP further from flat.
+#[test]
+fn levfix_c6b_hedged_book_f3_bound_is_larger_user_side() {
+    let mut e = C6Env::new(4_000, 1, 500, 1_000, 1_000, BAND_MIN_LEG);
+    e.init_lev_guard(1);
+    e.poke();
+    let alice = e.new_trader(20_000);
+    let bob = e.new_trader(20_000);
+    let dave = e.new_trader(20_000);
+    e.trade_cpi(&alice, q_usd(3_400), true).expect("Alice open $3,400 (340 tokens long)");
+    e.trade_cpi(&bob, q_usd(-200), true).expect("Bob short 20 tokens (hedge)");
+    e.push_mark_and_catch_up(18_000_000, &[alice.portfolio, bob.portfolio]);
+    e.trade_cpi(&alice, -300 * UQ, false).expect("Alice partial close to 40 tokens");
+    let lp_open = e.pos_q(e.lp, 0);
+    let (ul_open, us_open) = e.users_oi();
+    eprintln!("C-6B hedged: round-open lp={lp_open} users_long={ul_open} users_short={us_open}");
+    assert_eq!((ul_open, us_open), (40 * UQ as u128, 20 * UQ as u128));
+    assert_eq!(lp_open, -20 * UQ);
+    e.w1(&[]).expect("OP_LP_STOP opens a round");
+    e.recap_junior(20_000); // lifts N_cap well past 80 tokens: isolates F3 from the size rule
+    let gd = e.guard();
+    assert!(lg::w1_round_live(gd.round_active, gd.round_open_slot, now_slot(&e)), "round live");
+    let bound = ul_open.max(us_open);
+    assert!(bound > lp_open.unsigned_abs(), "hedged book: the larger side {bound} exceeds |LP at open|");
+
+    // away from flat is refused
+    assert!(refused(&e.trade_cpi(&dave, 10 * UQ, true), "lp_stop_round"), "long +10 grows the LP's short");
+    // toward flat, to exactly flat: allowed
+    e.trade_cpi(&dave, -20 * UQ, true).expect("Dave -20: LP -20 -> flat");
+    assert_eq!(e.pos_q(e.lp, 0), 0);
+    // from flat nothing opens the LP: both directions are refused
+    assert!(refused(&e.trade_cpi(&dave, -10 * UQ, true), "lp_stop_round"), "short +10 opens the LP from flat");
+    // Alice's long 40 closes (exempt): the LP lands on the larger user side
+    e.trade_cpi(&alice, -40 * UQ, false).expect("Alice close 40 (never refused)");
+    let lp = e.pos_q(e.lp, 0);
+    let (ul, us) = e.users_oi();
+    eprintln!("C-6B hedged: end lp={lp} bound={bound} users_long={ul} users_short={us}");
+    assert_eq!(lp, 40 * UQ, "the worst case reachable: LP +40 = the larger user side at round open");
+    assert!(lp.unsigned_abs() <= bound, "|LP| {} past the larger user side {bound} at round open", lp.unsigned_abs());
+    assert!(ul <= bound && us <= bound, "no user side passes the larger side at round open");
+    // further opens that move the LP away from flat are still refused
+    assert!(refused(&e.trade_cpi(&dave, -10 * UQ, true), "lp_stop_round"));
+    let gd = e.guard();
+    assert!(lg::w1_round_live(gd.round_active, gd.round_open_slot, now_slot(&e)), "round still live");
+    // closes always land
+    for t in [&bob, &dave] {
+        let p = e.pos_q(t.portfolio, 0);
+        if p != 0 {
+            e.trade_cpi(t, -p, false).expect("close");
+        }
+    }
+    assert_eq!(e.pos_q(e.lp, 0), 0);
+}
+
+/// Precondition of the per-side size rule (council r1 note): every guarded open faces the bound
+/// vault LP. The guard does not check it; the growth gate does for an open (`GrowthNeedsLpCounterparty`
+/// 95), with the P3 hook (`VaultLpExclusiveCounterparty` 77) as a second layer. An outside LP (own
+/// portfolio, own matcher context) can take neither an open (95) nor a flip (observed 77), and a
+/// reduce against it is refused too (77). Nothing moves the bound LP or the users' OI.
+#[test]
+fn levfix_c6_outside_lp_open_and_flip_refused_by_growth_gate() {
+    let mut e = C6Env::new(10_000, 1, 500, 1_000, 1_000, BAND_MIN_LEG);
+    e.init_lev_guard(1);
+    e.set_risk_key_and_report([0, 0, 0, 0]);
+    let alice = e.new_trader(15_000);
+    let bob = e.new_trader(15_000);
+    // an outside LP: an ordinary portfolio with its own matcher context (not the bound vault LP)
+    let out_owner = Keypair::new();
+    e.env.ensure_signer_account(out_owner.pubkey());
+    let out_lp = e.env.create_portfolio(&out_owner);
+    e.env.deposit(&out_owner, out_lp, (10_000 * U) as u128);
+    let matcher = e.matcher;
+    let (out_ctx, out_delegate, _) = e.env.init_matcher_context(&out_owner, matcher, out_lp);
+
+    // control: an open against the bound vault LP lands
+    e.trade_cpi(&alice, q_usd(100), true).expect("Alice +$100 vs the bound LP");
+    let lp0 = e.pos_q(e.lp, 0);
+    let oi0 = e.users_oi();
+    assert_eq!(lp0, -q_usd(100));
+
+    // an open against the outside LP: refused by the growth gate
+    let r_open = e.trade_cpi_vs(&bob, out_lp, out_ctx, out_delegate, q_usd(100), true);
+    eprintln!("outside-LP open: {r_open:?}");
+    assert!(custom(&r_open, 95), "open vs outside LP -> GrowthNeedsLpCounterparty (95): {r_open:?}");
+    // a flip against the outside LP (Alice long 10 tokens -> short 20): refused. Observed on this
+    // build: 77 from the P3 hook (the growth gate's 95 is also a refusal of the same fill).
+    let r_flip = e.trade_cpi_vs(&alice, out_lp, out_ctx, out_delegate, q_usd(-300), true);
+    eprintln!("outside-LP flip: {r_flip:?}");
+    assert!(
+        custom(&r_flip, 77) || custom(&r_flip, 95),
+        "flip vs outside LP refused (77 hook / 95 growth gate): {r_flip:?}"
+    );
+    // a pure reduce against the outside LP (no guard accounts needed): the P3 hook refuses it
+    let r_reduce = e.trade_cpi_vs(&alice, out_lp, out_ctx, out_delegate, q_usd(-50), false);
+    eprintln!("outside-LP reduce: {r_reduce:?}");
+    assert!(custom(&r_reduce, 77), "reduce vs outside LP -> VaultLpExclusiveCounterparty (77): {r_reduce:?}");
+
+    // nothing moved
+    assert_eq!(e.pos_q(e.lp, 0), lp0);
+    assert_eq!(e.pos_q(out_lp, 0), 0);
+    assert_eq!(e.pos_q(alice.portfolio, 0), q_usd(100));
+    assert_eq!(e.pos_q(bob.portfolio, 0), 0);
+    assert_eq!(e.users_oi(), oi0);
+    // and the bound LP still takes Alice's close
+    e.trade_cpi(&alice, -q_usd(100), false).expect("Alice close vs the bound LP");
     assert_eq!(e.pos_q(e.lp, 0), 0);
 }

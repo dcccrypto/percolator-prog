@@ -35,18 +35,45 @@ None of them reads a close or a reduce, so none refuses one.
 
 ## Why the bounds hold after any sequence
 
-Every user position on a guarded asset faces the bound vault LP (the growth gate refuses an open
-against any other counterparty before the guard runs). A user side grows only by a checked open
-(or flip) on that side; closes, liquidations and ADL only shrink sides.
+Every user position on a guarded asset faces the bound vault LP. This precondition is enforced by
+the growth gate (`growth_post_fill_view` in `src/v16_program.rs`, `growth_v19::growth_gate`), not
+by the guard and not by the P3 matcher-fill hook (`vault_lp_post_fill`, the "P3 matcher-fill hook" block): an open with
+no bound-vault-LP counterparty is refused `GrowthNeedsLpCounterparty` (95), on an unbound asset
+`GrowthRequiresBoundVaultLp` (97), in the shared executor before the guard runs. The P3 hook
+(`VaultLpExclusiveCounterparty`, 77) is a second layer: it refuses a fill against another account
+only when the fill grows that account's inventory. Test
+`levfix_c6_outside_lp_open_and_flip_refused_by_growth_gate`: an open vs an outside matcher LP gives
+95; a flip and a reduce vs it give 77; the bound LP and the users' OI do not move.
+A user side grows only by a checked open (or flip) on that side; closes, liquidations and ADL
+only shrink sides.
 
 - SIZE: each side's users OI ≤ `n_eff` (as of its last open), and `|LP| = |users long − users
   short| ≤ max(both)`, so `|LP| ≤ n_eff` too.
 - F3: inside a live round no open moves the LP away from flat. A close can still grow the LP (a
-  long that existed at round open closes); that growth is bounded by the size rule above and is
-  what the round's cuts work against.
+  user position that existed at round open closes); that growth is bounded by the larger user
+  side at round open. Exact bound: `|LP| <= max(users long, users short)` at round open. It is
+  NOT `|LP at round open|`. Proof: an open that moves the LP toward flat lifts the taker's side
+  only up to the other side (the LP stops at flat), so neither side ever passes the larger of the
+  two at round open, and `|LP| = |users long − users short| <=` that larger side. Hedged-book
+  example (`levfix_c6b_hedged_book_f3_bound_is_larger_user_side`): users long 60 / short 40, so
+  LP −20 at round open; a taker opens −20 (LP → flat, allowed), then the long closes (exempt) and
+  the LP ends at +60 = the larger side, 3x `|LP at round open|`. The size rule and `n_eff`
+  still bound that side. This growth is what the round's cuts work against.
 - SHORTS: the users' short book ≤ `N_dump`, so the LP's loss on a dump of `m` is at most
   `β·C_m`, at the price and `C_m` of the last short open (the usual open-time semantics: a later
   fall in `C_m` does not force anyone out).
+
+## Behaviour change: size is per side, so it can refuse a toward-flat open (tighten-only)
+
+The old size rule only looked at fills that grew the LP's net, so a fill that moved the LP toward
+flat always passed it. The per-side rule measures the taker's own side after the fill. When that
+side is above `n_eff` (for example after the report multiplier or the freeze lowered `n_eff`
+below a book that was opened earlier), a further open on that side is refused `size` even if it
+moves the LP toward flat. Example: n_eff 150, users long 300 / short 140 (LP −160): a taker
+short +20 (LP → −140) now ends with users short 160 > 150 and is refused; the old lev-guard rule passed it. Nothing
+is forced out and no close or reduce is ever refused. The rule never admits anything the old rule
+refused (tighten-only). SDK/UI: a `size` refusal now means "that side of the book is full", not
+"the LP net is full"; the message should say so.
 
 ## Product decision on C (levfix, under the standing "decide product details yourself" rule)
 

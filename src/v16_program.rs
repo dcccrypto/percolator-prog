@@ -49577,8 +49577,10 @@ pub mod processor {
         if !vault_lp_v18::leverage_gate_ok(taker_eq, notional, imr) {
             return refuse("leverage");
         }
-        // Size: the report multiplier with the N_floor, the freeze. Only a fill that GROWS the
-        // LP's net is checked against it.
+        // Size: the report multiplier with the N_floor, the freeze (`n_eff`). Every risk-increasing
+        // taker fill that reaches this point is checked against it, per side (levfix math-C-6 A,
+        // below), whether or not it grows the LP's net. A close or a reduce returns earlier and is
+        // never checked.
         let unit = growth_v19::whole_token_atoms(growth_v19::collateral_decimals_of(g.collateral_decimals_p1)) as u128;
         let floor_q = growth_v19::n_cap_q(
             (lg::N_FLOOR_USD as u128).saturating_mul(unit),
@@ -49590,11 +49592,18 @@ pub mod processor {
         let n_eff = lg::n_overlay_q(n_now, band, ov.n_mult_bps, floor_q, if frozen { Some(gd.frozen_n()) } else { None });
         // levfix (math-C-6 A): plan v2 §3 "SIZE (per side; N-1)", as the growth gate does: the
         // USERS' open interest on the taker's side after the fill, not the LP's net. Every user
-        // position on a guarded (bound) asset faces the vault LP (the growth gate refuses an open
-        // against any other counterparty before this runs), so |LP| <= max(users long, users
+        // position on a guarded (bound) asset faces the vault LP, so |LP| <= max(users long, users
         // short) <= n_eff after any sequence of fills: a close only lowers a side. The LP-net
         // rule let two takers keep the net small on every open and an exempt close then leave
         // the LP far past n_eff.
+        // Precondition ("every open faces the bound vault LP"): NOT checked here. An OPEN (or a
+        // flip's opening part) with no bound-vault-LP counterparty is refused by the growth gate
+        // (`growth_post_fill_view` / `growth_v19::growth_gate`, in the shared executor before this
+        // function): GrowthNeedsLpCounterparty (95), on an unbound asset GrowthRequiresBoundVaultLp
+        // (97). The P3 matcher-fill hook (`vault_lp_post_fill`, VaultLpExclusiveCounterparty 77)
+        // is a second layer that only refuses a fill against another account when it grows THAT
+        // account's inventory; it is not the check that carries this precondition. Test:
+        // `levfix_c6_outside_lp_open_and_flip_refused_by_growth_gate`.
         let (oi_long, oi_short) = side_oi_snapshot_view(&group, a)?;
         let users_side = growth_v19::users_side_oi_q(if taker_after > 0 { oi_long } else { oi_short }, lp_after, taker_after > 0);
         if users_side > n_eff {
