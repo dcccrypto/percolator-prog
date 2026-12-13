@@ -243,6 +243,7 @@ impl P3 {
 
     fn request_redeem(&mut self, who: &Keypair, ata: Pubkey, shares: u128) -> Result<u64, String> {
         let red = state::derive_lp_redemption(&self.env.program_id, &self.registry, &who.pubkey()).0;
+        let __x76 = exit_cap_accts::extra(&self.env.svm, &self.env.program_id, &self.registry);
         let metas = vec![
             AccountMeta::new(who.pubkey(), true),
             AccountMeta::new(self.registry, false),
@@ -252,7 +253,7 @@ impl P3 {
             AccountMeta::new(red, false),
             AccountMeta::new_readonly(spl_token::ID, false),
             AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
-        ];
+        ].into_iter().chain(__x76).collect::<Vec<_>>();
         let r = self.send(ProgInstruction::RequestRedeemLpSharesV22 { shares, min_payout_atoms: 1, keeper_ok: 0 }, metas, &[who]);
         if r.is_ok() { bound_cooldown_note(&self.env.svm); }
         r
@@ -295,6 +296,7 @@ impl P3 {
         let pid = self.env.program_id;
         self.env.svm.set_account(lp, Account { lamports: 1_000_000_000, data: vec![0; len], owner: pid, executable: false, rent_epoch: 0 }).unwrap();
         self.lp = lp;
+        self.env.created_portfolios.push(lp);
         let metas = vec![
             AccountMeta::new(signer.pubkey(), true),
             AccountMeta::new(self.env.market, false),
@@ -306,10 +308,11 @@ impl P3 {
             AccountMeta::new(self.ledger1, false),
         ];
         let mut metas = metas;
+        let ctx_kp = Keypair::new();
         if !std::env::var("P3_LEGACY_BIND").map_or(false, |v| v == "1") {
             // 07a1d0eb auto-pin tail: [8] canonical matcher, [9] ctx (w, zeroed, matcher-owned),
             // [10] delegate ["matcher", market, lp, registry, matcher, ctx].
-            let ctx = Pubkey::new_unique();
+            let ctx = ctx_kp.pubkey();
             self.env.svm.set_account(ctx, Account { lamports: 1_000_000_000, data: vec![0; 320], owner: self.matcher, executable: false, rent_epoch: 0 }).unwrap();
             let delegate = Pubkey::find_program_address(
                 &[b"matcher", self.env.market.as_ref(), self.lp.as_ref(), self.registry.as_ref(), self.matcher.as_ref(), ctx.as_ref()],
@@ -320,10 +323,12 @@ impl P3 {
             self.ctx = ctx;
             self.delegate = delegate;
             metas.push(AccountMeta::new_readonly(self.matcher, false));
-            metas.push(AccountMeta::new(ctx, false));
+            metas.push(AccountMeta::new(ctx, true));
             metas.push(AccountMeta::new_readonly(delegate, false));
         }
-        self.send_raw(raw(94, &floor_bps.to_le_bytes()), metas, &[signer, &lp_kp])
+        let all_signers = [signer, &lp_kp, &ctx_kp];
+        let n_signers = if std::env::var("P3_LEGACY_BIND").map_or(false, |v| v == "1") { 2 } else { 3 };
+        self.send_raw(raw(94, &floor_bps.to_le_bytes()), metas, &all_signers[..n_signers])
     }
 
     /// 99 SetVaultLpRisk.
@@ -356,7 +361,8 @@ impl P3 {
 
     /// 95 VaultLpSetMatcher (passive kind 0, finite caps).
     fn set_matcher(&mut self, signer: &Keypair) -> Result<u64, String> {
-        let ctx = Pubkey::new_unique();
+        let ctx_kp = Keypair::new();
+        let ctx = ctx_kp.pubkey();
         self.env.svm.set_account(ctx, Account { lamports: 1_000_000_000, data: vec![0; 320], owner: self.matcher, executable: false, rent_epoch: 0 }).unwrap();
         let delegate = Pubkey::find_program_address(
             &[b"matcher", self.env.market.as_ref(), self.lp.as_ref(), self.registry.as_ref(), self.matcher.as_ref(), ctx.as_ref()],
@@ -390,10 +396,10 @@ impl P3 {
             AccountMeta::new_readonly(self.state_pda, false),
             AccountMeta::new(self.lp, false),
             AccountMeta::new_readonly(self.matcher, false),
-            AccountMeta::new(ctx, false),
+            AccountMeta::new(ctx, true),
             AccountMeta::new_readonly(delegate, false),
         ];
-        self.send_raw(raw(95, &b), metas, &[signer])
+        self.send_raw(raw(95, &b), metas, &[signer, &ctx_kp])
     }
 
     /// 96 DepositJuniorTranche.
@@ -1615,10 +1621,21 @@ fn c7_world(senior_per_domain: u64) -> C7 {
     for _ in 0..9 {
         let m = MARK.with(|c| c.get()) * 10_450 / 10_000;
         MARK.with(|c| c.set(m));
-        let s = w.slot() + 520;
-        w.env.svm.warp_to_slot(s);
+        // INV-045: the program refuses a changed target on an exposed asset more than one window
+        // (500 slots) behind, and a crank more than one window behind holds a changed reading back.
+        // So the new mark goes in first (the asset is current), and the 520 slots pass in two
+        // 260-slot halves, each crank within the window; the same mark is re-published before each
+        // (an unchanged target, not refused) to keep the reading fresh for the trader crank.
         w.push(m);
-        let _ = w.crank(tp); // trader only — LP not refreshed during the move
+        for _ in 0..2 {
+            let s = w.slot() + 260;
+            w.env.svm.warp_to_slot(s);
+            w.push(m);
+            // Accrue through the unrelated flat seed trader: the asset is now kept current, so a crank
+            // of the trader (or the LP) would settle its PnL mid-move, which the 520-slot gaps
+            // (cranks that stopped at the bounded catch-up) never did here.
+            let _ = w.crank(seedp);
+        }
     }
     {
         let g = w.env.market_state().1;
@@ -3394,7 +3411,10 @@ fn s15_build() -> (P3, (Keypair, Pubkey), (Keypair, Pubkey)) {
     for _ in 0..9 {
         m = m * 10_450 / 10_000;
         MARK.with(|c| c.set(m));
-        let s = w.slot() + 520; w.env.svm.warp_to_slot(s); w.push(m); let _ = w.crank(tp);
+        // INV-045: push first (asset current), then the 520 slots pass in two in-window halves,
+        // accrued through the still-flat U (as in `c7_world`).
+        w.push(m);
+        for _ in 0..2 { let s = w.slot() + 260; w.env.svm.warp_to_slot(s); w.push(m); let _ = w.crank(upf); }
     }
     for _ in 0..3 { let s = w.slot() + 1; w.env.svm.warp_to_slot(s); let _ = w.crank(lp); }
     s15_dump(&w, "after T's win");
@@ -3654,3 +3674,5 @@ fn audit3_u1_resolved_bound_77_long_after_maturity_pays() {
     if r.is_err() { let x = w.execute_redeem_domain(&a, 1); dest = x.0; r = x.1; }
     assert!(r.is_ok() && w.tok(&dest) > 0, "Resolved bound 77 long after maturity must still pay: {r:?}");
 }
+
+mod exit_cap_accts;

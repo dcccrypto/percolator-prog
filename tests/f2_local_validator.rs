@@ -352,7 +352,7 @@ impl Net {
                     AccountMeta::new_readonly(self.ledger, false),
                     AccountMeta::new_readonly(self.sibling, false),
                     AccountMeta::new_readonly(self.matcher, false),
-                    AccountMeta::new(ctx, false),
+                    AccountMeta::new(ctx, true),
                     AccountMeta::new_readonly(delegate, false),
                 ],
             ),

@@ -520,6 +520,7 @@ impl World {
         }
         let owner = self.owners[u].insecure_clone();
         let red = state::derive_lp_redemption(&self.env.program_id, &reg, &owner.pubkey()).0;
+        let __x76 = exit_cap_accts::extra(&self.env.svm, &self.env.program_id, &reg);
         self.send(
             ProgInstruction::RequestRedeemLpSharesV22 { shares, min_payout_atoms: 1, keeper_ok: 0 },
             vec![
@@ -531,7 +532,7 @@ impl World {
                 AccountMeta::new(red, false),
                 AccountMeta::new_readonly(spl_token::ID, false),
                 AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
-            ],
+            ].into_iter().chain(__x76).collect::<Vec<_>>(),
             &[&owner],
         )?;
         self.do_lp_execute(u)
@@ -752,6 +753,8 @@ impl World {
 
     fn do_push_asset1(&mut self, mark: u64) -> Result<u64, String> {
         let slot = self.slot();
+        // INV-045 (as in `do_push`)
+        self.env.crank_asset_before_push_auth(1, slot, mark);
         let obs = self.env.control_sequences(1).oracle_observation + 1;
         let admin = self.env.admin.insecure_clone();
         let m = self.env.market;
@@ -806,6 +809,9 @@ impl World {
 
     fn do_push(&mut self, mark: u64) -> Result<u64, String> {
         let slot = self.slot();
+        // INV-045: a changed target on an exposed asset more than one window behind is refused, so
+        // a keeper cranks the asset to within the window first.
+        self.env.crank_asset_before_push_auth(0, slot, mark);
         let obs = self.env.control_sequences(0).oracle_observation + 1;
         let admin = self.env.admin.insecure_clone();
         let m = self.env.market;
@@ -822,6 +828,9 @@ impl World {
         );
         if r.is_ok() {
             self.mark = mark;
+            // INV-045: a crank that is more than one window behind holds a changed reading back, so
+            // the new target is applied by a crank right after the push, while still within the window.
+            let _ = self.do_crank(N_USERS);
         }
         r
     }
@@ -3242,13 +3251,14 @@ impl World {
         ];
         // 07a1d0eb auto-pin tail: [8] canonical matcher, [9] ctx (w, zeroed, matcher-owned),
         // [10] delegate ["matcher", market, lp, registry, matcher, ctx].
-        let pin_ctx = Pubkey::new_unique();
+        let pin_ctx_kp = Keypair::new();
+        let pin_ctx = pin_ctx_kp.pubkey();
         self.env.svm.set_account(pin_ctx, Account { lamports: 1_000_000_000, data: vec![0; 320], owner: self.matcher_prog, executable: false, rent_epoch: 0 }).unwrap();
         let pin_del = Pubkey::find_program_address(&[b"matcher", m.as_ref(), lp.as_ref(), reg.as_ref(), self.matcher_prog.as_ref(), pin_ctx.as_ref()], &pid).0;
         self.env.svm.set_account(pin_del, Account { lamports: 1_000_000_000, data: vec![], owner: Pubkey::default(), executable: false, rent_epoch: 0 }).unwrap();
         let pin_tail = vec![
             AccountMeta::new_readonly(self.matcher_prog, false),
-            AccountMeta::new(pin_ctx, false),
+            AccountMeta::new(pin_ctx, true),
             AccountMeta::new_readonly(pin_del, false),
         ];
         let up = upgrade.insecure_clone();
@@ -3265,7 +3275,7 @@ impl World {
             if !p3_legacy_bind() {
                 ma.extend(pin_tail.clone());
             }
-            self.p3_send_raw(p3_raw(94, &1_000u16.to_le_bytes()), ma, &[&admin, &lp_kp]).unwrap_or_else(|e| panic!("94 InitVaultLp path A: {}", &e[..e.len().min(500)]));
+            self.p3_send_raw(p3_raw(94, &1_000u16.to_le_bytes()), ma, &[&admin, &lp_kp, &pin_ctx_kp][..if p3_legacy_bind() { 2 } else { 3 }]).unwrap_or_else(|e| panic!("94 InitVaultLp path A: {}", &e[..e.len().min(500)]));
             admin
         };
         // 99 SetVaultLpRisk: skew on (slope/max 1_000 e9), lev step-down off, 1x cap, approve matcher.
@@ -3282,7 +3292,8 @@ impl World {
         // 95 VaultLpSetMatcher (passive kind 0, finite caps) — LEGACY flow only; 07a1d0eb
         // auto-pins the canonical vAMM at 94 and the market trades right away.
         let (ctx, delegate) = if !p3_legacy_bind() { (pin_ctx, pin_del) } else {
-        let ctx = Pubkey::new_unique();
+        let ctx_kp = Keypair::new();
+        let ctx = ctx_kp.pubkey();
         self.env.svm.set_account(ctx, Account { lamports: 1_000_000_000, data: vec![0; 320], owner: self.matcher_prog, executable: false, rent_epoch: 0 }).unwrap();
         let delegate = Pubkey::find_program_address(&[b"matcher", m.as_ref(), lp.as_ref(), reg.as_ref(), self.matcher_prog.as_ref(), ctx.as_ref()], &pid).0;
         self.env.svm.set_account(delegate, Account { lamports: 1_000_000_000, data: vec![], owner: Pubkey::default(), executable: false, rent_epoch: 0 }).unwrap();
@@ -3311,10 +3322,10 @@ impl World {
             AccountMeta::new_readonly(state_pda, false),
             AccountMeta::new(lp, false),
             AccountMeta::new_readonly(mp, false),
-            AccountMeta::new(ctx, false),
+            AccountMeta::new(ctx, true),
             AccountMeta::new_readonly(delegate, false),
         ];
-        self.p3_send_raw(p3_raw(95, &b), metas, &[&up]).unwrap_or_else(|e| panic!("95 VaultLpSetMatcher: {}", &e[..e.len().min(400)]));
+        self.p3_send_raw(p3_raw(95, &b), metas, &[&up, &ctx_kp]).unwrap_or_else(|e| panic!("95 VaultLpSetMatcher: {}", &e[..e.len().min(400)]));
         (ctx, delegate) };
         self.p3 = Some(P3Ctx {
             lp, state_pda, junior, upgrade, program_data, ctx, delegate,
@@ -4620,7 +4631,7 @@ fn sec_g1_postbind_trader_vs_trader_via_vault() {
 /// every receipt in full and the seniors exit. The negative control (no post-101 sweep) must fail.
 fn diluted_receipt_cases() -> Vec<(&'static str, u64, bool, Vec<Op>)> {
     vec![
-        ("eedb std fee30", 30, false, vec![Op::Warp { n: 51 }, Op::TradeCpi { u: 109, size_tenths: 11 }, Op::Push { delta_bps: -2058 }, Op::Crank { u: 241 }, Op::Push { delta_bps: 2380 }, Op::P3JuniorWithdraw { frac_bps: 4408 }, Op::Warp { n: 30 }, Op::Crank { u: 192 }, Op::TradeCpi { u: 145, size_tenths: 288 }, Op::TradeCpi { u: 181, size_tenths: -299 }]),
+        ("eedb std fee30", 30, false, vec![Op::Warp { n: 20 }, Op::TradeCpi { u: 109, size_tenths: 11 }, Op::Push { delta_bps: -2058 }, Op::Warp { n: 31 }, Op::Crank { u: 241 }, Op::Push { delta_bps: 2380 }, Op::P3JuniorWithdraw { frac_bps: 4408 }, Op::Warp { n: 30 }, Op::Crank { u: 192 }, Op::TradeCpi { u: 145, size_tenths: 288 }, Op::TradeCpi { u: 181, size_tenths: -299 }]),
         ("e968 plain fee0", 0, true, vec![Op::TradeCpi { u: 218, size_tenths: 184 }, Op::TradeCpi { u: 152, size_tenths: 19 }, Op::Push { delta_bps: 1121 }, Op::Warp { n: 41 }, Op::TradeCpi { u: 126, size_tenths: -208 }]),
         ("cacb std fee5", 5, false, vec![Op::TradeCpi { u: 253, size_tenths: 228 }, Op::Push { delta_bps: 1379 }, Op::Push { delta_bps: -1454 }, Op::Warp { n: 43 }, Op::Crank { u: 181 }, Op::TradeCpi { u: 59, size_tenths: 41 }, Op::Push { delta_bps: 2487 }]),
         ("1369 std fee0", 0, false, vec![Op::P3JuniorDeposit { amt: 738728 }, Op::TradeCpi { u: 82, size_tenths: 250 }, Op::TradeCpi { u: 143, size_tenths: 60 }, Op::Warp { n: 29 }, Op::LpDeposit { u: 36, amt: 7874550 }, Op::Push { delta_bps: 224 }, Op::TradeCpi { u: 190, size_tenths: -309 }]),
@@ -5640,7 +5651,7 @@ fn vpg_earn_exits(w: &mut World, junior_first: bool) -> (u128, u128) {
 /// `vpg_search_short_receipt_with_stray` found none in 200 + 200 random sequences.)
 ///
 /// At terminal-flat the winner's receipt is open, the engine's #249 need is positive, and the pots
-/// hold 1,852 atoms of loser-paid stray (d0 beyond the vault-owned counter, d1 with none). Before
+/// hold 1,849 (1,852 before the U3 crank-first setup) atoms of loser-paid stray (d0 beyond the vault-owned counter, d1 with none). Before
 /// the guard, 78 absorbed that stray into vault principal and 77/102 paid it to the seniors/junior
 /// while the receipt stayed short. With the guard the first vault-pot exit releases
 /// `min(stray, need)` into the residual and the ledger (the lapse's work), the receipt is paid at
@@ -5962,7 +5973,7 @@ fn vpg_target(face: u128, paid: u128, r: u128, b_num: u128) -> u128 {
 }
 
 /// P2-2: a short receipt's holder is paid the stray by their OWN 46 or 30, with no 77/78/102/110
-/// first (k = 600: need 599 < stray 1,852, so in full). Pre-guard: paid at the unguarded rate.
+/// first (k = 600: need 599 < stray 1,849, so in full). Pre-guard: paid at the unguarded rate.
 #[test]
 fn vpg_p2_2_short_receipt_self_serves_the_stray_on_46_and_on_30() {
     let _g = ANVIL_ENV.lock().unwrap_or_else(|e| e.into_inner());
@@ -6044,7 +6055,7 @@ fn vpg_p2_3_rebalance_91_never_turns_stray_into_owned_principal() {
 
 /// P2-4 (a): tag 110 (Resolved bond exit) as the FIRST vault-pot instruction beside a short
 /// receipt (VPG_BONDS: a 500,000-atom bond tranche on the bound vault). k = 2,000: need 1,999 >
-/// stray 1,852, so 110 releases all of the stray first and the bond is paid its claim.
+/// stray 1,849, so 110 releases all of the stray first and the bond is paid its claim.
 /// Pre-guard: 110 refuses while the stray is in the pots (84 VaultLpHarvestPending) and R is
 /// unchanged.
 #[test]
@@ -6076,13 +6087,13 @@ fn vpg_p2_4a_bond_exit_110_beside_short_receipt() {
     }
 }
 
-/// P2-4 (b): two-pot stray split. k = 1,853: need 1,852, stray d0 1,851 + d1 1, so the release
+/// P2-4 (b): two-pot stray split. k = 1,850: need 1,849, stray d0 1,848 + d1 1, so the release
 /// runs past d0 into d1 (`stray[0] < need <= stray[0] + stray[1]`). The first exit (78) takes all
 /// of it for the receipt, which is then paid in full. Pre-guard: 78 absorbs it into the vault.
 #[test]
 fn vpg_p2_4b_two_pot_stray_split() {
     let _g = ANVIL_ENV.lock().unwrap_or_else(|e| e.into_inner());
-    let mut w = vpg_eedb_world(1_853);
+    let mut w = vpg_eedb_world(1_850);
     let (need, receipts) = (w.fixc_249_need(), w.fixc_open_receipts());
     let (r0, _, _, _, _) = w.vpg_ledger();
     let sp = w.vpg_stray_pots();
@@ -6331,3 +6342,5 @@ fn vpg_p2_1_halted_payout_ledger_fails_the_exits_closed() {
     assert!(r102.is_err(), "102 fails closed on a halted payout ledger");
     assert_eq!(w.env.svm.get_account(&w.env.market).unwrap().data, before, "nothing moved");
 }
+
+mod exit_cap_accts;

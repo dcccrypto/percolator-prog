@@ -53,6 +53,12 @@ mod inv_045_staged_target_cap_anchor;
 #[path = "invariants/cu/inv_031_provider_protection_floor.rs"]
 mod inv_031_provider_protection_floor;
 
+#[path = "invariants/cu/sync_prog_f6d0bc57_idle_catchup.rs"]
+mod sync_prog_f6d0bc57_idle_catchup;
+
+#[path = "invariants/cu/sync_prog_fdd2519c_header_check.rs"]
+mod sync_prog_fdd2519c_header_check;
+
 
 thread_local! {
     /// v2.2 fill events: logs of the last transaction (success or failure) sent by this test thread.
@@ -401,6 +407,8 @@ struct V16CuEnv {
     vault: Pubkey,
     vault_authority: Pubkey,
     portfolio_account_len: usize,
+    /// Portfolios created on this market (in order); INV-045 catch-up cranks try them in turn.
+    created_portfolios: Vec<Pubkey>,
 }
 
 #[derive(Clone, Copy)]
@@ -637,6 +645,7 @@ impl V16CuEnv {
             mint,
             vault,
             vault_authority,
+            created_portfolios: Vec::new(),
             portfolio_account_len: state::portfolio_account_len_for_market_slots(
                 params.max_portfolio_assets as usize,
             )
@@ -676,6 +685,7 @@ impl V16CuEnv {
                 &[owner, &portfolio_kp],
             )
             .expect("init portfolio");
+        self.created_portfolios.push(portfolio);
         (portfolio, cu)
     }
 
@@ -1928,7 +1938,8 @@ impl V16CuEnv {
         maker_account: Pubkey,
         init_data: Vec<u8>,
     ) -> (Pubkey, Pubkey, u64) {
-        let ctx = Pubkey::new_unique();
+        let ctx_kp = Keypair::new();
+        let ctx = ctx_kp.pubkey();
         let delegate = matcher_delegate_key(
             &self.program_id,
             &self.market,
@@ -2037,11 +2048,11 @@ impl V16CuEnv {
                 AccountMeta::new(maker_owner.pubkey(), true),
                 AccountMeta::new_readonly(self.market, false),
                 AccountMeta::new(maker_account, false),
-                AccountMeta::new(ctx, false),
+                AccountMeta::new(ctx, true),
                 AccountMeta::new_readonly(matcher_program, false),
                 AccountMeta::new_readonly(delegate, false),
             ],
-            &[maker_owner],
+            &[maker_owner, &ctx_kp],
         )
         .expect("init matcher context via wrapper InitMatcherCtx");
         (ctx, delegate, cu)
@@ -2568,7 +2579,99 @@ impl V16CuEnv {
         .expect("configure ewma_mark mark")
     }
 
+    /// INV-045 (upstream f6d0bc57): the program refuses a changed target on an exposed asset whose
+    /// accrual is more than one window (`max_accrual_dt_slots`) behind, so the push helpers crank
+    /// the asset to within one window first (one crank call accrues at most one window).
+    fn crank_asset_before_push(&mut self, asset_index: u16, now_slot: u64) {
+        let now_slot = now_slot.min(self.svm.get_sysvar::<Clock>().slot);
+        for _ in 0..50_000 {
+            let group = self.market_state().1;
+            let window = group.config.max_accrual_dt_slots;
+            let asset = group.assets[asset_index as usize];
+            if group.mode != MarketModeV16::Live
+                || !matches!(
+                    asset.lifecycle,
+                    AssetLifecycleV16::Active | AssetLifecycleV16::DrainOnly
+                )
+                || (asset.oi_eff_long_q == 0 && asset.oi_eff_short_q == 0)
+                || asset.slot_last.saturating_add(window) >= now_slot
+            {
+                return;
+            }
+            let mut advanced = false;
+            for portfolio in self.created_portfolios.clone() {
+                if self.svm.get_account(&portfolio).map_or(true, |a| a.data.is_empty()) {
+                    continue;
+                }
+                self.svm.expire_blockhash();
+                let hint = vec![CrankObservationHint { asset_index, oracle_accounts: 0 }];
+                let r = self.send(
+                    ProgInstruction::PermissionlessCrank { now_slot, observations: hint },
+                    vec![
+                        AccountMeta::new(self.payer.pubkey(), true),
+                        AccountMeta::new(self.market, false),
+                        AccountMeta::new(portfolio, false),
+                    ],
+                    &[],
+                );
+                // A crank toward an authority mark needs a fresh reading. If the mark in force is
+                // too old for the crank, re-publish the SAME target (unchanged, so INV-045 lets it
+                // through) at the current slot, then crank again.
+                if r.is_err() && asset.raw_oracle_target_price != 0 {
+                    self.svm.expire_blockhash();
+                    let seq = self.control_sequences(asset_index).oracle_observation + 1;
+                    let market_id = state::read_market_trade_preflight(
+                        &self.svm.get_account(&self.market).unwrap().data,
+                        asset_index as usize,
+                    )
+                    .unwrap()
+                    .3;
+                    let _ = send_tx(
+                        &mut self.svm,
+                        self.program_id,
+                        &self.payer,
+                        ProgInstruction::PushAuthMark {
+                            market_id,
+                            asset_index,
+                            now_slot,
+                            mark_e6: asset.raw_oracle_target_price,
+                            observation_sequence: seq,
+                        },
+                        vec![
+                            AccountMeta::new(self.admin.pubkey(), true),
+                            AccountMeta::new(self.market, false),
+                        ],
+                        &[&self.admin],
+                    );
+                    self.svm.expire_blockhash();
+                    let hint = vec![CrankObservationHint { asset_index, oracle_accounts: 0 }];
+                    let _ = self.send(
+                        ProgInstruction::PermissionlessCrank { now_slot, observations: hint },
+                        vec![
+                            AccountMeta::new(self.payer.pubkey(), true),
+                            AccountMeta::new(self.market, false),
+                            AccountMeta::new(portfolio, false),
+                        ],
+                        &[],
+                    );
+                }
+                if self.market_state().1.assets[asset_index as usize].slot_last
+                    != asset.slot_last
+                {
+                    advanced = true;
+                    // a fresh blockhash so the caller's next (possibly byte-identical) tx is not a replay
+                    self.svm.expire_blockhash();
+                    break;
+                }
+            }
+            if !advanced {
+                return;
+            }
+        }
+    }
+
     fn push_ewma_mark_with_cu(&mut self, now_slot: u64, mark_e6: u64) -> u64 {
+        self.crank_asset_before_push(0, now_slot);
         let observation_sequence = self.control_sequences(0).oracle_observation + 1;
         send_tx(
             &mut self.svm,
@@ -2613,6 +2716,7 @@ impl V16CuEnv {
     }
 
     fn push_auth_mark_with_cu(&mut self, now_slot: u64, mark_e6: u64) -> u64 {
+        self.crank_asset_before_push(0, now_slot);
         let observation_sequence = self.control_sequences(0).oracle_observation + 1;
         send_tx(
             &mut self.svm,
@@ -2668,6 +2772,7 @@ impl V16CuEnv {
         now_slot: u64,
         mark_e6: u64,
     ) -> u64 {
+        self.crank_asset_before_push(asset_index, now_slot);
         let observation_sequence = self.control_sequences(asset_index).oracle_observation + 1;
         let market_id = state::read_market_trade_preflight(&self.svm.get_account(&self.market).unwrap().data, asset_index as usize).unwrap().3;
         send_tx(
@@ -2727,6 +2832,7 @@ impl V16CuEnv {
         now_slot: u64,
         mark_e6: u64,
     ) -> u64 {
+        self.crank_asset_before_push(asset_index, now_slot);
         self.ensure_signer_account(authority.pubkey());
         let observation_sequence = self.control_sequences(asset_index).oracle_observation + 1;
         let market_id = state::read_market_trade_preflight(&self.svm.get_account(&self.market).unwrap().data, asset_index as usize).unwrap().3;
@@ -8153,6 +8259,7 @@ ProgInstruction::PermissionlessCrank {
 // demonstrating that the position-changing route itself now settles the
 // deterministic zero-move funding that accrued in the interim.
 #[test]
+#[ignore = "precondition unreachable after the INV-045 port (upstream f6d0bc57, audit2 U3): the setup pushes a changed mark at slot 51 on an exposed asset at slot_last 0 with window 50 and relies on the setup crank reaching back 50 slots to it; that push is now refused (EngineStale). After any in-window push at P (P <= slot_last + window) a crank leaves slot_last >= P, so a checkpoint still pending after a crank cannot be built. Pending-without-crank funding is covered by the engine path tests; redesign tracked in ~/audit2/upstream/FINDINGS.md (U3 test dispositions)"]
 fn v16_bpf_zero_move_funding_accrues_across_trade_without_crank() {
     const INITIAL_PRICE: u64 = 1_000_000;
     // A modest 10% premium: the solvency-envelope validator
@@ -8604,6 +8711,7 @@ fn setup_accrual_carry_world(
 /// terminal effective price, and the terminal `price_move_remainder_bps_num`
 /// carry are IDENTICAL regardless of call-boundary placement.
 #[test]
+#[ignore = "precondition unreachable after the INV-045 port (upstream f6d0bc57, audit2 U3): the setup pushes a changed mark at slot 51 on an exposed asset at slot_last 0 with window 50 and relies on the setup crank reaching back 50 slots to it; that push is now refused (EngineStale). After any in-window push at P (P <= slot_last + window) a crank leaves slot_last >= P, so a checkpoint still pending after a crank cannot be built. Pending-without-crank funding is covered by the engine path tests; redesign tracked in ~/audit2/upstream/FINDINGS.md (U3 test dispositions)"]
 fn v16_bpf_canonical_accrual_path_matches_regardless_of_call_split_across_pending_mark_transition()
 {
     const INITIAL_PRICE: u64 = 1_000_000;
@@ -16540,7 +16648,7 @@ fn v16_attack_live_insurance_withdraw_rejects_while_stressed_or_hlocked() {
 // the liened-winner case covers the LIVE lien path, not resolved-mode open capital. Non-vacuous: the same
 // withdrawal succeeds on the live empty market first.
 #[test]
-fn v16_attack_resolved_backing_withdraw_requires_full_user_wind_down() {
+fn v16_attack_resolved_backing_withdraw_takes_only_surplus_while_users_open() {
     let mut env = V16CuEnv::new();
     env.top_up_backing_bucket(1, 1_000, 100_000); // domain 1 (asset-0 short) backing, admin-authorized
     let dest = env.token_account(env.admin.pubkey(), 0);
@@ -16586,20 +16694,24 @@ fn v16_attack_resolved_backing_withdraw_requires_full_user_wind_down() {
         ],
         &[&env.admin.insecure_clone()],
     );
-    assert!(
-        r.is_err(),
-        "resolved-mode backing withdrawal must reject while users still hold capital/claims"
-    );
+    // PORT upstream a13094c9 (#451, audit2 U8): with portfolios or capital left, the SIGNED provider
+    // may take the engine's resolved surplus (withdraw_resolved_counterparty_backing_surplus_not_atomic:
+    // Fresh backing no source claim or junior receipt can still need, capped at principal). This
+    // user holds capital only (no position, no claim on the backing), so the 100 atoms are surplus.
+    // The security property this test guards is unchanged: users' senior claims stay covered.
+    r.expect("resolved: signed provider withdraws unneeded backing surplus while user capital is open");
     let g_after = env.market_state().1;
     assert_eq!(
-        g_after.vault, vault_before,
-        "rejected resolved backing withdrawal must leave the vault untouched"
+        g_after.vault,
+        vault_before - 100,
+        "exactly the withdrawn surplus leaves the vault"
     );
     assert_eq!(
         env.token_amount(dest),
-        dest_before,
-        "no backing tokens may leave to the authority before users are wound down"
+        dest_before + 100,
+        "the provider receives exactly the surplus"
     );
+    assert_eq!(g_after.c_tot, g.c_tot, "user capital untouched");
     assert!(
         g_after.vault >= g_after.c_tot + g_after.insurance,
         "senior conservation intact"
@@ -26931,7 +27043,8 @@ mod p3_vault_lp_skew {
             .unwrap();
         let (vault_lp_state, _) = state::derive_vault_lp_state(&program_id, &market);
         // Tag 94 auto-pins the canonical matcher (tail [8] program, [9] ctx, [10] delegate).
-        let pin_ctx = Pubkey::new_unique();
+        let pin_ctx_kp = Keypair::new();
+        let pin_ctx = pin_ctx_kp.pubkey();
         env.svm
             .set_account(
                 pin_ctx,
@@ -26960,10 +27073,10 @@ mod p3_vault_lp_skew {
                 AccountMeta::new_readonly(own_ledger, false),
                 AccountMeta::new_readonly(sibling_ledger, false),
                 AccountMeta::new_readonly(matcher_program, false),
-                AccountMeta::new(pin_ctx, false),
+                AccountMeta::new(pin_ctx, true),
                 AccountMeta::new_readonly(pin_delegate, false),
             ],
-            &[&admin, &lp_kp],
+            &[&admin, &lp_kp, &pin_ctx_kp],
         )
         .expect("init vault lp (+ auto-pin)");
         // Harness-only state write (no instruction creates a ProgramData account): the mocked
@@ -27008,7 +27121,8 @@ mod p3_vault_lp_skew {
             &[&admin],
         )
         .expect("approve matcher (tag 99)");
-        let ctx = Pubkey::new_unique();
+        let ctx_kp = Keypair::new();
+        let ctx = ctx_kp.pubkey();
         let delegate =
             matcher_delegate_key(&program_id, &market, &lp, &registry, &matcher_program, &ctx);
         env.svm
@@ -27050,10 +27164,10 @@ mod p3_vault_lp_skew {
                 AccountMeta::new_readonly(vault_lp_state, false),
                 AccountMeta::new(lp, false),
                 AccountMeta::new_readonly(matcher_program, false),
-                AccountMeta::new(ctx, false),
+                AccountMeta::new(ctx, true),
                 AccountMeta::new_readonly(delegate, false),
             ],
-            &[&admin],
+            &[&admin, &ctx_kp],
         )
         .expect("vault lp set matcher");
         let junior_src = env.token_account(admin.pubkey(), junior);
@@ -27593,12 +27707,12 @@ fn issue_668_init_portfolio_refuses_a_non_rent_exempt_account() {
 }
 
 #[test]
-fn v22_market_realloc_ceiling_is_absolute_on_a_system_created_account() {
+fn v22_market_realloc_appends_past_10k_on_a_system_created_account() {
     // A market created by a REAL system `createAccount` at capacity 1. ActivateAsset appends by
     // `realloc`: indexes 1 and 2 (new lengths 6,656 / 9,285 B in the -rem layout) succeed; index 3
-    // needs 11,914 B, an INCREASE of only ~2.6 kB over the real prior length -- far inside
-    // MAX_PERMITTED_DATA_INCREASE if the runtime's incremental rule applied -- yet it is refused,
-    // because the program's `realloc` measures against `original_data_len == 0`.
+    // needs 11,914 B, an INCREASE of only ~2.6 kB over the real prior length, inside
+    // MAX_PERMITTED_DATA_INCREASE. It was refused before upstream b40bd9a0 because `realloc`
+    // measured against `original_data_len == 0`.
     let mut env = V16CuEnv::new_with_init_params(V16CuMarketParams {
         system_created_market: true,
         ..V16CuMarketParams::default()
@@ -27613,10 +27727,12 @@ fn v22_market_realloc_ceiling_is_absolute_on_a_system_created_account() {
             .unwrap_or_else(|e| panic!("append to capacity {} must work: {e}", i + 1));
     }
     assert_eq!(env.svm.get_account(&env.market).unwrap().data.len(), cap3);
-    let r = env.try_activate_asset_with_authorities(3, 7, 100, admin, admin, admin, admin);
-    let e = r.expect_err("capacity 4 (> 10,240 B) is refused although the real delta is small");
-    assert!(e.contains("InvalidRealloc"), "expected InvalidRealloc, got {e}");
-    assert_eq!(env.svm.get_account(&env.market).unwrap().data.len(), cap3, "no partial growth");
+    // PORT upstream b40bd9a0 (#436, audit2 U5): with anchor-lang-v2/account-resize the entrypoint
+    // records the original data length, so the runtime's incremental rule applies and the append to
+    // capacity 4 (past 10,240 B total) succeeds. Before the port this was refused InvalidRealloc.
+    env.try_activate_asset_with_authorities(3, 7, 100, admin, admin, admin, admin)
+        .unwrap_or_else(|e| panic!("append to capacity 4 (> 10,240 B) must work after the port: {e}"));
+    assert_eq!(env.svm.get_account(&env.market).unwrap().data.len(), cap4, "grown to capacity 4");
 }
 
 

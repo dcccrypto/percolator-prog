@@ -370,6 +370,11 @@ pub struct V16CuEnv {
     pub vault: Pubkey,
     pub vault_authority: Pubkey,
     pub portfolio_account_len: usize,
+    /// Portfolios created on this market (in order); INV-045 catch-up cranks try them in turn.
+    pub created_portfolios: Vec<Pubkey>,
+    /// When set, the INV-045 catch-up cranks go through this (flat, bystander) portfolio only, so a
+    /// scenario's own accounts are not dispatched (settled/liquidated) by the helper.
+    pub crank_via: Option<Pubkey>,
 }
 
 #[derive(Clone, Copy)]
@@ -619,6 +624,8 @@ impl V16CuEnv {
             mint,
             vault,
             vault_authority,
+            created_portfolios: Vec::new(),
+            crank_via: None,
             portfolio_account_len: state::portfolio_account_len_for_market_slots(
                 params.max_portfolio_assets as usize,
             )
@@ -658,6 +665,7 @@ impl V16CuEnv {
                 &[owner, &portfolio_kp],
             )
             .expect("init portfolio");
+        self.created_portfolios.push(portfolio);
         (portfolio, cu)
     }
 
@@ -1844,7 +1852,8 @@ impl V16CuEnv {
         maker_account: Pubkey,
         init_data: Vec<u8>,
     ) -> (Pubkey, Pubkey, u64) {
-        let ctx = Pubkey::new_unique();
+        let ctx_kp = Keypair::new();
+        let ctx = ctx_kp.pubkey();
         let delegate = matcher_delegate_key(
             &self.program_id,
             &self.market,
@@ -1953,11 +1962,11 @@ impl V16CuEnv {
                 AccountMeta::new(maker_owner.pubkey(), true),
                 AccountMeta::new_readonly(self.market, false),
                 AccountMeta::new(maker_account, false),
-                AccountMeta::new(ctx, false),
+                AccountMeta::new(ctx, true),
                 AccountMeta::new_readonly(matcher_program, false),
                 AccountMeta::new_readonly(delegate, false),
             ],
-            &[maker_owner],
+            &[maker_owner, &ctx_kp],
         )
         .expect("init matcher context via wrapper InitMatcherCtx");
         (ctx, delegate, cu)
@@ -2484,7 +2493,145 @@ impl V16CuEnv {
         .expect("configure ewma_mark mark")
     }
 
+    /// INV-045 (upstream f6d0bc57): the program refuses a changed target on an exposed asset whose
+    /// accrual is more than one window (`max_accrual_dt_slots`) behind, so the push helpers crank
+    /// the asset to within one window first (one crank call accrues at most one window).
+    pub fn crank_asset_before_push(&mut self, asset_index: u16, now_slot: u64) {
+        let now_slot = now_slot.min(self.svm.get_sysvar::<Clock>().slot);
+        for _ in 0..50_000 {
+            let group = self.market_state().1;
+            let window = group.config.max_accrual_dt_slots;
+            let asset = group.assets[asset_index as usize];
+            if group.mode != MarketModeV16::Live
+                || !matches!(
+                    asset.lifecycle,
+                    AssetLifecycleV16::Active | AssetLifecycleV16::DrainOnly
+                )
+                || (asset.oi_eff_long_q == 0 && asset.oi_eff_short_q == 0)
+                || asset.slot_last.saturating_add(window) >= now_slot
+            {
+                return;
+            }
+            let mut advanced = false;
+            let candidates = match self.crank_via {
+                Some(p) => vec![p],
+                None => self.created_portfolios.clone(),
+            };
+            for portfolio in candidates {
+                if self.svm.get_account(&portfolio).map_or(true, |a| a.data.is_empty()) {
+                    continue;
+                }
+                self.svm.expire_blockhash();
+                let hint = vec![CrankObservationHint { asset_index, oracle_accounts: 0 }];
+                let r = self.send(
+                    ProgInstruction::PermissionlessCrank { now_slot, observations: hint },
+                    vec![
+                        AccountMeta::new(self.payer.pubkey(), true),
+                        AccountMeta::new(self.market, false),
+                        AccountMeta::new(portfolio, false),
+                    ],
+                    &[],
+                );
+                // A crank toward an authority mark needs a fresh reading. If the mark in force is
+                // too old for the crank, re-publish the SAME target (unchanged, so INV-045 lets it
+                // through) at the current slot, then crank again.
+                if r.is_err() && asset.raw_oracle_target_price != 0 {
+                    self.svm.expire_blockhash();
+                    let seq = self.control_sequences(asset_index).oracle_observation + 1;
+                    let market_id = state::read_market_trade_preflight(
+                        &self.svm.get_account(&self.market).unwrap().data,
+                        asset_index as usize,
+                    )
+                    .unwrap()
+                    .3;
+                    let _ = send_tx(
+                        &mut self.svm,
+                        self.program_id,
+                        &self.payer,
+                        ProgInstruction::PushAuthMark {
+                            market_id,
+                            asset_index,
+                            now_slot,
+                            mark_e6: asset.raw_oracle_target_price,
+                            observation_sequence: seq,
+                        },
+                        vec![
+                            AccountMeta::new(self.admin.pubkey(), true),
+                            AccountMeta::new(self.market, false),
+                        ],
+                        &[&self.admin],
+                    );
+                    self.svm.expire_blockhash();
+                    let hint = vec![CrankObservationHint { asset_index, oracle_accounts: 0 }];
+                    let _ = self.send(
+                        ProgInstruction::PermissionlessCrank { now_slot, observations: hint },
+                        vec![
+                            AccountMeta::new(self.payer.pubkey(), true),
+                            AccountMeta::new(self.market, false),
+                            AccountMeta::new(portfolio, false),
+                        ],
+                        &[],
+                    );
+                }
+                if self.market_state().1.assets[asset_index as usize].slot_last
+                    != asset.slot_last
+                {
+                    advanced = true;
+                    // a fresh blockhash so the caller's next (possibly byte-identical) tx is not a replay
+                    self.svm.expire_blockhash();
+                    break;
+                }
+            }
+            if !advanced {
+                return;
+            }
+        }
+    }
+
+    /// `crank_asset_before_push` for an authority mark: a push of the target already in force is
+    /// not a change (INV-045 only guards a CHANGED target), so it needs no catch-up and must not
+    /// drag the asset current (and its portfolios through a dispatch) when the scenario has not.
+    pub fn crank_asset_before_push_auth(&mut self, asset_index: u16, now_slot: u64, mark_e6: u64) {
+        if self.market_state().1.assets[asset_index as usize].raw_oracle_target_price != mark_e6 {
+            self.crank_asset_before_push(asset_index, now_slot);
+        }
+    }
+
+    /// One crank of the asset through the bystander portfolio set in `crank_via` (errors ignored: a
+    /// current asset answers NonProgress). Applies a freshly pushed target within the window.
+    pub fn crank_bystander(&mut self, asset_index: u16) {
+        let Some(portfolio) = self.crank_via else { return };
+        self.svm.expire_blockhash();
+        let hint = vec![CrankObservationHint { asset_index, oracle_accounts: 0 }];
+        let now_slot = self.svm.get_sysvar::<Clock>().slot;
+        let _ = self.send(
+            ProgInstruction::PermissionlessCrank { now_slot, observations: hint },
+            vec![
+                AccountMeta::new(self.payer.pubkey(), true),
+                AccountMeta::new(self.market, false),
+                AccountMeta::new(portfolio, false),
+            ],
+            &[],
+        );
+        self.svm.expire_blockhash();
+    }
+
+    /// STATE POKE for an idle gap too long to crank across (`max_accrual_dt_slots` slots per crank
+    /// call, so a 216,000-slot idle epoch with a 1-slot window is 216,000 transactions): sets the
+    /// asset's accrual clock to the current Clock slot, as if the idle interval had been accrued.
+    /// Only sound where the idle interval is a constant-price, zero-funding no-op for the asset.
+    pub fn poke_asset_accrued_to_clock(&mut self, asset_index: u16) {
+        let slot = self.svm.get_sysvar::<Clock>().slot;
+        let mut acct = self.svm.get_account(&self.market).expect("market");
+        {
+            let (_, g) = state::market_view_mut(&mut acct.data).expect("market view");
+            g.markets[asset_index as usize].engine.asset.slot_last = percolator::V16PodU64::new(slot);
+        }
+        self.svm.set_account(self.market, acct).unwrap();
+    }
+
     pub fn push_ewma_mark_with_cu(&mut self, now_slot: u64, mark_e6: u64) -> u64 {
+        self.crank_asset_before_push(0, now_slot);
         let observation_sequence = self.control_sequences(0).oracle_observation + 1;
         send_tx(
             &mut self.svm,
@@ -2529,6 +2676,7 @@ impl V16CuEnv {
     }
 
     pub fn push_auth_mark_with_cu(&mut self, now_slot: u64, mark_e6: u64) -> u64 {
+        self.crank_asset_before_push_auth(0, now_slot, mark_e6);
         let observation_sequence = self.control_sequences(0).oracle_observation + 1;
         send_tx(
             &mut self.svm,
@@ -2584,6 +2732,7 @@ impl V16CuEnv {
         now_slot: u64,
         mark_e6: u64,
     ) -> u64 {
+        self.crank_asset_before_push_auth(asset_index, now_slot, mark_e6);
         let observation_sequence = self.control_sequences(asset_index).oracle_observation + 1;
         let market_id = state::read_market_trade_preflight(&self.svm.get_account(&self.market).unwrap().data, asset_index as usize).unwrap().3;
         send_tx(
@@ -2643,6 +2792,7 @@ impl V16CuEnv {
         now_slot: u64,
         mark_e6: u64,
     ) -> u64 {
+        self.crank_asset_before_push_auth(asset_index, now_slot, mark_e6);
         self.ensure_signer_account(authority.pubkey());
         let observation_sequence = self.control_sequences(asset_index).oracle_observation + 1;
         let market_id = state::read_market_trade_preflight(&self.svm.get_account(&self.market).unwrap().data, asset_index as usize).unwrap().3;

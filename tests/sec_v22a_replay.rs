@@ -463,6 +463,10 @@ impl Replay {
 
     fn push(&mut self, live_slot: u64, live_now: u64, mark: u64) {
         self.warp_live(live_slot);
+        // INV-045: a changed target on an exposed asset more than one window behind is refused, so
+        // a keeper cranks the asset to within the window before pushing.
+        let clock_slot = self.env.svm.get_sysvar::<solana_sdk::clock::Clock>().slot;
+        self.env.crank_asset_before_push(0, clock_slot);
         let observation_sequence = self.env.control_sequences(0).oracle_observation + 1;
         let market_id = state::read_market_trade_preflight(
             &self.env.svm.get_account(&self.env.market).unwrap().data,
@@ -1206,6 +1210,7 @@ impl Replay {
         let escrow = state::derive_lp_escrow(&pid, &self.env.market).0;
         let red = state::derive_lp_redemption(&pid, &self.registry, &who.pubkey()).0;
         self.env.svm.expire_blockhash();
+        let __x76 = exit_cap_accts::extra(&self.env.svm, &self.env.program_id, &self.registry);
         self.env.send(
             ProgInstruction::RequestRedeemLpSharesV22 { shares, min_payout_atoms: 1, keeper_ok: 0 },
             vec![
@@ -1217,7 +1222,7 @@ impl Replay {
                 AccountMeta::new(red, false),
                 AccountMeta::new_readonly(spl_token::ID, false),
                 AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
-            ],
+            ].into_iter().chain(__x76).collect::<Vec<_>>(),
             &[who],
         )?;
         self.hold(self.lm.earn_cooldown + 1, &[]);
@@ -2447,6 +2452,7 @@ impl Replay {
                 keeper_ok,
             },
         };
+        let __x76 = exit_cap_accts::extra(&self.env.svm, &self.env.program_id, &self.registry);
         self.env.send(
             ix,
             vec![
@@ -2458,7 +2464,7 @@ impl Replay {
                 AccountMeta::new(red, false),
                 AccountMeta::new_readonly(spl_token::ID, false),
                 AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
-            ],
+            ].into_iter().chain(__x76).collect::<Vec<_>>(),
             &[who],
         )
     }
@@ -3426,3 +3432,5 @@ fn r3m1_world_bps(target: u64) -> R3m1 {
     walk_only(&mut r, target, &[a1, lp]);
     R3m1 { r, q, a1k, a1, a2k, a2, h, h_ata, m, m_ata }
 }
+
+mod exit_cap_accts;

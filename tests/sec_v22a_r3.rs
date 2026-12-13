@@ -463,6 +463,10 @@ impl Replay {
 
     fn push(&mut self, live_slot: u64, live_now: u64, mark: u64) {
         self.warp_live(live_slot);
+        // INV-045: a changed target on an exposed asset more than one window behind is refused, so
+        // a keeper cranks the asset to within the window before pushing.
+        let clock_slot = self.env.svm.get_sysvar::<solana_sdk::clock::Clock>().slot;
+        self.env.crank_asset_before_push(0, clock_slot);
         let observation_sequence = self.env.control_sequences(0).oracle_observation + 1;
         let market_id = state::read_market_trade_preflight(
             &self.env.svm.get_account(&self.env.market).unwrap().data,
@@ -1206,6 +1210,7 @@ impl Replay {
         let escrow = state::derive_lp_escrow(&pid, &self.env.market).0;
         let red = state::derive_lp_redemption(&pid, &self.registry, &who.pubkey()).0;
         self.env.svm.expire_blockhash();
+        let __x76 = exit_cap_accts::extra(&self.env.svm, &self.env.program_id, &self.registry);
         self.env.send(
             ProgInstruction::RequestRedeemLpSharesV22 { shares, min_payout_atoms: 1, keeper_ok: 0 },
             vec![
@@ -1217,7 +1222,7 @@ impl Replay {
                 AccountMeta::new(red, false),
                 AccountMeta::new_readonly(spl_token::ID, false),
                 AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
-            ],
+            ].into_iter().chain(__x76).collect::<Vec<_>>(),
             &[who],
         )?;
         self.hold(self.lm.earn_cooldown + 1, &[]);
@@ -2447,6 +2452,7 @@ impl Replay {
                 keeper_ok,
             },
         };
+        let __x76 = exit_cap_accts::extra(&self.env.svm, &self.env.program_id, &self.registry);
         self.env.send(
             ix,
             vec![
@@ -2458,7 +2464,7 @@ impl Replay {
                 AccountMeta::new(red, false),
                 AccountMeta::new_readonly(spl_token::ID, false),
                 AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
-            ],
+            ].into_iter().chain(__x76).collect::<Vec<_>>(),
             &[who],
         )
     }
@@ -2858,6 +2864,8 @@ fn run_h_ops(ops: &[HOp]) -> (Option<HExitRecord>, u32) {
     let h = Keypair::new();
     let (h_ata, h_shares) = r.deposit_shares(&h, R3M1_DEPOSIT, 0).expect("H 75 at par");
     r.request_76(&h, h_ata, None).expect("H 76");
+    // U1 exit cap, lower pin: the stored cap is never below the value of the shares at the request.
+    let ref_at_request = r.reference_payout(h_shares as u128);
     let (a1k, a1) = r.new_trader(3_000_000_000);
     let (a2k, a2) = r.new_trader(3_000_000_000);
     let lp = r.lp;
@@ -2885,6 +2893,25 @@ fn run_h_ops(ops: &[HOp]) -> (Option<HExitRecord>, u32) {
         let lc = r.loss_current_now();
         let genuine_clear = r.no_genuine_loss_now();
         let reference = r.reference_payout(h_shares as u128);
+        // audit2/upstream U1 exit cap: a Live non-bound execute pays min(live, request-time
+        // value). Read the cap the 76 stored; the exact A3 check compares against the capped value.
+        let exit_cap = {
+            let red = r.redemption_pda(&h.pubkey());
+            r.env
+                .svm
+                .get_account(&red)
+                .and_then(|a| state::read_lp_redemption_exit_cap(&a.data).ok().flatten())
+        };
+        if let Some(c) = exit_cap {
+            assert!(
+                c as u128 + 2 >= ref_at_request,
+                "U1: exit cap {c} below the request-time value {ref_at_request}"
+            );
+        }
+        let reference = match exit_cap {
+            Some(c) => reference.min(c as u128),
+            None => reference,
+        };
         let reg = state::read_lp_vault_registry(&r.env.svm.get_account(&r.registry).unwrap().data).unwrap();
         let par = h_shares as u128 * r.principal_total() / reg.total_lp_shares_outstanding;
         let wire = if inline {
@@ -2900,7 +2927,7 @@ fn run_h_ops(ops: &[HOp]) -> (Option<HExitRecord>, u32) {
                 if lc {
                     assert!(
                         (paid as u128).abs_diff(reference) <= 2,
-                        "I-X2/A3: paid {paid}, combined all-touched reference {reference}"
+                        "I-X2/A3: paid {paid}, combined all-touched reference min(live, exit cap {exit_cap:?}) {reference}"
                     );
                 } else {
                     assert!(genuine_clear, "A5: a stale exit executed while a genuine loss was pending (paid {paid})");
@@ -4077,3 +4104,5 @@ fn walk_to_dust_crossing(r: &mut Replay, tr: &[Pubkey], lp: Pubkey) {
     }
     panic!("walk_to_dust_crossing did not cross");
 }
+
+mod exit_cap_accts;

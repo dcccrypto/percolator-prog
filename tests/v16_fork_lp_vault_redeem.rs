@@ -459,6 +459,13 @@ fn request_accounts(env: &Env, d: &Depositor) -> Vec<AccountMeta> {
         AccountMeta::new(d.redemption, false),
         AccountMeta::new_readonly(spl_token::ID, false),
         AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
+        // audit2/upstream exit cap: pricing accounts (read only when the vault has a cooldown).
+        AccountMeta::new_readonly(env.market, false),
+        AccountMeta::new_readonly(env.ledger, false),
+        AccountMeta::new_readonly(
+            derive_lp_backing_ledger(&env.program_id, &env.market, DOMAIN ^ 1).0,
+            false,
+        ),
     ]
 }
 
@@ -3847,4 +3854,94 @@ fn nonbound_77_long_after_maturity_is_unchanged_by_the_bound_window() {
     env.svm.expire_blockhash();
     execute(&mut env, &d).expect("non-bound 77 long after maturity");
     assert_eq!(tok(&env.svm, d.dest), MINTED as u64);
+}
+
+/// audit2/upstream (percolator-lean f09ce3f6 PercolatorVault + 9f417372 InsuranceModule): a queued
+/// exit is capped at its value when it was requested. Upstream's rule: once shares are queued for
+/// withdrawal they stay exposed to losses but stop earning; the payout is
+/// `min(live value, value at request)`. Without the cap a matured request is a free standing option:
+/// it keeps earning indefinitely (no expiry) and can be executed with no delay at any later slot,
+/// which removes the brake the redemption cooldown exists for (#569).
+#[test]
+fn audit2_queued_exit_earns_nothing_after_the_request() {
+    const CD: u64 = 150;
+    let mut env = setup_vault(CD);
+    let d = new_depositor(&mut env, DEPOSIT);
+    request(&mut env, &d, MINTED).expect("76");
+    let req_slot = env.svm.get_sysvar::<solana_sdk::clock::Clock>().slot;
+    // Value at request: no earnings yet, the shares are worth 1:1.
+    let value_at_request = MINTED as u64;
+    // Fee revenue lands AFTER the request (and long after maturity the request is still live).
+    seed_earnings(&mut env, 400_000);
+    env.svm.warp_to_slot(req_slot + CD + 100_000);
+    env.svm.expire_blockhash();
+    execute(&mut env, &d).expect("77");
+    let paid = tok(&env.svm, d.dest);
+    assert_eq!(
+        paid, value_at_request,
+        "queued exit must be paid exactly its value at request (no post-request yield)"
+    );
+}
+
+/// audit2/upstream exit cap, control: with no value change between request and execute the cap
+/// does not bind (the request quote equals the execute price).
+#[test]
+fn audit2_queued_exit_without_value_change_pays_the_same() {
+    const CD: u64 = 150;
+    let mut env = setup_vault(CD);
+    let d = new_depositor(&mut env, DEPOSIT);
+    request(&mut env, &d, MINTED).expect("76");
+    let req_slot = env.svm.get_sysvar::<solana_sdk::clock::Clock>().slot;
+    env.svm.warp_to_slot(req_slot + CD);
+    env.svm.expire_blockhash();
+    execute(&mut env, &d).expect("77");
+    assert_eq!(tok(&env.svm, d.dest), MINTED as u64);
+}
+
+/// audit2/upstream exit cap, control: earnings that land BEFORE the request are part of the
+/// request-time value and are paid in full.
+#[test]
+fn audit2_queued_exit_keeps_pre_request_earnings() {
+    const CD: u64 = 150;
+    let mut env = setup_vault(CD);
+    let d = new_depositor(&mut env, DEPOSIT);
+    seed_earnings(&mut env, 400_000);
+    request(&mut env, &d, MINTED).expect("76");
+    let req_slot = env.svm.get_sysvar::<solana_sdk::clock::Clock>().slot;
+    env.svm.warp_to_slot(req_slot + CD);
+    env.svm.expire_blockhash();
+    execute(&mut env, &d).expect("77");
+    assert!(tok(&env.svm, d.dest) > MINTED as u64, "pre-request earnings are paid");
+}
+
+/// audit2/upstream exit cap: the forfeited post-request yield stays with the LPs who carried the
+/// vault (the second depositor), and nothing is created or destroyed.
+#[test]
+fn audit2_forfeited_queue_yield_stays_in_the_vault() {
+    const CD: u64 = 150;
+    let mut env = setup_vault(CD);
+    let a = new_depositor(&mut env, DEPOSIT);
+    let b = new_depositor(&mut env, DEPOSIT);
+    request(&mut env, &a, MINTED).expect("A 76");
+    let req_slot = env.svm.get_sysvar::<solana_sdk::clock::Clock>().slot;
+    let vault_before = vault_balance(&env);
+    seed_earnings(&mut env, 400_000);
+    env.svm.warp_to_slot(req_slot + CD);
+    env.svm.expire_blockhash();
+    execute(&mut env, &a).expect("A 77");
+    let paid_a = tok(&env.svm, a.dest);
+    assert!(paid_a <= MINTED as u64, "A's queued shares earned after the request: {paid_a}");
+    assert_eq!(
+        vault_balance(&env) as u128,
+        vault_before as u128 + 400_000 - paid_a as u128,
+        "vault keeps exactly what A was not paid"
+    );
+    // B (never queued) now redeems and receives the earnings A forfeited, net of fee share.
+    let b_shares = tok(&env.svm, b.lp_ata) as u128;
+    request(&mut env, &b, b_shares).expect("B 76");
+    let req_b = env.svm.get_sysvar::<solana_sdk::clock::Clock>().slot;
+    env.svm.warp_to_slot(req_b + CD);
+    env.svm.expire_blockhash();
+    execute(&mut env, &b).expect("B 77");
+    assert!(tok(&env.svm, b.dest) > tok(&env.svm, a.dest), "stayer B gets the yield");
 }
