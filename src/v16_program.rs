@@ -15042,8 +15042,8 @@ pub mod risk_limits_v17 {
 
     /// F4 terminal fold: once a resolved market has NO portfolio left (`c_tot == 0`,
     /// `materialized_portfolio_count == 0`) and no LP-vault-funded backing domain, the LP leg
-    /// has no possible recipient on this market (tag 78 is Live-only and there are no LP
-    /// shares to credit). Rather than let CloseSlab burn it, it is re-booked onto the insurance
+    /// has no possible recipient on this market (no LP shares to credit and no bound vault
+    /// with a harvestable leg: tag 78 also runs terminal-flat, C-5). Rather than let CloseSlab burn it, it is re-booked onto the insurance
     /// (staker) leg so the terminal tag-87 sweep pays it to the bound stake pool.
     ///
     /// Returns `(lp_withdrawn', insurance_reserve_accrued')`. Conservation (Kani
@@ -27483,9 +27483,10 @@ pub mod processor {
                 reject_permissionless_resolve_matured_live_view(&cfg, &group)?;
             }
             // P1 F4: on a terminal-empty market with no LP-vault-funded domain the LP leg has
-            // no recipient left (tag 78 is Live-only; no LP shares to credit), so re-book it
-            // onto this staker leg instead of letting CloseSlab burn it.
-            if terminal_empty && !lp_vault_funded_backing_domain_present_view(&group)? {
+            // no recipient left (no LP shares to credit and no bound vault with a harvestable
+            // leg; tag 78 also runs terminal-flat, see the predicate), so re-book it onto this
+            // staker leg instead of letting CloseSlab burn it.
+            if terminal_empty && !lp_vault_funded_backing_domain_present_view(&cfg, &group)? {
                 let (lp_withdrawn, insurance_reserve_accrued) =
                     risk_limits_v17::fold_lp_leg_into_insurance(
                         cfg.lp_fee_accrued_atoms,
@@ -27664,7 +27665,7 @@ pub mod processor {
         let overflow = || -> ProgramError { PercolatorError::EngineArithmeticOverflow.into() };
         let mut moved = false;
         if cfg.lp_fee_accrued_atoms > cfg.lp_fee_withdrawn_atoms
-            && !lp_vault_funded_backing_domain_present_view(group)?
+            && !lp_vault_funded_backing_domain_present_view(cfg, group)?
         {
             let (lp_withdrawn, insurance_reserve_accrued) =
                 risk_limits_v17::fold_lp_leg_into_insurance(
@@ -27871,9 +27872,25 @@ pub mod processor {
 
     /// P1 F4: same "funded AND stamped with the permanent LP-vault sentinel" scan CloseSlab
     /// uses for its dead-share-floor guard.
+    ///
+    /// C-5 (cover): a BOUND vault whose LP fee leg is still harvestable also counts as present
+    /// even with both pots Empty. Once the junior has withdrawn all principal (tag 102) the pots
+    /// are Empty, but tag 78 still runs on a terminal-flat bound market and credits the leg to
+    /// the junior, who recovers it through tag 102; the leg is not orphaned and tag 87 /
+    /// CloseSlab must not fold it to the staker / protocol leg. A bound vault can never be
+    /// closed by tag 80 (`VaultLpBoundCannotClose`), so tag 78 stays reachable. When nothing is
+    /// harvestable (`lp_vault_harvestable_fee_atoms == 0`) the fold stays available, so an
+    /// unrealisable claim cannot block CloseSlab.
     fn lp_vault_funded_backing_domain_present_view(
+        cfg: &WrapperConfigV16,
         group: &state::MarketViewMutV16<'_>,
     ) -> Result<bool, ProgramError> {
+        if cfg.lp_fee_accrued_atoms > cfg.lp_fee_withdrawn_atoms
+            && market_bound_vault_asset(group)?.is_some()
+            && lp_vault_harvestable_fee_atoms(cfg, group)? != 0
+        {
+            return Ok(true);
+        }
         let configured_domains =
             v16_domain_count_for_market_slots(group.header.config.max_market_slots.get())
                 .map_err(map_v16_error)?;
