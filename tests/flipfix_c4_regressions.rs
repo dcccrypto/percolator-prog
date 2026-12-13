@@ -91,6 +91,32 @@ impl C4Env {
         vault_lp_max_lev_bps: u32,
         alloc_alpha_bps: u16,
     ) -> Self {
+        Self::new_kind(
+            true,
+            senior_usd,
+            junior_usd,
+            imr_bps,
+            mmr_bps,
+            l_launch_x100,
+            max_price_move_bps_per_slot,
+            vault_lp_max_lev_bps,
+            alloc_alpha_bps,
+        )
+    }
+
+    /// flipfix round 2: `growth == false` initialises the same market with the plain `InitMarket`
+    /// (no growth record), i.e. a NON-growth bound vault-LP asset; everything else is identical.
+    fn new_kind(
+        growth: bool,
+        senior_usd: u64,
+        junior_usd: u64,
+        imr_bps: u64,
+        mmr_bps: u64,
+        l_launch_x100: u16,
+        max_price_move_bps_per_slot: u64,
+        vault_lp_max_lev_bps: u32,
+        alloc_alpha_bps: u16,
+    ) -> Self {
         std::env::set_var("INDEP_WRAPPER_SO", devnet_so());
         let mut env = V16CuEnv::new_with_init_params(V16CuMarketParams {
             max_portfolio_assets: 1,
@@ -212,12 +238,17 @@ impl C4Env {
             max_bankrupt_close_lifetime_slots: 1_000_000,
             maintenance_fee_per_slot: 0,
         };
-        env.send(
+        let init = if growth {
             ProgInstruction::InitMarketV19 {
                 market: Box::new(base),
                 growth_r_gap_bps: r_gap,
                 growth_l_launch_x100: l_launch_x100,
-            },
+            }
+        } else {
+            base
+        };
+        env.send(
+            init,
             vec![
                 AccountMeta::new(admin.pubkey(), true),
                 AccountMeta::new(market, true),
@@ -225,7 +256,7 @@ impl C4Env {
             ],
             &[&admin, &market_kp],
         )
-        .expect("InitMarketV19");
+        .expect(if growth { "InitMarketV19" } else { "InitMarket (non-growth)" });
 
         env.configure_auth_mark_for_asset_as_admin(0, slot, PRICE);
 
@@ -1151,5 +1182,365 @@ fn c4d_tag99_cap_ratchet_refused() {
     c.set_risk(0, 0, 10_000, 0).expect("99 relax cap to 1x");
     c.trade(&alice, ap, q_at_10(100)).expect("R (c) same open lands with the cap relaxed");
     assert_eq!(c.pos_q(c.lp), -q_at_10(100));
+    c.assert_vault_conservation();
+}
+
+// =============================================================================================
+// flipfix round 2 (PR #857, council flipfix-pr857-r1). Appended by twA.
+// =============================================================================================
+
+impl C4Env {
+    /// growth-v19 record version of asset 0 (0 == NON-growth asset).
+    fn growth_version(&self) -> u8 {
+        let data = self.env.svm.get_account(&self.env.market).unwrap().data;
+        state::asset_growth_version(&data, 0).unwrap()
+    }
+}
+
+impl C4Env {
+    /// BatchTradeCpi (tag 67) with ONE leg against the bound vault LP (same accounts as
+    /// `trade`). Unlike single TradeCpi, the batch route cannot clip a growth-asset taker flip
+    /// to its closing part (atomic legs), so the flip's opening part reaches the post-fill gates.
+    fn batch_trade(&mut self, taker: &Keypair, tp: Pubkey, size_q: i128) -> Result<u64, String> {
+        let (aid, _, aep) = self.env.portfolio_identity(tp);
+        let (bid, bseq, bep) = self.env.portfolio_identity(self.lp);
+        self.send(
+            ProgInstruction::BatchTradeCpi {
+                account_a_portfolio_id: aid,
+                account_a_position_epoch: aep,
+                account_b_portfolio_id: bid,
+                account_b_position_epoch: bep,
+                account_b_matcher_sequence: bseq,
+                max_slippage_atoms: u128::MAX,
+                max_fee_atoms: u128::MAX,
+                legs: vec![percolator_prog::ix::BatchTradeCpiLeg {
+                    asset_index: 0,
+                    market_id: 1,
+                    size_q,
+                    fee_bps: 1_000,
+                    limit_price: 0,
+                }],
+            },
+            vec![
+                AccountMeta::new(taker.pubkey(), true),
+                AccountMeta::new(self.env.market, false),
+                AccountMeta::new(tp, false),
+                AccountMeta::new(self.lp, false),
+                AccountMeta::new_readonly(self.matcher, false),
+                AccountMeta::new(self.ctx, false),
+                AccountMeta::new_readonly(self.delegate, false),
+            ],
+            &[taker],
+        )
+    }
+}
+
+/// `expect_code` that, when the fill LANDS, also prints where the taker and the LP ended up.
+fn expect_code_pos(c: &C4Env, r: Result<u64, String>, e: PE, what: &str, taker: Pubkey) {
+    if r.is_ok() {
+        eprintln!("{what}: LANDED -> taker {} LP {}", c.pos_q(taker), c.pos_q(c.lp));
+    }
+    expect_code(r, e, what);
+}
+
+/// The step-down 78 regression sequence (council r1 finding 1), on either route. `flip` is the
+/// route the taker flips through; the other fills use single TradeCpi.
+/// Alice +20 (LP -20); direct open Bob 0 -> +20 refused 78; Bob -20 toward flat (LP 0); Bob +40
+/// flips -20 -> +20 (LP 0 -> -40, 2x lev_cap): refused 78; Bob -20 -> +16 refused 78; controls:
+/// Bob's close -20 -> 0 lands; with the step-down cleared the identical flip lands.
+fn stepdown_taker_flip_sequence(mut c: C4Env, use_batch: bool) {
+    let q20 = q_at_10(200); // 20 tokens = lev_cap_q
+    c.set_risk(q20 as u128, 10_000, 0, 0).expect("99 set step-down (lev_cap 20, max IMR 100%)");
+    let (alice, ap) = c.trader(5_000);
+    let (bob, bp) = c.trader(150); // $150: base IMR yes, 100% IMR on $160+ no
+    let flip = |c: &mut C4Env, k: &Keypair, p: Pubkey, q: i128| {
+        if use_batch {
+            c.batch_trade(k, p, q)
+        } else {
+            c.trade(k, p, q)
+        }
+    };
+    c.trade(&alice, ap, q20).expect("Alice +20 (LP -20)");
+    assert_eq!(c.pos_q(c.lp), -q20);
+    // Direct-open negative control: Bob 0 -> +20 at LP -20 (LP -> -40) needs 100% of $200.
+    let r = flip(&mut c, &bob, bp, q20);
+    expect_code_pos(&c, r, PE::VaultLpLeverageStepDown, "SD2 control: direct open 0 -> +20", bp);
+    assert_eq!(c.pos_q(bp), 0);
+
+    // Bob -20 moves the LP toward flat (-20 -> 0): lands.
+    c.trade(&bob, bp, -q20).expect("Bob -20 toward flat (LP 0)");
+    assert_eq!(c.pos_q(c.lp), 0);
+    assert_eq!(c.pos_q(bp), -q20);
+
+    // REGRESSION: Bob +40 flips -20 -> +20 (|taker| equal); LP 0 -> -40. Its opening part
+    // (+20 at LP -20 -> -40) is the direct open above: refused 78, nothing moves.
+    let r = flip(&mut c, &bob, bp, 2 * q20);
+    expect_code_pos(&c, r, PE::VaultLpLeverageStepDown, "SD2 equal taker flip -20 -> +20", bp);
+    assert_eq!(c.pos_q(c.lp), 0, "refused flip leaves LP flat");
+    assert_eq!(c.pos_q(bp), -q20, "refused flip leaves Bob at -20");
+    // Thinner flip Bob -20 -> +16 (LP 0 -> -36: 100% IMR on $160 > $150): refused 78.
+    let q16 = q20 * 8 / 10;
+    let r = flip(&mut c, &bob, bp, q20 + q16);
+    expect_code_pos(&c, r, PE::VaultLpLeverageStepDown, "SD2 thin taker flip -20 -> +16", bp);
+    assert_eq!(c.pos_q(c.lp), 0);
+    assert_eq!(c.pos_q(bp), -q20);
+
+    // Control (a): Bob's close -20 -> 0 (LP 0 -> -20) has no opening part: lands.
+    flip(&mut c, &bob, bp, q20).expect("SD2 (a) Bob's close -20 -> 0 must land");
+    assert_eq!(c.pos_q(c.lp), -q20);
+    assert_eq!(c.pos_q(bp), 0);
+    c.assert_vault_conservation();
+
+    // Control (c): back to Bob -20 / LP 0, clear the step-down (tag 99 lev_cap_q 0); the
+    // identical flip lands, so the refusals above were the step-down.
+    c.trade(&bob, bp, -q20).expect("Bob -20 toward flat again");
+    assert_eq!(c.pos_q(c.lp), 0);
+    c.set_risk(0, 0, 0, 0).expect("99 clear step-down");
+    flip(&mut c, &bob, bp, 2 * q20).expect("SD2 (c) identical taker flip lands with no step-down");
+    assert_eq!(c.pos_q(bp), q20);
+    assert_eq!(c.pos_q(c.lp), -2 * q20);
+    let _ = (&alice, ap);
+    c.assert_vault_conservation();
+}
+
+/// Step-down 78, council r1 finding 1, on the GROWTH asset of c4_stepdown_flip_refused (junior
+/// $1,000, lev_cap_q 20 tokens, max IMR 100%, Alice $5,000, Bob $150). Before round 2 the
+/// step-down keyed on |taker_after| > |taker_before|, so an equal or smaller taker flip skipped
+/// it while the LP grew past lev_cap.
+///
+/// REACHABILITY: on a growth asset single TradeCpi clips a taker flip to its closing part
+/// (`p1_cpi_preflight_before_matcher(.., clip_flips_to_close = true)`), so there the flip is
+/// executed as a plain close (asserted below as a route control, same on every build). The
+/// flip's opening part reaches the step-down only through BatchTradeCpi (atomic legs, no clip),
+/// which is the route this test uses. Expected: RED on 55a5954d (batch flip lands), PASS on
+/// 703dd5cf.
+#[test]
+fn r2_stepdown_taker_flip_refused() {
+    let mut c = C4Env::new(0, 1_000, 1_000, 500, 1_000, 4, 0, 0);
+    assert_ne!(c.growth_version(), 0, "growth asset");
+    // Route control (separate env so the main sequence is untouched): single TradeCpi
+    // Bob -20 -> +20 executes only the closing +20 (Bob 0, LP -20), on every build.
+    {
+        let mut r = C4Env::new(0, 1_000, 1_000, 500, 1_000, 4, 0, 0);
+        let q20 = q_at_10(200);
+        r.set_risk(q20 as u128, 10_000, 0, 0).expect("99 set step-down");
+        let (alice, ap) = r.trader(5_000);
+        let (bob, bp) = r.trader(150);
+        r.trade(&alice, ap, q20).expect("Alice +20");
+        r.trade(&bob, bp, -q20).expect("Bob -20 (LP 0)");
+        r.trade(&bob, bp, 2 * q20).expect("TradeCpi flip request lands as its closing part");
+        assert_eq!(r.pos_q(bp), 0, "single TradeCpi clipped the taker flip to its close");
+        assert_eq!(r.pos_q(r.lp), -q20, "LP only took the closing part");
+    }
+    stepdown_taker_flip_sequence(c, true);
+}
+
+/// Step-down 78, council r1 finding 1, on a NON-growth bound asset (same numbers, plain
+/// InitMarket). There is no flip clip on non-growth, so single TradeCpi executes the whole flip
+/// and the step-down is the only gate that prices it. Expected: RED on 55a5954d, PASS on 703dd5cf.
+#[test]
+fn r2_stepdown_taker_flip_refused_nongrowth() {
+    let c = C4Env::new_kind(false, 0, 1_000, 1_000, 500, 1_000, 4, 0, 0);
+    assert_eq!(c.growth_version(), 0, "NON-growth bound vault-LP asset");
+    stepdown_taker_flip_sequence(c, false);
+}
+
+/// setup_b on a NON-growth market (plain InitMarket): senior $10,000, junior $1,000. Alice -10,
+/// Charlie +100, price $10 -> $22, Charlie closes -80 (senior draw), junior +$1,000, Charlie
+/// closes -20 and converts: draw pending/outstanding, LP = +10 opposite Alice -10.
+fn setup_ng_b() -> BState {
+    let mut c = C4Env::new_kind(false, 10_000, 1_000, 1_000, 700, 1_000, 10, 0, 0);
+    assert_eq!(c.growth_version(), 0, "NON-growth bound vault-LP asset");
+    let (alice, ap) = c.trader(5_000);
+    let (bob, bp) = c.trader(5_000);
+    let (charlie, cp) = c.trader(5_000);
+    let q0 = q_at_10(100); // 10 tokens
+    c.trade(&alice, ap, -q0).expect("NG Alice -10");
+    c.trade(&charlie, cp, 10 * q0).expect("NG Charlie +100");
+    c.push_and_crank_to(22_000_000, 850, bp, &[ap, cp]);
+    assert_eq!(c.eff_price(), 22_000_000, "NG effective price reached $22");
+    c.trade(&charlie, cp, -8 * q0).expect("NG Charlie partial close -80 (senior draw)");
+    let (p, o) = c.draw_outstanding();
+    eprintln!("NG after Charlie -80: draw pending {p} outstanding {o}; LP eq {}", c.lp_equity());
+    assert!(p + o > 0, "NG physical senior draw pending/outstanding");
+    c.junior_deposit(1_000 * U).expect("NG partial junior recap");
+    for _ in 0..15 {
+        c.slot += 1;
+        c.env.svm.warp_to_slot(c.slot);
+        c.env.push_auth_mark_for_asset_as_admin(0, c.slot, 22_000_000);
+        c.crank_all(&[bp]);
+    }
+    c.crank_all(&[c.lp, ap, bp, cp]);
+    c.trade(&charlie, cp, -2 * q0).expect("NG Charlie closes remaining -20");
+    let cpnl = {
+        let mut d = c.env.svm.get_account(&cp).unwrap().data;
+        let v = state::portfolio_view_mut_for_market_slots(&mut d, 1).unwrap();
+        v.header.pnl.get()
+    };
+    if cpnl > 0 {
+        let (cpid, _, cep) = c.env.portfolio_identity(cp);
+        c.send(
+            ProgInstruction::ConvertReleasedPnl {
+                portfolio_id: cpid,
+                position_epoch: cep,
+                amount: cpnl as u128,
+            },
+            vec![
+                AccountMeta::new(charlie.pubkey(), true),
+                AccountMeta::new(c.env.market, false),
+                AccountMeta::new(cp, false),
+            ],
+            &[&charlie],
+        )
+        .expect("NG Charlie ConvertReleasedPnl");
+    }
+    c.crank_all(&[c.lp, ap, bp, cp]);
+    let (p2, o2) = c.draw_outstanding();
+    eprintln!(
+        "NG setup: draw pending {p2} outstanding {o2}; LP {} eq {}; hlock {}; Charlie pnl was {cpnl}",
+        c.pos_q(c.lp),
+        c.lp_equity(),
+        c.hlock()
+    );
+    assert!(p2 + o2 > 0, "NG senior draw still pending/outstanding");
+    assert_eq!(c.pos_q(c.lp), q0, "NG LP holds +10 tokens (opposite Alice -10)");
+    assert_eq!(c.pos_q(ap), -q0);
+    assert_eq!(c.hlock(), 0, "NG engine h-lock cleared");
+    // Direct-open negative control: Bob -10 (LP +10 -> +20) refused with 89.
+    expect_code(c.trade(&bob, bp, -q0), PE::VaultLpPausedForSeniorDraw, "NG control: direct open");
+    BState { c, alice, ap, bob, bp, q0 }
+}
+
+/// Draw halt 89, product rule for round 2: a taker CLOSE or REDUCE is never refused by the draw
+/// halt on ANY bound asset, including a NON-growth one. On 55a5954d the non-growth path keyed the
+/// halt on |after| > |raw before|, so a taker close (or reduce) that grows |LP| was refused 89.
+/// An opening part that moves the LP away from flat (open from flat, flip) is still refused 89.
+/// Expected: RED on 55a5954d (the taker reduce / close is refused 89), PASS on 703dd5cf.
+#[test]
+fn r2_nongrowth_draw_halt_taker_close_lands() {
+    let BState { mut c, alice, ap, bob, bp, q0 } = setup_ng_b();
+    let l0 = c.lp_abs(); // 10 tokens while the draw is pending
+
+    // Toward flat: Bob +10 (LP +10 -> 0) lands under the halt.
+    c.trade(&bob, bp, q0).expect("NG fill to flat must land under the draw halt");
+    assert_eq!(c.pos_q(c.lp), 0);
+    assert_eq!(c.pos_q(bp), q0);
+    // Control: an open from flat (Carol, flat, +1: LP 0 -> -1) is refused 89 on every build.
+    let (carol, cap_) = c.trader(5_000);
+    expect_code(c.trade(&carol, cap_, UQ), PE::VaultLpPausedForSeniorDraw, "NG open from flat (Carol +1)");
+    assert_eq!(c.pos_q(c.lp), 0);
+    assert!(draw_live(&c), "draw still pending");
+
+    // REGRESSION (reduce): Bob +10 -> +6 moves the LP 0 -> +4 (|LP| grows) but is Bob's own
+    // reducing part only: lands.
+    c.trade(&bob, bp, -q0 * 4 / 10).expect("NG taker REDUCE that grows |LP| must land under the draw halt");
+    assert_eq!(c.pos_q(c.lp), q0 * 4 / 10);
+    assert_eq!(c.pos_q(bp), q0 * 6 / 10);
+    // REGRESSION (close): Bob +6 -> 0 moves the LP +4 -> +10: lands.
+    c.trade(&bob, bp, -q0 * 6 / 10).expect("NG taker CLOSE that grows |LP| must land under the draw halt");
+    assert_eq!(c.pos_q(c.lp), q0);
+    assert_eq!(c.pos_q(bp), 0);
+    assert!(c.lp_abs() <= l0, "|LP| never above its draw-halt value");
+    assert!(draw_live(&c), "draw still pending after the closes");
+
+    // Opening parts are still refused 89: equal LP flip (Bob +20: LP +10 -> -10) ...
+    expect_code(c.trade(&bob, bp, 2 * q0), PE::VaultLpPausedForSeniorDraw, "NG equal LP flip +20");
+    // ... thin LP flip (Bob +18: LP +10 -> -8) ...
+    expect_code(c.trade(&bob, bp, 2 * q0 * 9 / 10), PE::VaultLpPausedForSeniorDraw, "NG thin LP flip +18");
+    // ... and a taker flip whose opening part flips the LP (Bob +5 then +15: Bob +5 -> +20,
+    // LP +5 -> -10).
+    c.trade(&bob, bp, q0 / 2).expect("NG Bob +5 toward flat (LP +5)");
+    expect_code(c.trade(&bob, bp, 3 * q0 / 2), PE::VaultLpPausedForSeniorDraw, "NG LP flip from +5");
+    assert_eq!(c.pos_q(c.lp), q0 / 2, "refused flips leave LP at +5");
+    c.trade(&bob, bp, -q0 / 2).expect("NG Bob's close (LP +5 -> +10) must land");
+    assert_eq!(c.pos_q(c.lp), q0);
+    assert!(c.lp_abs() <= l0, "|LP| never above its draw-halt value");
+
+    // The existing user's close (Alice +10, LP +10 -> 0) lands.
+    c.trade(&alice, ap, q0).expect("NG Alice's close must land under the draw halt");
+    assert_eq!(c.pos_q(c.lp), 0);
+    assert!(draw_live(&c), "draw still pending at the end");
+    c.assert_vault_conservation();
+}
+
+/// EVIDENCE test (H2 cap 80 on a NON-growth bound asset is deliberately NOT relaxed for closes).
+/// A non-growth asset has no users-side cap (cover-C-4 D's check is growth-only), so if a taker
+/// close that grows |LP| were exempt from the H2 cap, |LP| would ratchet past it: Alice +C (LP -C
+/// at the cap), S -C (LP 0), L +C (LP -C), S closes (LP -2C), repeat with fresh traders. This
+/// test asserts "|LP| <= H2 cap after every landed fill" through that sequence and that the
+/// over-cap close is refused 80. Expected: PASS on 55a5954d and 703dd5cf; FAIL on the
+/// r2_variant_h2exempt build (lp_grows = lp_moves_away_from_flat only), which is evidence only:
+/// that VARIANT is NOT a candidate.
+#[test]
+fn r2_nongrowth_h2_cap_close_ratchet_evidence() {
+    // Junior $2,000 NON-growth market; tag-99 0.25x = $500 cap (set at bind, before any trade).
+    let mut c = C4Env::new_kind(false, 0, 2_000, 1_000, 500, 1_000, 4, 2_500, 0);
+    assert_eq!(c.growth_version(), 0, "NON-growth bound vault-LP asset");
+    let cq = q_at_10(500); // C = $500 at $10 = the H2 cap in Q
+    let cap_q = cq as u128;
+    let (alice, ap) = c.trader(5_000);
+    // Direct-open negative control: $600 open past the $500 cap -> 80.
+    expect_code(c.trade(&alice, ap, q_at_10(600)), PE::VaultLpExposureCapExceeded, "H2 control: direct $600 open");
+    c.trade(&alice, ap, cq).expect("Alice +C (LP -C, at the cap)");
+    assert_eq!(c.pos_q(c.lp), -cq);
+
+    let mut violations: Vec<String> = Vec::new();
+    let mut max_abs = c.lp_abs();
+    let mut check = |c: &C4Env, what: &str, violations: &mut Vec<String>, max_abs: &mut u128| {
+        let a = c.lp_abs();
+        *max_abs = (*max_abs).max(a);
+        if a > cap_q {
+            violations.push(format!(
+                "{what}: |LP| = {a} = {:.2}x the H2 cap ({cap_q})",
+                a as f64 / cap_q as f64
+            ));
+        }
+    };
+    let mut last_s: Option<(Keypair, Pubkey, i128)> = None;
+    for r in 1..=3 {
+        let prev = c.lp_abs() as i128; // LP is short prev
+        let (s, sp) = c.trader(5_000);
+        let (l, lp_) = c.trader(5_000);
+        // S opens short |LP| (LP -prev -> 0, toward flat): lands.
+        c.trade(&s, sp, -prev).unwrap_or_else(|e| panic!("round {r}: S -{prev} toward flat must land: {e}"));
+        assert_eq!(c.pos_q(c.lp), 0);
+        check(&c, &format!("round {r} S open"), &mut violations, &mut max_abs);
+        // L opens +C from flat (LP 0 -> -C, at the cap): lands.
+        c.trade(&l, lp_, cq).unwrap_or_else(|e| panic!("round {r}: L +C from flat must land: {e}"));
+        assert_eq!(c.pos_q(c.lp), -cq);
+        check(&c, &format!("round {r} L open"), &mut violations, &mut max_abs);
+        // S closes (LP -C -> -(C + prev)): over the cap, must be refused 80.
+        match c.trade(&s, sp, prev) {
+            Ok(_) => {
+                check(&c, &format!("round {r} S close LANDED"), &mut violations, &mut max_abs);
+                eprintln!("H2 round {r}: S close LANDED, LP {} ({:.2}x cap)", c.pos_q(c.lp), c.lp_abs() as f64 / cap_q as f64);
+            }
+            Err(e) if e.contains(&code(PE::VaultLpExposureCapExceeded)) => {
+                assert_eq!(c.pos_q(c.lp), -cq, "refused close leaves LP at -C");
+                eprintln!("H2 round {r}: S close refused 80, LP {}", c.pos_q(c.lp));
+            }
+            Err(e) => panic!("round {r}: S close refused with an unexpected code: {e}"),
+        }
+        last_s = Some((s, sp, c.pos_q(sp)));
+    }
+    eprintln!(
+        "H2 ratchet: max |LP| = {max_abs} = {:.2}x the cap ({cap_q}); violations: {violations:?}",
+        max_abs as f64 / cap_q as f64
+    );
+    assert!(
+        violations.is_empty(),
+        "INVARIANT |LP| <= H2 cap BROKEN (max {:.2}x the cap): {violations:?}",
+        max_abs as f64 / cap_q as f64
+    );
+    c.assert_vault_conservation();
+
+    // Control (c): relax tag 99 to 2x ($4,000); the last S's identical close lands, so the
+    // refusals above were the H2 cap.
+    let (s, sp, s_pos) = last_s.unwrap();
+    assert_eq!(s_pos, -cq, "last S still short C after its refused close");
+    c.set_risk(0, 0, 20_000, 0).expect("99 relax cap to 2x");
+    c.trade(&s, sp, cq).expect("H2 (c) identical close lands with the cap relaxed");
+    assert_eq!(c.pos_q(c.lp), -2 * cq);
+    let _ = (&alice, ap);
     c.assert_vault_conservation();
 }
