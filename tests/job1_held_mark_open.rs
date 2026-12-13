@@ -2123,6 +2123,337 @@ fn j1_d8_staircase_held_edges_refuse_opens_after_150_slots_exits_succeed() {
     }
 }
 
+// ─────────────────────────────────────────────────────────────────────────────────────────
+// PROBE 6 (council inv045-pr848-r1 finding 6): does the order of the keeper's refresh cranks matter?
+// ─────────────────────────────────────────────────────────────────────────────────────────
+
+/// The "Program ..." log lines inside a failed transaction's Debug string.
+fn p6_logs(e: &str) -> Vec<String> {
+    e.split('"').filter(|s| s.starts_with("Program ")).map(|s| s.to_string()).collect()
+}
+
+/// Short outcome of one refresh crank: "Ok", "22", "21", or the raw error.
+fn p6_code(r: &Result<u64, String>) -> String {
+    match r {
+        Ok(_) => "Ok".into(),
+        Err(e) if e.contains("Custom(22)") => "22".into(),
+        Err(e) if e.contains("Custom(21)") => "21".into(),
+        Err(e) => format!("other:{e}"),
+    }
+}
+
+const P6_NAMES: [&str; 4] = ["A", "Bshort", "fb", "LP"];
+
+impl World {
+    fn p6_portfolio(&self, i: usize) -> Pubkey {
+        [self.a, self.b_short, self.fb, self.lp.account][i]
+    }
+    /// One single pass of refresh cranks in `order` (indices into P6_NAMES), no retry.
+    fn p6_pass(&mut self, order: &[usize]) -> Vec<(usize, Result<u64, String>)> {
+        order
+            .iter()
+            .map(|&i| {
+                let p = self.p6_portfolio(i);
+                (i, self.env.crank_hybrid_portfolio(p, None))
+            })
+            .collect()
+    }
+    /// The staircase step `k`: warp, HELD edge push (keeper_push), no refresh yet.
+    fn p6_stair_push(&mut self, tr_start: u64, k: u64) {
+        let s = tr_start + 1 + (k * D8_STAIR_STEP_MS) / MS_PER_SLOT;
+        self.env.warp(s);
+        self.env.keeper_push(d8_stair_edge(k), true).unwrap_or_else(|e| panic!("HELD edge push {k}: {e}"));
+    }
+}
+
+/// Replay the staircase exactly as `j1_d8_staircase_...` does up to and including the HELD push `k`,
+/// stopping BEFORE the refresh of step `k`. Returns the world and the slot of the unheld push.
+fn p6_stair_to(matcher_age: u16, k: u64) -> (World, u64) {
+    let mut w = world(matcher_age);
+    let tr_start = w.start_slot;
+    w.env.warp(tr_start);
+    w.env.push_auth_mark(PRICE).expect("last unheld push");
+    let unheld = w.env.last_good_oracle_slot();
+    for j in 0..=k {
+        w.p6_stair_push(tr_start, j);
+        if j == k {
+            break;
+        }
+        let age = w.env.slot() - unheld;
+        w.refresh();
+        let _ = w.open_b_cpi();
+        if age > OPEN_BOUND_SLOTS {
+            let _ = w.open_b_nocpi();
+        }
+    }
+    (w, unheld)
+}
+
+impl World {
+    /// Diagnostic one-liner of a portfolio's engine state.
+    fn p6_dump(&self, i: usize) -> String {
+        let p = state::read_portfolio(&self.env.svm.get_account(&self.p6_portfolio(i)).unwrap().data).unwrap();
+        let c = &p.health_cert;
+        let mut doms: Vec<String> = vec![];
+        for d in 0..p.source_claim_bound_num.len() {
+            if p.source_claim_bound_num[d] != 0
+                || p.source_claim_liened_num[d] != 0
+                || p.source_lien_effective_reserved[d] != 0
+                || p.source_lien_fee_last_slot[d] != 0
+                || p.source_claim_impaired_num[d] != 0
+            {
+                doms.push(format!(
+                    "d{d}[mkt={} bound={} liened={} cp_l={} ins_l={} eff_res={} feeslot={} impaired={}]",
+                    p.source_claim_market_id[d],
+                    p.source_claim_bound_num[d],
+                    p.source_claim_liened_num[d],
+                    p.source_claim_counterparty_liened_num[d],
+                    p.source_claim_insurance_liened_num[d],
+                    p.source_lien_effective_reserved[d],
+                    p.source_lien_fee_last_slot[d],
+                    p.source_claim_impaired_num[d]
+                ));
+            }
+        }
+        format!(
+            "{} cap={} pnl={} res_pnl={} fee_cr={} last_fee_slot={} cert[eq={} imr={} mmr={} liqdef={} valid={} epochs={}/{}/{}/{}] stale={} bstale={} reblock={} liqlock={} {:?}",
+            P6_NAMES[i],
+            p.capital,
+            p.pnl,
+            p.reserved_pnl,
+            p.fee_credits,
+            p.last_fee_slot,
+            c.certified_equity,
+            c.certified_initial_req,
+            c.certified_maintenance_req,
+            c.certified_liq_deficit,
+            c.valid,
+            c.cert_oracle_epoch,
+            c.cert_funding_epoch,
+            c.cert_risk_epoch,
+            c.cert_asset_set_epoch,
+            p.stale_state,
+            p.b_stale_state,
+            p.rebalance_lock,
+            p.liquidation_lock,
+            doms
+        )
+    }
+    fn p6_dump_all(&self, tag: &str) {
+        println!("P6D {tag}: slot={} asset_slot_last={} mark={:?}", self.env.slot(), self.env.asset_slot_last(), self.env.mark_ewma());
+        for i in 0..4 {
+            println!("P6D {tag}:   {}", self.p6_dump(i));
+        }
+    }
+}
+
+impl World {
+    /// (status, expiry_slot, fresh_unliened_backing_num) of backing bucket `d` (domain 0 = asset 0 long side).
+    fn p6_bucket(&self, d: usize) -> (String, u64, u128) {
+        let g = state::read_market(&self.env.svm.get_account(&self.env.market).unwrap().data).unwrap().1;
+        let b = g.source_backing_buckets[d];
+        (format!("{:?}", b.status), b.expiry_slot, b.fresh_unliened_backing_num)
+    }
+    /// A backing bucket that is still `Fresh` although its expiry slot has passed (nobody ran the expiry).
+    fn p6_lapsed_domains(&self) -> Vec<usize> {
+        let now = self.env.slot();
+        (0..2).filter(|&d| {
+            let (st, exp, _) = self.p6_bucket(d);
+            st == "Fresh" && exp <= now
+        }).collect()
+    }
+    /// ExpireBackingBucket (tag 89): permissionless, names only the market.
+    fn p6_expire_bucket(&mut self, domain: u16) -> Result<u64, String> {
+        let m = self.env.market;
+        self.env.send(ProgInstruction::ExpireBackingBucket { domain }, vec![AccountMeta::new(m, false)], &[])
+    }
+    /// Walk the whole staircase. Each step: HELD edge push, then ONE pass of refresh cranks in `order`
+    /// (no retry), then the opens as in the real test. Returns the (step, portfolio index) of every 21.
+    /// With `tag89` the keeper first sends ExpireBackingBucket for each lapsed Fresh bucket.
+    fn p6_walk(matcher_age: u16, order: &[usize], tag89: bool) -> Vec<(u64, usize)> {
+        let mut w = world(matcher_age);
+        let tr_start = w.start_slot;
+        w.env.warp(tr_start);
+        w.env.push_auth_mark(PRICE).expect("last unheld push");
+        let unheld = w.env.last_good_oracle_slot();
+        let mut hits = vec![];
+        for k in 0..D8_STAIR_PUSHES {
+            w.p6_stair_push(tr_start, k);
+            let now = w.env.slot();
+            let age = now - unheld;
+            w.env.keeper_crank_until(now);
+            if tag89 {
+                for d in w.p6_lapsed_domains() {
+                    w.p6_expire_bucket(d as u16).unwrap_or_else(|e| panic!("tag 89 domain {d} at k={k}: {e}"));
+                }
+            }
+            for (i, r) in w.p6_pass(order) {
+                match p6_code(&r).as_str() {
+                    "Ok" | "22" => {}
+                    "21" => hits.push((k, i)),
+                    other => panic!("k={k} {}: {other}", P6_NAMES[i]),
+                }
+            }
+            let _ = w.open_b_cpi();
+            if age > OPEN_BOUND_SLOTS {
+                let _ = w.open_b_nocpi();
+            }
+        }
+        hits
+    }
+}
+
+fn p6_permutations() -> Vec<Vec<usize>> {
+    let mut out = vec![];
+    for a in 0..4 {
+        for b in 0..4 {
+            for c in 0..4 {
+                for d in 0..4 {
+                    let v = vec![a, b, c, d];
+                    if (0..4).all(|x| v.contains(&x)) {
+                        out.push(v);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// (1)+(2) At staircase step 9 (slot 10104) the refresh of A is refused EngineLockActive (21) when it runs
+/// before any other positioned portfolio, under program logs that show only the plain failure. The
+/// state the other refreshes change is the source-backing bucket of the long-side domain: it is still
+/// `Fresh` but past its expiry slot, A's realized loss cannot be reserved against it
+/// (`prepare_counterparty_backing_add_delta`, engine v16.rs:5217), and a refresh of an account that
+/// holds a claim on that domain first commits the expiry transition (v16.rs:14096, called at :20245).
+#[test]
+fn p6_order_matrix_at_step_9() {
+    let mut table = vec![];
+    for order in p6_permutations() {
+        let (mut w, _) = p6_stair_to(0, 9);
+        let now = w.env.slot();
+        w.env.keeper_crank_until(now);
+        assert_eq!(now, 10104);
+        let before = (w.p6_bucket(0), w.p6_bucket(1));
+        let res = w.p6_pass(&order);
+        let codes: Vec<String> = res.iter().map(|(i, r)| format!("{}={}", P6_NAMES[*i], p6_code(r))).collect();
+        println!("P6 order {order:?} {} -> {codes:?}; buckets before {before:?}; after {:?}", order.iter().map(|i| P6_NAMES[*i]).collect::<Vec<_>>().join(","), (w.p6_bucket(0), w.p6_bucket(1)));
+        table.push((order, res.iter().map(|(i, r)| (*i, p6_code(r))).collect::<Vec<_>>(), before));
+    }
+    // Before any refresh the long-side bucket is Fresh and lapsed (expiry <= now).
+    for (_, _, before) in &table {
+        assert_eq!(before.0 .0, "Fresh");
+        assert!(before.0 .1 <= 10104, "expiry {} must be <= the slot 10104", before.0 .1);
+    }
+    // The rule, for all 24 orders: a LOSER (A, fb) is refused 21 exactly when it runs before BOTH
+    // claim-holders (Bshort, LP); a claim-holder is never refused.
+    for (order, res, _) in &table {
+        let pos = |x: usize| order.iter().position(|&i| i == x).unwrap();
+        let first_holder = pos(1).min(pos(3));
+        for (i, c) in res {
+            let expect_21 = (*i == 0 || *i == 2) && pos(*i) < first_holder;
+            assert_eq!(c == "21", expect_21, "order {order:?}: {} answered {c}", P6_NAMES[*i]);
+            assert!(c == "21" || c == "Ok" || c == "22", "order {order:?}: {} answered {c}", P6_NAMES[*i]);
+        }
+    }
+    let refused = table.iter().filter(|(_, res, _)| res.iter().any(|(_, c)| c == "21")).count();
+    println!("P6 step 9: {refused} of 24 orders contain a 21");
+    assert_eq!(refused, 12, "the 12 orders that start with a claim-holder are never refused");
+}
+
+/// A claim-holder's refresh at the lapse only commits the expiry transition (engine v16.rs:20231, returns
+/// `SourceBackingExpired` before valuation): Ok, but its own certificate is NOT renewed; a second crank is.
+#[test]
+fn p6_claim_holder_refresh_at_the_lapse_only_expires_the_bucket() {
+    let (mut w, _) = p6_stair_to(0, 9);
+    let now = w.env.slot();
+    w.env.keeper_crank_until(now);
+    let lp = w.lp.account;
+    let lp_before = w.env.snapshot(&[lp]);
+    assert_eq!(w.p6_lapsed_domains(), vec![0]);
+    assert_eq!(p6_code(&w.p6_pass(&[3])[0].1), "Ok");
+    assert_eq!(w.p6_bucket(0).0, "Expired", "the LP refresh expired the lapsed bucket");
+    assert_eq!(w.env.snapshot(&[lp]), lp_before, "...and wrote nothing to the LP portfolio (cert not renewed)");
+    let second = p6_code(&w.p6_pass(&[3])[0].1);
+    println!("P6 second LP crank: {second}; LP bytes changed: {}", w.env.snapshot(&[lp]) != lp_before);
+    assert!(second == "Ok" && w.env.snapshot(&[lp]) != lp_before, "the second crank renews the LP certificate");
+}
+
+/// A's own trade at the lapse with nothing refreshed is refused EngineStale (19, A's certificate is old),
+/// not 21; the refresh that would fix that is the one refused 21 (A first, lapsed bucket).
+#[test]
+fn p6_user_trade_of_a_at_the_lapse() {
+    let (mut w, _) = p6_stair_to(0, 9);
+    let now = w.env.slot();
+    w.env.keeper_crank_until(now);
+    let r = w.a_cpi(-Q);
+    match &r {
+        Err(e) => assert!(e.contains("InstructionError(2, Custom(19))"), "expected EngineStale 19: {}", e.chars().take(200).collect::<String>()),
+        Ok(_) => panic!("A's reduce filled with nothing refreshed"),
+    }
+    assert_eq!(p6_code(&w.p6_pass(&[0])[0].1), "21");
+}
+
+/// (3) A alone cannot clear the lapse: time passing does not either; tag 89 (permissionless, names only
+/// the market) does, and afterwards A refreshes first with Ok and reopens a fresh bucket.
+#[test]
+fn p6_lapsed_bucket_blocks_a_until_someone_expires_it() {
+    let (mut w, _) = p6_stair_to(0, 9);
+    let now = w.env.slot();
+    w.env.keeper_crank_until(now);
+    let lapsed = w.p6_lapsed_domains();
+    println!("P6 lapsed domains at slot {now}: {lapsed:?}; buckets {:?} {:?}", w.p6_bucket(0), w.p6_bucket(1));
+    assert_eq!(lapsed, vec![0], "exactly the long-side bucket is Fresh past its expiry");
+    let logs_state_before = w.env.snapshot(&[w.a, w.env.market]);
+    for _ in 0..3 {
+        assert_eq!(p6_code(&w.p6_pass(&[0])[0].1), "21", "A alone stays refused");
+    }
+    assert_eq!(w.env.snapshot(&[w.a, w.env.market]), logs_state_before, "refusals are atomic: no state change");
+    // 50 more slots (keeper cranks the asset to the clock): the bucket is still lapsed, A still refused.
+    let later = now + 50;
+    w.env.warp(later);
+    w.env.keeper_crank_until(later);
+    assert_eq!(w.p6_lapsed_domains(), vec![0]);
+    assert_eq!(p6_code(&w.p6_pass(&[0])[0].1), "21", "50 slots later A is still refused");
+    // Tag 89, no signer, only the market account.
+    w.p6_expire_bucket(0).expect("tag 89 on the lapsed bucket");
+    assert_eq!(w.p6_bucket(0).0, "Expired");
+    assert_eq!(w.p6_lapsed_domains(), Vec::<usize>::new());
+    assert_eq!(p6_code(&w.p6_pass(&[0])[0].1), "Ok", "A first now succeeds");
+    let (st, exp, _) = w.p6_bucket(0);
+    println!("P6 after A: bucket 0 = {st} expiry {exp} (now {later})");
+    assert_eq!(st, "Fresh");
+    assert!(exp > later, "A's loss opened a new bucket with a future expiry");
+}
+
+/// (3) Keeper rules over the whole 66-step staircase (7 lapses): the plain order A,Bshort,fb,LP is refused at
+/// every lapse; any order that refreshes a claim-holder (LP or Bshort) before A never is; and
+/// "tag 89 for every lapsed bucket, then A first" never is.
+#[test]
+fn p6_fixed_keeper_orders_over_the_whole_staircase() {
+    const A: usize = 0;
+    const BS: usize = 1;
+    const FB: usize = 2;
+    const LP: usize = 3;
+    let plain = World::p6_walk(0, &[A, BS, FB, LP], false);
+    println!("P6 walk A,Bshort,fb,LP: {plain:?}");
+    assert!(!plain.is_empty() && plain.iter().all(|&(_, i)| i == A), "only A is ever refused: {plain:?}");
+    assert_eq!(plain.iter().map(|x| x.0).collect::<Vec<_>>(), vec![9, 18, 27, 36, 45, 54, 63]);
+    // A claim-holder (LP or Bshort) refreshed before every loser: no refusal at any of the 7 lapses.
+    for order in [[LP, FB, BS, A], [BS, A, FB, LP], [LP, A, BS, FB]] {
+        let hits = World::p6_walk(0, &order, false);
+        println!("P6 walk {order:?}: {hits:?}");
+        assert!(hits.is_empty(), "order {order:?}: {hits:?}");
+    }
+    // fb (the other loser) first: fb is the one refused, at every lapse.
+    let fb_first = World::p6_walk(0, &[FB, BS, A, LP], false);
+    println!("P6 walk [FB, BS, A, LP]: {fb_first:?}");
+    assert_eq!(fb_first, vec![(9, FB), (18, FB), (27, FB), (36, FB), (45, FB), (54, FB), (63, FB)]);
+    let t89 = World::p6_walk(0, &[A, BS, FB, LP], true);
+    println!("P6 walk tag89-first then A,Bshort,fb,LP: {t89:?}");
+    assert!(t89.is_empty(), "tag 89 first, then A first: no refusal at any step: {t89:?}");
+}
+
 /// One HELD push after a fresh push does not extend the open window: the open still fills at age
 /// 150 from the fresh push and is refused at 151, although the HELD push was 100 slots later. Control:
 /// the same push UNHELD extends it (age 151 from the first push fills).
