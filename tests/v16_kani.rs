@@ -1594,6 +1594,9 @@ fn kani_v16_custody_payloads_reject_trailing_byte() {
 /// inv045r2: tag 5 takes exactly one optional trailing byte, CRANK_FLAG_CATCHUP, which decodes to
 /// `PermissionlessCrankCatchup` with the same slot and hints and re-encodes to the same bytes; a
 /// second trailing byte, a catch-up with no hint, and any other flag value are refused.
+/// Like the other *_reject_trailing_byte harnesses (ci/kani-nightly-harnesses.tsv) it gets no verdict
+/// within a laptop budget (CBMC unwinds the Box<Instruction> drop recursion); the same property is
+/// checked for all 256 byte values by v16_cu inv045r2_tag5_trailing_byte_all_256_values.
 #[kani::proof]
 fn kani_v16_crank_catchup_flag_is_the_only_trailing_byte() {
     use percolator_prog::ix::CRANK_FLAG_CATCHUP;

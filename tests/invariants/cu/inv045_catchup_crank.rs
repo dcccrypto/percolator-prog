@@ -205,6 +205,53 @@ fn inv045r2_catchup_crank_never_touches_the_portfolio() {
     assert_eq!(w.env.svm.get_account(&w.long).unwrap(), long0, "the positioned portfolio is not refreshed, charged or moved");
 }
 
+/// Tag 5 trailing byte, every value (the Kani harness kani_v16_crank_catchup_flag_is_the_only_trailing_byte
+/// states the same property for a symbolic byte; like the other trailing-byte harnesses it gets no
+/// verdict within a laptop budget). Byte 1 decodes to the catch-up crank with the same slot and hints and
+/// re-encodes identically; any other byte, a second trailing byte, and a flagged crank with no hint are
+/// InvalidInstructionData.
+#[test]
+fn inv045r2_tag5_trailing_byte_all_256_values() {
+    let cases: [(u64, Vec<CrankObservationHint>); 3] = [
+        (0, vec![CrankObservationHint { asset_index: 0, oracle_accounts: 0 }]),
+        (7, vec![CrankObservationHint { asset_index: 3, oracle_accounts: 1 }]),
+        (
+            u64::MAX,
+            (0..5u16).map(|asset_index| CrankObservationHint { asset_index, oracle_accounts: asset_index as u8 }).collect(),
+        ),
+    ];
+    for (now_slot, observations) in cases {
+        let plain = ProgInstruction::PermissionlessCrank { now_slot, observations: observations.clone() }.encode();
+        for extra in 0..=255u8 {
+            let mut data = plain.clone();
+            data.push(extra);
+            match ProgInstruction::decode(&data) {
+                Ok(ProgInstruction::PermissionlessCrankCatchup { now_slot: s, observations: ref o }) if extra == percolator_prog::ix::CRANK_FLAG_CATCHUP => {
+                    assert_eq!(s, now_slot);
+                    assert_eq!(o.len(), observations.len());
+                    for (a, b) in o.iter().zip(observations.iter()) {
+                        assert_eq!((a.asset_index, a.oracle_accounts), (b.asset_index, b.oracle_accounts));
+                    }
+                    let re = ProgInstruction::PermissionlessCrankCatchup { now_slot: s, observations: o.clone() }.encode();
+                    assert_eq!(re, data);
+                }
+                Ok(_) => panic!("tag 5 + trailing byte {extra} decoded to an unexpected variant"),
+                Err(e) => {
+                    assert_ne!(extra, percolator_prog::ix::CRANK_FLAG_CATCHUP, "the catch-up flag must decode: {e:?}");
+                    assert_eq!(e, solana_program::program_error::ProgramError::InvalidInstructionData, "byte {extra}");
+                }
+            }
+            let mut two = plain.clone();
+            two.push(percolator_prog::ix::CRANK_FLAG_CATCHUP);
+            two.push(extra);
+            assert_eq!(ProgInstruction::decode(&two).err(), Some(solana_program::program_error::ProgramError::InvalidInstructionData), "second byte {extra}");
+        }
+    }
+    let mut no_hint = ProgInstruction::PermissionlessCrank { now_slot: 7, observations: vec![] }.encode();
+    no_hint.push(percolator_prog::ix::CRANK_FLAG_CATCHUP);
+    assert_eq!(ProgInstruction::decode(&no_hint).err(), Some(solana_program::program_error::ProgramError::InvalidInstructionData));
+}
+
 #[test]
 fn inv045r2_catchup_flag_wire_refusals() {
     let mut w = world(6, 35, 1);
@@ -284,8 +331,10 @@ fn inv045r2_two_asset_market_catchup_on_asset_1_makes_its_changed_push_land() {
 // ── keeper#551 transaction replay ─────────────────────────────────────────────────────────────
 
 /// The worlds the keeper fixture is built from: (name, window, lag at the read, assets).
-const REPLAY_WORLDS: [(&str, u64, u64, u16); 7] = [
+const REPLAY_WORLDS: [(&str, u64, u64, u16); 8] = [
     ("w1", 1, 3, 1),
+    // The largest push tx: 39 catch-up cranks (lag 16 + slack 24 - window 1) + push + commit.
+    ("w1-lag16", 1, 16, 1),
     // A backlog beyond one push tx: the keeper sends a catch-up-only tx (no push) this cycle.
     ("w1-backlog", 1, 40, 1),
     ("w2", 2, 5, 1),
