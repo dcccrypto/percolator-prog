@@ -22147,6 +22147,23 @@ pub mod processor {
             } else {
                 lp_before
             };
+            // gaudit cover-C-4: the M-1 point on EVERY bound asset (growth: already `lp_before`;
+            // non-growth: from the raw positions `pre` holds), and one "the LP takes on risk"
+            // bit for the draw halt, the H2 cap and the step-down. A fill whose opening part
+            // moves the LP's SIGNED net away from flat (open from flat, flip of any size, growth)
+            // faces the same gates as a direct open: |after| > |before| alone let LP -P -> +P
+            // pass, and the taker's exempt close then doubled |LP| per round past Q2 / the draw
+            // halt / the tag-99 cap. A taker close has mid == after, so it never sets the bit
+            // through the signed term; the old |after| > |lp_before| term is kept as is.
+            let lp_mid = if growth_asset {
+                lp_before
+            } else {
+                let taker_after_raw = signed_position_for_asset_view(&group, &a, idx)?;
+                growth_v19::lp_mid_q(lp_before, taker_before, taker_after_raw)
+                    .ok_or(PercolatorError::EngineArithmeticOverflow)?
+            };
+            let lp_grows = lp_after.unsigned_abs() > lp_before.unsigned_abs()
+                || vault_lp_v18::lp_risk_increasing(lp_mid, lp_after);
             // S-2 (security review 2026-10-03): the skew-funding numerator must be the vault LP's
             // ADL-EFFECTIVE position, the same measure as its denominator
             // `max(oi_eff_long_q, oi_eff_short_q)`; the raw basis overstates |LP| while A < 1.
@@ -22160,7 +22177,7 @@ pub mod processor {
                 let outstanding = draw
                     .outstanding_mirror_atoms
                     .saturating_add(draw.pending_moved_atoms);
-                if lp_after.unsigned_abs() > lp_before.unsigned_abs()
+                if lp_grows
                     && vault_lp_v18::vault_lp_draw_halts(
                         outstanding,
                         vault_lp_v18::DRAW_OP_LP_RISK_INCREASING_FILL,
@@ -22172,14 +22189,8 @@ pub mod processor {
                 // only reductions / closes. L-4 (security review 2026-10-05): the M-1 measure on
                 // EVERY bound asset (growth: effective, already in `lp_before`; non-growth: the
                 // raw positions `pre` holds), so a taker's own reducing part is never "growth".
-                let q2_before = if growth_asset {
-                    lp_before
-                } else {
-                    let taker_after_raw = signed_position_for_asset_view(&group, &a, idx)?;
-                    growth_v19::lp_mid_q(lp_before, taker_before, taker_after_raw)
-                        .ok_or(PercolatorError::EngineArithmeticOverflow)?
-                };
-                if lp_after.unsigned_abs() > q2_before.unsigned_abs() {
+                // cover-C-4: signed, so a flip's opening part is growth too.
+                if vault_lp_v18::lp_risk_increasing(lp_mid, lp_after) {
                     p2b_senior_capital_halt_check(&group, &b, idx)?;
                 }
             }
@@ -22201,18 +22212,21 @@ pub mod processor {
                     (0, None) => crate::constants::VAULT_LP_DEFAULT_MAX_LEV_BPS,
                     (v, _) => v,
                 };
-                if !vault_lp_v18::vault_lp_exposure_allowed(
-                    lp_before,
-                    lp_after,
-                    lp_equity,
-                    lev,
-                    price,
-                    percolator::POS_SCALE,
-                ) {
+                // A fill that does not grow the LP is always allowed (an over-cap LP must stay
+                // closable); cover-C-4: a flip counts as growth (`lp_grows`).
+                if lp_grows
+                    && !vault_lp_v18::vault_lp_exposure_within_cap(
+                        lp_after,
+                        lp_equity,
+                        lev,
+                        price,
+                        percolator::POS_SCALE,
+                    )
+                {
                     return Err(PercolatorError::VaultLpExposureCapExceeded.into());
                 }
             }
-            if rec.lev_cap_q != 0 && vault_lp_v18::joins_crowd(lp_before, lp_after) {
+            if rec.lev_cap_q != 0 && lp_grows {
                 let taker_after = if growth_asset {
                     effective_signed_position_for_asset_view(&group, &a, idx)?
                 } else {
