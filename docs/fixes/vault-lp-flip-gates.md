@@ -51,6 +51,27 @@ IMR against a +20 crowd). In a balanced book with both sides past lev_cap every 
 maximum IMR. It only tightens: the exposure is never below the old |LP after|, the step is
 monotone in it, and closes and reduces are never priced.
 
+Product ruling (round 3 council, accepted by the project owner's delegate): a taker open TOWARD
+flat is priced for its own side's size, so the control "fills toward flat are unchanged" holds for
+closes and reduces and for gates 103/89/80, not for 78 opens. This is necessary: pricing only the
+fills that grow the LP (the narrow variant) still ratchets, because a rich taker takes the LP past
+flat and the joiners' opens toward flat are never priced. Evidence: Risk exhaustive model, states
+unreachable by direct opens: base 16,140, e6f9b32a 14,352, this head 0, narrow variant 6,012
+(`~/percolator-ops/ledger/council/2026-12-13-flipfix-pr857-r3/seats/risk/{model78,narrow78}.out`;
+the Attacker model agrees). Nothing refused before now passes, and no close or reduce is refused
+outside the documented non-growth H2 80 residual below.
+
+Operator note (griefing, step-down only): the exposure is the users' side, not the LP's net, so
+two hedged accounts holding +lev_cap and -lev_cap (LP flat) put both sides at lev_cap and force the
+maximum IMR on every open on that market ($70 trader's +10 is refused 78). They pay for that with
+the margin of both positions, and it only exists on a market with a step-down (`lev_cap_q != 0`,
+tag 99, off by default). Size `lev_cap_q` to the gross users' OI per side you expect, not to the
+LP's net exposure, so one hedged pair cannot saturate it.
+
+Known, not changed here (pre-existing): 78 checks each asset against the whole portfolio's equity
+(`v16_program.rs` `vault_lp_post_fill`, the `conservative_equity` read), so a multi-asset batch can
+meet the maximum IMR on several assets with one equity. Follow-up.
+
 ## D: explicit tag-99 cap on a growth asset also caps the users' side (tighten-only)
 
 On a growth asset closes are exempt from 80, so a cap on |LP| alone ratchets: open to the cap, the

@@ -22193,8 +22193,9 @@ pub mod processor {
                 // flipfix round 2 (product rule): a taker close or reduce is never refused by
                 // the draw halt on any bound asset, so it is keyed on the opening part only
                 // (signed, from `lp_mid`). Bounded: under the halt no fill moves the LP away
-                // from flat, so max(users long, users short) cannot grow and |LP| stays within
-                // its value when the halt began; the H2 cap below still holds |LP|.
+                // from flat, so max(users long, users short) cannot grow. Exempt closes can
+                // still grow |LP| (from |L - S| up to max(L, S) as measured when the halt
+                // began), but no further; the H2 cap below still holds |LP|.
                 if vault_lp_v18::lp_moves_away_from_flat(lp_mid, lp_after)
                     && vault_lp_v18::vault_lp_draw_halts(
                         outstanding,

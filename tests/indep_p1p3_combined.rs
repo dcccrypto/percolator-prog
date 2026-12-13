@@ -1171,9 +1171,10 @@ fn p3_skew_funding_sign_flips_with_lp_side() {
 }
 
 /// §2.4 leverage step-down: once |lp_net| exceeds N_cap, a crowd-joining fill needs
-/// step_imr > base_imr; thin-side (reducing) trades keep base leverage.
+/// step_imr > base_imr. flipfix round 3: a thin-side open (toward flat) is priced the same way,
+/// on the size of its own side; only closes and reduces are never priced.
 #[test]
-fn p3_leverage_step_down_tightens_crowd_joining_opens_only() {
+fn p3_leverage_step_down_prices_every_open_on_its_own_side_size() {
     let s1 = Keypair::new();
     // base IM 10%; N_cap = 2 units; max step IMR 50%.
     let (mut w, _a) = P3::bound_with(&[(&s1, 10_000_000)], 20_000_000, 1_000, 0, 0, (2 * U) as u128, 5_000, 50_000);
