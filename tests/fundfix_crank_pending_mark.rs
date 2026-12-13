@@ -34,15 +34,19 @@ use solana_program::{
     rent::Rent,
 };
 use spl_token::state::{Account as TokenAccount, AccountState, Mint};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::cell::Cell;
 
-static CURRENT_SLOT: AtomicU64 = AtomicU64::new(0);
+// Per test thread: the suite runs tests in parallel (scripts/ci-test.sh), and the clock stub is
+// called on the test's own thread, so a shared slot would let one test move another's clock.
+thread_local! {
+    static CURRENT_SLOT: Cell<u64> = const { Cell::new(0) };
+}
 
 struct ClockAndRentStubs;
 
 impl program_stubs::SyscallStubs for ClockAndRentStubs {
     fn sol_get_clock_sysvar(&self, var_addr: *mut u8) -> u64 {
-        let slot = CURRENT_SLOT.load(Ordering::SeqCst);
+        let slot = CURRENT_SLOT.with(Cell::get);
         let clock = Clock {
             slot,
             epoch_start_timestamp: 0,
@@ -73,7 +77,7 @@ fn install_stubs() {
 }
 
 fn set_slot(slot: u64) {
-    CURRENT_SLOT.store(slot, Ordering::SeqCst);
+    CURRENT_SLOT.with(|c| c.set(slot));
 }
 
 #[derive(Clone)]
