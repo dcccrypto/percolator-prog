@@ -28496,8 +28496,16 @@ pub mod processor {
     /// rolls back. Only the `marketauth` signer reaches here (`expect_live_authority` in the
     /// scan step), on a Resolved, terminal-empty market, so no one can close a PDA early; the
     /// rent goes to that signer (`admin_dest`), as the market's own rent does. A registry that
-    /// still carries shares or a bound vault LP is refused like tag 80 refuses it (defensive:
-    /// the dead-share-floor gate already blocks any funded vault before this point).
+    /// still carries shares above the dead-share floor is refused like tag 80 refuses it
+    /// (defensive: the dead-share-floor gate already blocks any funded vault before this point).
+    /// gaudit order-C-6: a BOUND registry (tag 94) is drained here too. Tag 80 refuses it because
+    /// the bound LP portfolio may still be live; here the handler has already proven Resolved,
+    /// `c_tot == 0` and `materialized_portfolio_count == 0` (so that portfolio is closed and holds
+    /// no capital), the scan reached `ReadyToClose` and the vault is swept, so nothing is left for
+    /// the bound flag to protect. Refusing it stranded the slab and registry rent of every market
+    /// whose bound vault never took a funded deposit. The bound vault's own state PDA
+    /// `["vault_lp", market]` (tag 94, never closed by any instruction) is drained too when passed
+    /// at its derived address (optional; it is not in the marker).
     #[inline(never)]
     fn close_slab_close_aux_pdas<'a>(
         program_id: &Pubkey,
@@ -28534,6 +28542,10 @@ pub mod processor {
         let registry_key = aux
             .lp_vault_registry_open
             .then(|| state::derive_lp_vault_registry(program_id, market_ai.key).0);
+        // order-C-6: a bound vault's state PDA exists only beside an open registry.
+        let vault_lp_key = aux
+            .lp_vault_registry_open
+            .then(|| state::derive_vault_lp_state(program_id, market_ai.key).0);
         let market_bytes = market_ai.key.to_bytes();
         for ai in accounts.iter().skip(6) {
             // An account at a DERIVED aux address that this program does not own was already
@@ -28559,12 +28571,13 @@ pub mod processor {
                     {
                         return Err(PercolatorError::LpVaultSharesOutstanding.into());
                     }
-                    if state::registry_vault_lp_bound(&registry)? {
-                        return Err(PercolatorError::VaultLpBoundCannotClose.into());
-                    }
                 }
                 close_slab_drain_aux_pda(program_id, ai, admin_dest)?;
                 aux.lp_vault_registry_open = false;
+            } else if Some(*ai.key) == vault_lp_key {
+                if ai.owner == program_id {
+                    close_slab_drain_aux_pda(program_id, ai, admin_dest)?;
+                }
             } else if aux.creator_fee_payee_open != 0
                 && ai.owner == program_id
                 && ai.lamports() != 0
