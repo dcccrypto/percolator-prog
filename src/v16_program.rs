@@ -38279,8 +38279,10 @@ pub mod processor {
     /// `cushion_split` routes up to `cushion_share` of the leg to the junior cushion until the
     /// junior is at `cushion_target * C_eff`, the rest to the seniors. The cushion part stays in
     /// the pots as junior value (never credited to C) and is locked against 97 up to the target.
-    /// If the vault LP cannot be valued now (stale certificate with inventory) the WHOLE leg goes
-    /// to the seniors (fail-soft toward seniors; the fee crank never blocks). Also maintains the
+    /// The vault LP is valued on the CURRENT engine state: a stale certificate with inventory is
+    /// re-certified first (`p2b_certify_vault_lp_if_stale`, [8] writable), else tag 78 fails
+    /// closed (order C-5: the old fail-soft sent the whole leg to the seniors on every crank with
+    /// an open vault LP, because 78's own harvest advances `risk_epoch`). Also maintains the
     /// asset's creator-fee vesting bit (tag 90 refuses while the cushion is below target).
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
@@ -38326,12 +38328,10 @@ pub mod processor {
         expect_owner(lp_ai, program_id)?;
         let own_ledger_ai = account(accounts, 3)?;
         let sibling_ledger_ai = account(accounts, 4)?;
+        p2b_certify_vault_lp_if_stale(market_ai, lp_ai)?;
         let mut market_data = market_ai.try_borrow_mut_data()?;
         let (cfg, mut group) = state::market_view_mut(&mut market_data)?;
-        let Ok(lp_value) = with_portfolio_header_ro(lp_ai, |h| vault_lp_value_atoms(&group, h)) else {
-            solana_program::log::sol_log("p2b_cushion skipped: vault LP valuation stale");
-            return Ok(base);
-        };
+        let lp_value = with_portfolio_header_ro(lp_ai, |h| vault_lp_value_atoms(&group, h))?;
         let nav = {
             let own = own_ledger_ai.try_borrow_data()?;
             let sib = sibling_ledger_ai.try_borrow_data()?;
@@ -38406,6 +38406,40 @@ pub mod processor {
             .checked_add(cushion)
             .ok_or(PercolatorError::EngineArithmeticOverflow)?;
         Ok((senior, junior))
+    }
+
+    /// order C-5: the G6 waterfall's vault-LP valuation on the CURRENT engine state. Tag 78's own
+    /// harvest (`lp_vault_crank_fees_book` -> `add_fresh_counterparty_backing_view`) advances
+    /// `risk_epoch`, so with inventory a certificate taken before the instruction is always stale
+    /// by the time the waterfall runs. A current certificate or a flat LP is used as is; otherwise
+    /// the vault LP is re-certified exactly as `bond_value_before_leg` (N-1) and permissionless
+    /// tag 5 do, which needs [8] WRITABLE (read-only: `VaultLpValuationStale`). Any error fails
+    /// tag 78 closed; nothing is harvested with the cushion skipped.
+    #[inline(never)]
+    fn p2b_certify_vault_lp_if_stale<'a>(
+        market_ai: &AccountInfo<'a>,
+        lp_ai: &AccountInfo<'a>,
+    ) -> ProgramResult {
+        let max_market_slots =
+            state::read_market_config_mode_and_capacity(&market_ai.try_borrow_data()?)?.2;
+        let mut market_data = market_ai.try_borrow_mut_data()?;
+        let (_cfg, mut group) = state::market_view_mut(&mut market_data)?;
+        match with_portfolio_header_ro(lp_ai, |h| vault_lp_value_atoms(&group, h)) {
+            Ok(_) => return Ok(()),
+            Err(e) if e != ProgramError::from(PercolatorError::VaultLpValuationStale) => return Err(e),
+            Err(_) => {}
+        }
+        if !lp_ai.is_writable {
+            return Err(PercolatorError::VaultLpValuationStale.into());
+        }
+        ensure_portfolio_storage_for_market_slots(lp_ai, max_market_slots)?;
+        {
+            let mut lp_data = lp_ai.try_borrow_mut_data()?;
+            let mut lp = state::portfolio_view_mut_for_market_slots(&mut lp_data, max_market_slots)?;
+            expect_portfolio_view_account_key(&lp, lp_ai.key)?;
+            group.full_account_refresh_not_atomic(&mut lp).map_err(map_v16_error)?;
+        }
+        group.validate_shape().map_err(map_v16_error)
     }
 
     /// Phase 2b G6: tag 90 refuses an asset's creator-fee withdrawal while Live and the
@@ -52958,7 +52992,9 @@ pub mod processor {
 
     /// Round 3 item 7 (design GAP-15): the graduation RATCHET alone (no rent routing, no rent
     /// snapshot) at a site that has just certified the bound vault LP: the keeper's tag-5 crank
-    /// of the vault LP (after its refresh) and tag 78 (the fee crank, LP passed read-only). Before
+    /// of the vault LP (after its refresh) and tag 78 (the fee crank; with the G6 cushion on, or a
+    /// live bond gate, the LP at [8] was re-certified earlier in the same instruction, order C-5;
+    /// otherwise an LP with inventory reads stale here and the touch is a no-op). Before
     /// round 3 the ceiling climbed only when the LP was touched by a fill / 103 / 106 (D6). A
     /// no-op unless `lp_ai` IS the bound vault LP of a clamp-enforced growth asset; the same
     /// writer rule as `vault_lp_rent_route_and_snapshot_view` (rise <= +1x per epoch, fall to the
