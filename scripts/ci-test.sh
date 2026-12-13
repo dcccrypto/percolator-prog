@@ -186,6 +186,14 @@ echo "::group::build wrapper BPF"
 cargo build-sbf --features devnet,beta-gate || exit 1
 cp target/deploy/percolator_prog.so target/deploy/percolator_prog_beta_gate.so || exit 1
 echo "  built beta-gate wrapper: target/deploy/percolator_prog_beta_gate.so ($(wc -c < target/deploy/percolator_prog_beta_gate.so | tr -d ' ') B)"
+# rc-longtail-g1 finding 1: the TEST-ONLY devnet build with mainnet's pin-required spot gate
+# (`--features devnet,test-mainnet-gates`) for the g1_* LiteSVM tests of the mainnet-only long-tail
+# vault rule (tests/longtail_exit_wait.rs; they FAIL in CI when this binary is missing). Copied aside
+# before the plain devnet build below overwrites target/deploy/percolator_prog.so.
+cargo build-sbf --features devnet,test-mainnet-gates || exit 1
+cp target/deploy/percolator_prog.so target/deploy/percolator_prog_mainnet_gates.so || exit 1
+export LT_MAINNET_GATES_SO="$PWD/target/deploy/percolator_prog_mainnet_gates.so"
+echo "  built mainnet-gates TEST wrapper: $LT_MAINNET_GATES_SO ($(wc -c < "$LT_MAINNET_GATES_SO" | tr -d ' ') B)"
 cargo build-sbf --features devnet || exit 1
 # prog#840 round 4: the gate golden test (tests/jobgate_open_gate.rs gate_golden_*) runs the same
 # script on the base wrapper (GATE_BASE_WRAPPER, checked out by ci.yml) and on this head, with the

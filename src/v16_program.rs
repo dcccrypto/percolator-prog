@@ -737,7 +737,9 @@ pub mod constants {
     /// (`SpotGateUnavailable`): a DEX-priced asset must be pinned to get an in-transaction spot.
     /// Devnet builds keep keeper-attested-only assets open (cross-cluster devnet cannot pin a
     /// mainnet pool); they still take the depth cap. Same pattern as the guard above.
-    pub const SPOT_GATE_REQUIRED_ON_EVERY_DEPTH_ASSET: bool = cfg!(not(feature = "devnet"));
+    /// `test-mainnet-gates` (TEST ONLY, never a release): a devnet build with this mainnet value.
+    pub const SPOT_GATE_REQUIRED_ON_EVERY_DEPTH_ASSET: bool =
+        cfg!(any(not(feature = "devnet"), feature = "test-mainnet-gates"));
     /// D12 / GH#614: mainnet builds treat a guard whose base-mint authorities were never proven
     /// (`GUARD_FLAG_PERM_PROVEN` clear) as if the mint/freeze authority were LIVE, so the open gate
     /// applies the authority-live overlay (L 2x, N $200) -- fail tight, never refuse. Tag 124 op 3
@@ -15262,6 +15264,8 @@ pub const PERCOLATOR_BUILD_FLAVOR: &str = "PERCOLATOR_BUILD_FLAVOR=mainnet.";
 // into a mainnet image (no `beta-gate` without `devnet`).
 #[cfg(all(feature = "beta-gate", not(feature = "devnet")))]
 compile_error!("feature `beta-gate` is the devnet beta RC: build it with `--features devnet,beta-gate`");
+#[cfg(all(feature = "test-mainnet-gates", not(feature = "devnet")))]
+compile_error!("feature `test-mainnet-gates` is a TEST build: use `--features devnet,test-mainnet-gates`");
 
 pub mod processor {
     use super::*;
