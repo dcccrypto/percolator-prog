@@ -4976,3 +4976,650 @@ fn bond_coupon_gate_and_108_see_a_pending_push_like_crank_first() {
     err_has(&r108_w, PercolatorError::BondTrancheImpaired);
     assert_eq!(coupon_w, 0, "78 before the crank paid a coupon of {coupon_w} into an impaired tranche");
 }
+
+// ---------------------------------------------------------------------------
+// bondfix (gaudit-1213 math C-1 / cover C-2A, C-2B): the coupon meter `U` must respect the
+// documented cap `U <= coupon_due(K - U, rate, 1y)` after every 108 / 110, must not strand once
+// the receivable `R` is paid to 0, and a tag-108 mint may lose at most 1 bp + 1 atom to the share
+// floor. Real instructions only (107-110, trades, 78); slot warps only; no state pokes.
+// Regression tests (`bondfix_case_a_*`, `bondfix_c2a_*`, `bondfix_case_b_*`, `bondfix_c2b_*`) are
+// RED on 7e9c1b65 and GREEN on the fix; `bondfix_ctrl_*` pin honest numbers on both.
+// ---------------------------------------------------------------------------
+
+/// The documented cap (bond_v20 I-T7): `U <= coupon_due(K - U, rate, 1y)` at the base rate.
+/// Violations are collected (`BfLedger::cap_violations`) and asserted after the economic checks,
+/// so a failing run reports the harm first.
+fn bf_cap(env: &Env, l: &mut BfLedger, what: &str) {
+    let t = env.tranche();
+    let rate = bond_v20::bond_coupon_rate_bps(t.coupon_bps_per_year, t.coupon_util_bonus_bps, 0);
+    let funded = t.c_b_atoms.saturating_sub(t.coupon_unfunded_atoms);
+    let cap = bond_v20::coupon_due(funded, rate, SLOTS_PER_YEAR_U64).unwrap();
+    if t.coupon_unfunded_atoms > cap {
+        l.cap_violations.push(format!(
+            "[{what}] U={} > coupon_due(K-U,rate,1y)={cap} (K={} B={} R={})",
+            t.coupon_unfunded_atoms, t.c_b_atoms, t.b_shares_total, t.coupon_arrears_atoms
+        ));
+    }
+}
+
+fn bf_assert_no_cap_violation(v: &[String]) {
+    assert!(v.is_empty(), "meter above the documented cap after 108/110: {v:?}");
+}
+
+/// Bond-layer token ledger (atoms paid in by 108, atoms paid out by 110).
+#[derive(Default)]
+struct BfLedger {
+    bond_in: u128,
+    bond_out: u128,
+    cap_violations: Vec<String>,
+}
+
+/// Bond-layer conservation on a whole tranche: every settled coupon lands in `K` and `R`
+/// (`R` falls only by the fee-leg payments counted in `coupon_paid_total_atoms`), deposits add to
+/// `K`, exits pay exactly their slice. So `in + paid + R == out + K` to the atom; plus the SPL
+/// vault check (`assert_conserved`).
+fn bf_assert_bond_conserved(env: &Env, l: &BfLedger, what: &str) {
+    let t = env.tranche();
+    let lhs = l.bond_in + t.coupon_paid_total_atoms as u128 + t.coupon_arrears_atoms;
+    let rhs = l.bond_out + t.c_b_atoms;
+    assert_eq!(
+        lhs, rhs,
+        "[{what}] bond layer: in {} + coupon paid {} + R {} != out {} + K {}",
+        l.bond_in, t.coupon_paid_total_atoms, t.coupon_arrears_atoms, l.bond_out, t.c_b_atoms
+    );
+    env.assert_conserved(what);
+}
+
+fn bf_row(tag: &str, env: &Env) {
+    let t = env.tranche();
+    eprintln!(
+        "BF {tag}: K={} B={} R={} U={} paid={}",
+        t.c_b_atoms, t.b_shares_total, t.coupon_arrears_atoms, t.coupon_unfunded_atoms, t.coupon_paid_total_atoms
+    );
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum BfA {
+    /// No attacker step: the 1 USDC seed waits one cooldown (reviewer's control).
+    Control,
+    /// Sole holder redeems all-but-1 share, then 110 + 108(100 atoms) in ONE transaction.
+    DustPoisonOneTx,
+    /// Sole holder redeems all-but-1 share; no re-deposit.
+    DustNoPoison,
+}
+
+struct BfAOut {
+    honest_dep: u128,
+    honest_earned: u128,
+    honest_payout: u128,
+    honest_val_end: u128,
+    att_net: i128,
+    rate: u32,
+    cap_violations: Vec<String>,
+}
+
+/// math C-1 Case A world (10k senior, 3k junior, 1 USDC bond seed, 20%/yr). After the attacker
+/// step an honest holder deposits 2,000 USDC, a fee leg pays `R` to 0, then four quarterly fee
+/// cranks (one year). Both holders then exit in full.
+fn bf_case_a(mode: BfA) -> BfAOut {
+    let (mut env, lp, _d, attacker) = bond_world(Params { fee_bps: 100, ..Params::default() }, 10_000, 3_000, 1, 2_000);
+    let rate = 2_000u32;
+    let mut l = BfLedger { bond_in: U as u128, ..Default::default() };
+    let (mut att_in, mut att_out) = (U as u128, 0u128);
+    bf_cap(&env, &mut l, "A seed");
+    let att_sh = env.bond_pos(&attacker).shares;
+    match mode {
+        BfA::Control => env.wait_cooldown(&[lp.portfolio]),
+        BfA::DustNoPoison => {
+            env.bond_request(&attacker, att_sh - 1).expect("109 all-but-1");
+            env.wait_cooldown(&[lp.portfolio]);
+            let got = env.bond_execute(&attacker, lp.portfolio, 0).expect("110 dust exit") as u128;
+            l.bond_out += got;
+            att_out += got;
+            bf_row("A dust 110", &env);
+            assert_eq!(env.tranche().b_shares_total, 1);
+            bf_cap(&env, &mut l, "A after 110 (B-1)");
+        }
+        BfA::DustPoisonOneTx => {
+            env.bond_request(&attacker, att_sh - 1).expect("109 all-but-1");
+            env.wait_cooldown(&[lp.portfolio]);
+            let dest = env.token_account(env.mint, attacker.kp.pubkey(), 0);
+            let ix110 = env.bond_execute_ix(&attacker, lp.portfolio, dest, 0);
+            let ix108 = env.bond_deposit_ix(&attacker, lp.portfolio, 100, 1);
+            let kp = attacker.kp.insecure_clone();
+            env.send_many(vec![ix110, ix108], &[&kp]).expect("110 + 108(100) in one tx");
+            let got = env.tok(dest) as u128;
+            env.paid_out += got;
+            env.paid_in += 100;
+            l.bond_out += got;
+            l.bond_in += 100;
+            att_out += got;
+            att_in += 100;
+            bf_row("A dust 110+108 one tx", &env);
+            assert_eq!(env.tranche().b_shares_total, 51);
+            bf_cap(&env, &mut l, "A after 110+108 (one tx)");
+        }
+    }
+    let honest = env.new_bond_holder();
+    let dep = 2_000 * U;
+    env.bond_deposit(&honest, lp.portfolio, dep, 1).expect("108 honest 2,000 USDC");
+    l.bond_in += dep as u128;
+    bf_row("A honest 108", &env);
+    bf_cap(&env, &mut l, "A honest 108");
+    let hs = env.bond_pos(&honest).shares;
+    let t = env.new_trader(20_000 * U);
+    env.hold(1, &[lp.portfolio]);
+    fat_leg(&mut env, &t, &lp);
+    env.crank_fees_bond(lp.portfolio).expect("78 pays R");
+    bf_row("A R paid", &env);
+    assert_eq!(env.tranche().coupon_arrears_atoms, 0, "precondition: the fee leg paid R to 0");
+    for q in 0..4 {
+        env.slot += SLOTS_PER_YEAR_U64 / 4;
+        env.svm.warp_to_slot(env.slot);
+        env.hold(1, &[lp.portfolio]);
+        fat_leg(&mut env, &t, &lp);
+        env.crank_fees_bond(lp.portfolio).expect("78 quarterly");
+        bf_row(&format!("A q{q}"), &env);
+    }
+    let te = env.tranche();
+    let val_end = te.c_b_atoms * hs / te.b_shares_total;
+    bf_assert_bond_conserved(&env, &l, "A after one year");
+    // both holders exit in full (requests first, one cooldown)
+    env.bond_request(&honest, hs).expect("109 honest all");
+    let ash = env.bond_pos(&attacker).shares;
+    env.bond_request(&attacker, ash).expect("109 attacker all");
+    env.wait_cooldown(&[lp.portfolio]);
+    let payout = env.bond_execute(&honest, lp.portfolio, 0).expect("110 honest all") as u128;
+    l.bond_out += payout;
+    bf_cap(&env, &mut l, "A honest exit");
+    let te2 = env.tranche();
+    let att_val = te2.c_b_atoms * ash / te2.b_shares_total;
+    let got = env.bond_execute(&attacker, lp.portfolio, 0).expect("110 attacker all") as u128;
+    l.bond_out += got;
+    att_out += got;
+    assert!(got + 1 >= att_val, "attacker exit at par: got {got} of {att_val}");
+    let tz = env.tranche();
+    assert_eq!((tz.b_shares_total, tz.c_b_atoms), (0, 0), "all shares out, no claim left");
+    bf_assert_bond_conserved(&env, &l, "A all exited");
+    let out = BfAOut {
+        honest_dep: dep as u128,
+        honest_earned: val_end.saturating_sub(dep as u128),
+        honest_payout: payout,
+        honest_val_end: val_end,
+        att_net: att_out as i128 - att_in as i128,
+        rate,
+        cap_violations: std::mem::take(&mut l.cap_violations),
+    };
+    eprintln!(
+        "BF A {mode:?}: honest dep={} val_end={} earned={} payout={} attacker_net={}",
+        out.honest_dep, out.honest_val_end, out.honest_earned, out.honest_payout, out.att_net
+    );
+    out
+}
+
+/// Shared assertions for a Case A attack run against its no-attacker control.
+fn bf_case_a_check(a: &BfAOut, c: &BfAOut) {
+    // the control itself pays the configured rate (simple-interest floor; quarterly settlement
+    // compounds slightly above it)
+    assert!(c.honest_earned * 10_000 >= c.honest_dep * c.rate as u128, "control earned {} < 20% of {}", c.honest_earned, c.honest_dep);
+    assert!(
+        a.honest_earned * 100 >= c.honest_earned * 99,
+        "honest coupon after the dust step: {} < 99% of the no-attacker control {}",
+        a.honest_earned,
+        c.honest_earned
+    );
+    assert!(
+        a.honest_earned * 100 <= c.honest_earned * 101,
+        "honest coupon after the dust step: {} > 101% of the control {}",
+        a.honest_earned,
+        c.honest_earned
+    );
+    // principal: the honest exit returns deposit + earned coupon (and the cooldown's accrual)
+    assert!(a.honest_payout >= a.honest_dep, "honest exit {} < deposit {}", a.honest_payout, a.honest_dep);
+    assert!(a.honest_payout >= a.honest_val_end, "honest exit {} < its year-end value {}", a.honest_payout, a.honest_val_end);
+    // the attacker extracts no more than the coupon on its own holdings: <= 1 USDC for one
+    // cooldown (+1 slot) plus <= 2 x 102 atoms for the rest (well under a year and a cooldown)
+    let bound = bond_v20::coupon_due(U as u128, a.rate, COOLDOWN as u64 + 2).unwrap()
+        + bond_v20::coupon_due(2 * 102, a.rate, SLOTS_PER_YEAR_U64).unwrap()
+        + 2;
+    assert!(a.att_net <= bound as i128, "attacker net {} > coupon bound {bound}", a.att_net);
+    bf_assert_no_cap_violation(&c.cap_violations);
+    bf_assert_no_cap_violation(&a.cap_violations);
+}
+
+/// REGRESSION (math C-1 Case A, cover C-2A): dust exit + 100-atom re-deposit in one tx. The
+/// documented cap holds after the 110 + 108, and an honest 2,000 USDC holder who joins after it
+/// earns the configured coupon (>= 99% of the no-attacker control) once fee legs pay R to 0.
+#[test]
+fn bondfix_case_a_dust_exit_poison_one_tx_honest_earns_rate() {
+    let c = bf_case_a(BfA::Control);
+    let a = bf_case_a(BfA::DustPoisonOneTx);
+    bf_case_a_check(&a, &c);
+}
+
+/// REGRESSION (cover C-2A variant): the dust exit alone (no re-deposit) must not poison the meter.
+#[test]
+fn bondfix_case_a_dust_exit_no_poison_honest_earns_rate() {
+    let c = bf_case_a(BfA::Control);
+    let a = bf_case_a(BfA::DustNoPoison);
+    bf_case_a_check(&a, &c);
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum BfC2a {
+    Control,
+    DustPoison,
+    DustNoPoison,
+}
+
+/// cover C-2A world (100k senior, 20k junior, empty tranche, 8%/yr). Optional attacker: 100 USDC,
+/// redeem all-but-1 share after one cooldown, optional 10,000-atom poison; then a 10,000 USDC
+/// whale, fee trades, one year, one 78. Returns
+/// `(whale_dep, whale_earned, whale_payout, att_net, cap_violations)`.
+fn bf_c2a(mode: BfC2a) -> (u128, u128, u128, i128, Vec<String>) {
+    let (mut env, lp, _d, attacker) = bond_world(Params { fee_bps: 100, ..Params::default() }, 100_000, 20_000, 0, 800);
+    let mut l = BfLedger::default();
+    let (mut att_in, mut att_out) = (0u128, 0u128);
+    if mode != BfC2a::Control {
+        let dep0 = 100 * U;
+        env.bond_deposit(&attacker, lp.portfolio, dep0, 1).expect("attacker 100 USDC");
+        l.bond_in += dep0 as u128;
+        att_in += dep0 as u128;
+        bf_cap(&env, &mut l, "C2A attacker 108");
+        env.bond_request(&attacker, (dep0 - 1) as u128).expect("109 B-1");
+        env.slot += COOLDOWN as u64;
+        env.svm.warp_to_slot(env.slot);
+        env.hold(1, &[lp.portfolio]);
+        let got = env.bond_execute(&attacker, lp.portfolio, 1).expect("110 B-1") as u128;
+        l.bond_out += got;
+        att_out += got;
+        bf_row("C2A after 110 (B-1)", &env);
+        assert_eq!(env.tranche().b_shares_total, 1);
+        bf_cap(&env, &mut l, "C2A after 110 (B-1)");
+        if mode == BfC2a::DustPoison {
+            env.bond_deposit(&attacker, lp.portfolio, 10_000, 1).expect("attacker 0.01 USDC poison");
+            l.bond_in += 10_000;
+            att_in += 10_000;
+            bf_row("C2A after poison 108", &env);
+            bf_cap(&env, &mut l, "C2A after poison 108");
+        }
+    }
+    let whale = env.new_bond_holder();
+    let wdep = 10_000 * U;
+    env.bond_deposit(&whale, lp.portfolio, wdep, 1).expect("whale 10,000 USDC");
+    l.bond_in += wdep as u128;
+    bf_cap(&env, &mut l, "C2A whale 108");
+    let ws = env.bond_pos(&whale).shares;
+    let t0 = env.tranche();
+    let v0 = t0.c_b_atoms * ws / t0.b_shares_total;
+    let trader = env.new_trader(50_000 * U);
+    for _ in 0..4 {
+        env.trade(&trader, &lp, 500 * UQ).expect("fee open");
+        env.trade(&trader, &lp, -500 * UQ).expect("fee close");
+    }
+    env.slot += SLOTS_PER_YEAR_U64;
+    env.svm.warp_to_slot(env.slot);
+    env.hold(1, &[lp.portfolio]);
+    env.crank_fees_bond(lp.portfolio).expect("78 after one year");
+    bf_row(&format!("C2A {mode:?} year"), &env);
+    let t1 = env.tranche();
+    let v1 = t1.c_b_atoms * ws / t1.b_shares_total;
+    bf_assert_bond_conserved(&env, &l, "C2A after one year");
+    env.bond_request(&whale, ws).expect("109 whale all");
+    // the attacker's position exists only if it ever deposited
+    let ash = if mode == BfC2a::Control { 0 } else { env.bond_pos(&attacker).shares };
+    if ash > 0 {
+        env.bond_request(&attacker, ash).expect("109 attacker all");
+    }
+    env.wait_cooldown(&[lp.portfolio]);
+    let wpay = env.bond_execute(&whale, lp.portfolio, 0).expect("110 whale all") as u128;
+    l.bond_out += wpay;
+    bf_cap(&env, &mut l, "C2A whale exit");
+    if ash > 0 {
+        let got = env.bond_execute(&attacker, lp.portfolio, 0).expect("110 attacker all") as u128;
+        l.bond_out += got;
+        att_out += got;
+    }
+    assert_eq!(env.tranche().b_shares_total, 0);
+    bf_assert_bond_conserved(&env, &l, "C2A all exited");
+    let earned = v1.saturating_sub(v0);
+    let net = att_out as i128 - att_in as i128;
+    eprintln!("BF C2A {mode:?}: whale dep={wdep} v0={v0} v1={v1} earned={earned} payout={wpay} attacker_net={net}");
+    assert!(wpay >= wdep as u128, "whale exit {wpay} < deposit {wdep}");
+    (wdep as u128, earned, wpay, net, std::mem::take(&mut l.cap_violations))
+}
+
+fn bf_c2a_check(a: (u128, u128, u128, i128, Vec<String>), c: (u128, u128, u128, i128, Vec<String>)) {
+    assert!(c.1 * 10_000 >= c.0 * 800 * 99 / 100, "control whale earned {} (8% of {} expected)", c.1, c.0);
+    assert!(a.1 * 100 >= c.1 * 99, "whale coupon after the dust step: {} < 99% of control {}", a.1, c.1);
+    assert!(a.1 * 100 <= c.1 * 101, "whale coupon after the dust step: {} > 101% of control {}", a.1, c.1);
+    assert!(a.2 >= a.0 + a.1, "whale exit {} < deposit {} + earned {}", a.2, a.0, a.1);
+    // attacker: at most the coupon on 100 USDC for one cooldown (+1 slot) and on its dust for the year
+    let bound = bond_v20::coupon_due(100 * U as u128, 800, COOLDOWN as u64 + 2).unwrap()
+        + bond_v20::coupon_due(2 * 10_002, 800, SLOTS_PER_YEAR_U64).unwrap()
+        + 2;
+    assert!(a.3 <= bound as i128, "attacker net {} > coupon bound {bound}", a.3);
+    bf_assert_no_cap_violation(&c.4);
+    bf_assert_no_cap_violation(&a.4);
+}
+
+/// REGRESSION (cover C-2A): attacker dust exit + 0.01 USDC poison; the whale's year of coupon
+/// must match the no-attacker control.
+#[test]
+fn bondfix_c2a_dust_exit_poison_whale_earns_rate() {
+    let c = bf_c2a(BfC2a::Control);
+    let a = bf_c2a(BfC2a::DustPoison);
+    bf_c2a_check(a, c);
+}
+
+/// REGRESSION (cover C-2A, reviewer's variant): dust exit with no poison deposit.
+#[test]
+fn bondfix_c2a_dust_exit_no_poison_whale_earns_rate() {
+    let c = bf_c2a(BfC2a::Control);
+    let a = bf_c2a(BfC2a::DustNoPoison);
+    bf_c2a_check(a, c);
+}
+
+/// math C-1 Case B world: Alice 100 USDC, a quiet year, optional honest Bob 1,200 USDC while
+/// `R > 0`, three fee legs pay `R` to 0, then a quiet year 2 settled by one 78.
+/// Returns `(K at R == 0, U at R == 0, year-2 accrual, cap_violations)`.
+fn bf_case_b(bob: bool) -> (u128, u128, u128, Vec<String>) {
+    let (mut env, lp, _d, _alice) = bond_world(Params { fee_bps: 100, ..Params::default() }, 10_000, 3_000, 100, 2_000);
+    let mut l = BfLedger { bond_in: 100 * U as u128, ..Default::default() };
+    env.slot += SLOTS_PER_YEAR_U64;
+    env.svm.warp_to_slot(env.slot);
+    env.hold(1, &[lp.portfolio]);
+    if bob {
+        let b = env.new_bond_holder();
+        env.bond_deposit(&b, lp.portfolio, 1_200 * U, 1).expect("108 bob 1,200 USDC");
+        l.bond_in += 1_200 * U as u128;
+        bf_cap(&env, &mut l, "B bob 108");
+    }
+    bf_row(&format!("B bob={bob} entry"), &env);
+    let t = env.new_trader(20_000 * U);
+    for _ in 0..3 {
+        env.hold(1, &[lp.portfolio]);
+        fat_leg(&mut env, &t, &lp);
+        env.crank_fees_bond(lp.portfolio).expect("78 fat");
+    }
+    bf_row(&format!("B bob={bob} R paid"), &env);
+    let t0 = env.tranche();
+    assert_eq!(t0.coupon_arrears_atoms, 0, "precondition: fee legs paid R to 0");
+    env.slot += SLOTS_PER_YEAR_U64;
+    env.svm.warp_to_slot(env.slot);
+    env.hold(1, &[lp.portfolio]);
+    dust_trade(&mut env, &t, &lp);
+    env.crank_fees_bond(lp.portfolio).expect("78 year 2");
+    bf_row(&format!("B bob={bob} year 2"), &env);
+    let t1 = env.tranche();
+    bf_assert_bond_conserved(&env, &l, "B year 2");
+    let acc = t1.c_b_atoms - t0.c_b_atoms;
+    eprintln!("BF B bob={bob}: K_R0={} U_R0={} year2_accrued={acc}", t0.c_b_atoms, t0.coupon_unfunded_atoms);
+    (t0.c_b_atoms, t0.coupon_unfunded_atoms, acc, std::mem::take(&mut l.cap_violations))
+}
+
+/// REGRESSION (math C-1 Case B, pinned as FIXED): an ordinary deposit while `R > 0` leaves no meter
+/// once fee legs pay `R` to 0 (`U == 0`), and the quiet year 2 accrues at the same rate as the
+/// no-Bob control (one full year of coupon on `K`).
+#[test]
+fn bondfix_case_b_meter_clears_with_receivable_year2_rate_matches_control() {
+    let (kc, uc, ac, vc) = bf_case_b(false);
+    let (kb, ub, ab, vb) = bf_case_b(true);
+    assert_eq!(uc, 0, "control: U at R == 0");
+    assert_eq!(ub, 0, "Case B: U must be 0 once R is 0 (stranded meter)");
+    // year 2 = one full year of coupon on K (cap = coupon_due(K, 20%, 1y) with U == 0), both worlds
+    for (k, a, who) in [(kc, ac, "control"), (kb, ab, "bob")] {
+        let full = bond_v20::coupon_due(k, 2_000, SLOTS_PER_YEAR_U64).unwrap();
+        assert!(a + 1 >= full && a <= full + 1, "{who}: year-2 accrual {a} != 1y coupon on K={k} ({full})");
+    }
+    // same rate: |ab/kb - ac/kc| <= 1 atom on each claim
+    let (x, y) = (ab * kc, ac * kb);
+    assert!(x.abs_diff(y) <= kb + kc, "year-2 rate with Bob {ab}/{kb} != control {ac}/{kc}");
+    bf_assert_no_cap_violation(&vc);
+    bf_assert_no_cap_violation(&vb);
+}
+
+/// Mint split as tag 108 prices it on a whole tranche: `(minted, loss)` for `amount` at `(B, K)`.
+fn bf_mint_loss(amount: u128, b: u128, k: u128) -> (u128, u128) {
+    let m = amount * b / k;
+    let v = m * k / b;
+    (m, amount.saturating_sub(v))
+}
+
+/// The guard's bound: at most 1 bp of the amount + 1 atom lost to the share floor.
+fn bf_mint_ok(amount: u128, b: u128, k: u128) -> bool {
+    let (m, loss) = bf_mint_loss(amount, b, k);
+    m > 0 && loss <= amount / 10_000 + 1
+}
+
+/// Largest minted-1 amount the guard admits at `(B, K)` (the strongest admissible inflation step).
+fn bf_best_one_share(b: u128, k: u128) -> Option<u64> {
+    let v = k / b;
+    let mut a = v + 1;
+    loop {
+        let a2 = v + 1 + a / 10_000;
+        if a2 == a {
+            break;
+        }
+        a = a2;
+    }
+    while a > 0 {
+        let (m, _) = bf_mint_loss(a, b, k);
+        if m == 1 && bf_mint_ok(a, b, k) {
+            return Some(a as u64);
+        }
+        a -= 1;
+    }
+    None
+}
+
+/// cover C-2B seed: attacker 100 USDC into the empty tranche, redeem all-but-1 share after one
+/// cooldown -> `B = 1, K = 2`.
+fn bf_c2b_seed() -> (Env, Lp, BondHolder, BfLedger, u128, u128) {
+    let (mut env, lp, _d, attacker) = bond_world(Params { fee_bps: 100, ..Params::default() }, 100_000, 20_000, 0, 800);
+    let mut l = BfLedger::default();
+    let dep0 = 100 * U;
+    env.bond_deposit(&attacker, lp.portfolio, dep0, 1).expect("attacker 100 USDC");
+    l.bond_in += dep0 as u128;
+    env.bond_request(&attacker, (dep0 - 1) as u128).expect("109 B-1");
+    env.slot += COOLDOWN as u64;
+    env.svm.warp_to_slot(env.slot);
+    env.hold(1, &[lp.portfolio]);
+    let got = env.bond_execute(&attacker, lp.portfolio, 1).expect("110 B-1") as u128;
+    l.bond_out += got;
+    let t = env.tranche();
+    assert_eq!((t.b_shares_total, t.c_b_atoms), (1, 2));
+    bf_cap(&env, &mut l, "C2B seed");
+    (env, lp, attacker, l, dep0 as u128, got)
+}
+
+/// REGRESSION (cover C-2B): at `B = 2, K = 5` a minted-1 self-deposit of 4 atoms loses 2 atoms
+/// (> 1 bp + 1) to the floor and is refused with BondSlippage (124), leaving the tranche
+/// unchanged; the boundary deposit losing exactly 1 atom and a whole-share deposit pass.
+#[test]
+fn bondfix_c2b_lossy_minted_one_self_deposit_refused() {
+    let (mut env, lp, attacker, mut l, _ai, _ao) = bf_c2b_seed();
+    // K=2, B=1: 3 atoms mint 1 share worth 2 (loss 1 = the 1-atom allowance): admitted
+    assert!(bf_mint_ok(3, 1, 2));
+    env.bond_deposit(&attacker, lp.portfolio, 3, 1).expect("108 3 atoms (loss 1 atom) admitted");
+    l.bond_in += 3;
+    let t = env.tranche();
+    assert_eq!((t.b_shares_total, t.c_b_atoms), (2, 5));
+    bf_cap(&env, &mut l, "C2B 3 atoms");
+    // K=5, B=2: greedy (2K-1)/B = 4 atoms mints 1 share worth 2 (loss 2): refused
+    let amt = (2 * t.c_b_atoms - 1) / t.b_shares_total;
+    assert_eq!(amt, 4);
+    assert_eq!(bf_mint_loss(amt, 2, 5), (1, 2));
+    let r = env.bond_deposit(&attacker, lp.portfolio, amt as u64, 1);
+    err_has(&r, PercolatorError::BondSlippage);
+    let t2 = env.tranche();
+    assert_eq!((t2.b_shares_total, t2.c_b_atoms, t2.coupon_unfunded_atoms), (t.b_shares_total, t.c_b_atoms, t.coupon_unfunded_atoms));
+    // whole-share deposit at the same pool (5 atoms -> 2 shares worth 5): admitted
+    let v = env.new_bond_holder();
+    env.bond_deposit(&v, lp.portfolio, 5, 2).expect("108 whole-share 5 atoms");
+    l.bond_in += 5;
+    assert_eq!(env.bond_pos(&v).shares, 2);
+    let t3 = env.tranche();
+    assert_eq!((t3.b_shares_total, t3.c_b_atoms), (4, 10));
+    bf_cap(&env, &mut l, "C2B whole-share");
+    bf_assert_bond_conserved(&env, &l, "C2B lossy refused");
+    bf_assert_no_cap_violation(&l.cap_violations);
+}
+
+/// REGRESSION (cover C-2B): the 6-round x 40 minted-1 inflation. Every greedy step the guard's
+/// bound rejects must be refused (BondSlippage); the attacker then uses the best admissible
+/// step. K/B must stay within a few atoms (~+1 per round, vs 85,766,122 on the base build);
+/// the 2K-1 victim with min_shares = 1 is refused; a whole-share victim pays par and exits whole;
+/// the attacker extracts no more than its coupon.
+#[test]
+fn bondfix_c2b_share_inflation_bounded_and_victim_protected() {
+    let (mut env, lp, attacker, mut l, mut att_in, mut att_out) = bf_c2b_seed();
+    let mut refused = 0u32;
+    for rnd in 1..=6 {
+        for _ in 0..40 {
+            let tr = env.tranche();
+            let (b, k) = (tr.b_shares_total, tr.c_b_atoms);
+            let greedy = (2 * k - 1) / b;
+            let (gm, _) = bf_mint_loss(greedy, b, k);
+            let r = env.bond_deposit(&attacker, lp.portfolio, greedy as u64, 1);
+            let (amt, minted) = if bf_mint_ok(greedy, b, k) {
+                r.expect("admissible greedy step");
+                (greedy, gm)
+            } else {
+                err_has(&r, PercolatorError::BondSlippage);
+                refused += 1;
+                let t2 = env.tranche();
+                assert_eq!((t2.b_shares_total, t2.c_b_atoms), (b, k), "refused deposit changed the tranche");
+                let a = bf_best_one_share(b, k).expect("an admissible minted-1 step exists") as u128;
+                env.bond_deposit(&attacker, lp.portfolio, a as u64, 1).expect("best admissible step");
+                (a, 1)
+            };
+            l.bond_in += amt;
+            att_in += amt;
+            assert_eq!(env.tranche().b_shares_total, b + minted);
+            bf_cap(&env, &mut l, "C2B inflate 108");
+        }
+        let b_now = env.tranche().b_shares_total;
+        env.bond_request(&attacker, b_now - 1).expect("109 collapse");
+        env.slot += COOLDOWN as u64;
+        env.svm.warp_to_slot(env.slot);
+        env.hold(1, &[lp.portfolio]);
+        let got = env.bond_execute(&attacker, lp.portfolio, 1).expect("110 collapse") as u128;
+        l.bond_out += got;
+        att_out += got;
+        bf_cap(&env, &mut l, "C2B collapse 110");
+        bf_row(&format!("C2B round {rnd}"), &env);
+    }
+    let tr = env.tranche();
+    assert_eq!(tr.b_shares_total, 1);
+    let p = tr.c_b_atoms;
+    eprintln!("BF C2B: K/B after 6 rounds = {p} (base build: 85,766,122), refused greedy steps = {refused}");
+    assert!(refused > 0, "the guard never refused a lossy minted-1 step");
+    assert!(p <= 2 + 6 + 2, "share price inflated to {p} atoms (seed 2, ~+1 per round allowed)");
+    bf_assert_bond_conserved(&env, &l, "C2B after inflation");
+    // victim: 2K-1 with the live min_shares = floor(amount * B / K) = 1 loses K-1 >= 2 atoms
+    assert!(p >= 3, "precondition: a 2K-1 deposit loses more than 1 atom at K/B = {p}");
+    let victim = env.new_bond_holder();
+    let vdep = 2 * p - 1;
+    let live_min = vdep * tr.b_shares_total / tr.c_b_atoms;
+    assert_eq!(live_min, 1);
+    err_has(&env.bond_deposit(&victim, lp.portfolio, vdep as u64, live_min), PercolatorError::BondSlippage);
+    // whole-share deposit at the same pool: 2K -> 2 shares worth 2K
+    let v2 = env.new_bond_holder();
+    env.bond_deposit(&v2, lp.portfolio, (2 * p) as u64, 2).expect("whole-share deposit");
+    l.bond_in += 2 * p;
+    assert_eq!(env.bond_pos(&v2).shares, 2);
+    let t2 = env.tranche();
+    assert!(2 * t2.c_b_atoms / t2.b_shares_total >= 2 * p, "whole-share deposit lost value");
+    bf_cap(&env, &mut l, "C2B whole-share 108");
+    bf_assert_bond_conserved(&env, &l, "C2B whole-share");
+    // both exit in full: the victim gets its deposit back, the attacker no more than its coupon
+    env.bond_request(&v2, 2).expect("109 v2");
+    env.bond_request(&attacker, 1).expect("109 attacker last share");
+    env.wait_cooldown(&[lp.portfolio]);
+    let vpay = env.bond_execute(&v2, lp.portfolio, 0).expect("110 v2") as u128;
+    l.bond_out += vpay;
+    assert!(vpay >= 2 * p, "whole-share victim exit {vpay} < deposit {}", 2 * p);
+    let got = env.bond_execute(&attacker, lp.portfolio, 0).expect("110 attacker last") as u128;
+    l.bond_out += got;
+    att_out += got;
+    assert_eq!(env.tranche().b_shares_total, 0);
+    bf_assert_bond_conserved(&env, &l, "C2B all exited");
+    let net = att_out as i128 - att_in as i128;
+    let bound = bond_v20::coupon_due(100 * U as u128, 800, COOLDOWN as u64 + 2).unwrap() + 2;
+    eprintln!("BF C2B: attacker net {net} (coupon bound {bound}), victim payout {vpay}");
+    assert!(net <= bound as i128, "attacker net {net} > its coupon bound {bound}");
+    bf_assert_no_cap_violation(&l.cap_violations);
+}
+
+/// CONTROL (math C-1 reviewer `rv_ctrl_case_a_no_dust_step_accrues`, same flow): no dust step.
+/// The honest numbers are pinned and must be identical on the base and the fixed build.
+#[test]
+fn bondfix_ctrl_rv_case_a_no_dust_step_accrues() {
+    let (mut env, lp, _d, _attacker) = bond_world(Params { fee_bps: 100, ..Params::default() }, 10_000, 3_000, 1, 2_000);
+    env.wait_cooldown(&[lp.portfolio]);
+    let honest = env.new_bond_holder();
+    env.bond_deposit(&honest, lp.portfolio, 2_000 * U, 1).expect("108 honest");
+    let tr_entry = env.tranche();
+    let honest_sh = env.bond_pos(&honest).shares;
+    let t = env.new_trader(20_000 * U);
+    env.hold(1, &[lp.portfolio]);
+    fat_leg(&mut env, &t, &lp);
+    env.crank_fees_bond(lp.portfolio).expect("78");
+    for _ in 0..4 {
+        env.slot += SLOTS_PER_YEAR_U64 / 4;
+        env.svm.warp_to_slot(env.slot);
+        env.hold(1, &[lp.portfolio]);
+        fat_leg(&mut env, &t, &lp);
+        env.crank_fees_bond(lp.portfolio).expect("78 quarterly");
+    }
+    let tr_end = env.tranche();
+    let honest_val = tr_end.c_b_atoms * honest_sh / tr_end.b_shares_total;
+    eprintln!(
+        "BF CTRL-A: entryK={} endK={} B={} honest_sh={} honest_val={} R={} U={} paid={}",
+        tr_entry.c_b_atoms, tr_end.c_b_atoms, tr_end.b_shares_total, honest_sh, honest_val,
+        tr_end.coupon_arrears_atoms, tr_end.coupon_unfunded_atoms, tr_end.coupon_paid_total_atoms
+    );
+    assert!(tr_end.c_b_atoms > tr_entry.c_b_atoms + 300 * U as u128, "control must accrue ~20%/yr");
+    // pinned from the base build (7e9c1b65); the fix must not move them. U is not pinned: the
+    // incumbent's 22-atom ratio labels the honest deposit with 44,000 atoms of meter that the base
+    // build strands after R reaches 0 (U ends 316,072,035 there, 316,028,035 on the fix, = R); it
+    // never binds here, so K and every holder's value are unchanged.
+    assert_eq!(
+        (tr_entry.c_b_atoms, tr_end.c_b_atoms, tr_end.b_shares_total, honest_sh, honest_val),
+        (2_001_000_022, 2_432_228_062, 2_000_956_000, 1_999_956_000, 2_431_012_528)
+    );
+    assert_eq!((tr_end.coupon_arrears_atoms, tr_end.coupon_paid_total_atoms), (316_028_035, 115_200_027));
+    env.assert_conserved("ctrl A");
+}
+
+/// CONTROL (cover C-2 reviewer `repro_c2a_control_no_attacker_whale_accrues`, same flow): the
+/// whale alone accrues 8% over a year; pinned, identical on the base and the fixed build.
+#[test]
+fn bondfix_ctrl_cover_c2a_no_attacker_whale_accrues() {
+    let (mut env, lp, _d, _h) = bond_world(Params { fee_bps: 100, ..Params::default() }, 100_000, 20_000, 0, 800);
+    let whale = env.new_bond_holder();
+    env.bond_deposit(&whale, lp.portfolio, 10_000 * U, 1).expect("whale");
+    let trader = env.new_trader(50_000 * U);
+    for _ in 0..4 {
+        env.trade(&trader, &lp, 500 * UQ).expect("o");
+        env.trade(&trader, &lp, -500 * UQ).expect("c");
+    }
+    env.slot += bond_v20::SLOTS_PER_YEAR as u64;
+    env.svm.warp_to_slot(env.slot);
+    env.hold(1, &[lp.portfolio]);
+    let k0 = env.tranche().c_b_atoms;
+    env.crank_fees_bond(lp.portfolio).expect("78");
+    let t = env.tranche();
+    eprintln!(
+        "BF CTRL-C2A: K_before={} K_after={} accrued={} U={} R={} paid={}",
+        k0, t.c_b_atoms, t.c_b_atoms - k0, t.coupon_unfunded_atoms, t.coupon_arrears_atoms, t.coupon_paid_total_atoms
+    );
+    assert!(t.c_b_atoms > k0 + 700_000_000, "control: honest whale must accrue ~8%/yr");
+    // pinned from the base build (7e9c1b65); identical on the fix
+    assert_eq!(
+        (k0, t.c_b_atoms, t.coupon_unfunded_atoms, t.coupon_arrears_atoms, t.coupon_paid_total_atoms),
+        (10_000_000_000, 10_800_000_000, 790_400_000, 790_400_000, 9_600_000)
+    );
+    env.assert_conserved("ctrl C2A");
+}
