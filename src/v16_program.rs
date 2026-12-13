@@ -29921,6 +29921,22 @@ pub mod processor {
             {
                 return Err(PercolatorError::EngineLockActive.into());
             }
+            // C-3 (gaudit-1213 cover-C-3): a growth market stores the collateral decimals once, at
+            // InitMarket (`collateral_decimals_p1`, byte 46), and every decimals-scaled gate reads
+            // that byte: the D1 creator-stake floor, the R2-L2 depth tiers, the WSOL spot gate and
+            // (through the InitMarket floor) `band_min_leg_notional`; the LP share mint also took
+            // its decimals from the old mint. None of them is recomputed here, so a mint with other
+            // decimals would leave every one of them scaled to the OLD mint (0 -> 6 decimals: a
+            // $0.0005 creator stake, $0.50 "tier 3" depth). Refuse it. Equality with the stored
+            // value also keeps the D-L1 bound (<= 12), which InitMarket enforced on the stored
+            // value. A market without a growth block stores no decimals and has no scaled gate.
+            if let Some(g) = asset_growth_view(&group, 0)? {
+                if primary_mint_state.decimals
+                    != growth_v19::collateral_decimals_of(g.collateral_decimals_p1)
+                {
+                    return Err(PercolatorError::InvalidMint.into());
+                }
+            }
             cfg
         };
 
