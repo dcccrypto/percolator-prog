@@ -1697,6 +1697,14 @@ impl Env {
             accounts.push(AccountMeta::new_readonly(a, false));
         }
         accounts.push(AccountMeta::new(claim, false));
+        // RC27-3: tag 123 op 1 carries the vault registry / vault-LP state / bond tranche PDAs.
+        for a in [
+            state::derive_lp_vault_registry(&self.pid, &self.market).0,
+            state::derive_vault_lp_state(&self.pid, &self.market).0,
+            state::derive_bond_tranche(&self.pid, &self.market).0,
+        ] {
+            accounts.push(AccountMeta::new_readonly(a, false));
+        }
         self.send(ProgInstruction::SetDepthSource { op: 1, asset_index: 0, market_id: 1 }, accounts, &[&admin])
     }
 
@@ -3124,4 +3132,156 @@ fn rc29_lt1_lapse_boundary_exactly_1500() {
         let r = c.s.env.trade_with_tail(&t, &lp, -(q / 2), &proof);
         expect_fills(&c.s.env, &r, &t, q, -(q / 2), "+1,501 slots after the last push: wait lapsed");
     }
+}
+
+// =====================================================================================================
+// RC27-3 (Khubair 13 Dec 2026: exclude the shared Earn vault on long-tail markets, S8). On a DEX-pinned
+// asset the LP vault takes no outside money: tags 75 / 112 mint shares only to the vault's sole holder
+// (the bound vault LP's junior owner, holding every share above the 1,000 dead-share floor), anyone
+// else gets LpVaultPaused (32); tag 108 (bonds) is refused; tag 123 refuses to pin an asset whose vault
+// already holds outside money (DepthSourceInvalid, 129). Exits are never gated.
+// =====================================================================================================
+impl Env {
+    /// A Depositor whose signer is `kp` (e.g. the admin, who is the bound vault LP's junior owner here).
+    fn depositor_for(&mut self, kp: &Keypair) -> Depositor {
+        let kp = kp.insecure_clone();
+        let source = self.token_account(self.mint, kp.pubkey(), 1_000_000_000_000);
+        let lp_ata = self.token_account(self.lp_mint, kp.pubkey(), 0);
+        let dest = self.token_account(self.mint, kp.pubkey(), 0);
+        let (redemption, _) = derive_lp_redemption(&self.pid, &self.registry, &kp.pubkey());
+        Depositor { kp, source, lp_ata, dest, redemption }
+    }
+
+    /// tag 123 op 1 exactly as `pin`, plus `extra` accounts at the end (the holder proof).
+    fn pin_with(&mut self, p: &Pool, extra: &[Pubkey]) -> Result<(), String> {
+        let admin = self.admin.insecure_clone();
+        let program_data =
+            Pubkey::find_program_address(&[self.pid.as_ref()], &solana_sdk::bpf_loader_upgradeable::ID).0;
+        let claim = state::derive_pool_claim(&self.pid, &p.pool.to_bytes()).0;
+        let mut accounts = vec![
+            AccountMeta::new(admin.pubkey(), true),
+            AccountMeta::new_readonly(program_data, false),
+            AccountMeta::new(self.market, false),
+            AccountMeta::new(self.pda(), false),
+            AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
+        ];
+        for a in [p.pool, p.base_vault, p.quote_vault, p.base_mint, p.quote_mint] {
+            accounts.push(AccountMeta::new_readonly(a, false));
+        }
+        accounts.push(AccountMeta::new(claim, false));
+        for a in [
+            state::derive_lp_vault_registry(&self.pid, &self.market).0,
+            state::derive_vault_lp_state(&self.pid, &self.market).0,
+            state::derive_bond_tranche(&self.pid, &self.market).0,
+        ] {
+            accounts.push(AccountMeta::new_readonly(a, false));
+        }
+        for a in extra {
+            accounts.push(AccountMeta::new_readonly(*a, false));
+        }
+        self.send(ProgInstruction::SetDepthSource { op: 1, asset_index: 0, market_id: 1 }, accounts, &[&admin])
+    }
+
+    fn junior_owner(&self) -> Pubkey {
+        Pubkey::new_from_array(self.vlp().junior_owner)
+    }
+}
+
+const EARN: u64 = 1_000_000_000; // $1,000
+
+/// RC27-3: on a pinned (long-tail) market an outsider cannot put Earn money into the bound vault, neither
+/// as the first depositor of the empty vault nor next to the seeder; the seeder (junior owner) can seed,
+/// top up and exit. RED on the pre-fix .so: the outsider's deposit fills (the shared vault S8 needs).
+#[test]
+fn rc27_3_pinned_vault_refuses_outside_earn_deposit() {
+    println!("RC27-3 .so under test: {}", program_path().display());
+    let mut c = pinned("rc27-3-out");
+    let lp = Some(c.lp.portfolio);
+    let admin = c.s.env.admin.insecure_clone();
+    assert_eq!(c.s.env.junior_owner(), admin.pubkey(), "setup: the admin bound the vault LP (junior owner)");
+    let outsider = c.s.env.new_depositor();
+    let seeder = c.s.env.depositor_for(&admin);
+    assert_eq!(c.s.env.registry_state().total_lp_shares_outstanding, 0, "setup: empty vault");
+    let r = c.s.env.earn_deposit(&outsider, EARN, lp);
+    err_has(&r, PercolatorError::LpVaultPaused);
+    assert_eq!(c.s.env.lp_shares(&outsider), 0, "outsider: no shares");
+    c.s.env.earn_deposit(&seeder, EARN, lp).expect("seeder (junior owner) seeds the pinned vault");
+    let seeded = c.s.env.lp_shares(&seeder);
+    assert!(seeded > 0);
+    let r = c.s.env.earn_deposit(&outsider, EARN, lp);
+    err_has(&r, PercolatorError::LpVaultPaused);
+    assert_eq!(c.s.env.lp_shares(&outsider), 0, "outsider: still no shares");
+    c.s.env.earn_deposit(&seeder, EARN, lp).expect("the sole holder tops up");
+    assert!(c.s.env.lp_shares(&seeder) > seeded);
+    // exits are never gated
+    let all = c.s.env.lp_shares(&seeder);
+    c.s.env.earn_request(&seeder, all);
+    let paid = c.s.env.earn_execute(&seeder, lp).expect("the sole holder redeems");
+    assert!(paid > 0, "redemption paid");
+}
+
+/// RC27-3 controls: an UNPINNED market's vault still takes several depositors (unchanged), and pinning
+/// it while an outsider holds Earn shares is refused (129); once the outsider has redeemed, the pin needs
+/// the seeder's LP token account as the sole-holder proof and then lands. RED on the pre-fix .so: the
+/// pin of the shared vault lands.
+#[test]
+fn rc27_3_pin_refused_while_vault_is_shared() {
+    println!("RC27-3 .so under test: {}", program_path().display());
+    let mut s = scn(Kind::RaydiumColl, 1, false, "rc27-3-pin");
+    let lp = Some(s.lp.portfolio);
+    let admin = s.env.admin.insecure_clone();
+    let outsider = s.env.new_depositor();
+    let seeder = s.env.depositor_for(&admin);
+    s.env.earn_deposit(&seeder, EARN, lp).expect("unpinned: seeder deposits");
+    s.env.earn_deposit(&outsider, EARN, lp).expect("unpinned: an outsider deposits too (unchanged)");
+    s.env.poke_pin_fee_floor();
+    let p = s.pool;
+    let (seeder_ata, outsider_ata) = (seeder.lp_ata, outsider.lp_ata);
+    for proof in [vec![], vec![seeder_ata], vec![outsider_ata], vec![seeder_ata, outsider_ata]] {
+        let r = s.env.pin_with(&p, &proof);
+        err_has(&r, PercolatorError::DepthSourceInvalid);
+        assert!(s.env.record().map_or(true, |r| !r.is_active()), "no pin while the vault is shared");
+    }
+    let o = s.env.lp_shares(&outsider);
+    s.env.earn_request(&outsider, o);
+    s.env.earn_execute(&outsider, lp).expect("the outsider leaves (exits are never gated)");
+    assert_eq!(s.env.lp_shares(&outsider), 0);
+    s.env.next_slot();
+    let r = s.env.pin_with(&p, &[]);
+    err_has(&r, PercolatorError::DepthSourceInvalid);
+    s.env.next_slot();
+    s.env.pin_with(&p, &[seeder_ata]).expect("sole holder proven: the pin lands");
+    assert!(s.env.record().unwrap().is_active());
+}
+
+impl Env {
+    /// Tag 112 RescueDeposit (tranche 0) by `d`, bound tail [11] vault_lp_state, [12] vault LP.
+    fn rescue_deposit(&mut self, d: &Depositor, amount: u64, lp: Pubkey) -> Result<(), String> {
+        let mut accts = self.deposit_accounts(d, Some(lp));
+        accts.truncate(13);
+        let kp = d.kp.insecure_clone();
+        self.send(ProgInstruction::RescueDeposit { tranche: 0, amount, min_shares: 1 }, accts, &[&kp])
+    }
+}
+
+/// RC27-3, tag 112: on a pinned asset's vault the rescue (it mints shares too) is refused to anyone but
+/// the sole holder with LpVaultPaused (32), before any other rescue check. The seeder's own rescue passes
+/// the RC27-3 gate and meets the existing "not impaired" refusal (RescueRefused). RED on the pre-fix .so:
+/// the outsider gets RescueRefused, not 32 (the gate is absent). Scope: the vault here is not impaired,
+/// so this pins the gate's predicate and order, not an end-to-end impaired rescue.
+#[test]
+fn rc27_3_pinned_vault_rescue_gated() {
+    println!("RC27-3 .so under test: {}", program_path().display());
+    let mut c = pinned("rc27-3-rescue");
+    let lp = c.lp.portfolio;
+    let admin = c.s.env.admin.insecure_clone();
+    let seeder = c.s.env.depositor_for(&admin);
+    c.s.env.earn_deposit(&seeder, EARN, Some(lp)).expect("seeder seeds the pinned vault");
+    let outsider = c.s.env.new_depositor();
+    let r = c.s.env.rescue_deposit(&outsider, EARN, lp);
+    println!("RC27-3 rescue outsider -> {r:?}");
+    err_has(&r, PercolatorError::LpVaultPaused);
+    let r = c.s.env.rescue_deposit(&seeder, EARN, lp);
+    println!("RC27-3 rescue seeder -> {r:?}");
+    err_has(&r, PercolatorError::RescueRefused);
 }

@@ -1689,6 +1689,14 @@ impl Env {
             accounts.push(AccountMeta::new_readonly(a, false));
         }
         accounts.push(AccountMeta::new(claim, false));
+        // RC27-3: tag 123 op 1 carries the vault registry / vault-LP state / bond tranche PDAs.
+        for a in [
+            state::derive_lp_vault_registry(&self.pid, &self.market).0,
+            state::derive_vault_lp_state(&self.pid, &self.market).0,
+            state::derive_bond_tranche(&self.pid, &self.market).0,
+        ] {
+            accounts.push(AccountMeta::new_readonly(a, false));
+        }
         self.send(ProgInstruction::SetDepthSource { op: 1, asset_index: 0, market_id: 1 }, accounts, &[&admin])
     }
 

@@ -34908,7 +34908,15 @@ pub mod processor {
         let (vault_authority, _) = derive_vault_authority(program_id, market_ai.key);
         let source_balance = verify_user_token_account(source_token, depositor.key, &mint)?;
         verify_vault_token_account(vault_token, &vault_authority, &mint)?;
-        verify_user_token_account(depositor_lp_ata, depositor.key, mint_ai.key)?;
+        let depositor_lp_balance = verify_user_token_account(depositor_lp_ata, depositor.key, mint_ai.key)?;
+        // RC27-3: a DEX-pinned asset's vault takes no outside money.
+        reject_pinned_vault_outside_money(
+            market_ai,
+            &registry,
+            bound_tail.as_ref().map(|t| t.2.junior_owner),
+            depositor.key,
+            depositor_lp_balance,
+        )?;
         let amount_u64 = amount_to_u64(amount)?;
         require_token_balance(source_balance, amount_u64)?;
 
@@ -43943,6 +43951,8 @@ pub mod processor {
                 return Err(PercolatorError::DepthSourceInvalid.into());
             }
         }
+        // RC27-3: no pin of an asset whose vault already holds outside money.
+        reject_pin_of_vault_with_outside_money(program_id, accounts, market_ai, asset_index)?;
         let collateral_mint = depth_source_market_collateral(market_ai, asset_index, market_id)?;
         let rec = depth_source_build_pin(
             accounts,
@@ -44883,7 +44893,15 @@ pub mod processor {
         let (vault_authority, _) = derive_vault_authority(program_id, market_ai.key);
         let source_balance = verify_user_token_account(source_token, rescuer.key, &mint)?;
         verify_vault_token_account(vault_token, &vault_authority, &mint)?;
-        verify_user_token_account(rescuer_lp_ata, rescuer.key, mint_ai.key)?;
+        let rescuer_lp_balance = verify_user_token_account(rescuer_lp_ata, rescuer.key, mint_ai.key)?;
+        // RC27-3: a DEX-pinned asset's vault takes no outside money (the rescue mints shares too).
+        reject_pinned_vault_outside_money(
+            market_ai,
+            &registry,
+            bound_tail.as_ref().map(|t| t.2.junior_owner),
+            rescuer.key,
+            rescuer_lp_balance,
+        )?;
         require_token_balance(source_balance, amount_u64)?;
         let (ledger_pda, ledger_bump) =
             state::derive_lp_backing_ledger(program_id, market_ai.key, registry.domain);
@@ -46649,6 +46667,8 @@ pub mod processor {
             return Err(PercolatorError::LpVaultZeroAmount.into());
         }
         let (registry, registry_pda, mut st, mut t) = load_bond_vault_accounts(program_id, accounts)?;
+        // RC27-3: bonds are outside money in the vault LP; none on a DEX-pinned asset.
+        reject_pinned_asset_bond_deposit(market_ai, st.asset_index as usize)?;
         let (cfg, mode, max_market_slots, _) =
             state::read_market_config_mode_and_capacity(&market_ai.try_borrow_data()?)?;
         if mode != MarketModeV16::Live {
@@ -53171,6 +53191,152 @@ pub mod processor {
             }
         }
         Ok(false)
+    }
+
+    /// RC27-3 (Khubair 13 Dec 2026: exclude the shared-vault configuration on long-tail markets).
+    /// Whether asset `asset_index` has its depth pinned to a DEX pool (tag 123, `DEPTH_DEX_PINNED`;
+    /// spot gate `Required` or `Closed`). The market must be writable (every caller's is).
+    #[inline(never)]
+    fn asset_depth_dex_pinned(market_ai: &AccountInfo<'_>, asset_index: usize) -> Result<bool, ProgramError> {
+        let mut data = market_ai.try_borrow_mut_data()?;
+        let (_cfg, group) = state::market_view_mut(&mut data)?;
+        if asset_index >= group.markets.len() {
+            return Ok(false);
+        }
+        Ok(match asset_growth_view(&group, asset_index)? {
+            Some(g) => growth_v19::depth_dex_pinned(g.depth_source),
+            None => false,
+        })
+    }
+
+    /// RC27-3: whether `holder` (owner of a token account with `holder_lp_balance` LP shares) is the
+    /// vault's only possible holder: it holds every share above the dead-share floor and, on a bound
+    /// vault, it is the vault LP's junior owner (the seeding LP, the stayer of last resort).
+    fn vault_sole_holder_ok(
+        registry: &state::LpVaultRegistryV16,
+        junior_owner: Option<[u8; 32]>,
+        holder: &[u8; 32],
+        holder_lp_balance: u64,
+    ) -> bool {
+        let above_floor = registry
+            .total_lp_shares_outstanding
+            .saturating_sub(crate::constants::LP_VAULT_MINIMUM_LIQUIDITY);
+        junior_owner.map_or(true, |j| j == *holder) && holder_lp_balance as u128 >= above_floor
+    }
+
+    /// RC27-3 (S8, shared Earn vault on a volatile pinned token; the tag-79 pause is unreachable
+    /// once StakeInitPool moves marketauth to the stake pool PDA). On a DEX-pinned asset the LP vault
+    /// is closed to outside money: tags 75 / 112 mint shares only to the vault's sole holder
+    /// (`vault_sole_holder_ok`: the bound vault LP's junior owner, holding every outstanding share
+    /// above the floor; the first deposit of an empty vault included). Anyone else gets
+    /// `LpVaultPaused` (32), what a tag-79 pause after seeding gave. Exits (76 / 77 / 81) are never
+    /// gated. Unpinned assets: unchanged.
+    #[inline(never)]
+    fn reject_pinned_vault_outside_money(
+        market_ai: &AccountInfo<'_>,
+        registry: &state::LpVaultRegistryV16,
+        junior_owner: Option<[u8; 32]>,
+        holder: &Pubkey,
+        holder_lp_balance: u64,
+    ) -> ProgramResult {
+        if !asset_depth_dex_pinned(market_ai, registry.domain as usize / 2)? {
+            return Ok(());
+        }
+        if vault_sole_holder_ok(registry, junior_owner, &holder.to_bytes(), holder_lp_balance) {
+            return Ok(());
+        }
+        solana_program::log::sol_log(&alloc::format!(
+            "rc27_3_pinned_vault_closed outstanding={} holder_shares={} junior={}",
+            registry.total_lp_shares_outstanding,
+            holder_lp_balance,
+            junior_owner.map_or(true, |j| j == holder.to_bytes())
+        ));
+        Err(PercolatorError::LpVaultPaused.into())
+    }
+
+    /// RC27-3: bond deposits (tag 108) are outside money in the vault LP's capital; refused
+    /// (`LpVaultPaused`, 32) on a DEX-pinned asset.
+    #[inline(never)]
+    fn reject_pinned_asset_bond_deposit(market_ai: &AccountInfo<'_>, asset_index: usize) -> ProgramResult {
+        if asset_depth_dex_pinned(market_ai, asset_index)? {
+            solana_program::log::sol_log("rc27_3_pinned_vault_closed bond");
+            return Err(PercolatorError::LpVaultPaused.into());
+        }
+        Ok(())
+    }
+
+    /// RC27-3, pin side: tag 123 op 1 must carry, anywhere after `[10]`, the market's LP-vault
+    /// registry PDA (it may be uninitialised: no vault). If that vault serves `asset_index` it must
+    /// hold no outside money yet: Earn shares above the floor only in ONE classic-SPL token account
+    /// of the LP mint (passed in the same tail) owned by the vault's sole holder
+    /// (`vault_sole_holder_ok`), and, on a bound vault (`[vault_lp_state]` PDA in the tail), no bond
+    /// shares (`[bond_tranche]` PDA in the tail, may be uninitialised). Otherwise
+    /// `DepthSourceInvalid`.
+    #[inline(never)]
+    fn reject_pin_of_vault_with_outside_money(
+        program_id: &Pubkey,
+        accounts: &[AccountInfo<'_>],
+        market_ai: &AccountInfo<'_>,
+        asset_index: u16,
+    ) -> ProgramResult {
+        let tail = accounts.get(11..).unwrap_or(&[]);
+        let find = |k: &Pubkey| tail.iter().find(|a| a.key == k);
+        let refuse = |why: &str| -> ProgramResult {
+            solana_program::log::sol_log(&alloc::format!("rc27_3_pin_refused {}", why));
+            Err(PercolatorError::DepthSourceInvalid.into())
+        };
+        let (registry_pda, _) = state::derive_lp_vault_registry(program_id, market_ai.key);
+        let Some(registry_ai) = find(&registry_pda) else {
+            return refuse("registry account missing");
+        };
+        if registry_ai.owner != program_id || registry_ai.data_is_empty() {
+            return Ok(());
+        }
+        let registry = state::read_lp_vault_registry(&registry_ai.try_borrow_data()?)?;
+        if registry.domain as usize / 2 != asset_index as usize {
+            return Ok(());
+        }
+        let junior_owner = if state::registry_vault_lp_bound(&registry)? {
+            let (vlp_pda, _) = state::derive_vault_lp_state(program_id, market_ai.key);
+            let Some(vlp_ai) = find(&vlp_pda) else {
+                return refuse("vault_lp_state account missing");
+            };
+            let st = load_vault_lp_state(program_id, vlp_ai, market_ai.key)?;
+            let (bt_pda, _) = state::derive_bond_tranche(program_id, market_ai.key);
+            let Some(bt_ai) = find(&bt_pda) else {
+                return refuse("bond_tranche account missing");
+            };
+            if bt_ai.owner == program_id && !bt_ai.data_is_empty() {
+                let bt = state::read_bond_tranche(&bt_ai.try_borrow_data()?)?;
+                if bt.b_shares_total != 0 {
+                    return refuse("bond shares outstanding");
+                }
+            }
+            Some(st.junior_owner)
+        } else {
+            None
+        };
+        let above_floor = registry
+            .total_lp_shares_outstanding
+            .saturating_sub(crate::constants::LP_VAULT_MINIMUM_LIQUIDITY);
+        if above_floor == 0 {
+            return Ok(());
+        }
+        let lp_mint = Pubkey::new_from_array(registry.lp_mint);
+        for a in tail {
+            if a.owner != &spl_token::ID {
+                continue;
+            }
+            if let Ok(tok) = unpack_token_account(a) {
+                if tok.mint == lp_mint
+                    && tok.state == spl_token::state::AccountState::Initialized
+                    && vault_sole_holder_ok(&registry, junior_owner, &tok.owner.to_bytes(), tok.amount)
+                {
+                    return Ok(());
+                }
+            }
+        }
+        refuse("vault has outside Earn shares")
     }
 
     /// Round 3 item 7 (design GAP-15): the graduation RATCHET alone (no rent routing, no rent
