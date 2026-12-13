@@ -22961,6 +22961,18 @@ pub mod processor {
             lp_position_sync,
             false,
         )?;
+        // math-C-7 (gaudit-1213): this route never offers the P2 fee-request channel
+        // (`accepts_fee_request` is false for every leg below), so a leg whose asset offers it on
+        // TradeCpi (ext mode V1 AND a non-zero protocol maximum: the same predicate) would fill
+        // here without the matcher's requested fee, charged to the taker and credited to the LP on
+        // TradeCpi: a taker avoids the LP's fee by choosing tag 67. Like the N-2 utilisation fee,
+        // it must go through TradeCpi. (Full parity would add a per-leg LP credit to the batch
+        // executor; refusing keeps the money path unchanged.)
+        if p1_pre.iter().any(|l| {
+            l.matcher_ext_mode == state::MATCHER_EXT_MODE_V1 && l.max_requested_fee_bps != 0
+        }) {
+            return Err(PercolatorError::GrowthUtilisationFeeRequiresTradeCpi.into());
+        }
         // F-10: behavioural parity with TradeCpi. When ANY leg's asset has the P2 call
         // extension on, every leg carries its 24-byte extension (a mode-0 leg gets the all-zero
         // version-0 block), so the matcher applies MARK_SLOT (stale-mark refusal of opening

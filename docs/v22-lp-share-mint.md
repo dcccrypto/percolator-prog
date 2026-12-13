@@ -297,6 +297,9 @@ at most `LP_SHARE_URI_MAX_LEN` bytes (const-asserted `<= 200`; 89 on devnet, 84 
 
 ## Residual
 
-`UpdateBaseUnitMints` can switch an EMPTY market (vault, `c_tot`, insurance all zero) to a
-collateral mint with different decimals. An LP vault created before such a switch keeps the
-old decimals on its share mint: a display mismatch only (raw accounting is unaffected).
+`UpdateBaseUnitMints` refuses (`InvalidMint`) a primary mint whose decimals differ from the
+decimals stored in a growth market's block at InitMarket (cover-C-3: the creator-stake floor, depth
+tiers, band floor and share mint all follow that value). A market with no growth block stores no
+decimals, so an EMPTY one (vault, `c_tot`, insurance all zero) can still switch to a mint with
+different decimals; an LP vault created before such a switch keeps the old decimals on its share
+mint: a display mismatch only (raw accounting is unaffected).
