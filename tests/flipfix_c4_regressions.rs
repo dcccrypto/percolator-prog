@@ -1190,6 +1190,33 @@ fn c4d_tag99_cap_ratchet_refused() {
 // =============================================================================================
 
 impl C4Env {
+    /// math-C-7 (#854): BatchTradeCpi refuses (99) a leg whose asset offers the P2 fee-request
+    /// channel, which the bind turns on. The batch-route tests turn it off first with tag 93
+    /// (upgrade authority), keeping every other stored limit, as tests/jobgate_open_gate.rs does.
+    fn set_fee_request_channel_off(&mut self) {
+        let stored =
+            state::read_asset_risk_limits(&self.env.svm.get_account(&self.env.market).unwrap().data, 0).unwrap();
+        let ua = self.upgrade.insecure_clone();
+        self.send(
+            ProgInstruction::SetAssetRiskLimits {
+                asset_index: 0,
+                exec_band_bps: stored.exec_band_bps,
+                lp_exposure_k_bps: stored.lp_exposure_k_bps,
+                lp_floor_atoms: stored.lp_floor_atoms,
+                side_oi_cap_q: stored.side_oi_cap_q,
+                matcher_ext_mode: stored.matcher_ext_mode,
+                max_requested_fee_bps: 0,
+            },
+            vec![
+                AccountMeta::new(ua.pubkey(), true),
+                AccountMeta::new_readonly(self.program_data, false),
+                AccountMeta::new(self.env.market, false),
+            ],
+            &[&ua],
+        )
+        .expect("tag 93: fee-request channel off");
+    }
+
     /// growth-v19 record version of asset 0 (0 == NON-growth asset).
     fn growth_version(&self) -> u8 {
         let data = self.env.svm.get_account(&self.env.market).unwrap().data;
@@ -1332,6 +1359,7 @@ fn r2_stepdown_taker_flip_refused() {
         assert_eq!(r.pos_q(bp), 0, "single TradeCpi clipped the taker flip to its close");
         assert_eq!(r.pos_q(r.lp), -q20, "LP only took the closing part");
     }
+    c.set_fee_request_channel_off(); // #854: tag 67 needs the P2 channel off
     stepdown_taker_flip_sequence(c, true);
 }
 
