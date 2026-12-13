@@ -28523,8 +28523,16 @@ pub mod processor {
     /// rolls back. Only the `marketauth` signer reaches here (`expect_live_authority` in the
     /// scan step), on a Resolved, terminal-empty market, so no one can close a PDA early; the
     /// rent goes to that signer (`admin_dest`), as the market's own rent does. A registry that
-    /// still carries shares or a bound vault LP is refused like tag 80 refuses it (defensive:
-    /// the dead-share-floor gate already blocks any funded vault before this point).
+    /// still carries shares above the dead-share floor is refused like tag 80 refuses it
+    /// (defensive: the dead-share-floor gate already blocks any funded vault before this point).
+    /// gaudit order-C-6: a BOUND registry (tag 94) is drained here too. Tag 80 refuses it because
+    /// the bound LP portfolio may still be live; here the handler has already proven Resolved,
+    /// `c_tot == 0` and `materialized_portfolio_count == 0` (so that portfolio is closed and holds
+    /// no capital), the scan reached `ReadyToClose` and the vault is swept, so nothing is left for
+    /// the bound flag to protect. Refusing it stranded the slab and registry rent of every market
+    /// whose bound vault never took a funded deposit. The bound vault's own state PDA
+    /// `["vault_lp", market]` (tag 94, never closed by any instruction) is drained too when passed
+    /// at its derived address (optional; it is not in the marker).
     #[inline(never)]
     fn close_slab_close_aux_pdas<'a>(
         program_id: &Pubkey,
@@ -28561,6 +28569,10 @@ pub mod processor {
         let registry_key = aux
             .lp_vault_registry_open
             .then(|| state::derive_lp_vault_registry(program_id, market_ai.key).0);
+        // order-C-6: a bound vault's state PDA exists only beside an open registry.
+        let vault_lp_key = aux
+            .lp_vault_registry_open
+            .then(|| state::derive_vault_lp_state(program_id, market_ai.key).0);
         let market_bytes = market_ai.key.to_bytes();
         for ai in accounts.iter().skip(6) {
             // An account at a DERIVED aux address that this program does not own was already
@@ -28586,12 +28598,13 @@ pub mod processor {
                     {
                         return Err(PercolatorError::LpVaultSharesOutstanding.into());
                     }
-                    if state::registry_vault_lp_bound(&registry)? {
-                        return Err(PercolatorError::VaultLpBoundCannotClose.into());
-                    }
                 }
                 close_slab_drain_aux_pda(program_id, ai, admin_dest)?;
                 aux.lp_vault_registry_open = false;
+            } else if Some(*ai.key) == vault_lp_key {
+                if ai.owner == program_id {
+                    close_slab_drain_aux_pda(program_id, ai, admin_dest)?;
+                }
             } else if aux.creator_fee_payee_open != 0
                 && ai.owner == program_id
                 && ai.lamports() != 0
@@ -43900,7 +43913,8 @@ pub mod processor {
     /// with `DepthSourceInvalid` until a new op 1 (fail closed). A wrong PDA address, a clear
     /// with no record, or a record of another market: `DepthSourceInvalid`. Non-UA:
     /// `Unauthorized`. For op 0 the wire's asset / generation are not checked (a stale pin of a
-    /// reused slot can always be cleared).
+    /// reused slot can always be cleared). op 0 on a CLOSED market (CloseSlab tombstone) releases
+    /// the pool claim and closes the pin PDA, rent to the UA (gaudit oracle-C-2).
     ///
     /// v2.2 DEATH F-3: the market account is WRITABLE (both ops). op 1 sets `DEPTH_DEX_PINNED` in
     /// the pinned asset's growth record, op 0 clears it on the pin's own asset; while it is set
@@ -43963,6 +43977,30 @@ pub mod processor {
             let old = state::read_depth_source(&data)?;
             if old.market != market_bytes {
                 return Err(PercolatorError::DepthSourceInvalid.into());
+            }
+            // gaudit oracle-C-2: CloseSlab does not look at the pin, so a market can be tombstoned
+            // (16 B, KIND_CLOSED_MARKET) while it still holds a pool claim. On a tombstone there is
+            // no growth record to unmark (writing it failed InvalidAccountLen and rolled the claim
+            // release back, so the pool could never be pinned again) and no market left to pin:
+            // release the claim and CLOSE the pin PDA, rent back to the upgrade authority that paid
+            // both. Also recovers the rent of a pin CLEARed before the close (old.pool == 0).
+            if state::check_header_kind(&market_ai.try_borrow_data()?, constants::KIND_CLOSED_MARKET) {
+                drop(data);
+                if old.pool != [0u8; 32] {
+                    pool_claim_release(program_id, account(accounts, 5)?, upgrade_authority, &old.pool, &market_bytes)?;
+                }
+                expect_writable(upgrade_authority)?;
+                let lamports = src_ai.lamports();
+                **upgrade_authority.try_borrow_mut_lamports()? = upgrade_authority
+                    .lamports()
+                    .checked_add(lamports)
+                    .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+                **src_ai.try_borrow_mut_lamports()? = 0;
+                src_ai.try_borrow_mut_data()?.fill(0);
+                src_ai.realloc(0, false)?;
+                src_ai.assign(&system_program::ID);
+                solana_program::log::sol_log("g8_depth_source_closed");
+                return Ok(());
             }
             state::write_depth_source(
                 &mut data,
