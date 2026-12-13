@@ -1253,12 +1253,16 @@ impl Env {
         if let Some(pyth) = self.pyth {
             accts.push(AccountMeta::new_readonly(pyth, false));
         }
+        let two = RISK_LEG2.with(|c| c.get());
+        if let Some(k2) = two {
+            accts.push(AccountMeta::new_readonly(k2, false));
+        }
         self.send(
             ProgInstruction::PermissionlessCrank {
                 now_slot: self.slot,
                 observations: vec![CrankObservationHint {
                     asset_index: 0,
-                    oracle_accounts: self.pyth.is_some() as u8,
+                    oracle_accounts: self.pyth.is_some() as u8 + two.is_some() as u8,
                 }],
             },
             accts,
@@ -7907,13 +7911,19 @@ impl Env {
             )
             .unwrap();
         self.pyth_price = price;
+        let ts = self.pyth_ts;
+        risk_write_leg2(self, ts);
     }
 
     /// ConfigureHybridOracle on asset 0: one Pyth leg at `price`, 60 s staleness, soft-stale
     /// window far beyond the test so every crank stages the feed's reading.
     fn configure_hybrid(&mut self, price: u64) {
         self.pyth = Some(Pubkey::new_unique());
+        if RISK_TWO_LEG.with(|c| c.get()) {
+            RISK_LEG2.with(|c| c.set(Some(Pubkey::new_unique())));
+        }
         self.write_feed(price);
+        let two = RISK_LEG2.with(|c| c.get());
         let admin = self.admin.insecure_clone();
         let market_id =
             state::read_market_trade_preflight(&self.svm.get_account(&self.market).unwrap().data, 0)
@@ -7927,7 +7937,7 @@ impl Env {
                 asset_index: 0,
                 now_slot: slot,
                 now_unix_ts: ts,
-                oracle_leg_count: 1,
+                oracle_leg_count: if two.is_some() { 2 } else { 1 },
                 oracle_leg_flags: 0,
                 max_staleness_secs: 60,
                 hybrid_soft_stale_slots: U11_SOFT_STALE.with(|c| c.get()),
@@ -7936,14 +7946,18 @@ impl Env {
                 invert: 0,
                 unit_scale: 0,
                 conf_filter_bps: 500,
-                oracle_leg_feeds: [feed, [0u8; 32], [0u8; 32]],
+                oracle_leg_feeds: [feed, if two.is_some() { RISK_LEG2_FEED } else { [0u8; 32] }, [0u8; 32]],
                 observation_sequence: seq,
             },
-            vec![
-                AccountMeta::new(admin.pubkey(), true),
-                AccountMeta::new(m, false),
-                AccountMeta::new_readonly(pyth, false),
-            ],
+            {
+                let mut v = vec![
+                    AccountMeta::new(admin.pubkey(), true),
+                    AccountMeta::new(m, false),
+                    AccountMeta::new_readonly(pyth, false),
+                ];
+                if let Some(k2) = two { v.push(AccountMeta::new_readonly(k2, false)); }
+                v
+            },
             &[&admin],
         )
         .expect("configure hybrid oracle");
@@ -7995,11 +8009,14 @@ impl Env {
             AccountMeta::new(portfolio, false),
             AccountMeta::new_readonly(self.pyth.expect("hybrid world"), false),
         ];
+        let mut accts = accts;
+        let two = RISK_LEG2.with(|c| c.get());
+        if let Some(k2) = two { accts.push(AccountMeta::new_readonly(k2, false)); }
         let slot = self.slot;
         self.f55h_send_logs(
             ProgInstruction::PermissionlessCrank {
                 now_slot: slot,
-                observations: vec![CrankObservationHint { asset_index: 0, oracle_accounts: 1 }],
+                observations: vec![CrankObservationHint { asset_index: 0, oracle_accounts: 1 + two.is_some() as u8 }],
             },
             accts,
             &[],
@@ -8242,6 +8259,14 @@ fn sync_lean_f55ecf6_hybrid_writable_draw_and_deposit_ahead_of_crank_refused() {
 }
 
 /// Hybrid soft-stale window used by `configure_hybrid` (default: beyond every test).
+thread_local! { static RISK_TWO_LEG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+thread_local! { static RISK_LEG2: std::cell::Cell<Option<Pubkey>> = const { std::cell::Cell::new(None) }; }
+const RISK_LEG2_FEED: [u8; 32] = [0x6a; 32];
+fn risk_write_leg2(env: &mut Env, publish_time: i64) {
+    if let Some(k2) = RISK_LEG2.with(|c| c.get()) {
+        env.svm.set_account(k2, Account { lamports: 1_000_000_000, data: f55h_pyth_data(&RISK_LEG2_FEED, 1_000_000, -6, 1, publish_time), owner: percolator_prog::oracle_v16::PYTH_RECEIVER_PROGRAM_ID, executable: false, rent_epoch: 0 }).unwrap();
+    }
+}
 thread_local! { static U11_SOFT_STALE: std::cell::Cell<u64> = const { std::cell::Cell::new(1_000_000_000) }; }
 
 fn u11s_profile(env: &Env) -> (u64, u64, u64) {
@@ -8802,4 +8827,59 @@ fn sync_lean_b0a15c8_hybrid_exit_with_old_chosen_reading_refused() {
     let paid = env.earn_execute_nowarp(&bob, Some(lp.portfolio)).expect("77 behind a fresh reading executes");
     eprintln!("B0A1 77 behind the fresh reading -> {paid} (crank-first value {cf})");
     assert!(paid <= cf + 2, "fresh-reading exit paid {paid} > crank-first value {cf}");
+}
+
+// b0a15c8 r3, from the council audit2-upstream-b0a1 Risk seat: two-leg Hybrid (volatile leg x stable 1.0 leg).
+// read_external_price_e6_profile returns the MAX leg publish time, so the 10 s age bound only
+// needs the freshest leg recent. The exiter stages the volatile leg's OLD reading (T+1) and the
+// stable leg's FRESH reading (T+31): expected 85 if the fix holds, Ok(par) if bypassed.
+#[test]
+fn sync_lean_b0a15c8_two_leg_old_volatile_leg_with_fresh_stable_leg_refused() {
+    RISK_TWO_LEG.with(|c| c.set(true));
+    let (mut env, lp, _d0) = p2b_world(Params { hybrid: true, move_bps: 950, ..Params::default() }, 10_000, 2_000);
+    assert!(RISK_LEG2.with(|c| c.get()).is_some(), "vacuity: two-leg profile");
+    let bob = env.new_depositor();
+    env.earn_deposit(&bob, 2_000 * U, Some(lp.portfolio)).expect("Bob bound 75");
+    let t = env.new_trader(5_000 * U);
+    env.trade(&t, &lp, 1_000 * UQ).expect("open 1");
+    env.svm.expire_blockhash();
+    env.trade(&t, &lp, 900 * UQ).expect("open 2");
+    let shares = env.lp_shares(&bob);
+    env.earn_request(&bob, shares);
+    for _ in 0..env.cooldown {
+        env.slot += 1;
+        env.svm.warp_to_slot(env.slot);
+        env.write_feed(PRICE);
+        env.f55h_crank_logs(lp.portfolio).expect("cooldown LP crank");
+    }
+    env.slot += 1;
+    env.svm.warp_to_slot(env.slot);
+    env.write_feed(PRICE); // both legs published at T+1, old price
+    let stall_ts = env.pyth_ts + 30;
+    let mut clock = env.svm.get_sysvar::<solana_sdk::clock::Clock>();
+    clock.unix_timestamp = stall_ts;
+    env.svm.set_sysvar(&clock);
+    risk_write_leg2(&mut env, stall_ts); // only the stable leg is fresh
+    let c1 = env.crank(t.portfolio);
+    let c2 = env.f55h_crank_logs(lp.portfolio);
+    eprintln!("RISK2L cranks -> trader {:?} lp {:?}", c1.as_ref().map(|_| ()), c2.as_ref().map(|_| ()));
+    let (_, g) = env.market_state();
+    assert_eq!(g.assets[0].raw_oracle_target_price, PRICE, "old volatile reading staged");
+    let r = env.earn_execute_nowarp(&bob, Some(lp.portfolio));
+    eprintln!("RISK2L 77 after old volatile leg + fresh stable leg -> {r:?}");
+    assert!(
+        matches!(&r, Err(e) if e.contains(&code(PercolatorError::VaultLpValuationStale))),
+        "two-leg: exit priced on an old volatile leg must be refused 85, got {r:?}"
+    );
+    // Liveness control: both legs fresh at the stall clock (adverse volatile reading), crank, exit.
+    env.pyth_ts = stall_ts - 1;
+    env.write_feed(V22X_ADVERSE_PX);
+    env.crank(t.portfolio).expect("trader crank with both legs fresh");
+    env.f55h_crank_logs(lp.portfolio).expect("LP crank with both legs fresh");
+    let paid = env.earn_execute_nowarp(&bob, Some(lp.portfolio));
+    eprintln!("RISK2L 77 behind both fresh legs -> {paid:?}");
+    RISK_TWO_LEG.with(|c| c.set(false));
+    RISK_LEG2.with(|c| c.set(None));
+    let paid = paid.expect("two-leg: 77 behind fresh legs executes");
+    assert!(paid < 2_000 * U as u64, "two-leg: fresh-leg exit must carry the adverse move, paid {paid}");
 }
