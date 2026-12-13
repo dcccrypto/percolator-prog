@@ -1053,7 +1053,7 @@ fn levfix_c6b_hedged_book_f3_bound_is_larger_user_side() {
 /// vault LP. The guard does not check it; the growth gate does for an open (`GrowthNeedsLpCounterparty`
 /// 95), with the P3 hook (`VaultLpExclusiveCounterparty` 77) as a second layer. An outside LP (own
 /// portfolio, own matcher context) can take neither an open (95) nor a flip (observed 77), and a
-/// reduce against it is refused too (77). Nothing moves the bound LP or the users' OI.
+/// close against it is refused too (77). Nothing moves the bound LP or the users' OI.
 #[test]
 fn levfix_c6_outside_lp_open_and_flip_refused_by_growth_gate() {
     let mut e = C6Env::new(10_000, 1, 500, 1_000, 1_000, BAND_MIN_LEG);
@@ -1087,10 +1087,11 @@ fn levfix_c6_outside_lp_open_and_flip_refused_by_growth_gate() {
         custom(&r_flip, 77) || custom(&r_flip, 95),
         "flip vs outside LP refused (77 hook / 95 growth gate): {r_flip:?}"
     );
-    // a pure reduce against the outside LP (no guard accounts needed): the P3 hook refuses it
-    let r_reduce = e.trade_cpi_vs(&alice, out_lp, out_ctx, out_delegate, q_usd(-50), false);
-    eprintln!("outside-LP reduce: {r_reduce:?}");
-    assert!(custom(&r_reduce, 77), "reduce vs outside LP -> VaultLpExclusiveCounterparty (77): {r_reduce:?}");
+    // a full close against the outside LP (no guard accounts needed): the P3 hook refuses it
+    // (the outside LP would take a position). A partial reduce would also hit the $100 min leg.
+    let r_close = e.trade_cpi_vs(&alice, out_lp, out_ctx, out_delegate, q_usd(-100), false);
+    eprintln!("outside-LP close: {r_close:?}");
+    assert!(custom(&r_close, 77), "close vs outside LP -> VaultLpExclusiveCounterparty (77): {r_close:?}");
 
     // nothing moved
     assert_eq!(e.pos_q(e.lp, 0), lp0);

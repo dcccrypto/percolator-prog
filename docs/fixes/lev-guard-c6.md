@@ -43,7 +43,7 @@ no bound-vault-LP counterparty is refused `GrowthNeedsLpCounterparty` (95), on a
 (`VaultLpExclusiveCounterparty`, 77) is a second layer: it refuses a fill against another account
 only when the fill grows that account's inventory. Test
 `levfix_c6_outside_lp_open_and_flip_refused_by_growth_gate`: an open vs an outside matcher LP gives
-95; a flip and a reduce vs it give 77; the bound LP and the users' OI do not move.
+95; a flip and a full close vs it give 77; the bound LP and the users' OI do not move.
 A user side grows only by a checked open (or flip) on that side; closes, liquidations and ADL
 only shrink sides.
 
