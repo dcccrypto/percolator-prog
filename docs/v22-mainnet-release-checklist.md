@@ -85,6 +85,14 @@ A mismatch at any step stops the release.
   and either drain it first (tag 104 under the old threshold, or let a side go flat) or announce the
   wind-down window to its holders.
 
+- RC release note (S1a-7 bounded wind-down, accepted for this RC by the owner, 13 Dec 2026): any
+  bankrupt cut that leaves `A` below unit arms an episode at the first tag-104 crank. Opens on
+  that asset are refused (Custom 120) for at most the episode bound (default 9,000 slots). After
+  the bound anyone may force-close its remaining legs at the mark with no fee, so a trader can be
+  closed at a loss they would have topped up. Closes are at the mark; nobody can extract value.
+  OPEN RISK, not measured: the cost to trigger an episode on a busy market. Full text:
+  `docs/v22-adl-wind-down.md`.
+
 - Tag 118 (dust sweep) only against a deployment that carries the bilateral sweep
   (4 accounts). Leave it OFF otherwise.
 
