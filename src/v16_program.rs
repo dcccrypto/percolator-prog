@@ -22216,7 +22216,7 @@ pub mod processor {
                 // closable); cover-C-4: a flip counts as growth (`lp_grows`).
                 if lp_grows
                     && !vault_lp_v18::vault_lp_exposure_within_cap(
-                        lp_after,
+                        lp_after.unsigned_abs(),
                         lp_equity,
                         lev,
                         price,
@@ -22224,6 +22224,16 @@ pub mod processor {
                     )
                 {
                     return Err(PercolatorError::VaultLpExposureCapExceeded.into());
+                }
+                // cover-C-4 D: on a growth asset closes are exempt (M-1), so a cap on |LP| alone
+                // ratchets: open to the cap, the old crowd closes, open to the cap again, ...
+                // An explicit tag-99 cap is therefore also held on the users' OI on the side
+                // the LP's opening part faces (the N-1 measure; |LP| <= max(users long, users
+                // short) since the bound vault LP is every user's counterparty). A fill toward
+                // flat keeps that side <= the other one, so only `lp_grows` fills are checked.
+                // The default (lev 0) is λ_eff, already held per side by the growth gate (N-1).
+                if lp_grows && growth_asset && rec.vault_lp_max_lev_bps != 0 {
+                    vault_lp_users_side_cap_check(&group, idx, lp_after, lp_equity, lev, price)?;
                 }
             }
             if rec.lev_cap_q != 0 && lp_grows {
@@ -22260,6 +22270,35 @@ pub mod processor {
                 }
             }
             write_asset_vault_lp_to_view(&mut group, idx, &rec)?;
+        }
+        Ok(())
+    }
+
+    /// cover-C-4 D: users' ADL-effective OI on the side opposite the vault LP's post-fill
+    /// position (`lp_eff_after`, nonzero) is within `equity * lev_bps` of notional.
+    #[inline(never)]
+    fn vault_lp_users_side_cap_check(
+        group: &state::MarketViewMutV16<'_>,
+        idx: usize,
+        lp_eff_after: i128,
+        lp_equity: u128,
+        lev_bps: u32,
+        price: u64,
+    ) -> ProgramResult {
+        let (oi_long, oi_short) = side_oi_snapshot_view(group, idx)?;
+        let users = if lp_eff_after > 0 {
+            growth_v19::users_side_oi_q(oi_short, lp_eff_after, false)
+        } else {
+            growth_v19::users_side_oi_q(oi_long, lp_eff_after, true)
+        };
+        if !vault_lp_v18::vault_lp_exposure_within_cap(
+            users,
+            lp_equity,
+            lev_bps,
+            price,
+            percolator::POS_SCALE,
+        ) {
+            return Err(PercolatorError::VaultLpExposureCapExceeded.into());
         }
         Ok(())
     }

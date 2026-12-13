@@ -368,16 +368,16 @@ pub fn lp_moves_away_from_flat(lp_before_q: i128, lp_after_q: i128) -> bool {
             || lp_after_q.unsigned_abs() > lp_before_q.unsigned_abs())
 }
 
-/// `|lp_after| * price / pos_scale <= equity * lev_bps / 10_000` (both floored; overflow fails
+/// `abs_q * price / pos_scale <= equity * lev_bps / 10_000` (both floored; overflow fails
 /// closed). The cap half of `vault_lp_exposure_allowed`, for callers that decide "grows" themselves.
 pub fn vault_lp_exposure_within_cap(
-    lp_after_q: i128,
+    abs_q: u128,
     equity_atoms: u128,
     lev_bps: u32,
     price_e6: u64,
     pos_scale: u128,
 ) -> bool {
-    let notional = match notional_atoms(lp_after_q.unsigned_abs(), price_e6, pos_scale) {
+    let notional = match notional_atoms(abs_q, price_e6, pos_scale) {
         Some(n) => n,
         None => return false,
     };
@@ -413,7 +413,7 @@ pub fn vault_lp_exposure_allowed(
     if !joins_crowd(lp_before_q, lp_after_q) {
         return true;
     }
-    vault_lp_exposure_within_cap(lp_after_q, equity_atoms, lev_bps, price_e6, pos_scale)
+    vault_lp_exposure_within_cap(lp_after_q.unsigned_abs(), equity_atoms, lev_bps, price_e6, pos_scale)
 }
 
 /// Resolved-market settlement of the vault LP's payout `P`: the senior shortfall against the
