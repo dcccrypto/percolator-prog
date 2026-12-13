@@ -1,5 +1,29 @@
 # dev-gate ABI — beta gate + open-staleness (v22dev items 3 and 5)
 
+## Creation bond: current behaviour (devnet beta setting; mainnet bond economics not decided)
+
+Everything about the creation bond in this file is a devnet beta setting. The bond size, who gets a
+forfeited bond and when a bond is forfeited have not been decided for mainnet. Owner decision,
+13 Dec 2026: devnet-only bond behaviour approved; mainnet bond economics undecided. Where an older
+round below says otherwise, this summary wins.
+
+- Posting: InitMarket takes a bond in SOL into the market record. Default 1 SOL, set by the gate
+  admin within 0.1 to 100 SOL.
+- Refund: RELEASE returns bond and rent to the creator when the market resolved cleanly (not abandoned,
+  winners paid at par). `CloseSlab` is refused while the bond is held.
+- Keeper outage never forfeits (RC5-6). A market whose oracle the protocol keeper pushes is never
+  "abandoned" because the keeper stopped.
+- Abandonment forfeits only when a resolve horizon is set. If the creator pushes the oracle, the bond is
+  forfeited on abandonment only if the market's permissionless-resolve horizon is non-zero and the oracle
+  had been dead at least that long. Every market starts with the horizon at 0, so by default a dead
+  creator-pushed oracle does not forfeit. The market authority can set it (tag 38).
+- EVICT (op 7, anyone) forfeits the bond to the bond treasury on a live market with no position, no user
+  money and older than its idle horizon (default 1,512,000 slots, about 7 days).
+- Not every market can be evicted. One atom of user capital blocks EVICT. An LP vault's first deposit locks a
+  permanent dead-share floor, so such a market can never be evicted. Its bond stays held and RELEASE still
+  applies once the market resolves.
+- Beta-gate build only (`--features devnet,beta-gate`); the plain build has none of this.
+
 ## CHANGELOG round 10 (832r10, 2026-12-11, after recheck rc-prog832-f2c PASS WITH NOTES 8.00) — doc / comment only
 
 Lead call RC22. No logic, ABI, error code or image change (`.text` / `.rodata` identical to round 9).
@@ -45,7 +69,7 @@ Beta-gate build only. Lead calls RC5 1-7 (rc1210). No new error code, no new acc
 2. **Positioned deposits (RC5-2).** Only a Deposit that is at most the amount that brings a positioned portfolio up to its initial margin is a rescue (round 10: all-or-nothing, a larger deposit is judged whole as new money) (`beta_gate_v22::im_shortfall` over `im_requirement_hi`: per leg the IM at max(effective, target) price plus the |effective − target| notional; equity = capital + min(pnl, 0) − |fee_credits|). A rescue (up to the requirement at the program's last-seen price, see round 9) is not refused by the wallet cap, market cap, delisting, full slots or a missing suffix. Anything beyond the shortfall is new money: suffix required (else **145**), allowlisted (**141**), wallet counted total minus the rescue part ≤ cap (**142**), vault minus the rescue part ≤ market cap (**143**). With the suffix the whole deposit is counted in the entry. Round 4's "every positioned top-up exempt" is gone. Clients: send the gate suffix on every Deposit; "top up to margin" = the shortfall.
 3. **Every tag classified (RC5-3).** `processor::beta_class` is an exhaustive match on `Instruction` (no wildcard): a new or upstream-synced tag fails to compile until classified. Tags 9 / 56 (donations), 40 (asset lifecycle) and 59 (activation fee level) are classified Exempt; behaviour for all existing tags is unchanged except items 1, 2, 4, 7.
 4. **LP economics only in the LPs' favour once money is in (RC5-4), 150.** On a market with any user money (item 1's test) or any position: tag 86 UpdateFeeSplit may not raise `creator_share_bps` nor lower `lp_share_bps`; UpdateFeeRedirectPolicy (`redirect_bps`) is lower-only; tag 99 SetVaultLpRisk (both forms) may only lower `vault_lp_max_lev_bps` (to a nonzero value), lower `alloc_alpha_bps`, raise `alloc_buffer_bps`; every other field (skew, `lev_cap_q`, `lev_max_imr_bps`, approved matcher, cushion) unchanged; a dial change on a market whose dials were never set is refused. Before any money: unchanged.
-5. **Keeper outage never forfeits (RC5-6, devnet RC default).** RELEASE's "abandoned" (bond forfeited) no longer applies when any asset's oracle is AUTH_MARK / EWMA_MARK with the gate's `mark_pusher` as oracle authority. A creator-pushed oracle that dies forfeits only when the market's permissionless-resolve (stale) horizon is set; every market starts with it 0, and then a dead creator oracle does not forfeit (`beta_gate_v22::abandoned_forfeits`: `stale_horizon != 0 && oracle_dead_slots >= stale_horizon && !keeper_pushed`). Exits still work with horizon 0. Final bond economics: Khubair.
+5. **Keeper outage never forfeits (RC5-6, devnet RC default).** RELEASE's "abandoned" (bond forfeited) no longer applies when any asset's oracle is AUTH_MARK / EWMA_MARK with the gate's `mark_pusher` as oracle authority. A creator-pushed oracle that dies forfeits only when the market's permissionless-resolve (stale) horizon is set; every market starts with it 0, and then a dead creator oracle does not forfeit (`beta_gate_v22::abandoned_forfeits`: `stale_horizon != 0 && oracle_dead_slots >= stale_horizon && !keeper_pushed`). Exits still work with horizon 0. Devnet beta setting; mainnet bond economics not decided.
 6. **Maintenance fee ceiling (RC5-7), 147.** InitMarket (all forms) `maintenance_fee_per_slot` ≤ **10** atoms/slot (`BUILD_MAX_MAINTENANCE_FEE_PER_SLOT`), and tag 55 UpdateMaintenanceFeePerSlot above 10 is refused on the beta, traded or not. `max_trading_fee_bps` ceiling 1,000 is now pinned by tests.
 7. **Runbook (RC5-5).** Before any rollback to a plain build, drain every bond (RELEASE resolved markets, EVICT idle ones). EVICT needs the market account WRITABLE (145 otherwise). `docs/beta-gate-runbook.md` §3.
 
@@ -75,7 +99,7 @@ Beta-gate build only. Orchestrator product calls (under Khubair's 7 Dec 21:30 de
 2. **Market limits count LIVE markets.** `gate.markets_live` (was `markets_created`, same offset) and `creator_record.markets` go +1 at InitMarket and −1 when the market is released (item 3). Per creator: 3 live; deployment: 50 live (both tighten-only, unchanged values). Error 148 text: "already holds N LIVE markets".
 3. **New tag 127 op 6 `RELEASE`** — `[127][6]`, no payload, **no signer (permissionless)**. Accounts: `[0]` gate (w) · `[1]` market (ro) · `[2]` market_record (w) · `[3]` creator_record of the record's creator (w) · `[4]` creator wallet (w) · `[5]` bond treasury (w). Two phases:
    - **A — slot back:** once the market is **Resolved** (or CloseSlab-closed) — it can no longer be traded or deposited into — the gate and creator live counts drop by 1, once (record flag `released`).
-   - **B — bond:** once no position, OI, pending or stale leg is left on any side (claims settled), or the market is closed. **CLEAN** (Resolved, NOT abandoned, winners paid at par) → the whole record (bond + rent) goes to the creator. **UNCLEAN** → the bond goes to the bond treasury (`bond_treasury`, else the gate admin) and only the rent to the creator. Abandoned = the oracle had been dead for at least the market's permissionless-resolve horizon when it resolved. Not at par = payout ledger halted or rate < 1, or (before any claim) junior pool < winners' positive-PnL bound. A market CloseSlab-closed before its bond settled forfeits (release it right after resolution; anyone can).
+   - **B — bond:** once no position, OI, pending or stale leg is left on any side (claims settled), or the market is closed. **CLEAN** (Resolved, NOT abandoned, winners paid at par) → the whole record (bond + rent) goes to the creator. **UNCLEAN** → the bond goes to the bond treasury (`bond_treasury`, else the gate admin) and only the rent to the creator. Abandoned = the oracle had been dead for at least the market's permissionless-resolve horizon when it resolved. (Superseded by round 5 item 5: never for a keeper-pushed oracle, and only when the horizon is non-zero.) Not at par = payout ledger halted or rate < 1, or (before any claim) junior pool < winners' positive-PnL bound. A market CloseSlab-closed before its bond settled forfeits (release it right after resolution; anyone can).
    - The record is emptied (lamports 0, body zeroed) when the bond settles: a second RELEASE gets 145 and pays nothing. Live market, or phase A done and positions left: **151**.
 4. **New errors:** **150 `BetaFeeRaise`** (see 5), **151 `BetaMarketNotTerminal`** (RELEASE too early).
 5. **Fees only go down once a market has traded.** On a market with any open interest, stored position, pending or stale leg, or ANY accrued trade fee (protocol / LP / insurance fee legs > 0), these may not RAISE their value (150); lowering or keeping is always allowed; before the first trade any value the handler accepts is allowed:
