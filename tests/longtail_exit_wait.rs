@@ -2779,6 +2779,8 @@ fn lt1_mid_width_open_then_exit_judged_at_mid() {
 fn lt1_batch_leg_favourable_close_104() {
     println!("LT1 .so under test: {}", program_path().display());
     let mut c = pinned("lt1-batch");
+    // math-C-7 (#854): the batch route needs the P2 fee-request channel off to be reachable.
+    c.s.env.set_fee_request_channel_off();
     let (t, q) = c.open(2 * OPEN_USD, true);
     let p = c.p_last;
     let proof = c.proof();
@@ -2793,6 +2795,35 @@ fn lt1_batch_leg_favourable_close_104() {
 }
 
 impl Env {
+    /// math-C-7 (#854): BatchTradeCpi refuses (99) a leg whose asset offers the P2 fee-request channel
+    /// (ext mode V1 and `max_requested_fee_bps != 0`, on by default after the creator bind). The LT-1
+    /// batch test needs the batch route to reach the exit gate, so it turns the channel off with tag 93
+    /// (every stored limit kept, only `max_requested_fee_bps = 0`), as tests/jobgate_open_gate.rs does.
+    fn set_fee_request_channel_off(&mut self) {
+        let stored = state::read_asset_risk_limits(&self.svm.get_account(&self.market).unwrap().data, 0).unwrap();
+        let admin = self.admin.insecure_clone();
+        let program_data =
+            Pubkey::find_program_address(&[self.pid.as_ref()], &solana_sdk::bpf_loader_upgradeable::ID).0;
+        self.send(
+            ProgInstruction::SetAssetRiskLimits {
+                asset_index: 0,
+                exec_band_bps: stored.exec_band_bps,
+                lp_exposure_k_bps: stored.lp_exposure_k_bps,
+                lp_floor_atoms: stored.lp_floor_atoms,
+                side_oi_cap_q: stored.side_oi_cap_q,
+                matcher_ext_mode: stored.matcher_ext_mode,
+                max_requested_fee_bps: 0,
+            },
+            vec![
+                AccountMeta::new(admin.pubkey(), true),
+                AccountMeta::new_readonly(program_data, false),
+                AccountMeta::new(self.market, false),
+            ],
+            &[&admin],
+        )
+        .expect("tag 93: fee-request channel off");
+    }
+
     fn batch_with_tail(&mut self, t: &Trader, lp: &Lp, size_q: i128, fee_bps: u64, extra: &[Pubkey]) -> Result<(), String> {
         let (a_id, _, a_epoch) = self.identity(t.portfolio);
         let (b_id, b_seq, b_epoch) = self.identity(lp.portfolio);
