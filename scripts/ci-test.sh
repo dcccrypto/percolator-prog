@@ -228,6 +228,8 @@ echo "::endgroup::"
 echo "::group::longtail per-test results (longtail_exit_wait, longtail_predicates, longtail_s10_mainnet)"
 awk '/Running (unittests|tests\/)/{on=($0 ~ /tests\/longtail_/)} on && (/Running tests\/longtail_/ || /^test /)' /tmp/ci_test.plain.log || true
 grep -E '^test lt1_band_floor_stuck_pinned_exit_open' /tmp/ci_test.plain.log || true
+# rc-longtail-f3 LOW 3: the RC27-3 tests outside the longtail_ files (v22_bonds) by name.
+grep -E '^test rc27_3_' /tmp/ci_test.plain.log || true
 echo "::endgroup::"
 echo "::group::J1 per-test results (job1_held_mark_open, p2b_adl_wind_down)"
 grep -E "Running tests/(job1_held_mark_open|p2b_adl_wind_down)\.rs|^test (j1_d8_|job1_)" /tmp/ci_test.plain.log || true
