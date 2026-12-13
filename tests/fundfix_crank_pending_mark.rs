@@ -12,9 +12,11 @@
 //!  (b) while a mark is pending the crank's counterfactual funding index is moved `segment_dt`
 //!      slots toward the old mark instead of one slot per step, so the total depends on the split.
 //!
-//! A "single caller" cranks at slot N repeatedly (at most 4 calls) until the asset's `slot_last`
-//! is N: a fixed crank may stop at the pending slot (bounded catch-up). Every world is cloned
-//! from one setup and compared only once every world is at the same slot.
+//! A "single caller" cranks at slot N repeatedly until the asset's `slot_last` is N: a crank may
+//! stop at the pending slot (bounded catch-up). The call count is exact per scenario (2, 2, 2, 2,
+//! 1 in fundfix_1..5; 3 for two pushes in fundfix_7) and is asserted, not capped; one call more
+//! than needed is refused with Custom(22) (fundfix_6). Every world is cloned from one setup and
+//! compared only once every world is at the same slot.
 //!
 //! Harness copied from the gaudit-1213 C-1 finder/repro tests (native processor, stubbed clock).
 
@@ -489,7 +491,8 @@ fn slot_last(w: &World) -> u64 {
     state::read_market(&w.market.data).unwrap().1.assets[0].slot_last
 }
 
-/// One caller cranking at `slot` until the asset has caught up to `slot` (at most 4 calls).
+/// One caller cranking at `slot` until the asset has caught up to `slot`. `MAX_CATCH_UP_CALLS`
+/// is only a runaway guard, not the expected count.
 /// Returns the number of crank calls made.
 fn crank_to(w: &mut World, slot: u64) -> u32 {
     let mut calls = 0;
