@@ -4133,6 +4133,9 @@ fn g1_1_grief(label: &str) -> GriefRun {
     let rescue = code_of(&s.env.try_rescue(&outsider, dust));
     let outsider_shares = s.env.lp_shares(&outsider);
     let bond_shares = s.env.bond_shares_total();
+    // a fresh mark + crank of the LP (and of t0): on devnet t0's open filled, so the vault LP carries a
+    // position and a deposit needs its fresh valuation (85 VaultLpValuationStale otherwise)
+    s.tick();
     s.env.earn_deposit(&seeder, EARN, lp).expect("the junior owner seeds its own vault");
     s.env.poke_pin_fee_floor();
     let p = s.pool;
