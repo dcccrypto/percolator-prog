@@ -4477,6 +4477,7 @@ fn gh571_random_sequences_match_the_reference_model_and_are_fair() {
                         let minted = bond_v20::bond_shares_for_deposit(amt as u128, m.b, m.k).unwrap();
                         m.u = bond_v20::coupon_meter_after_deposit(m.u, m.k, amt as u128).unwrap();
                         m.k += amt as u128;
+                        m.u = bond_v20::coupon_meter_capped(m.k, m.u, rate).unwrap();
                         m.b += minted;
                         assert!(env.bond_pos(&holders[i]).shares > 0);
                         fair[i] += amt as f64;
@@ -4499,7 +4500,7 @@ fn gh571_random_sequences_match_the_reference_model_and_are_fair() {
                         // paid while Live / no draw / whole, and also from an EMPTY tranche
                         let (coupon, _, r2) = bond_v20::coupon_pay_from_leg(leg, m.r);
                         m.r = r2;
-                        m.u = m.u.saturating_sub(coupon);
+                        m.u = bond_v20::coupon_meter_after_payment(m.u, coupon, r2);
                         steps += 1.0;
                     }
                 }
@@ -4518,6 +4519,7 @@ fn gh571_random_sequences_match_the_reference_model_and_are_fair() {
                     assert_eq!(paid, want, "seed {seed}: 110 payout equals the model");
                     m.k = bond_v20::bond_claim_after_redemption(m.k, sh, m.b).unwrap();
                     m.u = bond_v20::coupon_meter_after_redemption(m.u, sh, m.b).unwrap();
+                    m.u = bond_v20::coupon_meter_capped(m.k, m.u, rate).unwrap();
                     m.b -= sh;
                     let ref_out = fair[i] * sh as f64 / held as f64;
                     fair[i] -= ref_out;
