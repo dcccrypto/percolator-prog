@@ -43741,6 +43741,23 @@ pub mod processor {
         state::asset_growth_to_wrapper_bytes(&mut market.wrapper[..], &g, engine_imr)
     }
 
+    /// council rc-longtail-g1 finding 2: tag 123 op 1 refuses (`DepthSourceInvalid`, 129) an asset
+    /// with no growth record (growth off, or an asset index past the configured growth slots), where
+    /// `depth_source_mark_market` could store no `DEPTH_DEX_PINNED` bit: such a pin would be inert and
+    /// leave the RC27-3 vault rule, the spot gate and LT-1 off for that asset.
+    #[inline(never)]
+    fn reject_pin_without_growth_record(market_ai: &AccountInfo<'_>, asset_index: u16) -> ProgramResult {
+        let mut data = market_ai.try_borrow_mut_data()?;
+        let (_cfg, group) = state::market_view_mut(&mut data)?;
+        let has_record = (asset_index as usize) < group.markets.len()
+            && asset_growth_view(&group, asset_index as usize)?.is_some();
+        if !has_record {
+            solana_program::log::sol_log(&alloc::format!("g1_pin_refused no growth record asset={}", asset_index));
+            return Err(PercolatorError::DepthSourceInvalid.into());
+        }
+        Ok(())
+    }
+
     /// Tag 123 op 1: builds the pin from `[5] pool · [6] base vault · [7] quote vault ·
     /// [8] base mint · [9] quote mint` and refuses (`DepthSourceInvalid`) unless: the pool's
     /// owner is on the allow-list and the pool parses as that AMM; both vaults are initialized
@@ -44060,6 +44077,10 @@ pub mod processor {
                 return Err(PercolatorError::DepthSourceInvalid.into());
             }
         }
+        // council rc-longtail-g1 finding 2: no pin of an asset with no growth record (growth off, or
+        // an index past the growth slots). The pin bit lives in that record; without it the pin would
+        // land inert and leave the RC27-3 vault rule and LT-1 off for the asset. Fail closed.
+        reject_pin_without_growth_record(market_ai, asset_index)?;
         // RC27-3: no pin of an asset whose vault already holds outside money.
         reject_pin_of_vault_with_outside_money(program_id, accounts, market_ai, asset_index)?;
         let collateral_mint = depth_source_market_collateral(market_ai, asset_index, market_id)?;
