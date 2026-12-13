@@ -140,6 +140,9 @@ const PINNED_SITES: &[&str] = &[
     "handle_settle_holding_rent",
     "handle_vault_lp_convert_pnl",
     "handle_vault_lp_recall",
+    // order C-5: tag 78 only (p2b_credit_bound_fee_leg -> p2b_fee_waterfall); tag 78 is not
+    // exempt, so the instruction-level sweep covers it, as for bond_value_before_leg.
+    "p2b_certify_vault_lp_if_stale",
     "vault_cover_resolved_claim_shortfall",
     "vault_lp_allocate_core",
     "vault_lp_physical_draw",
