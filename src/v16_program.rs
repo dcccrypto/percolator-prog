@@ -20778,8 +20778,10 @@ pub mod processor {
                     signed_position_for_asset_view(&group, &b, idx)?,
                 )
             };
-            if vault_lp_v18::joins_crowd(a_before, a_after)
-                || vault_lp_v18::joins_crowd(b_before, b_after)
+            // flipfix round 2: a flip of either side opens a position that does not face the
+            // vault LP (signed); a reduce or close of both sides still passes.
+            if vault_lp_v18::lp_moves_away_from_flat(a_before, a_after)
+                || vault_lp_v18::lp_moves_away_from_flat(b_before, b_after)
             {
                 return Err(PercolatorError::VaultLpExclusiveCounterparty.into());
             }
@@ -22132,7 +22134,18 @@ pub mod processor {
                 signed_position_for_asset_view(&group, &b, idx)?
             };
             if account_b_ai.key.to_bytes() != rec.vault_lp_portfolio {
-                if vault_lp_v18::joins_crowd(lp_before, lp_after) {
+                // flipfix round 2: an outside LP may not grow on a bound asset, and a flip of
+                // any size is growth (signed, from the point after the taker's reducing part).
+                let taker_after_cmp = if growth_asset {
+                    effective_signed_position_for_asset_view(&group, &a, idx)?
+                } else {
+                    signed_position_for_asset_view(&group, &a, idx)?
+                };
+                let lp_mid = growth_v19::lp_mid_q(lp_before, taker_before, taker_after_cmp)
+                    .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+                if vault_lp_v18::joins_crowd(lp_before, lp_after)
+                    || vault_lp_v18::lp_moves_away_from_flat(lp_mid, lp_after)
+                {
                     return Err(PercolatorError::VaultLpExclusiveCounterparty.into());
                 }
                 continue;
@@ -22177,7 +22190,12 @@ pub mod processor {
                 let outstanding = draw
                     .outstanding_mirror_atoms
                     .saturating_add(draw.pending_moved_atoms);
-                if lp_grows
+                // flipfix round 2 (product rule): a taker close or reduce is never refused by
+                // the draw halt on any bound asset, so it is keyed on the opening part only
+                // (signed, from `lp_mid`). Bounded: under the halt no fill moves the LP away
+                // from flat, so max(users long, users short) cannot grow and |LP| stays within
+                // its value when the halt began; the H2 cap below still holds |LP|.
+                if vault_lp_v18::lp_moves_away_from_flat(lp_mid, lp_after)
                     && vault_lp_v18::vault_lp_draw_halts(
                         outstanding,
                         vault_lp_v18::DRAW_OP_LP_RISK_INCREASING_FILL,
@@ -22242,7 +22260,10 @@ pub mod processor {
                 } else {
                     signed_position_for_asset_view(&group, &a, idx)?
                 };
-                if taker_after.unsigned_abs() > taker_before.unsigned_abs() {
+                // flipfix round 2: a taker flip of any size opens a new position (its opening
+                // part faces the LP like a direct open); |taker_after| > |taker_before| alone
+                // let an equal or smaller flip skip the step-down.
+                if growth_v19::taker_risk_increasing(taker_before, taker_after) {
                     let imr = vault_lp_v18::step_imr_bps(
                         lp_after.unsigned_abs(),
                         rec.lev_cap_q,
@@ -49630,6 +49651,13 @@ pub mod processor {
             return Ok(());
         }
         let (_, lp_after) = raw_and_effective_signed_position_for_asset_view(&group, &lp, a)?;
+        // flipfix round 2: the LP "grows" when its signed net moves away from flat after the
+        // taker's reducing part (a flip of any size included); |after| > |before| alone let
+        // LP -P -> +P pass the W1 stop-round and the size cap.
+        let lp_mid = growth_v19::lp_mid_q(lp_before, taker_before, taker_after)
+            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+        let lp_grows = lp_after.unsigned_abs() > lp_before.unsigned_abs()
+            || vault_lp_v18::lp_moves_away_from_flat(lp_mid, lp_after);
         let Some(guard_ai) = guard_ai else {
             return Err(PercolatorError::LevGuardRequired.into());
         };
@@ -49650,9 +49678,7 @@ pub mod processor {
         // Night audit 2026-10-28 (F3): while a W1 round is live, no fill may grow the LP's net.
         // Otherwise a user cut by the round (touched: never cut again in it) or a new account
         // re-opens against the LP right away and the round can never bring the LP to target.
-        if lg::w1_round_live(gd.round_active, gd.round_open_slot, now)
-            && lp_after.unsigned_abs() > lp_before.unsigned_abs()
-        {
+        if lg::w1_round_live(gd.round_active, gd.round_open_slot, now) && lp_grows {
             return refuse("lp_stop_round");
         }
         let overflow = || ProgramError::from(PercolatorError::EngineArithmeticOverflow);
@@ -49704,7 +49730,7 @@ pub mod processor {
         )
         .unwrap_or(0);
         let n_eff = lg::n_overlay_q(n_now, band, ov.n_mult_bps, floor_q, if frozen { Some(gd.frozen_n()) } else { None });
-        if lp_after.unsigned_abs() > lp_before.unsigned_abs() && lp_after.unsigned_abs() > n_eff {
+        if lp_grows && lp_after.unsigned_abs() > n_eff {
             return refuse("size");
         }
         // Short side (D-l, sims dec. 15): users' short notional <= longs·min(1, MMR/m) + β·C_m/m.
