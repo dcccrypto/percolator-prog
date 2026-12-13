@@ -3389,3 +3389,28 @@ fn f2_note6_spot_proof_fail_open_on_stale_pyth_wsol_pin() {
     let r = c.reduce_now(&t, -(q / 3), &proof);
     expect_fills(&c.s.env, &r, &t, q, -(q / 3), "stale Pyth (61 s) + right keys: close proceeds");
 }
+
+/// RC27-3, tag 123 on an UNBOUND vault: no junior owner can prove sole holding, so a pin while the
+/// vault has Earn shares above the floor is refused (129), with or without the depositor's LP token
+/// account. RED on the pre-fix .so: the pin lands.
+#[test]
+fn rc27_3_pin_refused_on_unbound_vault_with_shares() {
+    println!("RC27-3 .so under test: {}", program_path().display());
+    let mut env = Env::new(growth_params());
+    let admin = env.admin.insecure_clone();
+    let a = admin.pubkey();
+    env.set_program_data_authority(&a);
+    env.set_ts(TS0);
+    let p_last = env.eff_price();
+    let pool = env.new_pool(Kind::RaydiumColl, 1, p_last);
+    let d = env.new_depositor();
+    env.earn_deposit(&d, EARN, None).expect("unbound vault: Earn deposit");
+    assert!(env.lp_shares(&d) > 0);
+    env.poke_pin_fee_floor();
+    let ata = d.lp_ata;
+    for proof in [vec![], vec![ata]] {
+        let r = env.pin_with(&pool, &proof);
+        err_has(&r, PercolatorError::DepthSourceInvalid);
+        env.next_slot();
+    }
+}

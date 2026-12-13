@@ -53271,10 +53271,10 @@ pub mod processor {
     /// RC27-3, pin side: tag 123 op 1 must carry, anywhere after `[10]`, the market's LP-vault
     /// registry PDA (it may be uninitialised: no vault). If that vault serves `asset_index` it must
     /// hold no outside money yet: Earn shares above the floor only in ONE classic-SPL token account
-    /// of the LP mint (passed in the same tail) owned by the vault's sole holder
-    /// (`vault_sole_holder_ok`), and, on a bound vault (`[vault_lp_state]` PDA in the tail), no bond
-    /// shares (`[bond_tranche]` PDA in the tail, may be uninitialised). Otherwise
-    /// `DepthSourceInvalid`.
+    /// of the LP mint (passed in the same tail) owned by the bound vault LP's junior owner
+    /// (`vault_sole_holder_ok`; an unbound vault must have none), and no bond shares
+    /// (`[vault_lp_state]` and `[bond_tranche]` PDAs in the tail, the tranche may be
+    /// uninitialised). Otherwise `DepthSourceInvalid`.
     #[inline(never)]
     fn reject_pin_of_vault_with_outside_money(
         program_id: &Pubkey,
@@ -53325,16 +53325,20 @@ pub mod processor {
         if above_floor == 0 {
             return Ok(());
         }
+        // Shares outstanding: only a bound vault can prove a sole holder (its junior owner's LP
+        // token account, read through the canonical `verify_user_token_account`); an unbound
+        // vault with shares cannot be pinned.
+        let Some(junior) = junior_owner else {
+            return refuse("unbound vault has Earn shares");
+        };
         let lp_mint = Pubkey::new_from_array(registry.lp_mint);
+        let junior_key = Pubkey::new_from_array(junior);
         for a in tail {
             if a.owner != &spl_token::ID {
                 continue;
             }
-            if let Ok(tok) = unpack_token_account(a) {
-                if tok.mint == lp_mint
-                    && tok.state == spl_token::state::AccountState::Initialized
-                    && vault_sole_holder_ok(&registry, junior_owner, &tok.owner.to_bytes(), tok.amount)
-                {
+            if let Ok(amount) = verify_user_token_account(a, &junior_key, &lp_mint) {
+                if vault_sole_holder_ok(&registry, junior_owner, &junior, amount) {
                     return Ok(());
                 }
             }
