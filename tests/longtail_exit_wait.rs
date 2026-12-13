@@ -3437,6 +3437,18 @@ fn rc27_3_unbound_world() -> (Env, Pool) {
     (env, pool)
 }
 
+/// The same market with the vault LP BOUND (tag 94), the bond tranche initialised (tag 107, before any
+/// Earn deposit as M-2 requires) and the junior's $1,000 (tag 96), still unpinned and with no Earn
+/// shares: the start where tags 108 can land.
+fn rc27_3_bonds_world() -> (Env, Pool) {
+    let (mut env, pool) = rc27_3_unbound_world();
+    let lp = env.try_bind(2_000).expect("setup: bind");
+    env.try_init_tranche().expect("setup: 107");
+    let admin = env.admin.insecure_clone();
+    env.junior_deposit_as(&admin, lp.portfolio, EARN).expect("setup: 96 junior $1k");
+    (env, pool)
+}
+
 impl Env {
     /// Tag 94 (bind + auto-pin matcher) by the admin (marketauth), as `bind`, returning the refusal.
     fn try_bind(&mut self, floor_bps: u16) -> Result<Lp, String> {
@@ -3534,6 +3546,30 @@ impl Env {
         }
     }
 
+    /// Tag 107 by the admin (protocol dials as tests/v22_bonds.rs `init_bonds(800)`).
+    fn try_init_tranche(&mut self) -> Result<(), String> {
+        let tranche = self.bond_tranche_key();
+        let ext = state::derive_vault_lp_ext(&self.pid, &self.market).0;
+        let pd = Pubkey::find_program_address(&[self.pid.as_ref()], &solana_sdk::bpf_loader_upgradeable::ID).0;
+        let admin = self.admin.insecure_clone();
+        let payer = self.payer.pubkey();
+        self.send(
+            ProgInstruction::InitBondTranche { coupon_bps: 800, util_bonus_bps: 0, cooldown_slots: 9_000, cap_bps: 5_000 },
+            vec![
+                AccountMeta::new_readonly(admin.pubkey(), true),
+                AccountMeta::new_readonly(self.market, false),
+                AccountMeta::new(self.registry, false),
+                AccountMeta::new_readonly(self.vault_lp, false),
+                AccountMeta::new(ext, false),
+                AccountMeta::new(tranche, false),
+                AccountMeta::new(payer, true),
+                AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
+                AccountMeta::new_readonly(pd, false),
+            ],
+            &[&admin],
+        )
+    }
+
     /// Tag 107 (once, by the admin) then tag 108 by `d` (its own bond position PDA); bound vault only.
     fn try_bond(&mut self, d: &Depositor, amount: u64) -> Result<(), String> {
         if !self.vault_bound() {
@@ -3541,25 +3577,8 @@ impl Env {
         }
         let tranche = self.bond_tranche_key();
         let ext = state::derive_vault_lp_ext(&self.pid, &self.market).0;
-        let pd = Pubkey::find_program_address(&[self.pid.as_ref()], &solana_sdk::bpf_loader_upgradeable::ID).0;
         if self.svm.get_account(&tranche).is_none_or(|a| a.data.is_empty()) {
-            let admin = self.admin.insecure_clone();
-            let payer = self.payer.pubkey();
-            self.send(
-                ProgInstruction::InitBondTranche { coupon_bps: 800, util_bonus_bps: 0, cooldown_slots: 9_000, cap_bps: 5_000 },
-                vec![
-                    AccountMeta::new_readonly(admin.pubkey(), true),
-                    AccountMeta::new_readonly(self.market, false),
-                    AccountMeta::new(self.registry, false),
-                    AccountMeta::new_readonly(self.vault_lp, false),
-                    AccountMeta::new(ext, false),
-                    AccountMeta::new(tranche, false),
-                    AccountMeta::new(payer, true),
-                    AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
-                    AccountMeta::new_readonly(pd, false),
-                ],
-                &[&admin],
-            )?;
+            self.try_init_tranche()?;
         }
         let lp = Pubkey::new_from_array(self.vlp().lp_portfolio);
         let position = state::derive_bond_position(&self.pid, &self.market, &d.kp.pubkey()).0;
@@ -3676,7 +3695,8 @@ fn rc27_3_f3_bind_refused_on_pinned_vault_with_shares() {
 ///        holder's own shares, given by choice; no outside money);
 ///   (I3) pinned             => no bond shares.
 /// Exhaustive over every length-3 sequence of a 9-action alphabet (729), 10 named longer orders, plus 150 seeded random
-/// sequences of length 8 over the full 17-action alphabet. RED on 30542b14: [pin, 75 O1, 94] breaks I2.
+/// sequences of length 8 over the full 17-action alphabet, all from an empty UNBOUND vault; plus 4 named + 100 random
+/// sequences from a bound vault with the bond tranche and the junior in place (where 108 can land). RED on 30542b14: [pin, 75 O1, 94] breaks I2.
 #[test]
 fn rc27_3_f3_sequence_exploration() {
     println!("RC27-3 f3 .so under test: {}", program_path().display());
@@ -3701,8 +3721,8 @@ fn rc27_3_f3_sequence_exploration() {
     ];
     let small: Vec<A> = vec![A::Pin, A::Unpin, A::Bind, A::Dep(0), A::Dep(1), A::Req(1), A::Xfer(0, 1), A::Rescue(1), A::Bond(1)];
     let floor = percolator_prog::constants::LP_VAULT_MINIMUM_LIQUIDITY;
-    let run = |seq: &[A], cov: &mut std::collections::BTreeMap<String, usize>| -> Result<(usize, usize), Vec<String>> {
-        let (mut env, pool) = rc27_3_unbound_world();
+    let run = |bonds: bool, seq: &[A], cov: &mut std::collections::BTreeMap<String, usize>| -> Result<(usize, usize), Vec<String>> {
+        let (mut env, pool) = if bonds { rc27_3_bonds_world() } else { rc27_3_unbound_world() };
         let admin = env.admin.insecure_clone();
         let actors = [env.depositor_for(&admin), env.new_depositor(), env.new_depositor()];
         let mut pending = [0u128; 3];
@@ -3741,7 +3761,7 @@ fn rc27_3_f3_sequence_exploration() {
                 }
                 A::Bind => env.try_bind(2_000).map(|_| ()),
                 A::Rescue(x) => env.try_rescue(&actors[x], EARN),
-                A::Bond(x) => env.try_bond(&actors[x], EARN),
+                A::Bond(x) => env.try_bond(&actors[x], EARN / 4),
                 A::Xfer(f, t) => {
                     let amt = env.lp_shares(&actors[f]) as u64 / 2;
                     let r = if amt == 0 { Err("nothing".into()) } else { env.transfer_lp(&actors[f], &actors[t], amt) };
@@ -3755,7 +3775,7 @@ fn rc27_3_f3_sequence_exploration() {
                 landed += 1;
                 let name = format!("{a:?}");
                 let key = name.split('(').next().unwrap().to_string();
-                *cov.entry(format!("{key}{}", if env.dex_pinned() { "@pinned" } else { "" })).or_insert(0) += 1;
+                *cov.entry(format!("{}{key}{}", if bonds { "B:" } else { "" }, if env.dex_pinned() { "@pinned" } else { "" })).or_insert(0) += 1;
                 if matches!(a, A::Pin) {
                     g = 0;
                 }
@@ -3767,7 +3787,7 @@ fn rc27_3_f3_sequence_exploration() {
             let above = env.registry_state().total_lp_shares_outstanding.saturating_sub(floor);
             let bal: Vec<u128> = actors.iter().map(|d| env.lp_shares(d)).collect();
             let held: u128 = bal.iter().sum::<u128>() + pending.iter().sum::<u128>();
-            let ctx = || format!("step {i} {a:?} ({}) in {seq:?}: pinned={pinned} bound={bound} above={above} bal={bal:?} pending={pending:?} G={g}", if r.is_ok() { "landed" } else { "refused" });
+            let ctx = || format!("step {i} {a:?} ({}) in {}{seq:?}: pinned={pinned} bound={bound} above={above} bal={bal:?} pending={pending:?} G={g}", if r.is_ok() { "landed" } else { "refused" }, if bonds { "bonds-world " } else { "" });
             if above != held {
                 flag(&mut viol, "I0", format!("bookkeeping {}", ctx()));
             }
@@ -3788,6 +3808,12 @@ fn rc27_3_f3_sequence_exploration() {
         if viol.is_empty() { Ok((landed, seq.len())) } else { Err(viol) }
     };
     let mut seqs: Vec<Vec<A>> = Vec::new();
+    let mut bond_seqs: Vec<Vec<A>> = vec![
+        vec![A::Dep(0), A::Bond(1), A::Pin],
+        vec![A::Pin, A::Dep(0), A::Bond(1), A::Bond(0)],
+        vec![A::Dep(0), A::Bond(1), A::Pin, A::Dep(1), A::Pin],
+        vec![A::Dep(0), A::Pin, A::Bond(1), A::Unpin, A::Bond(1), A::Pin],
+    ];
     for a in &small {
         for b in &small {
             for c in &small {
@@ -3811,7 +3837,7 @@ fn rc27_3_f3_sequence_exploration() {
         seqs.push(s);
     }
     let mut rng: u64 = 0x5eed_f3_27_3;
-    for _ in 0..150 {
+    for k in 0..250 {
         let mut s = Vec::new();
         for _ in 0..8 {
             rng ^= rng << 13;
@@ -3819,12 +3845,13 @@ fn rc27_3_f3_sequence_exploration() {
             rng ^= rng << 17;
             s.push(full[(rng % full.len() as u64) as usize]);
         }
-        seqs.push(s);
+        if k < 150 { seqs.push(s) } else { bond_seqs.push(s) }
     }
     let (mut landed, mut steps, mut fails) = (0usize, 0usize, Vec::<String>::new());
     let mut cov = std::collections::BTreeMap::new();
-    for s in &seqs {
-        match run(s, &mut cov) {
+    let all: Vec<(bool, &Vec<A>)> = seqs.iter().map(|s| (false, s)).chain(bond_seqs.iter().map(|s| (true, s))).collect();
+    for (bonds, s) in &all {
+        match run(*bonds, s, &mut cov) {
             Ok((l, n)) => {
                 landed += l;
                 steps += n;
@@ -3832,7 +3859,7 @@ fn rc27_3_f3_sequence_exploration() {
             Err(v) => fails.extend(v),
         }
     }
-    println!("RC27-3 f3 exploration: {} sequences, {steps} steps checked in clean sequences, {landed} steps landed, {} violations", seqs.len(), fails.len());
+    println!("RC27-3 f3 exploration: {} sequences ({} from the bonds world), {steps} steps checked in clean sequences, {landed} steps landed, {} violations", all.len(), bond_seqs.len(), fails.len());
     println!("RC27-3 f3 landed steps per action (@pinned = asset pinned after the step): {cov:?}");
     for kind in ["I0", "I1", "I2", "I3"] {
         let n = fails.iter().filter(|f| f.starts_with(kind)).count();
