@@ -6,6 +6,9 @@
 //!    client bundles tag 78 first, as tag 77 already requires (P3-K1).
 //!  - tag 78 uses `vault_lp_v18::no_real_seniors(S)`: fewer than `MIN_REAL_SENIOR_SHARES` minted
 //!    shares above the dead floor = no real seniors, the whole leg goes to the junior.
+//!  - round 2 (r2a-r2f): the bundled tag 78 form (trailer byte 1) is a no-op success when nothing
+//!    is pending, so [78, 75] survives a front-run crank and a fee accruing after the client's read;
+//!    tag 94 refuses while a fee leg is pending and real holders exist (crank the non-bound vault first).
 //!
 //! Fixture (helpers below copied unchanged from the finder's harness
 //! ~/gaudit-1213/cover/harness/cover_c7_dead_share_fee_entombment_and_waterfall_overprice.rs):
@@ -91,6 +94,14 @@ struct C7Env {
 
 impl C7Env {
     fn new(alice_usd: u64, junior_usd: u64) -> Self {
+        let mut this = Self::new_unbound(alice_usd * U);
+        this.bind_vault_lp().expect("94 InitVaultLp");
+        this.deposit_junior(junior_usd);
+        this
+    }
+
+    /// Market + CreateLpVault + Alice's genesis deposit of `alice_atoms`; NOT bound yet.
+    fn new_unbound(alice_atoms: u64) -> Self {
         std::env::set_var("INDEP_WRAPPER_SO", devnet_so());
         let mut env = V16CuEnv::new_with_init_params(V16CuMarketParams {
             max_portfolio_assets: 1,
@@ -289,7 +300,7 @@ impl C7Env {
             price: PRICE,
             obs_seq: 10,
         };
-        this.setup_bound_vault(alice_usd, junior_usd);
+        this.create_vault_and_genesis(alice_atoms);
         this
     }
 
@@ -319,7 +330,7 @@ impl C7Env {
         send_raw_tx(&mut self.env.svm, &self.env.payer.insecure_clone(), ix, signers)
     }
 
-    fn setup_bound_vault(&mut self, alice_usd: u64, junior_usd: u64) {
+    fn create_vault_and_genesis(&mut self, alice_atoms: u64) {
         let admin = self.env.admin.insecure_clone();
         let pid = self.env.program_id;
 
@@ -350,10 +361,10 @@ impl C7Env {
         let alice_lp_ata = self.env.token_account_for_mint(self.lp_mint, alice.pubkey(), 0);
         let alice_usdc_ata =
             self.env
-                .token_account_for_mint(self.env.mint, alice.pubkey(), alice_usd * U);
+                .token_account_for_mint(self.env.mint, alice.pubkey(), alice_atoms);
         self.send(
             ProgInstruction::DepositToLpVault {
-                amount: (alice_usd * U) as u128,
+                amount: alice_atoms as u128,
                 domain: 0,
             },
             vec![
@@ -373,8 +384,12 @@ impl C7Env {
         )
         .expect("75 DepositToLpVault genesis Alice");
         self.alice = (alice, alice_lp_ata, alice_usdc_ata);
+    }
 
-        // 3. InitVaultLp (tag 94)
+    /// 3. InitVaultLp (tag 94).
+    fn bind_vault_lp(&mut self) -> Result<u64, String> {
+        let admin = self.env.admin.insecure_clone();
+        let pid = self.env.program_id;
         let lp_kp = Keypair::new();
         let lp = lp_kp.pubkey();
         self.env
@@ -451,9 +466,12 @@ impl C7Env {
             ],
             &[&admin, &lp_kp],
         )
-        .expect("94 InitVaultLp");
+    }
 
-        // 4. DepositJuniorTranche (tag 96)
+    /// 4. DepositJuniorTranche (tag 96).
+    fn deposit_junior(&mut self, junior_usd: u64) {
+        let admin = self.env.admin.insecure_clone();
+        let pid = self.env.program_id;
         let j_src = self
             .env
             .token_account_for_mint(self.env.mint, admin.pubkey(), junior_usd * U);
@@ -961,4 +979,246 @@ fn n7_rule_edges() {
     assert!(no_real_seniors(1_000 + MIN_REAL - 1));
     assert!(!no_real_seniors(1_000 + MIN_REAL));
     assert!(!no_real_seniors(u128::MAX));
+}
+
+// ── Round 2 (lane nosenior2, council nosenior-pr859-r1 #1 and #3) ──────────────────────────────
+// #1: the client bundles tag 78 in front of a bound tag 75. With the plain 3-byte 78 the bundle
+// raced: a crank by anyone else first made 78 answer LpVaultNoFeesToCrank (38) and the whole tx
+// failed; a lone 75 fails 84 once a fee accrues between the client's read and landing. Fix: the
+// bundled form of 78 (trailer byte 1) turns 38 into a success that harvests nothing, and the
+// client always bundles it on a bound Live vault. RED on 4f0cf860 (the trailer is refused).
+// #3: tag 94 refuses while a fee leg is pending and real holders exist, so the leg reaches the
+// pre-bind holders through the non-bound crank before the bound split could give it away.
+
+const NO_FEES: u32 = percolator_prog::error::PercolatorError::LpVaultNoFeesToCrank as u32;
+
+impl C7Env {
+    fn ix78(&self, cranker: Pubkey, bundled: bool, bound: bool) -> Instruction {
+        let mut m = vec![
+            AccountMeta::new(cranker, true),
+            AccountMeta::new(self.env.market, false),
+            AccountMeta::new(self.registry, false),
+            AccountMeta::new(self.ledger0, false),
+            AccountMeta::new(self.ledger1, false),
+            AccountMeta::new_readonly(system_program::ID, false),
+        ];
+        if bound {
+            m.push(AccountMeta::new(self.state_pda, false));
+            if self.ext_enabled {
+                m.push(AccountMeta::new(self.ext_pda, false));
+                m.push(AccountMeta::new_readonly(self.lp, false));
+            }
+        }
+        let data = if bundled {
+            ProgInstruction::LpVaultCrankFeesBundled { domain: 0 }.encode()
+        } else {
+            ProgInstruction::LpVaultCrankFees { domain: 0 }.encode()
+        };
+        Instruction { program_id: self.env.program_id, accounts: m, data }
+    }
+
+    fn ix75(&self, user: Pubkey, lp_ata: Pubkey, usdc_ata: Pubkey, amount: u128) -> Instruction {
+        Instruction {
+            program_id: self.env.program_id,
+            accounts: vec![
+                AccountMeta::new(user, true),
+                AccountMeta::new(self.env.market, false),
+                AccountMeta::new(self.registry, false),
+                AccountMeta::new(self.lp_mint, false),
+                AccountMeta::new(lp_ata, false),
+                AccountMeta::new(usdc_ata, false),
+                AccountMeta::new(self.env.vault, false),
+                AccountMeta::new(self.ledger0, false),
+                AccountMeta::new_readonly(spl_token::ID, false),
+                AccountMeta::new_readonly(system_program::ID, false),
+                AccountMeta::new(self.ledger1, false),
+                AccountMeta::new(self.state_pda, false),
+                AccountMeta::new_readonly(self.lp, false),
+            ],
+            data: ProgInstruction::DepositToLpVault { amount, domain: 0 }.encode(),
+        }
+    }
+
+    fn send_ixs(&mut self, ixs: Vec<Instruction>, signers: &[&Keypair]) -> Result<u64, String> {
+        self.env.svm.expire_blockhash();
+        let payer = self.env.payer.insecure_clone();
+        let mut all = vec![heap_ix(), cu_ix()];
+        all.extend(ixs);
+        let mut s: Vec<&Keypair> = vec![&payer];
+        s.extend_from_slice(signers);
+        let tx = solana_sdk::transaction::Transaction::new_signed_with_payer(
+            &all,
+            Some(&payer.pubkey()),
+            &s,
+            self.env.svm.latest_blockhash(),
+        );
+        self.env.svm.send_transaction(tx).map(|m| m.compute_units_consumed).map_err(|x| format!("{x:?}"))
+    }
+
+    /// The app's bound deposit: [bundled 78, 75] in one tx, cranked by the depositor.
+    fn bundled_deposit(&mut self, user: &Keypair, lp_ata: Pubkey, usdc_ata: Pubkey, amount: u128) -> Result<u64, String> {
+        let ixs = vec![self.ix78(user.pubkey(), true, true), self.ix75(user.pubkey(), lp_ata, usdc_ata, amount)];
+        self.send_ixs(ixs, &[user])
+    }
+
+    fn crank78(&mut self, bundled: bool, bound: bool) -> Result<u64, String> {
+        let c = Keypair::new();
+        self.env.ensure_signer_account(c.pubkey());
+        let ix = self.ix78(c.pubkey(), bundled, bound);
+        self.send_ixs(vec![ix], &[&c])
+    }
+
+    fn snapshot(&self) -> Vec<Option<Vec<u8>>> {
+        [self.env.market, self.registry, self.ledger0, self.ledger1, self.state_pda]
+            .iter()
+            .map(|k| self.env.svm.get_account(k).map(|a| a.data))
+            .collect()
+    }
+
+    /// Pre-bind LP fees: trader-vs-trader round trips (TradeNoCpi), both left flat and closed.
+    fn accrue_prebind_fees_nocpi(&mut self, notional_usd: i128, trips: usize) -> u128 {
+        let (a, pa, _) = self.new_trader(200);
+        let (b, pb, _) = self.new_trader(200);
+        let px = self.price;
+        for _ in 0..trips {
+            self.env.svm.expire_blockhash();
+            self.env.try_trade_asset_with_cu(0, &a, pa, &b, pb, q_at_10(notional_usd), px, 1_000).expect("nocpi open");
+            self.env.svm.expire_blockhash();
+            self.env.try_trade_asset_with_cu(0, &a, pa, &b, pb, -q_at_10(notional_usd), px, 1_000).expect("nocpi close");
+        }
+        for (k, p) in [(&a, pa), (&b, pb)] {
+            let rem = self.env.portfolio_state(p).capital;
+            if rem > 0 {
+                self.env.withdraw(k, p, rem);
+            }
+            self.env.close_portfolio_with_cu(k, p);
+        }
+        self.read_harvestable()
+    }
+}
+
+/// #1 race A: Bob's client read H > 0 and sent [78, 75]; a keeper (or griefer) cranked first.
+/// The bundle still lands, Bob mints at par, the junior keeps all of its leg.
+#[test]
+fn r2a_bundle_survives_front_run_crank() {
+    let mut e = after_alice_exit(500);
+    let h = e.accrue_lp_fees_by_round_trips(100, 3);
+    assert_eq!(h, 18_000_000);
+    let (bob, b_lp, b_usdc) = funded(&mut e, 100 * U);
+    e.crank78(false, true).expect("front-running plain 78");
+    assert_eq!(e.read_harvestable(), 0);
+    let cu = e.bundled_deposit(&bob, b_lp, b_usdc, 100 * U as u128).expect("[78 bundled, 75] after a front-run crank");
+    assert_eq!(token_balance(&e.env, &b_lp), 100 * U, "par mint");
+    let bob_got = e.redeem_all_senior(&bob, b_lp, b_usdc);
+    assert_eq!(bob_got, 100 * U);
+    let junior_got = junior_full_exit(&mut e);
+    eprintln!("[R2A] h={h} bundle_cu={cu} bob_got={bob_got} junior_got={junior_got}");
+    assert_eq!(junior_got as u128, 500_000_000 + h, "junior keeps $500 + its whole leg");
+}
+
+/// #1 race B: Bob's client read H == 0; a fee accrued before the tx landed. A lone 75 is refused
+/// (84, nothing lost); the bundle harvests the new leg (to the junior: no real seniors) and Bob
+/// mints at par.
+#[test]
+fn r2b_bundle_harvests_fee_accrued_after_client_read() {
+    let mut e = after_alice_exit(500);
+    assert_eq!(e.read_harvestable(), 0, "client reads H == 0");
+    let (bob, b_lp, b_usdc) = funded(&mut e, 100 * U);
+    let h = e.accrue_lp_fees_by_round_trips(100, 1);
+    assert!(h > 0);
+    let err = e.deposit_senior_bound(&bob, b_lp, b_usdc, 100 * U as u128).expect_err("lone 75 with a fresh leg");
+    assert!(is_custom(&err, HARVEST_PENDING), "want 84, got {err}");
+    e.bundled_deposit(&bob, b_lp, b_usdc, 100 * U as u128).expect("[78 bundled, 75] harvests then deposits");
+    assert_eq!(e.read_harvestable(), 0);
+    assert_eq!(token_balance(&e.env, &b_lp), 100 * U, "par mint: the leg did not enter C");
+    let bob_got = e.redeem_all_senior(&bob, b_lp, b_usdc);
+    assert_eq!(bob_got, 100 * U);
+    let junior_got = junior_full_exit(&mut e);
+    eprintln!("[R2B] h={h} bob_got={bob_got} junior_got={junior_got}");
+    assert_eq!(junior_got as u128, 500_000_000 + h);
+}
+
+/// #1: with nothing pending the bundled 78 succeeds and writes nothing (market, registry, both
+/// ledgers, vault-LP state byte-identical); the plain 78 keeps answering 38 (keepers skip on it).
+#[test]
+fn r2c_bundled_crank_with_nothing_pending_is_a_noop() {
+    let mut e = C7Env::new(100, 15);
+    assert_eq!(e.read_harvestable(), 0);
+    let err = e.crank78(false, true).expect_err("plain 78, nothing pending");
+    assert!(is_custom(&err, NO_FEES), "plain form still answers 38, got {err}");
+    let before = e.snapshot();
+    let cu = e.crank78(true, true).expect("bundled 78, nothing pending");
+    assert_eq!(e.snapshot(), before, "bundled no-op wrote nothing");
+    // a non-canonical trailer is refused
+    let c = Keypair::new();
+    e.env.ensure_signer_account(c.pubkey());
+    let mut ix = e.ix78(c.pubkey(), true, true);
+    *ix.data.last_mut().unwrap() = 2;
+    let err = e.send_ixs(vec![ix], &[&c]).expect_err("trailer 2");
+    assert!(err.contains("InvalidInstructionData"), "got {err}");
+    eprintln!("[R2C] noop_cu={cu}");
+}
+
+/// #1 with real seniors and the default G6 cushion (78's ext tail in the bundle): a front-run
+/// crank leaves the bundle intact and Bob enters at the post-waterfall price, losing <= 1 atom.
+#[test]
+fn r2d_bundle_front_run_real_seniors_g6() {
+    let mut e = C7Env::new(100, 15);
+    e.enable_default_g6_cushion();
+    let h = e.accrue_lp_fees_by_round_trips(14, 40);
+    assert_eq!(h, 33_600_000);
+    let (bob, b_lp, b_usdc) = funded(&mut e, 100 * U);
+    e.crank78(false, true).expect("front-running plain 78");
+    e.bundled_deposit(&bob, b_lp, b_usdc, 100 * U as u128).expect("bundle after the front-run");
+    let bob_got = e.redeem_all_senior(&bob, b_lp, b_usdc);
+    eprintln!("[R2D] h={h} bob_got={bob_got}");
+    assert!(bob_got + 1 >= 100 * U && bob_got <= 100 * U, "Bob gets his principal, +-0/-1 atom: {bob_got}");
+}
+
+/// #3: Dana holds 499,000 shares (< MIN_REAL_SENIOR_SHARES) of a non-bound vault when ~$18 of LP
+/// fees are pending. Bind is refused (84) until the non-bound crank has put the leg in her NAV.
+#[test]
+fn r2e_bind_refused_while_fee_pending_and_holders_exist() {
+    let mut e = C7Env::new_unbound(500_000);
+    let h = e.accrue_prebind_fees_nocpi(100, 3);
+    assert!(h > 0, "pre-bind LP fees");
+    let before = e.snapshot();
+    let err = e.bind_vault_lp().expect_err("#3: bind with a pending leg and real holders");
+    assert!(is_custom(&err, HARVEST_PENDING), "want 84, got {err}");
+    assert_eq!(e.snapshot(), before, "refused bind changed nothing");
+    // the creator's bundle: [bundled non-bound 78, 94]; here sent as two txs
+    e.crank78(true, false).expect("non-bound 78");
+    assert_eq!(e.read_harvestable(), 0);
+    e.bind_vault_lp().expect("94 after the crank");
+    eprintln!("[R2E] h={h}");
+}
+
+/// #3 money: whatever the program allows, the creator's flow (bind; on 84 crank first, then bind)
+/// must leave Dana her share of the pre-bind leg. RED on 4f0cf860: bind accepts, the bound crank
+/// gives the whole leg to the junior (no real seniors) and Dana redeems only her principal.
+#[test]
+fn r2f_small_prebind_holder_keeps_prebind_fees() {
+    let mut e = C7Env::new_unbound(500_000);
+    let dana = e.alice.0.insecure_clone();
+    let (d_lp, d_usdc) = (e.alice.1, e.alice.2);
+    let d_shares = token_balance(&e.env, &d_lp) as u128;
+    assert_eq!(d_shares, 499_000);
+    let h = e.accrue_prebind_fees_nocpi(100, 3);
+    assert!(h > 0);
+    match e.bind_vault_lp() {
+        Ok(_) => {}
+        Err(err) => {
+            assert!(is_custom(&err, HARVEST_PENDING), "want 84, got {err}");
+            e.crank78(true, false).expect("non-bound 78");
+            e.bind_vault_lp().expect("94 after the crank");
+        }
+    }
+    e.deposit_junior(500);
+    if e.read_harvestable() != 0 {
+        e.crank78(false, true).expect("bound 78");
+    }
+    let got = e.redeem_all_senior(&dana, d_lp, d_usdc) as u128;
+    let fair = (500_000 + h) * d_shares / 500_000;
+    eprintln!("[R2F] h={h} dana_got={got} fair={fair}");
+    assert!(got + 2 >= fair && got <= fair, "Dana keeps her pro-rata share of the pre-bind leg: got {got}, fair {fair}");
 }

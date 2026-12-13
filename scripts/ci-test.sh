@@ -243,6 +243,11 @@ echo "::endgroup::"
 echo "::group::prog#840 gate per-test results (jobgate_open_gate golden + r4_d10 + r5_d13)"
 grep -E "Running tests/jobgate_open_gate\.rs|^test (gate_golden_|r4_d10_|r5_d13_)" /tmp/ci_test.plain.log || true
 echo "::endgroup::"
+# prog#859 (council nosenior-pr859-r1 #5): the bound-vault harvest suite by name, from its Running line
+# to its own result line.
+echo "::group::prog#859 per-test results (tests/nosenior_c7_no_real_seniors.rs)"
+awk '/Running tests\/nosenior_c7_no_real_seniors\.rs/{on=1} on && /^test result:/{print; on=0; next} on && /^test /{print}' /tmp/ci_test.plain.log || true
+echo "::endgroup::"
 
 # Bare test names, as before, for the allowlist diff.
 # #581: any `test <name> ... FAILED` line, including doc-tests (`test src/x.rs - item (line N) ... FAILED`).

@@ -10040,6 +10040,15 @@ pub mod ix {
             /// backing in the pot that actually needs it.
             domain: u16,
         },
+        /// Tag 78 with the 1-byte trailer `1` (nosenior2, council nosenior-pr859-r1 #1): the
+        /// form a client bundles IN FRONT of a bound tag 75 / 77 (which refuse while a fee leg is
+        /// pending). Identical to `LpVaultCrankFees`, except that "nothing to crank"
+        /// (`LpVaultNoFeesToCrank`, 38) is a success that harvests nothing, so a crank that got
+        /// there first, or an empty leg, cannot fail the user's deposit or redemption. The 3-byte
+        /// form keeps answering 38 (keepers use it to skip a send).
+        LpVaultCrankFeesBundled {
+            domain: u16,
+        },
         SetLpVaultPaused {
             paused: u8,
         },
@@ -11163,9 +11172,18 @@ pub mod ix {
                         }
                     }
                 }
-                78 => Self::LpVaultCrankFees {
-                    domain: read_u16(&mut rest)?,
-                },
+                78 => {
+                    let domain = read_u16(&mut rest)?;
+                    if rest.is_empty() {
+                        Self::LpVaultCrankFees { domain }
+                    } else {
+                        // the only trailer is `1` (bundled); anything else is non-canonical
+                        if read_u8(&mut rest)? != 1 {
+                            return Err(ProgramError::InvalidInstructionData);
+                        }
+                        Self::LpVaultCrankFeesBundled { domain }
+                    }
+                }
                 79 => Self::SetLpVaultPaused {
                     paused: read_u8(&mut rest)?,
                 },
@@ -12336,6 +12354,11 @@ pub mod ix {
                 Self::LpVaultCrankFees { domain } => {
                     out.push(78);
                     push_u16(&mut out, domain);
+                }
+                Self::LpVaultCrankFeesBundled { domain } => {
+                    out.push(78);
+                    push_u16(&mut out, domain);
+                    out.push(1);
                 }
                 Self::SetLpVaultPaused { paused } => {
                     out.push(79);
@@ -15161,6 +15184,7 @@ pub mod lag_policy {
             Instruction::RequestRedeemLpShares { .. } => entry("RequestRedeemLpShares", LagPolicy::MarkFree, "a request; the price is set at ExecuteRedemption"),
             Instruction::ExecuteRedemption { .. } => entry("ExecuteRedemption", LagPolicy::Gated, "Earn exit priced at the worse lag bound (vault_lp_equity_lag_bounds_ro)"),
             Instruction::LpVaultCrankFees { .. } => entry("LpVaultCrankFees", LagPolicy::MarkFree, "distributes realised fee atoms"),
+            Instruction::LpVaultCrankFeesBundled { .. } => entry("LpVaultCrankFeesBundled", LagPolicy::MarkFree, "tag 78; an empty leg is a no-op success"),
             Instruction::SetLpVaultPaused { .. } => entry("SetLpVaultPaused", LagPolicy::MarkFree, "pause dial"),
             Instruction::CloseLpVault => entry("CloseLpVault", LagPolicy::MarkFree, "empty vault only"),
             Instruction::CancelRedemption => entry("CancelRedemption", LagPolicy::MarkFree, "returns escrowed shares"),
@@ -18195,6 +18219,9 @@ pub mod processor {
             } => handle_execute_redemption(program_id, accounts, domain, min_payout_atoms, n_refresh),
             Instruction::LpVaultCrankFees { domain } => {
                 handle_lp_vault_crank_fees(program_id, accounts, domain)
+            }
+            Instruction::LpVaultCrankFeesBundled { domain } => {
+                handle_lp_vault_crank_fees_bundled(program_id, accounts, domain)
             }
             Instruction::SetLpVaultPaused { paused } => {
                 handle_set_lp_vault_paused(program_id, accounts, paused)
@@ -37444,6 +37471,34 @@ pub mod processor {
         Ok(())
     }
 
+    /// Tag 78, bundled form (`LpVaultCrankFeesBundled`). A client bundles it in front of a bound
+    /// tag 75 / 77, which refuse while a fee leg is pending (C-7 / P3-K1). With the plain form
+    /// the bundle raced: a crank by anyone else first made 78 answer 38 and the whole tx failed,
+    /// and a lone 75 failed 84 once a fee accrued. Here 38 is a success: the harvest is done (by
+    /// whoever got there first) and 75 / 77 then see `harvestable == 0`.
+    ///
+    /// 38 is returned only from the zero case of `lp_vault_crank_fees_book`, after every gate
+    /// (mode, matured, PROG-1 authority, bound tail) has passed, and on the non-terminal path,
+    /// which has mutated nothing by then (no market, registry or ledger write; no booking). The
+    /// writes that can precede it and now persist are maintenance a successful crank makes too:
+    /// the lazy ledger PDA creation (zeroed, read as a fresh ledger) and the vault-LP mirror sync
+    /// in `vault_lp_draw_then_book`. Every other error still fails the instruction.
+    /// Out of line so tag 78's pinned frame is unchanged.
+    #[inline(never)]
+    fn handle_lp_vault_crank_fees_bundled<'a>(
+        program_id: &Pubkey,
+        accounts: &'a [AccountInfo<'a>],
+        target_domain: u16,
+    ) -> ProgramResult {
+        match handle_lp_vault_crank_fees(program_id, accounts, target_domain) {
+            Err(e) if e == PercolatorError::LpVaultNoFeesToCrank.into() => {
+                solana_program::log::sol_log("lp_crank_bundled: nothing to crank");
+                Ok(())
+            }
+            r => r,
+        }
+    }
+
     /// LP Vault — LpVaultCrankFees (tag 78).
     ///
     /// Permissionless: syncs the backing-domain ledger from the live bucket,
@@ -41406,18 +41461,22 @@ pub mod processor {
                     &sib,
                 )?.1
             };
-            let harvestable = lp_vault_harvestable_fee_atoms(&cfg_v, &group)?;
-            // C such that C_eff = C + senior_part(H) = nav + H: everything the vault holds or is
-            // about to harvest belongs to the shareholders who were carrying it before binding.
-            let senior_part = vault_lp_v18::bps_floor(
-                harvestable,
-                crate::constants::VAULT_LP_SENIOR_FEE_SHARE_BPS,
-            )
-            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
-            let senior_claim = nav
-                .checked_add(harvestable)
-                .and_then(|v| v.checked_sub(senior_part))
-                .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+            // nosenior2 (council nosenior-pr859-r1 #3): a fee leg pending at bind belongs to the
+            // pre-bind holders, but after binding tag 78 splits it by the bound rule
+            // (`vault_lp_v18::no_real_seniors`: fewer than 1M real shares => all to the junior), so
+            // small holders lost their whole share of it. While real holders exist (S above the
+            // dead floor) bind refuses until the NON-bound tag 78 has harvested the leg into their
+            // NAV. With only the dead floor (or nothing) outstanding no holder owns the leg and the
+            // non-bound crank cannot run (orphan guard, 41): bind proceeds and the bound crank
+            // gives the leg to the junior. Either way C is exactly the NAV (the old seed was
+            // `nav + H - senior_part(H)`, also `nav` at the pinned 100% senior share).
+            if lp_vault_harvestable_fee_atoms(&cfg_v, &group)? != 0
+                && registry.total_lp_shares_outstanding
+                    > crate::constants::LP_VAULT_MINIMUM_LIQUIDITY
+            {
+                return Err(PercolatorError::VaultLpHarvestPending.into());
+            }
+            let senior_claim = nav;
 
             // Portfolio init — mirrors handle_init_portfolio, with owner = registry PDA.
             let last_fee_slot = authenticated_market_slot_or_fallback_view(&group);
@@ -56046,6 +56105,7 @@ pub mod processor {
             | I::SweepBandDustLeg { .. }
             | I::SettleHoldingRent { .. }
             | I::LpVaultCrankFees { .. }
+            | I::LpVaultCrankFeesBundled { .. }
             | I::ExpireBackingBucket { .. }
             | I::InsuranceBackstopDraw { .. }
             | I::LevGuard { .. }
