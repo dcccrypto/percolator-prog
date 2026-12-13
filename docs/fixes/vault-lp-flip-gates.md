@@ -57,14 +57,14 @@ closes and reduces and for gates 103/89/80, not for 78 opens. This is necessary:
 fills that grow the LP (the narrow variant) still ratchets, because a rich taker takes the LP past
 flat and the joiners' opens toward flat are never priced. Evidence: Risk exhaustive model, states
 unreachable by direct opens: base 16,140, e6f9b32a 14,352, this head 0, narrow variant 6,012
-(`~/percolator-ops/ledger/council/2026-12-13-flipfix-pr857-r3/seats/risk/{model78,narrow78}.out`;
+(`~/percolator-ops/ledger/council/2026-12-13-flipfix-pr857-r3/seats/risk/{sweep78,narrow78}.out`;
 the Attacker model agrees). Nothing refused before now passes, and no close or reduce is refused
 outside the documented non-growth H2 80 residual below.
 
 Operator note (griefing, step-down only): the exposure is the users' side, not the LP's net, so
 two hedged accounts holding +lev_cap and -lev_cap (LP flat) put both sides at lev_cap and force the
-maximum IMR on every open on that market ($70 trader's +10 is refused 78). They pay for that with
-the margin of both positions, and it only exists on a market with a step-down (`lev_cap_q != 0`,
+maximum IMR on every open on that market ($70 trader's +10 is refused 78). They must post margin on both
+positions (recoverable when they close), and it only exists on a market with a step-down (`lev_cap_q != 0`,
 tag 99, off by default). Size `lev_cap_q` to the gross users' OI per side you expect, not to the
 LP's net exposure, so one hedged pair cannot saturate it.
 
