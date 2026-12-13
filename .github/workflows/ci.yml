@@ -396,15 +396,9 @@ jobs:
       # product regression: no production path creates matcher contexts (verified across
       # sdk/launch/keeper/indexer), and existing contexts are unaffected because the fill
       # path already required the signer.
-      # u13rc 2026-12-13: the suite's matcher is MATCHER_CI_SIBLING (the U2 matcher: deployed line + ctx signs its own
-      # init, upstream match 2b47512). MATCHER_DEPLOYED keeps meaning the bytes on chain (parity) and is built below
-      # as GROWTH_BASE_MATCHER_SO for the v2.1 reference run, which does not sign InitMatcherCtx.
-      - name: checkout matcher (pinned to the CI sibling, U2)
+      - name: checkout matcher (pinned to the deployed commit)
         uses: actions/checkout@v4
-        with: { repository: dcccrypto/percolator-match, path: percolator-match, ref: '${{ steps.refs.outputs.MATCHER_CI_SIBLING }}', token: '${{ secrets.GITHUB_TOKEN }}' }
-      - name: checkout deployed matcher (tests only; pre-U2 reference for the v2.1 growth base run)
-        uses: actions/checkout@v4
-        with: { repository: dcccrypto/percolator-match, path: percolator-match-deployed, ref: '${{ steps.refs.outputs.MATCHER_DEPLOYED }}', token: '${{ secrets.GITHUB_TOKEN }}' }
+        with: { repository: dcccrypto/percolator-match, path: percolator-match, ref: '${{ steps.refs.outputs.MATCHER_DEPLOYED }}', token: '${{ secrets.GITHUB_TOKEN }}' }
       # The nft pin is the matrix axis. `deployed` = cf56ba5 = what devnet runs = nft main.
       # `fix` = f18da24, preserved on the remote as branch `deployed/nft-f18da24`; it was the
       # PREVIOUSLY deployed nft and carries ce6b051 (accept wrapper VERSION 17) and 58911ab
@@ -440,6 +434,11 @@ jobs:
       - name: checkout P2 matcher (tests only, not deployed; pinned, was the moving branch feat/p2-matcher-v2)
         uses: actions/checkout@v4
         with: { repository: dcccrypto/percolator-match, path: percolator-match-p2, ref: '${{ steps.refs.outputs.MATCHER_P2_CI_SIBLING }}', token: '${{ secrets.GITHUB_TOKEN }}' }
+      # u13rc 2026-12-13: the U2 matcher (ctx signs its own init, upstream match 2b47512), tests only, NOT deployed.
+      # Built as U2_MATCHER_SO for matcher_inventory_sync's audit2_* ctx tests; the suite keeps MATCHER_DEPLOYED.
+      - name: checkout U2 matcher (tests only, not deployed)
+        uses: actions/checkout@v4
+        with: { repository: dcccrypto/percolator-match, path: percolator-match-u2, ref: '${{ steps.refs.outputs.MATCHER_U2_CI_SIBLING }}', token: '${{ secrets.GITHUB_TOKEN }}' }
       # day1 2026-10-28: the test-only REFERENCE programs ~25 tests need (v1 matcher, v2.1 wrapper on its own
       # engine). Built from these pins by scripts/ci-build-test-artifacts.sh below; nothing is downloaded and
       # none of those tests is allowlisted.
@@ -515,10 +514,10 @@ jobs:
           # the DEPLOYED matcher line (2b08537, built by ci-test.sh at ../percolator-match): it speaks the ext-v2
           # inventory wire the wrapper sends; 4a0f696 refuses it (InvalidInstructionData, measured locally).
           GROWTH_BASE_SO: /tmp/ci-test-so/growth-base.so
-          GROWTH_BASE_MATCHER_SO: /tmp/ci-test-so/deployed-matcher.so
           V1_MATCHER_SO: /tmp/ci-test-so/v1-matcher.so
           INDEP_V1_MATCHER_SO: /tmp/ci-test-so/v1-matcher.so
           INDEP_P2_MATCHER_SO: /tmp/ci-test-so/p2-matcher.so
+          U2_MATCHER_SO: /tmp/ci-test-so/u2-matcher.so
           P2_MATCHER_SO: ${{ github.workspace }}/percolator-match/target/deploy/percolator_match.so
           CI_TEST_ARTIFACTS_REQUIRED: "1"
           GATE_BASE_DIR: ${{ github.workspace }}/gate-base/percolator-prog

@@ -710,6 +710,26 @@ fn canonical_env() -> Env {
     Env::new(CANONICAL_MATCHER, matcher_path())
 }
 
+/// U2 (upstream match 2b47512): the matcher that requires a context to sign its own init. Not the
+/// deployed matcher, so CI builds it apart (ci/deployed-refs.env MATCHER_U2_CI_SIBLING) and passes
+/// `U2_MATCHER_SO`; in CI a missing one fails rather than falling back to the pre-U2 sibling.
+fn u2_matcher_path() -> PathBuf {
+    if let Some(p) = std::env::var_os("U2_MATCHER_SO") {
+        let p = PathBuf::from(p);
+        assert!(p.exists(), "U2_MATCHER_SO not found at {p:?}");
+        return p;
+    }
+    assert!(
+        std::env::var("CI_TEST_ARTIFACTS_REQUIRED").as_deref() != Ok("1"),
+        "U2_MATCHER_SO is required in CI"
+    );
+    matcher_path()
+}
+
+fn canonical_u2_env() -> Env {
+    Env::new(CANONICAL_MATCHER, u2_matcher_path())
+}
+
 /// The LP's side fully drains through tag 44 (no matcher): the engine resets that side, the LP
 /// is flat, A is back to ADL_ONE on both sides (normal trading), and the counter keeps -CAP.
 /// (2i51AtKP / 6Y4bfYLW / CeRP5hdD / Ev5DZC5F / Gprscv7A shape.)
@@ -1233,7 +1253,7 @@ fn trade_on_prior_epoch_reset_leg_refused_before_plan_delta() {
 
 #[test]
 fn audit2_tag83_init_with_signing_ctx_succeeds() {
-    let mut env = canonical_env();
+    let mut env = canonical_u2_env();
     let owner = Keypair::new();
     let lp = env.lp_owned_ctx(&owner, CAP, true);
     assert!(lp.is_ok(), "tag 83 must forward the context's own signature: {:?}", lp.err());
@@ -1241,7 +1261,7 @@ fn audit2_tag83_init_with_signing_ctx_succeeds() {
 
 #[test]
 fn audit2_tag83_init_without_ctx_signature_is_refused() {
-    let mut env = canonical_env();
+    let mut env = canonical_u2_env();
     let owner = Keypair::new();
     let lp = env.lp_owned_ctx(&owner, CAP, false);
     assert!(lp.is_err(), "an unsigned context must not be initialized");
@@ -1249,7 +1269,7 @@ fn audit2_tag83_init_without_ctx_signature_is_refused() {
 
 #[test]
 fn audit2_front_runner_cannot_init_a_fresh_ctx() {
-    let mut env = canonical_env();
+    let mut env = canonical_u2_env();
     // Victim's freshly created, matcher-owned context (CreateAccount landed in an earlier tx).
     let victim_ctx = Pubkey::new_unique();
     env.svm
