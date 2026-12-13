@@ -53455,11 +53455,15 @@ pub mod processor {
         let current = asset.effective_price.get();
         let exposed = asset.oi_eff_long_q.get() != 0 || asset.oi_eff_short_q.get() != 0;
         let cap_bps = group.header.config.max_price_move_bps_per_slot.get();
+        // fundfix (oracle C-1): the single segment stops at a pending funding mark's activation
+        // slot (`crank_single_segment_end_slot_view`). Equal to `now_slot` otherwise.
+        let segment_end_slot =
+            crank_single_segment_end_slot_view(profile, group, asset_index, now_slot)?;
         let segment_price = oracle_v16::effective_price_from_target(
             current,
             target,
             cap_bps,
-            asset_segment_dt_view(group, asset_index, now_slot)?,
+            asset_segment_dt_view(group, asset_index, segment_end_slot)?,
             exposed,
         );
         // The segment is stuck below one atom: take the carry path. (A zero cap means the
@@ -53491,7 +53495,8 @@ pub mod processor {
             Some(path) => path.last().map_or(current, |step| step.effective_price),
             None => {
                 // v2.2 band: the staircase price, then the band (edge / duration pin).
-                let (price, _) = band_shape_price_view(group, asset_index, now_slot, segment_price)?;
+                let (price, _) =
+                    band_shape_price_view(group, asset_index, segment_end_slot, segment_price)?;
                 if oracle_v16::profile_is_hybrid(profile)
                     && !oracle_v16::profile_hybrid_soft_stale_matured(profile, now_slot)
                     && price != profile.mark_ewma_e6
@@ -53542,8 +53547,13 @@ pub mod processor {
             cfg.oracle_leg_publish_times = profile.oracle_leg_publish_times;
         }
         let Some(path) = path else {
-            let funding_rate_e9 =
-                permissionless_funding_rate_e9_view(profile, group, asset_index, now_slot, price)?;
+            let funding_rate_e9 = permissionless_funding_rate_e9_view(
+                profile,
+                group,
+                asset_index,
+                segment_end_slot,
+                price,
+            )?;
             group
                 .set_asset_raw_oracle_target_not_atomic(asset_index, target)
                 .map_err(map_v16_error)?;
@@ -53551,12 +53561,20 @@ pub mod processor {
             // v2.2: band-shaped, rent-bearing inputs (a pinned accrual is no-move). The
             // observation carries the same values, so the engine's own refresh / liquidation
             // step certifies at exactly the committed P_last.
-            let (price, funding_rate_e9, rent_long, rent_short) =
-                band_rent_accrual_inputs_view(group, asset_index, now_slot, price, funding_rate_e9)?;
+            let (price, funding_rate_e9, rent_long, rent_short) = band_rent_accrual_inputs_view(
+                group,
+                asset_index,
+                segment_end_slot,
+                price,
+                funding_rate_e9,
+            )?;
+            // When the segment stopped at a pending mark, the asset ends short of `now_slot`
+            // and the caller commits and stops (as for a `max_accrual_dt_slots` cap); the next
+            // crank promotes the mark (`hybrid_target_for_crank_view`) and accrues the rest.
             let accrual = group
                 .accrue_asset_to_with_rent_not_atomic(
                     asset_index,
-                    now_slot,
+                    segment_end_slot,
                     price,
                     funding_rate_e9,
                     rent_long,
@@ -53683,39 +53701,62 @@ pub mod processor {
             return Err(PercolatorError::InvalidInstruction.into());
         }
         let asset = group.markets[asset_index].engine.asset;
-        let asset_slot = asset.slot_last.get();
-        let active_mark = if profile.funding_mark_e6 != 0 {
-            profile.funding_mark_e6
-        } else if profile.mark_ewma_last_slot <= asset_slot {
-            profile.mark_ewma_e6
-        } else {
-            // A legacy profile cannot recover the mark that preceded an already-pending update.
-            // Preserve the old non-retroactive behavior until the engine catches up.
-            return Ok(0);
-        };
-        let segment_dt = asset_segment_dt_view(group, asset_index, now_slot)?;
-        let has_pending =
-            profile.funding_mark_pending_e6 != 0 && profile.funding_mark_pending_slot > asset_slot;
         // A prospective mark must not rewrite either side of the premium for elapsed time. When a
-        // pending mark exists, derive the counterfactual index from the committed mark as well.
-        let funding_index = if has_pending {
-            let exposed = asset.oi_eff_long_q.get() != 0 || asset.oi_eff_short_q.get() != 0;
-            oracle_v16::effective_price_from_target(
-                asset.effective_price.get(),
-                active_mark,
-                group.header.config.max_price_move_bps_per_slot.get(),
-                segment_dt,
-                exposed,
-            )
-        } else {
-            effective_price
-        };
-        let premium = policy_v16::premium_funding_rate_e9(active_mark, funding_index, max_abs_rate)
-            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+        // pending mark exists, the index is the counterfactual one from the committed mark.
+        // fundfix (oracle C-1): that counterfactual moves ONE slot, as each step of the canonical
+        // path does (`funding_rate_from_checkpoint_view`, `segment_dt` 1). Moving it
+        // `segment_dt` slots made the rate depend on how the interval was split: a long crank
+        // segment walked the index onto the old mark and erased the premium, while per-slot
+        // cranks and the trade-time path kept it. The rate is per slot, so a segment that keeps
+        // the price and ends at or before the pending slot now accrues what the steps accrue.
+        let segment_dt = core::cmp::min(asset_segment_dt_view(group, asset_index, now_slot)?, 1);
         // P3 skew funding, combined IDENTICALLY in `funding_rate_from_checkpoint_view` (the
         // trade-time canonical path) so no route can accrue a different rate than the crank.
         let skew = vault_lp_skew_rate_e9_view(group, asset_index)?;
-        Ok(vault_lp_v18::combine_funding_rate_e9(premium, skew, max_abs_rate))
+        funding_rate_from_checkpoint_view(
+            profile,
+            max_abs_rate,
+            group.header.config.max_price_move_bps_per_slot.get(),
+            asset.oi_eff_long_q.get() != 0 || asset.oi_eff_short_q.get() != 0,
+            asset.slot_last.get(),
+            asset.effective_price.get(),
+            effective_price,
+            segment_dt,
+            skew,
+        )
+    }
+
+    /// fundfix (oracle C-1): the slot a single-segment crank accrual of `asset_index` may reach.
+    /// The segment's rate reads the funding mark in force at the asset's `slot_last`, so it must
+    /// not run past a pending mark (`funding_mark_pending_slot`) that activates inside it: the
+    /// canonical path (`canonical_accrual_path_for_target_view`, used by trades) switches to
+    /// the new mark at that slot, while a crank that ran past it charged the old mark's premium
+    /// for the whole segment (or erased it), so who settled the interval changed the funding.
+    /// Returns that slot when it lies strictly inside the segment `(slot_last, slot_last +
+    /// min(now - slot_last, max_accrual_dt_slots))`, else `now_slot` (unchanged behaviour).
+    /// Only a funding-bearing profile is split; without funding the mark switch moves nothing.
+    fn crank_single_segment_end_slot_view(
+        profile: &state::AssetOracleProfileV16,
+        group: &state::MarketViewMutV16<'_>,
+        asset_index: usize,
+        now_slot: u64,
+    ) -> Result<u64, ProgramError> {
+        if profile.funding_mark_pending_e6 == 0
+            || !oracle_v16::profile_is_price_managed(profile)
+            || group.header.config.max_abs_funding_e9_per_slot.get() == 0
+        {
+            return Ok(now_slot);
+        }
+        let asset_slot = group.markets[asset_index].engine.asset.slot_last.get();
+        let segment_end = asset_slot
+            .checked_add(asset_segment_dt_view(group, asset_index, now_slot)?)
+            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+        let pending_slot = profile.funding_mark_pending_slot;
+        if pending_slot > asset_slot && pending_slot < segment_end {
+            Ok(pending_slot)
+        } else {
+            Ok(now_slot)
+        }
     }
 
     /// FIX (ADOPT upstream 06192caa, adapted): activates a due prospective mark
