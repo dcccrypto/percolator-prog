@@ -3675,7 +3675,7 @@ fn rc27_3_f3_bind_refused_on_pinned_vault_with_shares() {
 ///        the junior owner itself transferred to them since the pin (the stated C9 residual: the
 ///        holder's own shares, given by choice; no outside money);
 ///   (I3) pinned             => no bond shares.
-/// Exhaustive over every length-3 sequence of a 9-action alphabet (729), plus 150 seeded random
+/// Exhaustive over every length-3 sequence of a 9-action alphabet (729), 10 named longer orders, plus 150 seeded random
 /// sequences of length 8 over the full 17-action alphabet. RED on 30542b14: [pin, 75 O1, 94] breaks I2.
 #[test]
 fn rc27_3_f3_sequence_exploration() {
@@ -3701,13 +3701,19 @@ fn rc27_3_f3_sequence_exploration() {
     ];
     let small: Vec<A> = vec![A::Pin, A::Unpin, A::Bind, A::Dep(0), A::Dep(1), A::Req(1), A::Xfer(0, 1), A::Rescue(1), A::Bond(1)];
     let floor = percolator_prog::constants::LP_VAULT_MINIMUM_LIQUIDITY;
-    let run = |seq: &[A]| -> Result<(usize, usize), String> {
+    let run = |seq: &[A], cov: &mut std::collections::BTreeMap<String, usize>| -> Result<(usize, usize), Vec<String>> {
         let (mut env, pool) = rc27_3_unbound_world();
         let admin = env.admin.insecure_clone();
         let actors = [env.depositor_for(&admin), env.new_depositor(), env.new_depositor()];
         let mut pending = [0u128; 3];
         let mut g: u128 = 0;
         let mut landed = 0usize;
+        let mut viol: Vec<String> = Vec::new();
+        let flag = |v: &mut Vec<String>, kind: &str, msg: String| {
+            if !v.iter().any(|m| m.starts_with(kind)) {
+                v.push(format!("{kind} {msg}"));
+            }
+        };
         for (i, a) in seq.iter().enumerate() {
             let bound = env.vault_bound();
             let tail = if bound { Some(Pubkey::new_from_array(env.vlp().lp_portfolio)) } else { None };
@@ -3747,6 +3753,9 @@ fn rc27_3_f3_sequence_exploration() {
             };
             if r.is_ok() {
                 landed += 1;
+                let name = format!("{a:?}");
+                let key = name.split('(').next().unwrap().to_string();
+                *cov.entry(format!("{key}{}", if env.dex_pinned() { "@pinned" } else { "" })).or_insert(0) += 1;
                 if matches!(a, A::Pin) {
                     g = 0;
                 }
@@ -3760,23 +3769,23 @@ fn rc27_3_f3_sequence_exploration() {
             let held: u128 = bal.iter().sum::<u128>() + pending.iter().sum::<u128>();
             let ctx = || format!("step {i} {a:?} ({}) in {seq:?}: pinned={pinned} bound={bound} above={above} bal={bal:?} pending={pending:?} G={g}", if r.is_ok() { "landed" } else { "refused" });
             if above != held {
-                return Err(format!("I0 bookkeeping {}", ctx()));
+                flag(&mut viol, "I0", format!("bookkeeping {}", ctx()));
             }
             if pinned && !bound && above != 0 {
-                return Err(format!("I1 pinned unbound vault holds Earn shares: {}", ctx()));
+                flag(&mut viol, "I1", format!("pinned unbound vault holds Earn shares: {}", ctx()));
             }
             if pinned && bound {
                 let j = env.junior_owner();
                 let outside: u128 = (0..3).filter(|&k| actors[k].kp.pubkey() != j).map(|k| bal[k] + pending[k]).sum();
                 if outside > g {
-                    return Err(format!("I2 outside Earn money in a pinned bound vault (outside={outside}): {}", ctx()));
+                    flag(&mut viol, "I2", format!("outside Earn money in a pinned bound vault (outside={outside}): {}", ctx()));
                 }
             }
             if pinned && env.bond_shares_total() != 0 {
-                return Err(format!("I3 bond shares on a pinned asset: {}", ctx()));
+                flag(&mut viol, "I3", format!("bond shares on a pinned asset: {}", ctx()));
             }
         }
-        Ok((landed, seq.len()))
+        if viol.is_empty() { Ok((landed, seq.len())) } else { Err(viol) }
     };
     let mut seqs: Vec<Vec<A>> = Vec::new();
     for a in &small {
@@ -3785,6 +3794,21 @@ fn rc27_3_f3_sequence_exploration() {
                 seqs.push(vec![*a, *b, *c]);
             }
         }
+    }
+    // the orders named in the f3 brief (pin / deposit / bind / re-pin / transfer / rescue / bond), longer than 3
+    for s in [
+        vec![A::Pin, A::Dep(1), A::Bind, A::Dep(0)],
+        vec![A::Pin, A::Rescue(1), A::Bind, A::Rescue(1)],
+        vec![A::Dep(1), A::Bind, A::Pin, A::Dep(2)],
+        vec![A::Bind, A::Dep(0), A::Pin, A::Dep(1), A::Rescue(1), A::Bond(1)],
+        vec![A::Bind, A::Dep(0), A::Pin, A::Xfer(0, 1), A::Dep(1), A::Pin],
+        vec![A::Bind, A::Dep(0), A::Pin, A::Unpin, A::Dep(1), A::Pin, A::Dep(2)],
+        vec![A::Bind, A::Dep(0), A::Dep(1), A::Req(1), A::Pin, A::Exec(1), A::Pin, A::Dep(1)],
+        vec![A::Bind, A::Bond(1), A::Pin, A::Dep(0), A::Pin],
+        vec![A::Bind, A::Pin, A::Bond(0), A::Dep(0), A::Xfer(0, 1), A::Xfer(1, 2), A::Req(2), A::Exec(2)],
+        vec![A::Pin, A::Unpin, A::Dep(1), A::Pin, A::Bind, A::Pin],
+    ] {
+        seqs.push(s);
     }
     let mut rng: u64 = 0x5eed_f3_27_3;
     for _ in 0..150 {
@@ -3797,20 +3821,207 @@ fn rc27_3_f3_sequence_exploration() {
         }
         seqs.push(s);
     }
-    let (mut landed, mut steps, mut fails) = (0usize, 0usize, Vec::new());
+    let (mut landed, mut steps, mut fails) = (0usize, 0usize, Vec::<String>::new());
+    let mut cov = std::collections::BTreeMap::new();
     for s in &seqs {
-        match run(s) {
+        match run(s, &mut cov) {
             Ok((l, n)) => {
                 landed += l;
                 steps += n;
             }
-            Err(e) => fails.push(e),
+            Err(v) => fails.extend(v),
         }
     }
-    println!("RC27-3 f3 exploration: {} sequences, {steps} steps checked, {landed} steps landed, {} violations", seqs.len(), fails.len());
-    for f in fails.iter().take(5) {
-        println!("RC27-3 f3 VIOLATION {f}");
+    println!("RC27-3 f3 exploration: {} sequences, {steps} steps checked in clean sequences, {landed} steps landed, {} violations", seqs.len(), fails.len());
+    println!("RC27-3 f3 landed steps per action (@pinned = asset pinned after the step): {cov:?}");
+    for kind in ["I0", "I1", "I2", "I3"] {
+        let n = fails.iter().filter(|f| f.starts_with(kind)).count();
+        println!("RC27-3 f3 violations {kind}: {n}");
+        if let Some(f) = fails.iter().find(|f| f.starts_with(kind)) {
+            println!("RC27-3 f3 VIOLATION {f}");
+        }
     }
     assert!(landed > steps / 10, "the exploration must exercise landed steps, not only refusals");
     assert!(fails.is_empty(), "{} RC27-3 invariant violations; first: {}", fails.len(), fails[0]);
+}
+
+// =====================================================================================================
+// RC27-4 real pin (rc-longtail-f3 note 5 / f2 note 8)
+// =====================================================================================================
+/// Band d for the RC27-4 real-pin test, and its engine price limit. Why 20 bps/slot (not
+/// `growth_params`' 4): at 4 bps/slot the cap law's own dead zone (`P * 4 / 1e4 == 0`, P < 2,500)
+/// is reached before the d = 100 width floor (~1,600) and the walk from the 10^7 growth launch
+/// floor takes ~20,700 slots. At 20 bps/slot the dead zone is P < 500, so the walk reaches the
+/// WIDTH floor with the pin clock running (`band_floor_stuck_view` clause 2, the band-floor case
+/// RC27-4 names) in ~4,400 slots. r_gap 1,000 = the L-2 floor 20 * 50; MMR 1,000 >= r_gap + 0 fee.
+const RC274_D: u16 = 100;
+const RC274_MOVE_BPS: u64 = 20;
+/// The keeper's walk target: the DEX price has collapsed below the width floor.
+const RC274_WALK_TARGET: u64 = 1_000;
+
+#[derive(Debug, Clone, Copy)]
+struct BandAsset {
+    p_last: u64,
+    raw_target: u64,
+    pin_since: u64,
+    anchor: u64,
+    epoch: u64,
+}
+
+impl Env {
+    /// The engine's committed band state for asset 0 (read-only).
+    fn band_asset0(&self) -> BandAsset {
+        let mut data = self.svm.get_account(&self.market).unwrap().data;
+        let (_, g) = state::market_view_mut(&mut data).unwrap();
+        let a = &g.markets[0].engine.asset;
+        BandAsset {
+            p_last: a.effective_price.get(),
+            raw_target: a.raw_oracle_target_price.get(),
+            pin_since: a.band_pin_since_slot.get(),
+            anchor: a.band_anchor_price.get(),
+            epoch: a.band_epoch.get(),
+        }
+    }
+
+    /// `band_floor_stuck_view`, restated from the engine fields the program reads (cap dead zone,
+    /// or pin clock running and the band around P_last narrower than MIN_BAND_WIDTH_TICKS).
+    fn floor_stuck_restated(&self) -> bool {
+        let a = self.band_asset0();
+        let dead = (a.p_last as u128) * (RC274_MOVE_BPS as u128) / 10_000 == 0;
+        dead || (a.pin_since != 0 && !percolator::band_rent::band_width_ok(a.p_last, RC274_D as u64).unwrap())
+    }
+
+    /// One keeper slot toward `target`: the pool spot follows the target, a mode-2 (DEX) push of
+    /// `target` (mark-only if the pool push is refused; returned true then), and a crank of `cranks`.
+    fn rc274_keeper_slot(&mut self, pool: &Pool, target: u64, cranks: &[Pubkey]) -> bool {
+        self.next_slot();
+        self.set_spot(pool, target);
+        let fell_back = if self.push_dex_at(pool, target).is_err() {
+            self.push_mark_only(target).expect("keeper mark-only push");
+            true
+        } else {
+            false
+        };
+        for k in cranks {
+            let _ = self.crank(*k);
+        }
+        fell_back
+    }
+}
+
+/// RC27-4 behavioural test, REAL pin: the asset is DEX-pinned by tag 123 (SetDepthSource op 1, via
+/// `pinned_with` -> `pin_with_depth`) and kept pinned by real mode-2 pushes; the depth_source bits,
+/// the vault and the share state are never poked. The only state poke is the pre-existing setup poke
+/// of the fee split (`poke_pin_fee_floor`, rc23 D10: tag 123 refuses a pin whose net LP fee is under
+/// 30 bps). The engine price is NOT poked: the keeper walks the mark down for real.
+///
+/// Controls (not floor-stuck, P_last = launch price 10^7):
+/// (c1) no lag, no spot proof: the favourable-side full close is refused 162 (SpotGateUnavailable),
+///      i.e. LT-1 is armed on this asset by the real pin;
+/// (c2) the keeper pushes a target 5% BELOW P_last and nobody cranks (engine target == P_last, so
+///      the band rule `band_favourable_close_refused_view`, which reads the committed engine target,
+///      cannot fire): the long's full close with no proof is refused 104 by LT-1's lag clause
+///      (next-crank target < P_last) - exactly the refusal RC27-4 lifts;
+/// (c3) on the walk down, a slot where P_last is under the width threshold but the pin clock is NOT
+///      running (not floor-stuck by clause 2): the lagged favourable close is still refused 104.
+/// Case: the walk reaches the width floor with the pin clock running (band_floor_stuck_view true),
+///      the pin still active, the keeper live, and the target still below P_last (the same
+///      favourable-side lag as c2): the same full close with NO spot proof lands.
+#[test]
+fn rc27_4_real_pin_floor_stuck_exit_open() {
+    println!("RC27-4 .so under test: {}", program_path().display());
+    let params = Params {
+        band: Some(RC274_D),
+        move_bps: RC274_MOVE_BPS,
+        growth: Some((1_000, 1_000)),
+        ..growth_params()
+    };
+    let mut c = pinned_with(params, Kind::RaydiumColl, "rc274");
+    let (t, q) = c.open(2 * OPEN_USD, true);
+    let p0 = c.p_last;
+    let pool = c.pool;
+    let cranks = [c.lp.portfolio, t.portfolio];
+    assert!(!c.s.env.floor_stuck_restated(), "setup: the launch price is not floor-stuck");
+
+    // (c1) no lag, no proof -> 162.
+    c.s.tick();
+    let b = c.s.env.band_asset0();
+    assert_eq!(b.raw_target, b.p_last, "c1 setup: no lag");
+    let r = c.reduce_now(&t, -q, &[]);
+    expect_refused(&c.s.env, &r, C150, &t, q, "rc274 c1: real pin, no lag, no proof");
+
+    // (c2) pushed-but-uncranked lower target, no proof -> 104 from LT-1's lag clause.
+    let lower = pct(p0, 95);
+    c.s.env.next_slot();
+    c.s.crank_all();
+    c.s.env.set_spot(&pool, lower);
+    c.s.env.push_dex_at(&pool, lower).expect("c2: mode-2 push of the lower target");
+    let b = c.s.env.band_asset0();
+    let prof = c.s.env.profile0();
+    println!(
+        "RC274 c2: P_last={} engine_target={} next_crank_target(mark_ewma_e6)={} stuck={}",
+        b.p_last, b.raw_target, prof.mark_ewma_e6, c.s.env.floor_stuck_restated()
+    );
+    assert_eq!(b.raw_target, b.p_last, "c2 setup: the committed engine target is P_last (band rule silent)");
+    assert_eq!(prof.mark_ewma_e6, lower, "c2 setup: the next crank commits the lower target");
+    assert!(!c.s.env.floor_stuck_restated(), "c2 setup: not floor-stuck");
+    c.s.env.assert_pinned("rc274 c2");
+    let r = c.reduce_now(&t, -q, &[]);
+    expect_refused(&c.s.env, &r, C104, &t, q, "rc274 c2: real pin, target 5% below, no proof, not stuck");
+
+    // Walk: the keeper follows the collapsed DEX price for real, one capped step per slot.
+    let mut c3_done = false;
+    let mut fallbacks = 0u64;
+    let mut slots = 0u64;
+    let mut stuck = false;
+    for i in 0..8_000u64 {
+        if c.s.env.rc274_keeper_slot(&pool, RC274_WALK_TARGET, &cranks) {
+            fallbacks += 1;
+        }
+        slots = i + 1;
+        let b = c.s.env.band_asset0();
+        if i % 500 == 0 {
+            println!("RC274 walk slot+{slots}: {b:?}");
+        }
+        let narrow = !percolator::band_rent::band_width_ok(b.p_last, RC274_D as u64).unwrap();
+        if narrow && b.pin_since == 0 && !c3_done && b.raw_target < b.p_last {
+            assert!(!c.s.env.floor_stuck_restated(), "c3 setup: narrow but pin clock off = not stuck");
+            println!("RC274 c3 (narrow, pin clock off): {b:?}");
+            let r = c.reduce_now(&t, -q, &[]);
+            expect_refused(&c.s.env, &r, C104, &t, q, "rc274 c3: below width threshold, pin clock off");
+            c3_done = true;
+        }
+        if c.s.env.floor_stuck_restated() {
+            stuck = true;
+            break;
+        }
+    }
+    let b = c.s.env.band_asset0();
+    println!("RC274 walk end after {slots} slots (mark-only fallbacks {fallbacks}): {b:?}");
+    assert!(stuck, "the keeper walk reached the band floor (pin clock running, band too narrow)");
+    assert!(c3_done, "control c3 ran on the way down");
+
+    // Case: floor-stuck, real pin active, keeper live, target below P_last, no proof -> lands.
+    c.s.env.assert_pinned("rc274 case");
+    let prof = c.s.env.profile0();
+    let now = c.s.env.slot;
+    assert!(b.pin_since != 0, "case: the pin clock is running");
+    assert!(
+        !percolator::band_rent::band_width_ok(b.p_last, RC274_D as u64).unwrap(),
+        "case: the band around P_last is narrower than MIN_BAND_WIDTH_TICKS"
+    );
+    assert!(b.p_last * RC274_MOVE_BPS / 10_000 > 0, "case: width floor route, not the cap dead zone");
+    assert!(b.raw_target < b.p_last, "case: the engine target is still below P_last (lag)");
+    assert!(prof.mark_ewma_e6 < b.p_last, "case: the next-crank target is below P_last (LT-1 lag clause armed)");
+    assert!(
+        now - prof.last_good_oracle_slot.max(prof.exit_live_slot()) <= ds::EXIT_WAIT_MAX_ORACLE_AGE_SLOTS,
+        "case: the keeper is live (the RC27-1 lapse is not what opens the exit)"
+    );
+    println!(
+        "RC274 case: slot={now} P_last={} engine_target={} next_crank_target={} pin_since={} anchor={} epoch={} last_good={}",
+        b.p_last, b.raw_target, prof.mark_ewma_e6, b.pin_since, b.anchor, b.epoch, prof.last_good_oracle_slot
+    );
+    let r = c.reduce_now(&t, -q, &[]);
+    expect_fills(&c.s.env, &r, &t, q, -q, "rc274 case: floor-stuck real-pin band market, no proof, full close");
+    assert_eq!(c.s.env.position(t.portfolio), 0, "case: the long is flat");
 }
