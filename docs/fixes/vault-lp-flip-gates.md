@@ -20,9 +20,36 @@ taker's reducing part):
 | 103 | Q2 senior-capital halt | refused | never refused |
 | 89 | senior draw halt | refused | never refused (every bound asset) |
 | 80 | H2 / tag-99 exposure cap | refused past the cap | growth asset: never refused. Non-growth asset: refused only if it takes \|LP\| past the cap (see below) |
-| 78 | step-down | stepped IMR on the taker's whole position | never refused |
+| 78 | step-down | every taker open (also one toward flat): stepped IMR on the taker's whole position, priced on max(\|LP after\| if the LP grows, users' OI on the taker's side) | never refused |
 | 77 | exclusive counterparty | an outside LP or a NoCpi party may not grow or flip on a bound asset | allowed unless it grows an outside LP's \|position\| (unchanged) |
 | lev guard | W1 stop-round, size cap | refused | not checked (the guard only runs on taker opens) |
+
+## Step-down 78 prices the users' side the taker opens on (round 3, tighten-only)
+
+Closes are exempt from 78, so a step priced on |LP after| alone ratchets with no flip
+(council flipfix-pr857-r2, lev_cap 20 tokens, max IMR 100%):
+
+- Thin side: Alice +10 (LP -10), Bob -10 (LP 0), Carol $70 +10 at LP 0 pays 50% of $100, Bob
+  closes (LP -20). Bob -20, Dave $70 +10, Bob closes: LP -30 = 1.5x lev_cap, and Dave holds the
+  +10 that 78 refuses as a direct open at LP -20.
+- Past flat (the same class, never priced before): Alice +10, a rich Bob -30 takes the LP to +20
+  and posts 100%, Carol and Dave $70 each open +10 TOWARD flat at base IMR, Bob closes: LP -30.
+
+The bound vault LP is every user's counterparty, so once the other side's exempt closes land
+the LP holds the whole users' side the taker opened on. That side is what the step now prices:
+every taker open (`taker_risk_increasing`, flips included, also a fill toward flat) is priced
+on max(|LP after| when the fill grows the LP, the users' ADL-effective OI on the taker's side
+after the fill) (`vault_lp_step_exposure_view`, `vault_lp_v18::step_exposure_q`). Both runs
+above are refused 78 at Carol's and Dave's opens on growth and non-growth assets
+(`r3_stepdown_thin_side_ratchet_refused*`, `r3_stepdown_past_flat_ratchet_refused*`).
+
+What changes for users on an asset with a step-down (`lev_cap_q != 0`, set by tag 99; off by
+default): an open pays the step for the size of its own side of the book, not of the LP's net.
+A thin-side open is cheap while its side is small (Erin -5 into a long book: 25%), and costs the
+full step once its side reaches lev_cap (a $150 trader can no longer open -20 = lev_cap at base
+IMR against a +20 crowd). In a balanced book with both sides past lev_cap every open pays the
+maximum IMR. It only tightens: the exposure is never below the old |LP after|, the step is
+monotone in it, and closes and reduces are never priced.
 
 ## D: explicit tag-99 cap on a growth asset also caps the users' side (tighten-only)
 
@@ -48,5 +75,27 @@ Bob -C, Carol +C, Bob closes: |LP| = 2C, and so on). An SBF test pins this; it f
 that exempts the close. Exempting closes there too would need the D users-side cap on every bound
 asset, which caps a legacy market's total users OI per side at the vault LP's cap.
 
+Stated residual (orchestrator decision, kept): this refusal can be used to grief. One trader can
+open the side the LP faces until |LP| is at the cap; from then on users on the LP's own side
+cannot close any part of their position that would take |LP| past the cap (80), for as long as
+that trader holds. Example: cap C, Alice +C, Bob -C, Carol +C (LP -C at the cap): Bob's close
+(LP -C -> -2C) is refused 80 until Alice or Carol reduces or the cap rises (tag 99, or LP equity
+grows). It delays a close; it does not put LP solvency at risk (|LP| stays <= the cap). Pinned
+by `r2_nongrowth_h2_cap_close_ratchet_evidence`. On growth assets closes are never refused.
+
+Forced and keeper closes into the vault LP (tag 118 dust sweep, 119 eviction, 124 op 5 W1 cut)
+cannot reach this residual: they need a price band, and only `InitMarketV22` sets one, which
+always writes the growth record, so a non-growth market has `band_bps == 0`. On a non-growth bound
+asset 118 refuses 22 (`band_leg_is_dust` is false with no band), 119 refuses 105
+(`PriceBandConfigInvalid`) and 124 refuses 134 (no growth record, so no lev guard), all before
+the forced close, with the cap binding or relaxed (`tests/flipfix_r3_forced_close.rs`). On a
+growth asset a forced close is the victim's reduce, so `lp_mid == lp_after` and it never grows
+the LP for 80; W1 only cuts legs opposing the LP.
+
 The draw halt (89) does not need that: under the halt no fill moves the LP away from flat, so
 max(users long, users short) cannot grow, and the H2 cap still applies.
+
+## Tests that pin #853, not this PR
+
+The two lev-guard flip tests in `tests/v22_band_rent.rs` (size cap and W1 stop-round) pass on
+the base as well: #853 already fixed that code. They pin #853's behaviour against a regression.
