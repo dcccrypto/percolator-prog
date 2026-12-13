@@ -3715,22 +3715,124 @@ fn rc27_3_f3_bind_refused_on_pinned_vault_with_shares() {
     }
 }
 
-/// f3 finding 1: bounded sequence exploration over {pin, unpin, 75, 76, 77, 94, 112, 108, LP-share
-/// transfer} with 3 actors (J = admin / marketauth, the would-be junior owner; O1, O2 outsiders). After
-/// EVERY step (landed or refused) it asserts the RC27-3 invariant:
+/// f3 finding 1 (+ council rc-longtail-g1 note 6 and findings 1-2): bounded sequence exploration over
+/// {pin, unpin, 75, 76, 77, 94, 112, 108, 109, 110, LP-share transfer} with 4 actors (J = admin /
+/// marketauth, the would-be junior owner; O1, O2 outsiders; J2 = a SECOND LP token account of J). After
+/// EVERY step (landed or refused) it asserts the RC27-3 invariant. "Closed" = the asset's vault is closed
+/// to outside money: DEX-pinned, or (`mainnet_gates`, g1-1) any growth asset on a pin-required build.
 ///   (I0) bookkeeping: shares above the floor == sum of the actors' LP balances + their pending 76
 ///        escrow (every share is accounted to an actor);
-///   (I1) pinned && unbound  => no Earn shares above the floor;
-///   (I2) pinned && bound    => the outsiders' shares (balances + pending escrow) <= G, where G is what
-///        the junior owner itself transferred to them since the pin (the stated C9 residual: the
+///   (I1) closed && unbound  => no Earn shares above the floor;
+///   (I2) closed && bound    => the outsiders' shares (balances + pending escrow) <= G, where G is what
+///        the junior owner itself transferred to them while closed (the stated C9 residual: the
 ///        holder's own shares, given by choice; no outside money);
-///   (I3) pinned             => no bond shares.
-/// Exhaustive over every length-3 sequence of a 9-action alphabet (729), 10 named longer orders, plus 150 seeded random
-/// sequences of length 8 over the full 17-action alphabet, all from an empty UNBOUND vault; plus 4 named + 100 random
-/// sequences from a bound vault with the bond tranche and the junior in place (where 108 can land). RED on 30542b14: [pin, 75 O1, 94] breaks I2.
+///   (I3) closed             => no bond shares;
+///   (I4) g1-2: no inert pin: an active tag-123 record always has the DEPTH_DEX_PINNED bit (an asset
+///        with no growth record cannot be pinned).
+/// Worlds: an empty UNBOUND vault (exhaustive length-3 over a 9-action alphabet = 729, 10 named longer
+/// orders, 150 seeded random length-8 over the full 22-action alphabet); a bound vault with the bond
+/// tranche and the junior in place (4 + 2 named, 100 random: where 108 / 109 / 110 can land); and a
+/// GROWTH-OFF unbound vault (g1-2: exhaustive length-2 over the 9 actions + 2 named + 20 random).
+/// RED on 30542b14: [pin, 75 O1, 94] breaks I2. RED on acb6642b: every growth-off pin breaks I4.
 #[test]
 fn rc27_3_f3_sequence_exploration() {
     println!("RC27-3 f3 .so under test: {}", program_path().display());
+    rc27_3_explore(false, "f3");
+}
+
+/// council rc-longtail-g1 finding 1: the same exploration on the TEST-ONLY `devnet,test-mainnet-gates`
+/// build (mainnet's pin-required spot gate), where every growth asset's vault is closed from creation,
+/// pinned or not. RED on e3a6b3c0 built with the same flags (= acb6642b's vault rule): outside Earn and
+/// bond money lands before the pin (I1 / I2 / I3 with "closed" = growth asset).
+#[test]
+fn g1_1_mainnet_gates_sequence_exploration() {
+    let Some(so) = mainnet_gates_so() else { return };
+    let _g = SoGuard::new(&so);
+    println!("g1-1 exploration .so under test: {}", program_path().display());
+    rc27_3_explore(true, "g1-1");
+}
+
+fn rc27_3_growthoff_world() -> (Env, Pool) {
+    let mut env = Env::new(Params { growth: None, ..growth_params() });
+    let admin = env.admin.insecure_clone();
+    let a = admin.pubkey();
+    env.set_program_data_authority(&a);
+    env.set_ts(TS0);
+    let p_last = env.eff_price();
+    let pool = env.new_pool(Kind::RaydiumColl, 1, p_last);
+    env.poke_pin_fee_floor();
+    assert!(growth_rec(&env).is_none(), "setup: growth off (no growth record)");
+    (env, pool)
+}
+
+impl Env {
+    /// Tag 109 by `d` for `shares` of its bond position.
+    fn try_bond_request(&mut self, d: &Depositor, shares: u128) -> Result<(), String> {
+        let position = state::derive_bond_position(&self.pid, &self.market, &d.kp.pubkey()).0;
+        let tranche = self.bond_tranche_key();
+        let kp = d.kp.insecure_clone();
+        self.send(
+            ProgInstruction::BondRequestWithdraw { shares },
+            vec![
+                AccountMeta::new_readonly(d.kp.pubkey(), true),
+                AccountMeta::new_readonly(self.market, false),
+                AccountMeta::new_readonly(tranche, false),
+                AccountMeta::new(position, false),
+            ],
+            &[&kp],
+        )
+    }
+
+    /// Bond shares of `d`'s position (0 when none).
+    fn bond_shares_of(&self, d: &Depositor) -> u128 {
+        let position = state::derive_bond_position(&self.pid, &self.market, &d.kp.pubkey()).0;
+        match self.svm.get_account(&position) {
+            Some(a) if !a.data.is_empty() && a.owner == self.pid => {
+                state::read_bond_position(&a.data).map(|p| p.shares).unwrap_or(0)
+            }
+            _ => 0,
+        }
+    }
+
+    /// Tag 110 by `d` after warping past the tranche cooldown (9,000 slots, `try_init_tranche`) and a
+    /// fresh mark + LP crank (the execute values the vault LP).
+    fn try_bond_execute(&mut self, d: &Depositor) -> Result<(), String> {
+        if !self.vault_bound() {
+            return Err("unbound: no tranche".into());
+        }
+        self.slot += 9_001;
+        self.svm.warp_to_slot(self.slot);
+        let m = self.eff_price();
+        let _ = self.push_mark_only(m);
+        let lp = Pubkey::new_from_array(self.vlp().lp_portfolio);
+        let _ = self.crank(lp);
+        let position = state::derive_bond_position(&self.pid, &self.market, &d.kp.pubkey()).0;
+        let kp = d.kp.insecure_clone();
+        self.send(
+            ProgInstruction::BondExecuteWithdraw { min_out: 0, source_domain: DOMAIN },
+            vec![
+                AccountMeta::new_readonly(d.kp.pubkey(), true),
+                AccountMeta::new(self.market, false),
+                AccountMeta::new_readonly(self.registry, false),
+                AccountMeta::new(self.vault_lp, false),
+                AccountMeta::new(lp, false),
+                AccountMeta::new(self.ledger, false),
+                AccountMeta::new(self.sibling, false),
+                AccountMeta::new(self.bond_tranche_key(), false),
+                AccountMeta::new(position, false),
+                AccountMeta::new(d.dest, false),
+                AccountMeta::new(self.vault_token, false),
+                AccountMeta::new_readonly(self.vault_authority, false),
+                AccountMeta::new_readonly(spl_token::ID, false),
+                AccountMeta::new(state::derive_vault_lp_ext(&self.pid, &self.market).0, false),
+                AccountMeta::new(state::derive_lev_guard(&self.pid, &self.market).0, false),
+            ],
+            &[&kp],
+        )
+    }
+}
+
+fn rc27_3_explore(mainnet_gates: bool, tag: &str) {
     #[derive(Clone, Copy, Debug)]
     enum A {
         Pin,
@@ -3741,22 +3843,35 @@ fn rc27_3_f3_sequence_exploration() {
         Bind,
         Rescue(usize),
         Bond(usize),
+        BondReq(usize),
+        BondExec(usize),
         Xfer(usize, usize),
     }
+    const J2: usize = 3;
     let full: Vec<A> = vec![
         A::Pin, A::Unpin, A::Bind,
         A::Dep(0), A::Dep(1), A::Dep(2),
         A::Req(0), A::Req(1), A::Exec(0), A::Exec(1),
         A::Rescue(0), A::Rescue(1), A::Bond(1),
         A::Xfer(0, 1), A::Xfer(1, 2), A::Xfer(1, 0), A::Bond(0),
+        A::Dep(J2), A::Req(J2), A::Xfer(0, J2), A::BondReq(1), A::BondExec(1),
     ];
     let small: Vec<A> = vec![A::Pin, A::Unpin, A::Bind, A::Dep(0), A::Dep(1), A::Req(1), A::Xfer(0, 1), A::Rescue(1), A::Bond(1)];
     let floor = percolator_prog::constants::LP_VAULT_MINIMUM_LIQUIDITY;
-    let run = |bonds: bool, seq: &[A], cov: &mut std::collections::BTreeMap<String, usize>| -> Result<(usize, usize), Vec<String>> {
-        let (mut env, pool) = if bonds { rc27_3_bonds_world() } else { rc27_3_unbound_world() };
+    // world: 0 = unbound vault, 1 = bonds world (bound + tranche + junior), 2 = growth-off unbound vault
+    let run = |world: u8, seq: &[A], cov: &mut std::collections::BTreeMap<String, usize>| -> Result<(usize, usize), Vec<String>> {
+        let (mut env, pool) = match world {
+            1 => rc27_3_bonds_world(),
+            2 => rc27_3_growthoff_world(),
+            _ => rc27_3_unbound_world(),
+        };
+        let wname = ["", "bonds-world ", "growth-off-world "][world as usize];
+        let wkey = ["", "B:", "G0:"][world as usize];
         let admin = env.admin.insecure_clone();
-        let actors = [env.depositor_for(&admin), env.new_depositor(), env.new_depositor()];
-        let mut pending = [0u128; 3];
+        let actors = [env.depositor_for(&admin), env.new_depositor(), env.new_depositor(), env.depositor_for(&admin)];
+        let is_j = |k: usize| actors[k].kp.pubkey() == admin.pubkey();
+        let growth = growth_rec(&env).is_some();
+        let mut pending = [0u128; 4];
         let mut g: u128 = 0;
         let mut landed = 0usize;
         let mut viol: Vec<String> = Vec::new();
@@ -3786,17 +3901,28 @@ fn rc27_3_f3_sequence_exploration() {
                 A::Exec(x) => {
                     let r = env.earn_execute(&actors[x], tail).map(|_| ());
                     if r.is_ok() {
-                        pending[x] = 0;
+                        // one redemption PDA per OWNER: J and J2 share it
+                        for k in 0..4 {
+                            if actors[k].kp.pubkey() == actors[x].kp.pubkey() {
+                                pending[k] = 0;
+                            }
+                        }
                     }
                     r
                 }
                 A::Bind => env.try_bind(2_000).map(|_| ()),
                 A::Rescue(x) => env.try_rescue(&actors[x], EARN),
                 A::Bond(x) => env.try_bond(&actors[x], EARN / 4),
+                A::BondReq(x) => {
+                    let s = env.bond_shares_of(&actors[x]);
+                    if s == 0 { Err("no bond shares".into()) } else { env.try_bond_request(&actors[x], s) }
+                }
+                A::BondExec(x) => env.try_bond_execute(&actors[x]),
                 A::Xfer(f, t) => {
                     let amt = env.lp_shares(&actors[f]) as u64 / 2;
+                    let closed_now = env.dex_pinned() || (mainnet_gates && growth);
                     let r = if amt == 0 { Err("nothing".into()) } else { env.transfer_lp(&actors[f], &actors[t], amt) };
-                    if r.is_ok() && f == 0 && t != 0 && env.dex_pinned() && env.vault_bound() {
+                    if r.is_ok() && is_j(f) && !is_j(t) && closed_now && env.vault_bound() {
                         g += amt as u128;
                     }
                     r
@@ -3806,34 +3932,38 @@ fn rc27_3_f3_sequence_exploration() {
                 landed += 1;
                 let name = format!("{a:?}");
                 let key = name.split('(').next().unwrap().to_string();
-                *cov.entry(format!("{}{key}{}", if bonds { "B:" } else { "" }, if env.dex_pinned() { "@pinned" } else { "" })).or_insert(0) += 1;
-                if matches!(a, A::Pin) {
+                *cov.entry(format!("{wkey}{key}{}", if env.dex_pinned() { "@pinned" } else { "" })).or_insert(0) += 1;
+                if matches!(a, A::Pin) && !mainnet_gates {
                     g = 0;
                 }
             }
             env.next_slot();
             // invariant
             let pinned = env.dex_pinned();
+            let closed = pinned || (mainnet_gates && growth);
             let bound = env.vault_bound();
             let above = env.registry_state().total_lp_shares_outstanding.saturating_sub(floor);
             let bal: Vec<u128> = actors.iter().map(|d| env.lp_shares(d)).collect();
             let held: u128 = bal.iter().sum::<u128>() + pending.iter().sum::<u128>();
-            let ctx = || format!("step {i} {a:?} ({}) in {}{seq:?}: pinned={pinned} bound={bound} above={above} bal={bal:?} pending={pending:?} G={g}", if r.is_ok() { "landed" } else { "refused" }, if bonds { "bonds-world " } else { "" });
+            let ctx = || format!("step {i} {a:?} ({}) in {wname}{seq:?}: pinned={pinned} closed={closed} bound={bound} above={above} bal={bal:?} pending={pending:?} G={g}", if r.is_ok() { "landed" } else { "refused" });
             if above != held {
                 flag(&mut viol, "I0", format!("bookkeeping {}", ctx()));
             }
-            if pinned && !bound && above != 0 {
-                flag(&mut viol, "I1", format!("pinned unbound vault holds Earn shares: {}", ctx()));
+            if closed && !bound && above != 0 {
+                flag(&mut viol, "I1", format!("closed unbound vault holds Earn shares: {}", ctx()));
             }
-            if pinned && bound {
+            if closed && bound {
                 let j = env.junior_owner();
-                let outside: u128 = (0..3).filter(|&k| actors[k].kp.pubkey() != j).map(|k| bal[k] + pending[k]).sum();
+                let outside: u128 = (0..4).filter(|&k| actors[k].kp.pubkey() != j).map(|k| bal[k] + pending[k]).sum();
                 if outside > g {
-                    flag(&mut viol, "I2", format!("outside Earn money in a pinned bound vault (outside={outside}): {}", ctx()));
+                    flag(&mut viol, "I2", format!("outside Earn money in a closed bound vault (outside={outside}): {}", ctx()));
                 }
             }
-            if pinned && env.bond_shares_total() != 0 {
-                flag(&mut viol, "I3", format!("bond shares on a pinned asset: {}", ctx()));
+            if closed && env.bond_shares_total() != 0 {
+                flag(&mut viol, "I3", format!("bond shares on a closed asset: {}", ctx()));
+            }
+            if env.record().is_some_and(|r| r.is_active()) && !pinned {
+                flag(&mut viol, "I4", format!("inert pin: active record, no DEPTH_DEX_PINNED bit (growth={growth}): {}", ctx()));
             }
         }
         if viol.is_empty() { Ok((landed, seq.len())) } else { Err(viol) }
@@ -3844,9 +3974,18 @@ fn rc27_3_f3_sequence_exploration() {
         vec![A::Pin, A::Dep(0), A::Bond(1), A::Bond(0)],
         vec![A::Dep(0), A::Bond(1), A::Pin, A::Dep(1), A::Pin],
         vec![A::Dep(0), A::Pin, A::Bond(1), A::Unpin, A::Bond(1), A::Pin],
+        // g1 note 6: a bond holder leaves (109 + 110), then the pin
+        vec![A::Bond(1), A::Pin, A::BondReq(1), A::BondExec(1), A::Pin, A::Bond(1), A::Dep(1)],
+        // g1 note 6: the junior's shares in two of its own accounts (the one-account read, f3-4)
+        vec![A::Dep(0), A::Xfer(0, J2), A::Pin, A::Dep(J2), A::Req(J2), A::Exec(J2), A::Pin, A::Dep(1)],
+    ];
+    let mut off_seqs: Vec<Vec<A>> = vec![
+        vec![A::Pin, A::Bind, A::Dep(1), A::Dep(0)],
+        vec![A::Bind, A::Dep(0), A::Dep(1), A::Pin, A::Bond(1), A::Unpin, A::Pin],
     ];
     for a in &small {
         for b in &small {
+            off_seqs.push(vec![*a, *b]);
             for c in &small {
                 seqs.push(vec![*a, *b, *c]);
             }
@@ -3868,7 +4007,7 @@ fn rc27_3_f3_sequence_exploration() {
         seqs.push(s);
     }
     let mut rng: u64 = 0x5eed_f3_27_3;
-    for k in 0..250 {
+    for k in 0..270 {
         let mut s = Vec::new();
         for _ in 0..8 {
             rng ^= rng << 13;
@@ -3876,13 +4015,24 @@ fn rc27_3_f3_sequence_exploration() {
             rng ^= rng << 17;
             s.push(full[(rng % full.len() as u64) as usize]);
         }
-        if k < 150 { seqs.push(s) } else { bond_seqs.push(s) }
+        if k < 150 {
+            seqs.push(s)
+        } else if k < 250 {
+            bond_seqs.push(s)
+        } else {
+            off_seqs.push(s)
+        }
     }
     let (mut landed, mut steps, mut fails) = (0usize, 0usize, Vec::<String>::new());
     let mut cov = std::collections::BTreeMap::new();
-    let all: Vec<(bool, &Vec<A>)> = seqs.iter().map(|s| (false, s)).chain(bond_seqs.iter().map(|s| (true, s))).collect();
-    for (bonds, s) in &all {
-        match run(*bonds, s, &mut cov) {
+    let all: Vec<(u8, &Vec<A>)> = seqs
+        .iter()
+        .map(|s| (0u8, s))
+        .chain(bond_seqs.iter().map(|s| (1u8, s)))
+        .chain(off_seqs.iter().map(|s| (2u8, s)))
+        .collect();
+    for (world, s) in &all {
+        match run(*world, s, &mut cov) {
             Ok((l, n)) => {
                 landed += l;
                 steps += n;
@@ -3890,17 +4040,183 @@ fn rc27_3_f3_sequence_exploration() {
             Err(v) => fails.extend(v),
         }
     }
-    println!("RC27-3 f3 exploration: {} sequences ({} from the bonds world), {steps} steps checked in clean sequences, {landed} steps landed, {} violations", all.len(), bond_seqs.len(), fails.len());
-    println!("RC27-3 f3 landed steps per action (@pinned = asset pinned after the step): {cov:?}");
-    for kind in ["I0", "I1", "I2", "I3"] {
+    println!(
+        "RC27-3 {tag} exploration (mainnet_gates={mainnet_gates}): {} sequences ({} from the bonds world, {} from the growth-off world), {steps} steps checked in clean sequences, {landed} steps landed, {} violations",
+        all.len(),
+        bond_seqs.len(),
+        off_seqs.len(),
+        fails.len()
+    );
+    println!("RC27-3 {tag} landed steps per action (@pinned = asset pinned after the step): {cov:?}");
+    for kind in ["I0", "I1", "I2", "I3", "I4"] {
         let n = fails.iter().filter(|f| f.starts_with(kind)).count();
-        println!("RC27-3 f3 violations {kind}: {n}");
+        println!("RC27-3 {tag} violations {kind}: {n}");
         if let Some(f) = fails.iter().find(|f| f.starts_with(kind)) {
-            println!("RC27-3 f3 VIOLATION {f}");
+            println!("RC27-3 {tag} VIOLATION {f}");
         }
     }
     assert!(landed > steps / 10, "the exploration must exercise landed steps, not only refusals");
     assert!(fails.is_empty(), "{} RC27-3 invariant violations; first: {}", fails.len(), fails[0]);
+}
+
+// =====================================================================================================
+// council rc-longtail-g1 (13 Dec 2026): finding 1 (pin-blocking grief) and finding 2 (inert pin).
+// =====================================================================================================
+/// The TEST-ONLY `devnet,test-mainnet-gates` wrapper (mainnet's pin-required spot gate,
+/// `SPOT_GATE_REQUIRED_ON_EVERY_DEPTH_ASSET`). scripts/ci-test.sh builds it and exports
+/// LT_MAINNET_GATES_SO; in CI these tests FAIL when it is missing, locally they skip.
+fn mainnet_gates_so() -> Option<String> {
+    match std::env::var("LT_MAINNET_GATES_SO") {
+        Ok(p) if std::path::Path::new(&p).exists() => Some(p),
+        _ => {
+            assert!(std::env::var_os("CI").is_none(), "CI: LT_MAINNET_GATES_SO (the devnet,test-mainnet-gates .so) is missing");
+            println!("SKIP: set LT_MAINNET_GATES_SO=<devnet,test-mainnet-gates .so>");
+            None
+        }
+    }
+}
+
+/// RAII: wrapper binary `so` (only) for every Env built on this thread while alive.
+struct SoGuard;
+impl SoGuard {
+    fn new(so: &str) -> SoGuard {
+        SO_OVERRIDE.with(|c| *c.borrow_mut() = Some(PathBuf::from(so)));
+        SoGuard
+    }
+}
+impl Drop for SoGuard {
+    fn drop(&mut self) {
+        SO_OVERRIDE.with(|c| *c.borrow_mut() = None);
+    }
+}
+
+/// What happened to the g1-1 grief attempt and to the pin after it.
+#[derive(Debug)]
+struct GriefRun {
+    bond: Option<u32>,
+    earn: Option<u32>,
+    rescue: Option<u32>,
+    outsider_shares: u128,
+    bond_shares: u128,
+    pin: Option<u32>,
+    pinned: bool,
+    open_after: Option<u32>,
+    unpinned_open_before: Option<u32>,
+}
+
+/// g1-1 script: a new growth market, vault LP bound and funded by the junior (tag 96), NOT pinned yet,
+/// with a keeper-attested depth reading (so on the mainnet gates an unpinned asset refuses opens). An
+/// outsider tries to get in first with dust: a bond (108; the tranche is created first, as the launch
+/// bundle does), an Earn deposit (75) and a rescue (112). The junior seeds its own Earn shares. The UA
+/// then pins with the junior's LP account as the sole-holder proof, two mode-2 readings follow, and a
+/// trader tries an in-band open with the spot proof. Nothing asserted here: the callers do.
+fn g1_1_grief(label: &str) -> GriefRun {
+    let mut s = scn(Kind::RaydiumColl, 1, false, label);
+    let lp = Some(s.lp.portfolio);
+    let l = lp_of(&s);
+    let admin = s.env.admin.insecure_clone();
+    assert_eq!(s.env.junior_owner(), admin.pubkey(), "setup: the admin is the junior owner");
+    assert!(!s.env.dex_pinned(), "setup: not pinned");
+    let outsider = s.env.new_depositor();
+    let seeder = s.env.depositor_for(&admin);
+    s.attested = true;
+    s.tick();
+    s.tick();
+    assert!(growth_rec(&s.env).unwrap().depth_source & growth_v19::DEPTH_EVER != 0, "setup: the asset has had depth");
+    let t0 = s.trader();
+    s.tick();
+    let q = open_q(&s.env, OPEN_USD);
+    let unpinned_open_before = code_of(&s.env.trade_with_tail(&t0, &l, q, &[]));
+    let dust = 1_000_000; // $1
+    let bond = code_of(&s.env.try_bond(&outsider, dust));
+    let earn = code_of(&s.env.earn_deposit(&outsider, dust, lp));
+    let rescue = code_of(&s.env.try_rescue(&outsider, dust));
+    let outsider_shares = s.env.lp_shares(&outsider);
+    let bond_shares = s.env.bond_shares_total();
+    s.env.earn_deposit(&seeder, EARN, lp).expect("the junior owner seeds its own vault");
+    s.env.poke_pin_fee_floor();
+    let p = s.pool;
+    s.env.next_slot();
+    let pin = code_of(&s.env.pin_with(&p, &[seeder.lp_ata]));
+    let pinned = s.env.dex_pinned();
+    s.attested = false;
+    s.tick();
+    s.tick();
+    let t = s.trader();
+    s.tick();
+    let spot = s.env.eff_price();
+    s.env.set_spot(&p, spot);
+    let proof = s.env.proof(&p);
+    let q = open_q(&s.env, OPEN_USD);
+    let open_after = code_of(&s.env.trade_with_tail(&t, &l, q, &proof));
+    let r = GriefRun { bond, earn, rescue, outsider_shares, bond_shares, pin, pinned, open_after, unpinned_open_before };
+    println!("g1-1 [{label}] {r:?}");
+    r
+}
+
+/// g1 finding 1 on the pin-required (mainnet) gates: outsider dust cannot block the pin. The bond, the
+/// Earn deposit and the rescue are all refused (32 / an error, no shares), the junior seeds, the UA's pin
+/// lands and the in-band open with the spot proof fills. RED on e3a6b3c0 built
+/// `devnet,test-mainnet-gates` (acb6642b's vault rule + this test-only flag): the outsider's bond and
+/// Earn dust land, the pin is refused 129 and the asset, which has had depth, refuses every open 162
+/// (SpotGate::Closed): the freeze.
+#[test]
+fn g1_1_mainnet_gates_outsider_dust_cannot_block_pin() {
+    let Some(so) = mainnet_gates_so() else { return };
+    let _g = SoGuard::new(&so);
+    println!("g1-1 .so under test: {}", program_path().display());
+    let r = g1_1_grief("g1-1-mainnet-gates");
+    assert_eq!(r.unpinned_open_before, Some(162), "mainnet gates: an unpinned asset with depth refuses opens (SpotGate::Closed)");
+    assert_eq!(r.bond, Some(PercolatorError::LpVaultPaused as u32), "outsider bond before the pin: refused 32");
+    assert_eq!(r.earn, Some(PercolatorError::LpVaultPaused as u32), "outsider Earn dust before the pin: refused 32");
+    assert!(r.rescue.is_some(), "outsider rescue before the pin: refused");
+    assert_eq!((r.outsider_shares, r.bond_shares), (0, 0), "no outside shares of any kind before the pin");
+    assert_eq!(r.pin, None, "the UA's pin lands");
+    assert!(r.pinned, "DEPTH_DEX_PINNED set");
+    assert_eq!(r.open_after, None, "after the pin an in-band open with the spot proof fills");
+}
+
+/// g1 finding 1 on the DEVNET build (pin optional): the same script. The outsider's Earn dust and bond
+/// still land on an unpinned asset (devnet rule unchanged) and the pin waits (129), but nothing freezes:
+/// an unpinned devnet asset's gate is `Off`, so opens fill with no proof before and after the refused
+/// pin. The launch flow avoids even the wait by pinning before 74/94/75 (`rc27_3_f3_pin_before_bind_outsider_refused`).
+/// Same result on acb6642b and on the fix (no devnet behaviour change).
+#[test]
+fn g1_1_devnet_dust_delays_pin_but_no_freeze() {
+    println!("g1-1 devnet .so under test: {}", program_path().display());
+    let r = g1_1_grief("g1-1-devnet");
+    assert_eq!(r.unpinned_open_before, None, "devnet: an unpinned asset with depth still opens (gate Off)");
+    assert_eq!((r.bond, r.earn), (None, None), "devnet: outside money on an unpinned asset (unchanged)");
+    assert!(r.outsider_shares > 0 && r.bond_shares > 0);
+    assert_eq!(r.pin, Some(PercolatorError::DepthSourceInvalid as u32), "devnet: no pin of a shared vault (RC27-3)");
+    assert!(!r.pinned);
+}
+
+/// g1 finding 2: tag 123 op 1 on an asset with NO growth record (a market with growth OFF) is refused 129
+/// and creates no record; the growth twin's identical pin lands and sets DEPTH_DEX_PINNED. RED on
+/// acb6642b: the growth-off pin lands (record active) with no pin bit anywhere, so the RC27-3 vault rule
+/// stays off for the "pinned" asset: an outsider's Earn deposit then fills.
+#[test]
+fn g1_2_pin_refused_without_growth_record() {
+    println!("g1-2 .so under test: {}", program_path().display());
+    for growth in [true, false] {
+        let params = if growth { growth_params() } else { Params { growth: None, ..growth_params() } };
+        let mut s = scn_p(params, Kind::RaydiumColl, 1, false, if growth { "g1-2-growth" } else { "g1-2-off" });
+        assert_eq!(growth_rec(&s.env).is_some(), growth, "setup: growth record iff growth on");
+        s.env.poke_pin_fee_floor();
+        let p = s.pool;
+        let r = s.env.pin_with(&p, &[]);
+        let active = s.env.record().is_some_and(|r| r.is_active());
+        println!("g1-2 growth={growth} pin -> {:?} record_active={active} DEPTH_DEX_PINNED={}", code_of(&r), s.env.dex_pinned());
+        if growth {
+            r.expect("growth on: the pin lands");
+            assert!(active && s.env.dex_pinned(), "growth on: record + pin bit");
+        } else {
+            err_has(&r, PercolatorError::DepthSourceInvalid);
+            assert!(!active, "growth off: no pin record");
+            assert!(!s.env.dex_pinned());
+        }
+    }
 }
 
 // =====================================================================================================

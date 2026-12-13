@@ -78,3 +78,16 @@ proptest! {
         prop_assert!(!ds::spot_exit_favourable(k, lo, hi, g, false));
     }
 }
+
+/// council rc-longtail-g1 finding 1: `growth_v19::longtail_vault_closed`, exhaustive over every depth
+/// byte and both build kinds. A pin-required (mainnet) build closes a growth asset's vault to outside
+/// money from creation; a devnet build only once DEPTH_DEX_PINNED is set; the other depth bits never
+/// matter.
+#[test]
+fn g1_1_longtail_vault_closed_exhaustive() {
+    use percolator_prog::growth_v19 as g;
+    for b in 0u8..=255 {
+        assert!(g::longtail_vault_closed(b, true), "pin-required build: closed for byte {b:#x}");
+        assert_eq!(g::longtail_vault_closed(b, false), b & g::DEPTH_DEX_PINNED != 0, "devnet build: closed iff pinned, byte {b:#x}");
+    }
+}
