@@ -902,3 +902,108 @@ fn fundfix_7_two_pushes_in_the_lag_cost_two_extra_calls() {
     crank_to(&mut stepped, 31);
     assert_same_accrual("T7 single caller vs stepped", &snap(&stepped), &snap(&w));
 }
+
+// ---------------------------------------------------------------------------------------------
+// 8. Two hinted assets with different schedules (sdk#903 note: client takes the MAXIMUM over
+//    assets of the per-asset schedules; a faster asset then sees surplus calls).
+// ---------------------------------------------------------------------------------------------
+
+fn crank_hints(w: &mut World, slot: u64, assets: &[u16]) -> Result<(), ProgramError> {
+    set_slot(slot);
+    run_ix(
+        Instruction::PermissionlessCrank {
+            now_slot: slot,
+            observations: assets
+                .iter()
+                .map(|&asset_index| CrankObservationHint { asset_index, oracle_accounts: 0 })
+                .collect(),
+        },
+        &mut [&mut w.bob_owner, &mut w.market, &mut w.bob_pf],
+    )
+}
+
+fn slot_last_of(w: &World, asset: usize) -> u64 {
+    state::read_market(&w.market.data).unwrap().1.assets[asset].slot_last
+}
+
+/// Asset 0 has a mark pending at slot 2 (needs 2 calls to reach 31); asset 1 has none (reaches 31
+/// in the first call). One caller hinting both assets: the second call has nothing to accrue for
+/// asset 1 but still moves asset 0, so it is ACCEPTED (`market_accrual_performed |=` per hinted
+/// asset); only a call where NO hinted asset moves is refused 22. So the client count (maximum over
+/// assets of the per-asset schedules, sdk `buildCatchUpAndRefreshIxsV22`) never reverts on the
+/// faster asset; a call beyond the maximum does (fundfix_6).
+#[test]
+fn fundfix_8_faster_asset_surplus_call_is_accepted_while_a_slower_asset_moves() {
+    let size_lots = 100i128;
+    let dep = 50_000_000u128;
+    let mut w = setup_world(1_000_000, 10, 50, 10_000, size_lots, dep);
+    crank_to(&mut w, 1);
+
+    // asset 1: activated and auth-mark configured at slot 1 (slot_last 1)
+    set_slot(1);
+    let (_, next_market_id) = state::read_asset_lifecycle_generation_preflight(&w.market.data, 1, true).unwrap();
+    let authority_epoch = state::read_asset_control_sequences(&w.market.data, 0).unwrap().authority_epoch;
+    let admin_key = w.admin.key.to_bytes();
+    run_ix(
+        Instruction::UpdateAssetLifecycle {
+            market_id: next_market_id,
+            action: processor::ASSET_ACTION_ACTIVATE,
+            asset_index: 1,
+            authority_epoch,
+            now_slot: 1,
+            initial_price: 1_000_000,
+            max_init_fee: u128::MAX,
+            insurance_authority: admin_key,
+            insurance_operator: admin_key,
+            backing_bucket_authority: admin_key,
+            oracle_authority: admin_key,
+        },
+        &mut [&mut w.admin, &mut w.market],
+    )
+    .unwrap();
+    let market_id_1 = state::read_market_trade_preflight(&w.market.data, 1).map(|t| t.3).unwrap();
+    let seq = state::read_asset_control_sequences(&w.market.data, 1).unwrap().oracle_observation + 1;
+    run_ix(
+        Instruction::ConfigureAuthMark {
+            market_id: market_id_1,
+            asset_index: 1,
+            now_slot: 1,
+            initial_mark_e6: 1_000_000,
+            observation_sequence: seq,
+        },
+        &mut [&mut w.admin, &mut w.market],
+    )
+    .unwrap();
+    assert_eq!(slot_last_of(&w, 1), 1);
+
+    push_auth_mark(&mut w.admin, &mut w.market, 2, 1_200_000); // asset 0: mark pending at 2
+    let p0 = state::read_asset_oracle_profile(&w.market.data, 0).unwrap();
+    assert_eq!((p0.funding_mark_pending_e6, p0.funding_mark_pending_slot), (1_200_000, 2));
+    let p1 = state::read_asset_oracle_profile(&w.market.data, 1).unwrap();
+    assert_eq!(p1.funding_mark_pending_e6, 0, "asset 1 has no pending mark");
+
+    // per-asset schedules (model): asset 0 = 2 calls, asset 1 = 1 call; the client takes the maximum
+    assert_eq!(model_calls(1, 31, 50, &[2]), 2);
+    assert_eq!(model_calls(1, 31, 50, &[]), 1);
+
+    // call 1 (both hinted): asset 0 stops at its pending mark, asset 1 reaches the clock
+    crank_hints(&mut w, 31, &[0, 1]).unwrap();
+    assert_eq!((slot_last_of(&w, 0), slot_last_of(&w, 1)), (2, 31));
+    // asset 1 alone is now current: a crank hinting only it has nothing to accrue
+    let mut only_fast = w.clone();
+    assert_eq!(
+        crank_hints(&mut only_fast, 31, &[1]).expect_err("nothing moves"),
+        ProgramError::Custom(22),
+        "a call where no hinted asset moves is refused"
+    );
+    // call 2 (both hinted): asset 1 is surplus, asset 0 still moves: accepted, the clock is reached
+    let fast_before = state::read_market(&w.market.data).unwrap().1.assets[1];
+    crank_hints(&mut w, 31, &[0, 1]).expect("the faster asset's surplus call must not revert while asset 0 moves");
+    assert_eq!((slot_last_of(&w, 0), slot_last_of(&w, 1)), (31, 31));
+    assert_eq!(state::read_market(&w.market.data).unwrap().1.assets[1], fast_before, "asset 1 is untouched by its surplus call");
+    // call 3: nothing moves any more: refused
+    assert_eq!(
+        crank_hints(&mut w, 31, &[0, 1]).expect_err("beyond the maximum"),
+        ProgramError::Custom(22)
+    );
+}
