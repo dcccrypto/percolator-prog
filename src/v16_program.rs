@@ -22961,6 +22961,18 @@ pub mod processor {
             lp_position_sync,
             false,
         )?;
+        // math-C-7 (gaudit-1213): this route never offers the P2 fee-request channel
+        // (`accepts_fee_request` is false for every leg below), so a leg whose asset offers it on
+        // TradeCpi (ext mode V1 AND a non-zero protocol maximum: the same predicate) would fill
+        // here without the matcher's requested fee, charged to the taker and credited to the LP on
+        // TradeCpi: a taker avoids the LP's fee by choosing tag 67. Like the N-2 utilisation fee,
+        // it must go through TradeCpi. (Full parity would add a per-leg LP credit to the batch
+        // executor; refusing keeps the money path unchanged.)
+        if p1_pre.iter().any(|l| {
+            l.matcher_ext_mode == state::MATCHER_EXT_MODE_V1 && l.max_requested_fee_bps != 0
+        }) {
+            return Err(PercolatorError::GrowthUtilisationFeeRequiresTradeCpi.into());
+        }
         // F-10: behavioural parity with TradeCpi. When ANY leg's asset has the P2 call
         // extension on, every leg carries its 24-byte extension (a mode-0 leg gets the all-zero
         // version-0 block), so the matcher applies MARK_SLOT (stale-mark refusal of opening
@@ -29921,6 +29933,22 @@ pub mod processor {
                 || group.header.insurance.get() != 0
             {
                 return Err(PercolatorError::EngineLockActive.into());
+            }
+            // C-3 (gaudit-1213 cover-C-3): a growth market stores the collateral decimals once, at
+            // InitMarket (`collateral_decimals_p1`, byte 46), and every decimals-scaled gate reads
+            // that byte: the D1 creator-stake floor, the R2-L2 depth tiers, the WSOL spot gate and
+            // (through the InitMarket floor) `band_min_leg_notional`; the LP share mint also took
+            // its decimals from the old mint. None of them is recomputed here, so a mint with other
+            // decimals would leave every one of them scaled to the OLD mint (0 -> 6 decimals: a
+            // $0.0005 creator stake, $0.50 "tier 3" depth). Refuse it. Equality with the stored
+            // value also keeps the D-L1 bound (<= 12), which InitMarket enforced on the stored
+            // value. A market without a growth block stores no decimals and has no scaled gate.
+            if let Some(g) = asset_growth_view(&group, 0)? {
+                if primary_mint_state.decimals
+                    != growth_v19::collateral_decimals_of(g.collateral_decimals_p1)
+                {
+                    return Err(PercolatorError::InvalidMint.into());
+                }
             }
             cfg
         };
