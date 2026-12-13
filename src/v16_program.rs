@@ -904,7 +904,8 @@ pub mod constants {
     pub const P4_FLAG_HYBRID_READING_HELD: u8 = 1 << 5;
     /// upstream percolator-lean b0a15c8 (#113) round 2 (Fable U11X seat): the Hybrid live-mark
     /// gate (`require_hybrid_live_mark_view`, tags 75 / 77 / bound 112) also needs the STAGED
-    /// reading's publish time within this many seconds of the clock. The crank accepts any reading
+    /// reading's publish time AND every oracle leg's publish time (r3: the staged time is the max
+    /// over the legs) within this many seconds of the clock. The crank accepts any reading
     /// newer than the last committed one and younger than `max_staleness_secs` (up to 24 h), and
     /// the caller chooses which; without an age bound a holder could stage an old pre-move reading
     /// after a keeper stall and exit (or enter) at it. Inside the bound the choice is limited to
@@ -15508,10 +15509,23 @@ pub mod processor {
             // last commit (the caller picks which posted reading the crank stages).
             || clock.unix_timestamp.saturating_sub(profile.oracle_target_publish_time)
                 > crate::constants::HYBRID_LIVE_MARK_MAX_AGE_SECS
+            // b0a15c8 r3 (council audit2-upstream-b0a1): the staged publish time is the MAX over
+            // the legs, so a composite could pair a fresh leg with an old pre-move one. Every leg
+            // of the staged composite must be recent too (per-leg times only move forward,
+            // `read_external_price_e6_profile`).
+            || clock.unix_timestamp.saturating_sub(oldest_leg_publish_time(&profile))
+                > crate::constants::HYBRID_LIVE_MARK_MAX_AGE_SECS
         {
             return Err(PercolatorError::VaultLpValuationStale.into());
         }
         Ok(())
+    }
+
+    /// Oldest publish time among the profile's configured oracle legs (`i64::MIN` when none is
+    /// configured, which the age bound then refuses).
+    fn oldest_leg_publish_time(profile: &state::AssetOracleProfileV16) -> i64 {
+        let n = (profile.oracle_leg_count as usize).min(constants::ORACLE_LEG_CAP);
+        profile.oracle_leg_publish_times[..n].iter().copied().min().unwrap_or(i64::MIN)
     }
 
     fn read_oracle_profile_from_view(
