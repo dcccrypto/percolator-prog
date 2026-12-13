@@ -9499,6 +9499,9 @@ pub mod ix {
     /// more hints than this in one call.
     const CRANK_OBSERVATION_DECODE_MAX: usize = 16;
 
+    /// inv045r2: tag 5's trailing flag byte that selects `PermissionlessCrankCatchup`.
+    pub const CRANK_FLAG_CATCHUP: u8 = 1;
+
     /// v2.2 Phase 4 (items 1 + 2): the InitMarket trailer after the 4-byte growth block.
     /// Wire: `[rent_max_e9_per_slot u32][rent_kink_bps u16]` (6 B), optionally followed by the
     /// band block `[band_bps u16][band_max_epoch_slots u32][band_max_pin_slots u32]
@@ -9574,6 +9577,21 @@ pub mod ix {
         /// this-slot report (`reject_incomplete_asset_health_observation_view` now
         /// requires `last_good_oracle_slot == now_slot` absent soft-stale maturity).
         PermissionlessCrank {
+            now_slot: u64,
+            observations: Vec<CrankObservationHint>,
+        },
+        /// inv045r2 (INV-045 catch-up, council inv045-pr848-r1 finding 2): tag 5 with ONE trailing
+        /// flag byte `CRANK_FLAG_CATCHUP` (1) after the hints; any other flag value, or no hint, is
+        /// `InvalidInstructionData`. Runs only the crank's observation pass for the hinted assets
+        /// (each accrues at most `max_accrual_dt_slots` toward the target in force, exactly as a
+        /// plain crank's first pass, INV-045 hold-back included), commits it and returns `Ok`. It
+        /// never reads or writes the portfolio (no refresh, liquidation, fee or cranker reward),
+        /// and an asset already at the clock is a no-op instead of `EngineNonProgress` (22). So a
+        /// pusher can put `ceil((lag + landing slack) / window)` of them before a changed AuthMark
+        /// / EWMA push without knowing the landing slot: the extra ones do nothing, and the push
+        /// is never refused by INV-045 when the transaction lands within that slack. Same
+        /// accounts as tag 5 (the portfolio at [2] must still be a portfolio of this market).
+        PermissionlessCrankCatchup {
             now_slot: u64,
             observations: Vec<CrankObservationHint>,
         },
@@ -10866,9 +10884,20 @@ pub mod ix {
                             oracle_accounts: read_u8(&mut rest)?,
                         });
                     }
-                    Self::PermissionlessCrank {
-                        now_slot,
-                        observations,
+                    if rest.is_empty() {
+                        Self::PermissionlessCrank {
+                            now_slot,
+                            observations,
+                        }
+                    } else {
+                        // inv045r2: one trailing flag byte = the catch-up crank (at least one hint).
+                        if read_u8(&mut rest)? != CRANK_FLAG_CATCHUP || observations.is_empty() {
+                            return Err(ProgramError::InvalidInstructionData);
+                        }
+                        Self::PermissionlessCrankCatchup {
+                            now_slot,
+                            observations,
+                        }
                     }
                 }
                 6 => Self::TradeNoCpi {
@@ -11822,6 +11851,19 @@ pub mod ix {
                         push_u16(&mut out, observation.asset_index);
                         out.push(observation.oracle_accounts);
                     }
+                }
+                Self::PermissionlessCrankCatchup {
+                    now_slot,
+                    ref observations,
+                } => {
+                    out.push(5);
+                    push_u64(&mut out, now_slot);
+                    out.push(observations.len() as u8);
+                    for observation in observations.iter() {
+                        push_u16(&mut out, observation.asset_index);
+                        out.push(observation.oracle_accounts);
+                    }
+                    out.push(CRANK_FLAG_CATCHUP);
                 }
                 Self::TradeNoCpi {
                     account_a_portfolio_id,
@@ -15241,6 +15283,7 @@ pub mod lag_policy {
             Instruction::Deposit { .. } => entry("Deposit", LagPolicy::MarkFree, "adds capital; no payout"),
             Instruction::Withdraw { .. } => entry("Withdraw", LagPolicy::FlatOnly, "engine withdraw_not_atomic refuses any active leg: the payout never depends on a mark"),
             Instruction::PermissionlessCrank { .. } => entry("PermissionlessCrank", LagPolicy::MarkDriven, "accrues / certifies / liquidates at P_last: the Band Safety Law is the guarantee"),
+            Instruction::PermissionlessCrankCatchup { .. } => entry("PermissionlessCrankCatchup", LagPolicy::MarkDriven, "the crank's observation pass only (accrues at most one window per hinted asset at P_last); no portfolio, no payout"),
             Instruction::TradeNoCpi { .. } => entry("TradeNoCpi", LagPolicy::Gated, "favourable-side close refused while lagged (band markets); engine refuses risk-increasing fills while lagged"),
             Instruction::TradeCpi { .. } => entry("TradeCpi", LagPolicy::Gated, "favourable-side close refused while lagged (band markets); engine refuses risk-increasing fills while lagged"),
             Instruction::BatchTradeNoCpi { .. } => entry("BatchTradeNoCpi", LagPolicy::Gated, "per leg, as TradeNoCpi"),
@@ -17749,7 +17792,14 @@ pub mod processor {
             } => with_position_epoch_bumps(accounts, &[2], || {
                 // AUD-S1-23: a liquidation (incl. the F1 follow-on) or a Recovery step reshaped
                 // the target portfolio without its owner.
-                handle_permissionless_crank(program_id, accounts, now_slot, observations)
+                handle_permissionless_crank(program_id, accounts, now_slot, observations, false)
+            }),
+            Instruction::PermissionlessCrankCatchup {
+                now_slot,
+                observations,
+            } => with_position_epoch_bumps(accounts, &[2], || {
+                // Never moves the portfolio's positions (it is not read); kept in the same sweep.
+                handle_permissionless_crank(program_id, accounts, now_slot, observations, true)
             }),
             Instruction::TradeNoCpi {
                 account_a_portfolio_id,
@@ -33303,6 +33353,7 @@ pub mod processor {
         max_market_slots: usize,
         s10_refresh_budget: bool,
         vault_lp_counterparty_ai: Option<&AccountInfo<'a>>,
+        catchup_only: bool,
     ) -> Result<Option<CrankStepReport>, ProgramError> {
         // ADOPT upstream Group-B subsystem #2 (AutoCrankObservation). Full rewrite: the caller
         // no longer picks the action/asset -- it supplies a bounded set of raw-evidence hints and
@@ -33367,6 +33418,11 @@ pub mod processor {
             // are about 1.25M CU, A6) and has no compute to spare, so it passes 0; a move left
             // pending there is made by the next tag-5 refresh crank of any leg of the asset.
             let s10_grant: u8 = if s10_refresh_budget { percolator::S10_MAX_MOVES_PER_INSTRUCTION } else { 0 };
+            // inv045r2: the catch-up crank is the observation pass of a Live market only (Recovery
+            // keeps its single public step below, Resolved its close path) and needs a hint.
+            if catchup_only && (group.header.mode != 0 || observation_hints.is_empty()) {
+                return Err(PercolatorError::InvalidInstruction.into());
+            }
             // FIX F-05 (register row C-W-04, PRESERVED VERBATIM): a market in Recovery has
             // exactly ONE bounded public step left -- release the remaining obligation, then the
             // value-neutral transition to Resolved. The engine's escalation valve
@@ -33421,7 +33477,16 @@ pub mod processor {
             // and the market stayed h-locked forever. Recovery then has its own bounded public
             // step to Resolved (the mode == 2 branch above). No signature is involved: this is
             // the engine's own permissionless valve, taken BEFORE any oracle read.
-            {
+            // inv045r2: a catch-up crank checks only that [2] is a portfolio of this market; it
+            // never acts on it (the expired-close escalation stays with the plain crank).
+            if catchup_only {
+                let mut portfolio_data = portfolio_ai.try_borrow_mut_data()?;
+                let portfolio = state::portfolio_view_mut_for_market_slots(
+                    &mut portfolio_data,
+                    max_market_slots,
+                )?;
+                expect_portfolio_view_account_key(&portfolio, portfolio_ai.key)?;
+            } else {
                 let mut portfolio_data = portfolio_ai.try_borrow_mut_data()?;
                 let mut portfolio = state::portfolio_view_mut_for_market_slots(
                     &mut portfolio_data,
@@ -33469,7 +33534,8 @@ pub mod processor {
             // (matching its current shape) this always tries to detect the trailing cranker
             // account whenever the config knob is nonzero, and only decides whether to actually
             // PAY the reward once the engine's plan is known, below.
-            let reward_enabled = cfg.liquidation_cranker_fee_share_bps != 0;
+            // inv045r2: a catch-up crank pays no reward, so it takes no cranker account.
+            let reward_enabled = cfg.liquidation_cranker_fee_share_bps != 0 && !catchup_only;
             let mut oracle_tail = tail;
             let mut cranker_portfolio_ai = None;
             if reward_enabled {
@@ -33607,7 +33673,9 @@ pub mod processor {
             // matches upstream: pass-1's accrual work is real, useful progress that
             // must still be committed -- the caller simply needs to submit another
             // crank ix to make further progress on this asset.
-            if bounded_market_catchup_only {
+            // inv045r2: the catch-up crank stops here too, also when its asset is already at the
+            // clock (a no-op: nothing accrued, nothing written but the same bytes).
+            if bounded_market_catchup_only || catchup_only {
                 group.validate_shape().map_err(map_v16_error)?;
                 drop(group);
                 state::write_wrapper_config(&mut market_data, &cfg)?;
@@ -34528,6 +34596,7 @@ pub mod processor {
         accounts: &'a [AccountInfo<'a>],
         now_slot: u64,
         observation_hints: Vec<CrankObservationHint>,
+        catchup_only: bool,
     ) -> ProgramResult {
         let owner = account(accounts, 0)?;
         let market_ai = account(accounts, 1)?;
@@ -34566,6 +34635,7 @@ pub mod processor {
             max_market_slots,
             true,
             vault_lp_counterparty_ai,
+            catchup_only,
         )?;
         // v2.2 F1: a refresh that left the account below maintenance continues into ONE
         // liquidation step in this instruction. The step is the same public crank run once more
@@ -34605,6 +34675,7 @@ pub mod processor {
                     true,
                     // the follow-on is the liquidation step: it is the one that matches
                     vault_lp_counterparty_ai,
+                    false,
                 ) {
                     Ok(_) => {}
                     Err(e)
@@ -36013,6 +36084,7 @@ pub mod processor {
                     max_market_slots,
                     false, // S10: a redemption's inline refreshes carry no move budget
                     None,  // bigtest finding 2: the prelude refreshes only
+                    false,
                 ) {
                     // v2.2 F1: the tag-77 prelude refreshes only; no follow-on liquidation here.
                     Ok(_) => bump_position_epoch_if_reshaped(portfolio_ai, positions_before)?,
@@ -56559,6 +56631,7 @@ pub mod processor {
             // Keeper / engine progress, liquidation and risk-reducing paths (no new money, no
             // new position). CureAndCancelClose is its own class (round 6, RC11-2).
             I::PermissionlessCrank { .. }
+            | I::PermissionlessCrankCatchup { .. }
             | I::ResolveMarket { .. }
             | I::ResolveStalePermissionless { .. }
             | I::ForceCloseAbandonedAsset { .. }

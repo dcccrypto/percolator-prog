@@ -62,6 +62,9 @@ mod sync_prog_fdd2519c_header_check;
 #[path = "invariants/cu/inv045_keeper_crank_before_push.rs"]
 mod inv045_keeper_crank_before_push;
 
+#[path = "invariants/cu/inv045_catchup_crank.rs"]
+mod inv045_catchup_crank;
+
 
 thread_local! {
     /// v2.2 fill events: logs of the last transaction (success or failure) sent by this test thread.

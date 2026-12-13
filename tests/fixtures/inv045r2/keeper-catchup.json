@@ -1,0 +1,2595 @@
+{
+ "keeper_commit": "c7d8d5b86941ed0a33fab4cd0d83a2047ffdb920",
+ "built": "2026-12-13T20:39:48Z",
+ "max_delay": 20,
+ "cases": [
+  {
+   "anchor": "97NK9G78zaYmf446FABfGcu4g1C1Yz8qN5qUmT2NkQF3",
+   "asset_index": 0,
+   "assets": 1,
+   "authority": "2QBH9XWBocdPRvEKv8xXYFqdZ9mzMccmwjabBcaDzRD3",
+   "lag": 3,
+   "mark_e6": 2000000,
+   "market": "2MqpU6EoGE4jFvdHxLKMVgW7n1fQThTfYYugQSQo53QP",
+   "name": "w1",
+   "program": "Perco1ator111111111111111111111111111111111",
+   "read_slot": 3,
+   "window": 1,
+   "txs": [
+    {
+     "bytes": 829,
+     "ixs": [
+      {
+       "program": "compute_budget",
+       "accounts": [],
+       "data": "0228221500"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "3f00000100000000000000030000000000000080841e00000000000200000000000000"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "05000000000000000001000000"
+      }
+     ]
+    }
+   ],
+   "shape": [
+    "cccccccccccccccccccccccccPC"
+   ],
+   "pushed": true
+  },
+  {
+   "anchor": "627dqNWtwnntuiD36ZnWWGLmzmNayFvrQLGwPRhiFKrA",
+   "asset_index": 0,
+   "assets": 1,
+   "authority": "26jycz5JwJFHZJ3bxPKWaSkSENncMzTNhYoAnk6cD5AM",
+   "lag": 40,
+   "mark_e6": 2000000,
+   "market": "FVmDrvFrMnWnXoJYWm6XSp11NdS5bjvYicFU4cM5F8B1",
+   "name": "w1-backlog",
+   "program": "Perco1ator111111111111111111111111111111111",
+   "read_slot": 40,
+   "window": 1,
+   "txs": [
+    {
+     "bytes": 890,
+     "ixs": [
+      {
+       "program": "compute_budget",
+       "accounts": [],
+       "data": "0238491500"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      }
+     ]
+    }
+   ],
+   "shape": [
+    "ccccccccccccccccccccccccccccccc"
+   ],
+   "pushed": false
+  },
+  {
+   "anchor": "F5zbqeE8H49FDGxJDmrxw6bmRwyB9h9SNyDtPYsoWJYJ",
+   "asset_index": 0,
+   "assets": 1,
+   "authority": "2SbyoqQfcrw5WXVqAHALFabCQQpb7RWRZpofuBMc45uH",
+   "lag": 5,
+   "mark_e6": 2000000,
+   "market": "BvZEKii8tHZe5aDuCygSmAqUmSSmxHoxrMAVzAntNTon",
+   "name": "w2",
+   "program": "Perco1ator111111111111111111111111111111111",
+   "read_slot": 5,
+   "window": 2,
+   "txs": [
+    {
+     "bytes": 609,
+     "ixs": [
+      {
+       "program": "compute_budget",
+       "accounts": [],
+       "data": "0290940d00"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "3f00000100000000000000050000000000000080841e00000000000200000000000000"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "05000000000000000001000000"
+      }
+     ]
+    }
+   ],
+   "shape": [
+    "ccccccccccccccPC"
+   ],
+   "pushed": true
+  },
+  {
+   "anchor": "6ctVmDwzWgpa9BUNL577irTTP1qY1RkPNF7DC5ammr4X",
+   "asset_index": 0,
+   "assets": 1,
+   "authority": "Db1gMNy7VqVkPWouJrUK7dkbrQq2uvFQcfarg9dxU9RP",
+   "lag": 9,
+   "mark_e6": 2000000,
+   "market": "BU4Brv5fBjng6dVxwCzdaDiZnP7ZzqmiKxZJv7NyKhzV",
+   "name": "w4",
+   "program": "Perco1ator111111111111111111111111111111111",
+   "read_slot": 9,
+   "window": 4,
+   "txs": [
+    {
+     "bytes": 489,
+     "ixs": [
+      {
+       "program": "compute_budget",
+       "accounts": [],
+       "data": "02e0750900"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "3f00000100000000000000090000000000000080841e00000000000200000000000000"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "05000000000000000001000000"
+      }
+     ]
+    }
+   ],
+   "shape": [
+    "ccccccccPC"
+   ],
+   "pushed": true
+  },
+  {
+   "anchor": "4rrDQm3k6iCSLfn8rdAKdABjhpssr88o4CPQZkkGQGP1",
+   "asset_index": 0,
+   "assets": 1,
+   "authority": "HnFD1NjnYzAJSCqDYfAEWAgrWrSKu4sUNq3UeAbLdtGy",
+   "lag": 40,
+   "mark_e6": 2000000,
+   "market": "2FFYZCF7THzHanZeV4ZWY1Xp6XUawSUpQVy5y3THeC75",
+   "name": "w16",
+   "program": "Perco1ator111111111111111111111111111111111",
+   "read_slot": 40,
+   "window": 16,
+   "txs": [
+    {
+     "bytes": 389,
+     "ixs": [
+      {
+       "program": "compute_budget",
+       "accounts": [],
+       "data": "02f8060600"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "3f00000100000000000000280000000000000080841e00000000000200000000000000"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "05000000000000000001000000"
+      }
+     ]
+    }
+   ],
+   "shape": [
+    "cccPC"
+   ],
+   "pushed": true
+  },
+  {
+   "anchor": "HVULdwariqBiNiCM9Kq83YXLnX75LeGgVChTL97x88JR",
+   "asset_index": 0,
+   "assets": 1,
+   "authority": "7ZMXmsV8bP5z8Nd2YZ35CZnk25otbbonNyo44iTbD4nE",
+   "lag": 35,
+   "mark_e6": 2000000,
+   "market": "27jgHdSZMMbYDd2YjnvvRu53JGiESceVwADn6he13p6b",
+   "name": "w6-lag35",
+   "program": "Perco1ator111111111111111111111111111111111",
+   "read_slot": 35,
+   "window": 6,
+   "txs": [
+    {
+     "bytes": 509,
+     "ixs": [
+      {
+       "program": "compute_budget",
+       "accounts": [],
+       "data": "02a8250a00"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000100000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "3f00000100000000000000230000000000000080841e00000000000200000000000000"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "05000000000000000001000000"
+      }
+     ]
+    }
+   ],
+   "shape": [
+    "cccccccccPC"
+   ],
+   "pushed": true
+  },
+  {
+   "anchor": "CpcxTTrBtL7VnBG1RvqxKfYKnbhgHmBED4hRq5c8j9F3",
+   "asset_index": 1,
+   "assets": 2,
+   "authority": "BCmWzposk5AKF6nMBqNPfqK7Xm51dEdhEERrHfxHsMKU",
+   "lag": 30,
+   "mark_e6": 2000000,
+   "market": "62z2ZMVEx7Xhrze1vb6XxvXseEmx42n3T8bTJ9A6kQaz",
+   "name": "multi-w4-asset1",
+   "program": "Perco1ator111111111111111111111111111111111",
+   "read_slot": 30,
+   "window": 4,
+   "txs": [
+    {
+     "bytes": 631,
+     "ixs": [
+      {
+       "program": "compute_budget",
+       "accounts": [],
+       "data": "0228460f00"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000200000001000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000200000001000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000200000001000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000200000001000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000200000001000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000200000001000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000200000001000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000200000001000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000200000001000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000200000001000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000200000001000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000200000001000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "0500000000000000000200000001000001"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "3f010002000000000000001e0000000000000080841e00000000000200000000000000"
+      },
+      {
+       "program": "wrapper",
+       "accounts": [
+        {
+         "role": "authority",
+         "signer": true,
+         "writable": true
+        },
+        {
+         "role": "market",
+         "signer": false,
+         "writable": true
+        },
+        {
+         "role": "anchor",
+         "signer": false,
+         "writable": true
+        }
+       ],
+       "data": "05000000000000000002000000010000"
+      }
+     ]
+    }
+   ],
+   "shape": [
+    "cccccccccccccPC"
+   ],
+   "pushed": true
+  }
+ ]
+}

@@ -1591,17 +1591,62 @@ fn kani_v16_custody_payloads_reject_trailing_byte() {
     );
 }
 
+/// inv045r2: tag 5 takes exactly one optional trailing byte, CRANK_FLAG_CATCHUP, which decodes to
+/// `PermissionlessCrankCatchup` with the same slot and hints and re-encodes to the same bytes; a
+/// second trailing byte, a catch-up with no hint, and any other flag value are refused.
+#[kani::proof]
+fn kani_v16_crank_catchup_flag_is_the_only_trailing_byte() {
+    use percolator_prog::ix::CRANK_FLAG_CATCHUP;
+    let now_slot: u64 = kani::any();
+    let asset_index: u16 = kani::any();
+    let oracle_accounts: u8 = kani::any();
+    let extra: u8 = kani::any();
+    let plain = Instruction::PermissionlessCrank {
+        now_slot,
+        observations: vec![CrankObservationHint { asset_index, oracle_accounts }],
+    }
+    .encode();
+    let mut flagged = plain.clone();
+    flagged.push(CRANK_FLAG_CATCHUP);
+    let decoded = Instruction::decode(&flagged).unwrap();
+    match decoded {
+        Instruction::PermissionlessCrankCatchup { now_slot: s, ref observations } => {
+            assert_eq!(s, now_slot);
+            assert_eq!(observations.len(), 1);
+            assert_eq!(observations[0].asset_index, asset_index);
+            assert_eq!(observations[0].oracle_accounts, oracle_accounts);
+        }
+        _ => unreachable!(),
+    }
+    assert_eq!(decoded.encode(), flagged);
+    let mut two = flagged.clone();
+    two.push(extra);
+    assert!(Instruction::decode(&two).is_err());
+    if extra != CRANK_FLAG_CATCHUP {
+        let mut other = plain.clone();
+        other.push(extra);
+        assert!(Instruction::decode(&other).is_err());
+    }
+    let mut no_hint = Instruction::PermissionlessCrank { now_slot, observations: vec![] }.encode();
+    no_hint.push(CRANK_FLAG_CATCHUP);
+    assert!(Instruction::decode(&no_hint).is_err());
+}
+
 #[kani::proof]
 fn kani_v16_trade_and_crank_payloads_reject_trailing_byte() {
     let extra: u8 = kani::any();
 
-    assert_rejects_trailing_byte(
-Instruction::PermissionlessCrank {
-            now_slot: 1,
-            observations: vec![CrankObservationHint { asset_index: 0, oracle_accounts: 0 }],
-        },
-        extra,
-    );
+    // inv045r2: tag 5 + the one flag byte CRANK_FLAG_CATCHUP is the catch-up crank (proved in
+    // kani_v16_crank_catchup_flag_is_the_only_trailing_byte); every other trailing byte is refused.
+    if extra != percolator_prog::ix::CRANK_FLAG_CATCHUP {
+        assert_rejects_trailing_byte(
+            Instruction::PermissionlessCrank {
+                now_slot: 1,
+                observations: vec![CrankObservationHint { asset_index: 0, oracle_accounts: 0 }],
+            },
+            extra,
+        );
+    }
     assert_rejects_trailing_byte(
         Instruction::TradeNoCpi {
             account_a_portfolio_id: 1,
