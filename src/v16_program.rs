@@ -43795,7 +43795,8 @@ pub mod processor {
     /// with `DepthSourceInvalid` until a new op 1 (fail closed). A wrong PDA address, a clear
     /// with no record, or a record of another market: `DepthSourceInvalid`. Non-UA:
     /// `Unauthorized`. For op 0 the wire's asset / generation are not checked (a stale pin of a
-    /// reused slot can always be cleared).
+    /// reused slot can always be cleared). op 0 on a CLOSED market (CloseSlab tombstone) releases
+    /// the pool claim and closes the pin PDA, rent to the UA (gaudit oracle-C-2).
     ///
     /// v2.2 DEATH F-3: the market account is WRITABLE (both ops). op 1 sets `DEPTH_DEX_PINNED` in
     /// the pinned asset's growth record, op 0 clears it on the pin's own asset; while it is set
@@ -43858,6 +43859,30 @@ pub mod processor {
             let old = state::read_depth_source(&data)?;
             if old.market != market_bytes {
                 return Err(PercolatorError::DepthSourceInvalid.into());
+            }
+            // gaudit oracle-C-2: CloseSlab does not look at the pin, so a market can be tombstoned
+            // (16 B, KIND_CLOSED_MARKET) while it still holds a pool claim. On a tombstone there is
+            // no growth record to unmark (writing it failed InvalidAccountLen and rolled the claim
+            // release back, so the pool could never be pinned again) and no market left to pin:
+            // release the claim and CLOSE the pin PDA, rent back to the upgrade authority that paid
+            // both. Also recovers the rent of a pin CLEARed before the close (old.pool == 0).
+            if state::check_header_kind(&market_ai.try_borrow_data()?, constants::KIND_CLOSED_MARKET) {
+                drop(data);
+                if old.pool != [0u8; 32] {
+                    pool_claim_release(program_id, account(accounts, 5)?, upgrade_authority, &old.pool, &market_bytes)?;
+                }
+                expect_writable(upgrade_authority)?;
+                let lamports = src_ai.lamports();
+                **upgrade_authority.try_borrow_mut_lamports()? = upgrade_authority
+                    .lamports()
+                    .checked_add(lamports)
+                    .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+                **src_ai.try_borrow_mut_lamports()? = 0;
+                src_ai.try_borrow_mut_data()?.fill(0);
+                src_ai.realloc(0, false)?;
+                src_ai.assign(&system_program::ID);
+                solana_program::log::sol_log("g8_depth_source_closed");
+                return Ok(());
             }
             state::write_depth_source(
                 &mut data,
