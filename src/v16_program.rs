@@ -49531,8 +49531,11 @@ pub mod processor {
         // Night audit 2026-10-28 (F3): while a W1 round is live, no fill may grow the LP's net.
         // Otherwise a user cut by the round (touched: never cut again in it) or a new account
         // re-opens against the LP right away and the round can never bring the LP to target.
+        // levfix (math-C-6 B): on the SIGNED net (`lg::lp_stop_round_refuses`): a flip of the LP to
+        // the other side at an equal or smaller size is refused too (it passed `|after| > |before|`,
+        // and the exempt close of the flipped leg then grew the LP past its round-open size).
         if lg::w1_round_live(gd.round_active, gd.round_open_slot, now)
-            && lp_after.unsigned_abs() > lp_before.unsigned_abs()
+            && lg::lp_stop_round_refuses(lp_before, lp_after)
         {
             return refuse("lp_stop_round");
         }
@@ -49550,7 +49553,7 @@ pub mod processor {
         let ov = lg::merge_overlay(band, &gd.report(), &gd.perm_for_gate(constants::LEV_GUARD_PERM_PROOF_REQUIRED), now);
         let mmr = group.header.config.maintenance_margin_bps.get();
         let engine_imr = group.header.config.initial_margin_bps.get();
-        // Leverage: L_trader (dump term, report cap, m_oracle, freeze), floored at L_floor, never above the ceiling; σ = burst memory (dec. 28). Day1 (dec. 1): + the vol profile as a TIGHTEN-ONLY floor, OFF (`lev_profile_v22::open_gate_floor`); the short cap below keeps the raw MMR.
+        // Leverage: L_trader (dump term, report cap, m_oracle, freeze), floored at L_floor, never above the ceiling; σ = burst memory (dec. 28). Day1 (dec. 1): + the vol profile as a TIGHTEN-ONLY floor, OFF (`lev_profile_v22::open_gate_floor`).
         let sigma_lev = lev_burst_sigma(&mut gd, &g, now);
         let (mmr_lev, imr_floor) = crate::lev_profile_v22::open_gate_floor(mmr, || g.vol_has_data().then(|| lg::burst_var_eff(gd.burst_var_peak_x100, gd.burst_peak_slot, g.vol_var_x100(), now)));
         let l_tr = lg::l_trader_x100(mmr_lev, sigma_lev, ov.j_dump_bps);
@@ -49585,17 +49588,29 @@ pub mod processor {
         )
         .unwrap_or(0);
         let n_eff = lg::n_overlay_q(n_now, band, ov.n_mult_bps, floor_q, if frozen { Some(gd.frozen_n()) } else { None });
-        if lp_after.unsigned_abs() > lp_before.unsigned_abs() && lp_after.unsigned_abs() > n_eff {
+        // levfix (math-C-6 A): plan v2 §3 "SIZE (per side; N-1)", as the growth gate does: the
+        // USERS' open interest on the taker's side after the fill, not the LP's net. Every user
+        // position on a guarded (bound) asset faces the vault LP (the growth gate refuses an open
+        // against any other counterparty before this runs), so |LP| <= max(users long, users
+        // short) <= n_eff after any sequence of fills: a close only lowers a side. The LP-net
+        // rule let two takers keep the net small on every open and an exempt close then leave
+        // the LP far past n_eff.
+        let (oi_long, oi_short) = side_oi_snapshot_view(&group, a)?;
+        let users_side = growth_v19::users_side_oi_q(if taker_after > 0 { oi_long } else { oi_short }, lp_after, taker_after > 0);
+        if users_side > n_eff {
             return refuse("size");
         }
-        // Short side (D-l, sims dec. 15): users' short notional <= longs·min(1, MMR/m) + β·C_m/m.
+        // Short side (D-l, sims dec. 15): users' short notional <= N_dump = β·C_m/m.
+        // levfix (math-C-6 C): GROSS, with no credit for the users' longs (was longs·min(1, MMR/m)
+        // + β·C_m/m). Longs may always close and a close is never checked, so a long credit only
+        // held at open time: a temporary long let a short open past N_dump and stay there. The
+        // users' short book grows only through this check (a taker's open or flip to short; the
+        // LP is not a user), so after any sequence it is <= N_dump at the price and C_m of its
+        // last open. See docs/fixes/lev-guard-c6.md.
         if taker_after < 0 {
-            let (oi_long, oi_short) = side_oi_snapshot_view(&group, a)?;
-            let users_long = growth_v19::users_side_oi_q(oi_long, lp_after, true);
-            let users_short = growth_v19::users_side_oi_q(oi_short, lp_after, false);
             let to_n = |q: u128| vault_lp_v18::notional_atoms(q, price, percolator::POS_SCALE).unwrap_or(u128::MAX);
-            let cap = lg::short_users_cap_notional(to_n(users_long), c_m, mmr, band, ov.m_ind_bps);
-            if to_n(users_short) > cap {
+            let cap = lg::short_users_cap_notional(c_m, band, ov.m_ind_bps);
+            if to_n(users_side) > cap {
                 return refuse("short_dump_cap");
             }
         }
