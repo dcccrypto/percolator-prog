@@ -8,6 +8,7 @@
 #
 #   $OUT/v1-matcher.so   percolator-match @ MATCHER_V1_CI_SIBLING (12bd671, the v18.2 deployed matcher)
 #   $OUT/p2-matcher.so   percolator-match @ MATCHER_P2_CI_SIBLING (4a0f696, feat/p2-matcher-v2)
+#   $OUT/deployed-matcher.so percolator-match @ MATCHER_DEPLOYED (pre-U2; GROWTH_BASE_MATCHER_SO)
 #   $OUT/growth-base.so  percolator-prog  @ GROWTH_BASE_WRAPPER (7c906e45, v2.1) on engine GROWTH_BASE_ENGINE
 #                        (35ddd692), --features devnet, exactly as it was deployed
 #
@@ -48,6 +49,8 @@ build_matcher() { # dir pin want_sha out
 echo "::group::test-only reference programs"
 build_matcher "$SRC/percolator-match-v1" "$MATCHER_V1_CI_SIBLING" "$MATCHER_V1_CI_SHA256" "$OUT/v1-matcher.so"
 build_matcher "$SRC/percolator-match-p2" "$MATCHER_P2_CI_SIBLING" "$MATCHER_P2_CI_SHA256" "$OUT/p2-matcher.so"
+# u13rc: the deployed (pre-U2) matcher for growth_v19's v2.1 reference run (GROWTH_BASE_MATCHER_SO); no recorded hash.
+build_matcher "$SRC/percolator-match-deployed" "$MATCHER_DEPLOYED" "-" "$OUT/deployed-matcher.so"
 
 head_is "$SRC/growth-base/percolator-prog" "$GROWTH_BASE_WRAPPER"
 head_is "$SRC/growth-base/percolator" "$GROWTH_BASE_ENGINE"

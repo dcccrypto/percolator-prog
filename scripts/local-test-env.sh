@@ -88,7 +88,8 @@ echo "== sibling checkouts in $WS (ci/deployed-refs.env)"
 checkout percolator                    percolator       "$ENGINE_CI_SIBLING"
 checkout percolator-nft                percolator-nft   "$NFT_CI_SIBLING"
 checkout percolator-stake              percolator-stake "$STAKE_CI_SIBLING"
-checkout percolator-match              percolator-match "$MATCHER_DEPLOYED"
+checkout percolator-match              percolator-match "$MATCHER_CI_SIBLING"
+checkout percolator-match-deployed     percolator-match "$MATCHER_DEPLOYED"
 checkout percolator-match-p2           percolator-match "$MATCHER_P2_CI_SIBLING"
 checkout percolator-match-v1           percolator-match "$MATCHER_V1_CI_SIBLING"
 checkout growth-base/percolator-prog   percolator-prog  "$GROWTH_BASE_WRAPPER"
@@ -99,7 +100,7 @@ checkout growth-base/percolator        percolator       "$GROWTH_BASE_ENGINE"
 # matcher/stake against them and 806 tests failed with ProgramFailedToComplete. A stamp cannot see a build done
 # by hand outside this script, so the SBF outputs are wiped on every run (costs about a minute of rebuild).
 # Cargo.lock is not tracked at every pin (stake 53f54803): CI resolves it fresh, so a leftover one goes too.
-for d in "$ROOT" "$WS/percolator-match" "$WS/percolator-nft" "$WS/percolator-stake" "$WS/percolator-match-p2" "$WS/percolator-match-v1"; do
+for d in "$ROOT" "$WS/percolator-match" "$WS/percolator-nft" "$WS/percolator-stake" "$WS/percolator-match-p2" "$WS/percolator-match-v1" "$WS/percolator-match-deployed"; do
   rm -rf "$d/target/sbpf-solana-solana"
   rm -f "$d"/target/deploy/percolator_{prog,match,nft,stake}.so
   if [ "$d" != "$ROOT" ] && ! git -C "$d" ls-files --error-unmatch Cargo.lock >/dev/null 2>&1; then rm -f "$d/Cargo.lock"; fi
@@ -114,8 +115,8 @@ done
 # or the toolchain changed: the growth-base build is the slow one and ci-build-test-artifacts.sh deletes its target.
 # The keep/ci_env lists are defined below; this build gets the same clean environment as the suite.
 SO="$WS/test-so"
-stamp="$MATCHER_V1_CI_SIBLING $MATCHER_P2_CI_SIBLING $GROWTH_BASE_WRAPPER $GROWTH_BASE_ENGINE $(git hash-object "$ROOT/scripts/ci-build-test-artifacts.sh") $deploy_tc"
-if [ -s "$SO/v1-matcher.so" ] && [ -s "$SO/p2-matcher.so" ] && [ -s "$SO/growth-base.so" ] \
+stamp="$MATCHER_V1_CI_SIBLING $MATCHER_P2_CI_SIBLING $MATCHER_DEPLOYED $GROWTH_BASE_WRAPPER $GROWTH_BASE_ENGINE $(git hash-object "$ROOT/scripts/ci-build-test-artifacts.sh") $deploy_tc"
+if [ -s "$SO/v1-matcher.so" ] && [ -s "$SO/p2-matcher.so" ] && [ -s "$SO/deployed-matcher.so" ] && [ -s "$SO/growth-base.so" ] \
    && [ "$(cat "$SO/.pins" 2>/dev/null)" = "$stamp" ]; then
   echo "== reference programs up to date in $SO"
 else
@@ -131,6 +132,7 @@ echo "== suite toolchain: $deploy_tc (CI: agave v4.2.2 on Linux, see header)"
 ci_env=(
   NFT_PIN=ci_sibling
   GROWTH_BASE_SO="$SO/growth-base.so"
+  GROWTH_BASE_MATCHER_SO="$SO/deployed-matcher.so"
   V1_MATCHER_SO="$SO/v1-matcher.so"
   INDEP_V1_MATCHER_SO="$SO/v1-matcher.so"
   INDEP_P2_MATCHER_SO="$SO/p2-matcher.so"
