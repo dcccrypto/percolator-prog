@@ -53081,9 +53081,10 @@ pub mod processor {
         if band_floor_stuck_view(group, asset_index)? {
             return Ok(None);
         }
-        let asset = &group.markets[asset_index].engine.asset;
-        let p_last = asset.effective_price.get();
-        let target = asset.raw_oracle_target_price.get();
+        let p_last = group.markets[asset_index].engine.asset.effective_price.get();
+        // f2 item 3: the target the NEXT crank commits (a pushed-but-uncranked mark included), not
+        // only the engine's committed one, so a push lands in the lag clause before any crank.
+        let target = asset_next_crank_raw_target_view(group, asset_index)?;
         let closing_long = position_before > 0;
         let lag_favourable = target != 0
             && target != p_last

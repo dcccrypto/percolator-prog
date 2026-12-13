@@ -3291,6 +3291,32 @@ fn f2_held_breaker_edge_move_is_sampled() {
     assert_eq!(a_h.0, a_u.0, "a HELD +1 % push is sampled like the unheld one (same variance)");
 }
 
+// =====================================================================================================
+// f2 item 3 (rc-longtail-f2 LOW): the LT-1 lag clause reads the target the NEXT crank commits, so a
+// keeper push that has not been cranked yet already holds a favourable close (104) even with the pinned
+// spot still inside the 30 bps band. RED on the pre-fix .so: the close fills at the stale P_last.
+// =====================================================================================================
+#[test]
+fn f2_lt1_lag_clause_reads_pushed_uncranked_target() {
+    println!("f2-3 .so under test: {}", program_path().display());
+    let mut c = pinned("f2-3");
+    let (t, q) = c.open(OPEN_USD, true);
+    let p = c.p_last_now();
+    let target = pct(p, 95);
+    let proof = c.proof();
+    c.s.env.next_slot();
+    let pool = c.pool;
+    c.s.env.set_spot(&pool, p); // the pinned spot stays at the old P_last (inside the band)
+    c.s.env.push_dex_at(&pool, target).expect("keeper pushes -5 %, no crank yet");
+    assert_eq!(c.s.env.eff_price(), p, "setup: not cranked, P_last unchanged");
+    println!("f2-3 P_last={p} pushed={target}");
+    let r = c.reduce_now(&t, -q, &proof);
+    expect_refused(&c.s.env, &r, C104, &t, q, "long close after an uncranked -5 % push (spot in band)");
+    c.s.catch_up(target);
+    let r = c.reduce_now(&t, -q, &proof);
+    expect_fills(&c.s.env, &r, &t, q, -q, "long close once the mark has caught up");
+}
+
 impl Env {
     /// Tag 112 RescueDeposit (tranche 0) by `d`, bound tail [11] vault_lp_state, [12] vault LP.
     fn rescue_deposit(&mut self, d: &Depositor, amount: u64, lp: Pubkey) -> Result<(), String> {
