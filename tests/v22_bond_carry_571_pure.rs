@@ -182,11 +182,12 @@ impl Pool {
         let mut next = self.clone();
         next.settle_z(now, true);
         let m = bond_shares_for_deposit(amount, next.b, next.k).unwrap();
-        if m == 0 {
+        if m == 0 || !bond_mint_admissible(amount, m, next.b, next.k) {
             return 0;
         }
         next.u = coupon_meter_after_deposit(next.u, next.k, amount).unwrap();
         next.k += amount;
+        next.u = coupon_meter_capped(next.k, next.u, next.rate).unwrap();
         next.b += m;
         *self = next;
         m
@@ -196,7 +197,7 @@ impl Pool {
         self.settle(now);
         let (coupon, _rest, r2) = coupon_pay_from_leg(leg, self.r);
         self.r = r2;
-        self.u = self.u.saturating_sub(coupon);
+        self.u = coupon_meter_after_payment(self.u, coupon, r2);
         coupon
     }
     /// tag 110 (settle, pay the whole-tranche value of `sh`, remove its slice of K; R untouched).
@@ -205,6 +206,7 @@ impl Pool {
         let pay = bond_atoms_for_redemption(sh, self.b, self.k).unwrap();
         self.k = bond_claim_after_redemption(self.k, sh, self.b).unwrap();
         self.u = coupon_meter_after_redemption(self.u, sh, self.b).unwrap();
+        self.u = coupon_meter_capped(self.k, self.u, self.rate).unwrap();
         self.b -= sh;
         pay
     }
