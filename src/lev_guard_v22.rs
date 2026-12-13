@@ -319,14 +319,19 @@ pub fn m_dump_bps(band: AgeBand, m_ind_bps: u16) -> u16 {
     max16(max16(rug, 100), m_tail_bps(band))
 }
 
-/// The users' short notional allowed (collateral atoms):
-/// `long_users · min(1, MMR/m) + β·C_m/m` (sims §13 decision 15, β per D-l).
-pub fn short_users_cap_notional(long_users_notional: u128, c_m: u128, mmr_bps: u64, band: AgeBand, m_ind_bps: u16) -> u128 {
+/// The users' short notional allowed (collateral atoms): `N_dump = β·C_m/m` (sims §13 decision
+/// 15, β per D-l), GROSS.
+///
+/// levfix 2026-12-13 (math-C-6 C): the sims rule also credited `long_users · min(1, MMR/m)`. That
+/// credit holds only at open time: longs may always close (a close is never checked), so a
+/// temporary long let a short open past `N_dump` and stay there with no long behind it. The users'
+/// short book only grows through the open-time check, so the gross cap bounds it after any
+/// sequence of fills (at the price and `C_m` of its last open), and the LP's loss on a dump of
+/// `m` is at most `β·C_m`. The credit was at most `MMR/m` of the long book; dropping it is
+/// tighten-only and never refuses a close or a reduce. Spec note: `docs/fixes/lev-guard-c6.md`.
+pub fn short_users_cap_notional(c_m: u128, band: AgeBand, m_ind_bps: u16) -> u128 {
     let m = m_dump_bps(band, m_ind_bps) as u128; // >= 100, never 0
-    let off_bps = core::cmp::min(BPS, (mmr_bps as u128).saturating_mul(BPS) / m);
-    let offset = mul_div_floor_sat(long_users_notional, off_bps, BPS);
-    let dump = mul_div_floor_sat(c_m, beta_bps(band) as u128, m);
-    offset.saturating_add(dump)
+    mul_div_floor_sat(c_m, beta_bps(band) as u128, m)
 }
 
 // ── burst memory (decision 28, sims MC-2b; night 2026-10-28 P2) ───────────────────────────────
@@ -799,6 +804,16 @@ pub fn key_tag(key: &[u8; 32]) -> [u8; KEY_TAG_LEN] {
 pub const W1_ROUND_SLOTS: u64 = SLOTS_PER_HOUR;
 pub fn w1_round_live(round_active: u8, round_open_slot: u64, now: u64) -> bool {
     round_active == 1 && now.saturating_sub(round_open_slot) <= W1_ROUND_SLOTS
+}
+/// F3 while a W1 round is live: does the fill move the LP's SIGNED net away from flat? True when
+/// it opens the LP from flat, flips its side (at any size: a flip to an equal or smaller opposite
+/// net leaves a leg whose exempt close then grows the LP past where it stood), or grows it.
+/// levfix 2026-12-13 (math-C-6 B): was `|after| > |before|`, which let a flip through.
+pub fn lp_stop_round_refuses(lp_before_q: i128, lp_after_q: i128) -> bool {
+    lp_after_q != 0
+        && (lp_before_q == 0
+            || (lp_before_q > 0) != (lp_after_q > 0)
+            || lp_after_q.unsigned_abs() > lp_before_q.unsigned_abs())
 }
 pub fn touched_contains(set: &[[u8; KEY_TAG_LEN]], n: usize, tag: &[u8; KEY_TAG_LEN]) -> bool {
     set.iter().take(n).any(|t| t == tag)
@@ -1412,16 +1427,15 @@ mod tests {
     #[test]
     fn short_cap_young_vs_old() {
         let c_m = 10_000_000_000u128; // $10k at 6 dp
-        // < 7 d: m = 100 % (rug), β 0.1, offset min(1, MMR/m) = 10 %
-        let cap = short_users_cap_notional(0, c_m, 1_000, AgeBand::Week, 0);
+        // < 7 d: m = 100 % (rug), β 0.1; gross (levfix C-6 C: no credit for longs)
+        let cap = short_users_cap_notional(c_m, AgeBand::Week, 0);
         assert_eq!(cap, c_m / 10);
-        let cap = short_users_cap_notional(5_000_000_000, c_m, 1_000, AgeBand::Day, 0);
-        assert_eq!(cap, 500_000_000 + c_m / 10);
+        assert_eq!(short_users_cap_notional(c_m, AgeBand::Day, 0), c_m / 10);
         // 7–30 d: m_tail 100 %, β 0.5
-        assert_eq!(short_users_cap_notional(0, c_m, 1_000, AgeBand::Month, 0), c_m / 2);
+        assert_eq!(short_users_cap_notional(c_m, AgeBand::Month, 0), c_m / 2);
         // >= 30 d: m_tail 50 %, β 0.5 -> C_m, unless the holder model says a bigger dump
-        assert_eq!(short_users_cap_notional(0, c_m, 1_000, AgeBand::Mature, 0), c_m);
-        assert_eq!(short_users_cap_notional(0, c_m, 1_000, AgeBand::Mature, 8_000), c_m * 5_000 / 8_000);
+        assert_eq!(short_users_cap_notional(c_m, AgeBand::Mature, 0), c_m);
+        assert_eq!(short_users_cap_notional(c_m, AgeBand::Mature, 8_000), c_m * 5_000 / 8_000);
         // D-l: β 0.1 under 7 d is 5x tighter than 0.5 at the same m
         assert_eq!(beta_bps(AgeBand::Week), 1_000);
         assert_eq!(beta_bps(AgeBand::Month), 5_000);
@@ -1432,18 +1446,46 @@ mod tests {
                 assert!((100..=10_000).contains(&d));
             }
         }
-        // monotone: more longs or more C_m never shrinks the cap; a bigger m never grows it
+        // monotone: more C_m never shrinks the cap; a bigger m never grows it
         let mut prev = 0;
-        for l in (0..1_000_000_000u128).step_by(97_000_000) {
-            let c = short_users_cap_notional(l, c_m, 600, AgeBand::Mature, 3_000);
-            assert!(c >= prev);
-            prev = c;
+        for c in (0..c_m).step_by(970_000_000) {
+            let cap = short_users_cap_notional(c, AgeBand::Mature, 3_000);
+            assert!(cap >= prev);
+            prev = cap;
         }
         let mut prev = u128::MAX;
         for m in (0..=10_000u16).step_by(500) {
-            let c = short_users_cap_notional(1_000_000, c_m, 600, AgeBand::Mature, m);
+            let c = short_users_cap_notional(c_m, AgeBand::Mature, m);
             assert!(c <= prev);
             prev = c;
+        }
+    }
+
+    /// levfix (math-C-6 B): F3 refuses every LP move away from flat on the SIGNED net, flips
+    /// included; it admits reductions and a move to exactly flat.
+    #[test]
+    fn lp_stop_round_refuses_flips_and_growth_only() {
+        // grow / open from flat: refused
+        assert!(lp_stop_round_refuses(-20, -21));
+        assert!(lp_stop_round_refuses(0, 5));
+        assert!(lp_stop_round_refuses(0, -5));
+        // flips at equal, smaller and larger size: refused (`|after| > |before|` let the first two through)
+        assert!(lp_stop_round_refuses(-20, 20));
+        assert!(lp_stop_round_refuses(-20, 1));
+        assert!(lp_stop_round_refuses(40, -40));
+        assert!(lp_stop_round_refuses(40, -41));
+        // reduce toward flat, to flat, or no change: admitted
+        assert!(!lp_stop_round_refuses(-20, -10));
+        assert!(!lp_stop_round_refuses(-20, 0));
+        assert!(!lp_stop_round_refuses(20, 20));
+        assert!(!lp_stop_round_refuses(0, 0));
+        // exhaustive small range against the definition: refused iff the signed net leaves the
+        // closed interval between 0 and `before`
+        for b in -6i128..=6 {
+            for a in -6i128..=6 {
+                let inside = if b >= 0 { (0..=b).contains(&a) } else { (b..=0).contains(&a) };
+                assert_eq!(lp_stop_round_refuses(b, a), !inside, "b={b} a={a}");
+            }
         }
     }
 

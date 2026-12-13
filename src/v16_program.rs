@@ -23035,6 +23035,18 @@ pub mod processor {
             lp_position_sync,
             false,
         )?;
+        // math-C-7 (gaudit-1213): this route never offers the P2 fee-request channel
+        // (`accepts_fee_request` is false for every leg below), so a leg whose asset offers it on
+        // TradeCpi (ext mode V1 AND a non-zero protocol maximum: the same predicate) would fill
+        // here without the matcher's requested fee, charged to the taker and credited to the LP on
+        // TradeCpi: a taker avoids the LP's fee by choosing tag 67. Like the N-2 utilisation fee,
+        // it must go through TradeCpi. (Full parity would add a per-leg LP credit to the batch
+        // executor; refusing keeps the money path unchanged.)
+        if p1_pre.iter().any(|l| {
+            l.matcher_ext_mode == state::MATCHER_EXT_MODE_V1 && l.max_requested_fee_bps != 0
+        }) {
+            return Err(PercolatorError::GrowthUtilisationFeeRequiresTradeCpi.into());
+        }
         // F-10: behavioural parity with TradeCpi. When ANY leg's asset has the P2 call
         // extension on, every leg carries its 24-byte extension (a mode-0 leg gets the all-zero
         // version-0 block), so the matcher applies MARK_SLOT (stale-mark refusal of opening
@@ -28570,8 +28582,16 @@ pub mod processor {
     /// rolls back. Only the `marketauth` signer reaches here (`expect_live_authority` in the
     /// scan step), on a Resolved, terminal-empty market, so no one can close a PDA early; the
     /// rent goes to that signer (`admin_dest`), as the market's own rent does. A registry that
-    /// still carries shares or a bound vault LP is refused like tag 80 refuses it (defensive:
-    /// the dead-share-floor gate already blocks any funded vault before this point).
+    /// still carries shares above the dead-share floor is refused like tag 80 refuses it
+    /// (defensive: the dead-share-floor gate already blocks any funded vault before this point).
+    /// gaudit order-C-6: a BOUND registry (tag 94) is drained here too. Tag 80 refuses it because
+    /// the bound LP portfolio may still be live; here the handler has already proven Resolved,
+    /// `c_tot == 0` and `materialized_portfolio_count == 0` (so that portfolio is closed and holds
+    /// no capital), the scan reached `ReadyToClose` and the vault is swept, so nothing is left for
+    /// the bound flag to protect. Refusing it stranded the slab and registry rent of every market
+    /// whose bound vault never took a funded deposit. The bound vault's own state PDA
+    /// `["vault_lp", market]` (tag 94, never closed by any instruction) is drained too when passed
+    /// at its derived address (optional; it is not in the marker).
     #[inline(never)]
     fn close_slab_close_aux_pdas<'a>(
         program_id: &Pubkey,
@@ -28608,6 +28628,10 @@ pub mod processor {
         let registry_key = aux
             .lp_vault_registry_open
             .then(|| state::derive_lp_vault_registry(program_id, market_ai.key).0);
+        // order-C-6: a bound vault's state PDA exists only beside an open registry.
+        let vault_lp_key = aux
+            .lp_vault_registry_open
+            .then(|| state::derive_vault_lp_state(program_id, market_ai.key).0);
         let market_bytes = market_ai.key.to_bytes();
         for ai in accounts.iter().skip(6) {
             // An account at a DERIVED aux address that this program does not own was already
@@ -28633,12 +28657,13 @@ pub mod processor {
                     {
                         return Err(PercolatorError::LpVaultSharesOutstanding.into());
                     }
-                    if state::registry_vault_lp_bound(&registry)? {
-                        return Err(PercolatorError::VaultLpBoundCannotClose.into());
-                    }
                 }
                 close_slab_drain_aux_pda(program_id, ai, admin_dest)?;
                 aux.lp_vault_registry_open = false;
+            } else if Some(*ai.key) == vault_lp_key {
+                if ai.owner == program_id {
+                    close_slab_drain_aux_pda(program_id, ai, admin_dest)?;
+                }
             } else if aux.creator_fee_payee_open != 0
                 && ai.owner == program_id
                 && ai.lamports() != 0
@@ -29982,6 +30007,22 @@ pub mod processor {
                 || group.header.insurance.get() != 0
             {
                 return Err(PercolatorError::EngineLockActive.into());
+            }
+            // C-3 (gaudit-1213 cover-C-3): a growth market stores the collateral decimals once, at
+            // InitMarket (`collateral_decimals_p1`, byte 46), and every decimals-scaled gate reads
+            // that byte: the D1 creator-stake floor, the R2-L2 depth tiers, the WSOL spot gate and
+            // (through the InitMarket floor) `band_min_leg_notional`; the LP share mint also took
+            // its decimals from the old mint. None of them is recomputed here, so a mint with other
+            // decimals would leave every one of them scaled to the OLD mint (0 -> 6 decimals: a
+            // $0.0005 creator stake, $0.50 "tier 3" depth). Refuse it. Equality with the stored
+            // value also keeps the D-L1 bound (<= 12), which InitMarket enforced on the stored
+            // value. A market without a growth block stores no decimals and has no scaled gate.
+            if let Some(g) = asset_growth_view(&group, 0)? {
+                if primary_mint_state.decimals
+                    != growth_v19::collateral_decimals_of(g.collateral_decimals_p1)
+                {
+                    return Err(PercolatorError::InvalidMint.into());
+                }
             }
             cfg
         };
@@ -43890,7 +43931,8 @@ pub mod processor {
     /// with `DepthSourceInvalid` until a new op 1 (fail closed). A wrong PDA address, a clear
     /// with no record, or a record of another market: `DepthSourceInvalid`. Non-UA:
     /// `Unauthorized`. For op 0 the wire's asset / generation are not checked (a stale pin of a
-    /// reused slot can always be cleared).
+    /// reused slot can always be cleared). op 0 on a CLOSED market (CloseSlab tombstone) releases
+    /// the pool claim and closes the pin PDA, rent to the UA (gaudit oracle-C-2).
     ///
     /// v2.2 DEATH F-3: the market account is WRITABLE (both ops). op 1 sets `DEPTH_DEX_PINNED` in
     /// the pinned asset's growth record, op 0 clears it on the pin's own asset; while it is set
@@ -43953,6 +43995,30 @@ pub mod processor {
             let old = state::read_depth_source(&data)?;
             if old.market != market_bytes {
                 return Err(PercolatorError::DepthSourceInvalid.into());
+            }
+            // gaudit oracle-C-2: CloseSlab does not look at the pin, so a market can be tombstoned
+            // (16 B, KIND_CLOSED_MARKET) while it still holds a pool claim. On a tombstone there is
+            // no growth record to unmark (writing it failed InvalidAccountLen and rolled the claim
+            // release back, so the pool could never be pinned again) and no market left to pin:
+            // release the claim and CLOSE the pin PDA, rent back to the upgrade authority that paid
+            // both. Also recovers the rent of a pin CLEARed before the close (old.pool == 0).
+            if state::check_header_kind(&market_ai.try_borrow_data()?, constants::KIND_CLOSED_MARKET) {
+                drop(data);
+                if old.pool != [0u8; 32] {
+                    pool_claim_release(program_id, account(accounts, 5)?, upgrade_authority, &old.pool, &market_bytes)?;
+                }
+                expect_writable(upgrade_authority)?;
+                let lamports = src_ai.lamports();
+                **upgrade_authority.try_borrow_mut_lamports()? = upgrade_authority
+                    .lamports()
+                    .checked_add(lamports)
+                    .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+                **src_ai.try_borrow_mut_lamports()? = 0;
+                src_ai.try_borrow_mut_data()?.fill(0);
+                src_ai.realloc(0, false)?;
+                src_ai.assign(&system_program::ID);
+                solana_program::log::sol_log("g8_depth_source_closed");
+                return Ok(());
             }
             state::write_depth_source(
                 &mut data,
@@ -49651,13 +49717,6 @@ pub mod processor {
             return Ok(());
         }
         let (_, lp_after) = raw_and_effective_signed_position_for_asset_view(&group, &lp, a)?;
-        // flipfix round 2: the LP "grows" when its signed net moves away from flat after the
-        // taker's reducing part (a flip of any size included); |after| > |before| alone let
-        // LP -P -> +P pass the W1 stop-round and the size cap.
-        let lp_mid = growth_v19::lp_mid_q(lp_before, taker_before, taker_after)
-            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
-        let lp_grows = lp_after.unsigned_abs() > lp_before.unsigned_abs()
-            || vault_lp_v18::lp_moves_away_from_flat(lp_mid, lp_after);
         let Some(guard_ai) = guard_ai else {
             return Err(PercolatorError::LevGuardRequired.into());
         };
@@ -49678,7 +49737,12 @@ pub mod processor {
         // Night audit 2026-10-28 (F3): while a W1 round is live, no fill may grow the LP's net.
         // Otherwise a user cut by the round (touched: never cut again in it) or a new account
         // re-opens against the LP right away and the round can never bring the LP to target.
-        if lg::w1_round_live(gd.round_active, gd.round_open_slot, now) && lp_grows {
+        // levfix (math-C-6 B): on the SIGNED net (`lg::lp_stop_round_refuses`): a flip of the LP to
+        // the other side at an equal or smaller size is refused too (it passed `|after| > |before|`,
+        // and the exempt close of the flipped leg then grew the LP past its round-open size).
+        if lg::w1_round_live(gd.round_active, gd.round_open_slot, now)
+            && lg::lp_stop_round_refuses(lp_before, lp_after)
+        {
             return refuse("lp_stop_round");
         }
         let overflow = || ProgramError::from(PercolatorError::EngineArithmeticOverflow);
@@ -49695,7 +49759,7 @@ pub mod processor {
         let ov = lg::merge_overlay(band, &gd.report(), &gd.perm_for_gate(constants::LEV_GUARD_PERM_PROOF_REQUIRED), now);
         let mmr = group.header.config.maintenance_margin_bps.get();
         let engine_imr = group.header.config.initial_margin_bps.get();
-        // Leverage: L_trader (dump term, report cap, m_oracle, freeze), floored at L_floor, never above the ceiling; σ = burst memory (dec. 28). Day1 (dec. 1): + the vol profile as a TIGHTEN-ONLY floor, OFF (`lev_profile_v22::open_gate_floor`); the short cap below keeps the raw MMR.
+        // Leverage: L_trader (dump term, report cap, m_oracle, freeze), floored at L_floor, never above the ceiling; σ = burst memory (dec. 28). Day1 (dec. 1): + the vol profile as a TIGHTEN-ONLY floor, OFF (`lev_profile_v22::open_gate_floor`).
         let sigma_lev = lev_burst_sigma(&mut gd, &g, now);
         let (mmr_lev, imr_floor) = crate::lev_profile_v22::open_gate_floor(mmr, || g.vol_has_data().then(|| lg::burst_var_eff(gd.burst_var_peak_x100, gd.burst_peak_slot, g.vol_var_x100(), now)));
         let l_tr = lg::l_trader_x100(mmr_lev, sigma_lev, ov.j_dump_bps);
@@ -49719,8 +49783,10 @@ pub mod processor {
         if !vault_lp_v18::leverage_gate_ok(taker_eq, notional, imr) {
             return refuse("leverage");
         }
-        // Size: the report multiplier with the N_floor, the freeze. Only a fill that GROWS the
-        // LP's net is checked against it.
+        // Size: the report multiplier with the N_floor, the freeze (`n_eff`). Every risk-increasing
+        // taker fill that reaches this point is checked against it, per side (levfix math-C-6 A,
+        // below), whether or not it grows the LP's net. A close or a reduce returns earlier and is
+        // never checked.
         let unit = growth_v19::whole_token_atoms(growth_v19::collateral_decimals_of(g.collateral_decimals_p1)) as u128;
         let floor_q = growth_v19::n_cap_q(
             (lg::N_FLOOR_USD as u128).saturating_mul(unit),
@@ -49730,17 +49796,36 @@ pub mod processor {
         )
         .unwrap_or(0);
         let n_eff = lg::n_overlay_q(n_now, band, ov.n_mult_bps, floor_q, if frozen { Some(gd.frozen_n()) } else { None });
-        if lp_grows && lp_after.unsigned_abs() > n_eff {
+        // levfix (math-C-6 A): plan v2 §3 "SIZE (per side; N-1)", as the growth gate does: the
+        // USERS' open interest on the taker's side after the fill, not the LP's net. Every user
+        // position on a guarded (bound) asset faces the vault LP, so |LP| <= max(users long, users
+        // short) <= n_eff after any sequence of fills: a close only lowers a side. The LP-net
+        // rule let two takers keep the net small on every open and an exempt close then leave
+        // the LP far past n_eff.
+        // Precondition ("every open faces the bound vault LP"): NOT checked here. An OPEN (or a
+        // flip's opening part) with no bound-vault-LP counterparty is refused by the growth gate
+        // (`growth_post_fill_view` / `growth_v19::growth_gate`, in the shared executor before this
+        // function): GrowthNeedsLpCounterparty (95), on an unbound asset GrowthRequiresBoundVaultLp
+        // (97). The P3 matcher-fill hook (`vault_lp_post_fill`, VaultLpExclusiveCounterparty 77)
+        // is a second layer that only refuses a fill against another account when it grows THAT
+        // account's inventory; it is not the check that carries this precondition. Test:
+        // `levfix_c6_outside_lp_open_and_flip_refused_by_growth_gate`.
+        let (oi_long, oi_short) = side_oi_snapshot_view(&group, a)?;
+        let users_side = growth_v19::users_side_oi_q(if taker_after > 0 { oi_long } else { oi_short }, lp_after, taker_after > 0);
+        if users_side > n_eff {
             return refuse("size");
         }
-        // Short side (D-l, sims dec. 15): users' short notional <= longs·min(1, MMR/m) + β·C_m/m.
+        // Short side (D-l, sims dec. 15): users' short notional <= N_dump = β·C_m/m.
+        // levfix (math-C-6 C): GROSS, with no credit for the users' longs (was longs·min(1, MMR/m)
+        // + β·C_m/m). Longs may always close and a close is never checked, so a long credit only
+        // held at open time: a temporary long let a short open past N_dump and stay there. The
+        // users' short book grows only through this check (a taker's open or flip to short; the
+        // LP is not a user), so after any sequence it is <= N_dump at the price and C_m of its
+        // last open. See docs/fixes/lev-guard-c6.md.
         if taker_after < 0 {
-            let (oi_long, oi_short) = side_oi_snapshot_view(&group, a)?;
-            let users_long = growth_v19::users_side_oi_q(oi_long, lp_after, true);
-            let users_short = growth_v19::users_side_oi_q(oi_short, lp_after, false);
             let to_n = |q: u128| vault_lp_v18::notional_atoms(q, price, percolator::POS_SCALE).unwrap_or(u128::MAX);
-            let cap = lg::short_users_cap_notional(to_n(users_long), c_m, mmr, band, ov.m_ind_bps);
-            if to_n(users_short) > cap {
+            let cap = lg::short_users_cap_notional(c_m, band, ov.m_ind_bps);
+            if to_n(users_side) > cap {
                 return refuse("short_dump_cap");
             }
         }
