@@ -3348,3 +3348,44 @@ fn rc27_3_pinned_vault_rescue_gated() {
     println!("RC27-3 rescue seeder -> {r:?}");
     err_has(&r, PercolatorError::RescueRefused);
 }
+
+// =====================================================================================================
+// f2 note 6: the exit spot proof fails OPEN (the close proceeds at P_last, as before LT-1) when the pinned
+// KEYS are right but their DATA gives no range (`read_spot_proof` -> `spot_proof_keys_only`). The causes:
+//  (1) pool swaps disabled and (2) a zero pool reserve: `lt1_unusable_data_right_keys_close_allowed`;
+//  (3) a WSOL-quoted pin whose Pyth SOL/USD is older than `SPOT_PYTH_MAX_AGE_SECS` (60 s): below;
+//  (4) a range wider than 2g is judged at its closer-friendly end: `lt1_wide_range_fallback_documented`.
+// Also no range (same path, not driven here): the pool account no longer parses as the pinned AMM, the
+// live +2% depth is not computable, or the Pyth account is not FULL-verified / not the SOL/USD feed /
+// conf wider than g/2. In every one of these states OPENS are refused (162), so the fail-open can only
+// let an existing position leave at P_last; per event it is bounded by N_cap x the unseen move.
+// Behaviour pin (no program change).
+// =====================================================================================================
+#[test]
+fn f2_note6_spot_proof_fail_open_on_stale_pyth_wsol_pin() {
+    println!("f2-6 .so under test: {}", program_path().display());
+    let mut c = pinned_with(growth_params(), Kind::PumpWsol, "f2-6");
+    let (t, q) = c.open(3 * OPEN_USD, true);
+    let p = c.p_last;
+    let low = pct(p, 98);
+    let proof = c.proof();
+    let now = |c: &Pin| c.s.env.svm.get_sysvar::<solana_sdk::clock::Clock>().unix_timestamp;
+    // control: fresh Pyth, spot -2% -> the close waits (104)
+    c.s.tick();
+    c.s.env.set_spot(&c.pool, low);
+    let ts = now(&c);
+    c.s.env.set_pyth_at(pk(PYTH_PINNED), feed_id(), ts);
+    let r = c.reduce_now(&t, -(q / 3), &proof);
+    expect_refused(&c.s.env, &r, C104, &t, q, "control: fresh Pyth, spot -2%");
+    // (3) Pyth 61 s old, right keys: no range -> an OPEN is refused 162 ...
+    c.s.env.set_pyth_at(pk(PYTH_PINNED), feed_id(), ts - 61);
+    let t2 = c.s.trader();
+    c.s.env.set_spot(&c.pool, low);
+    c.s.env.set_pyth_at(pk(PYTH_PINNED), feed_id(), now(&c) - 61);
+    let lp = lp_of(&c.s);
+    let r = c.s.env.trade_with_tail(&t2, &lp, q / 3, &proof);
+    assert!(err_string(&r).contains(C_REFUSED_UNAVAILABLE), "stale Pyth: open refused 162, got {}", err_string(&r));
+    // ... and the favourable close proceeds at P_last (fail-open, the stated residual)
+    let r = c.reduce_now(&t, -(q / 3), &proof);
+    expect_fills(&c.s.env, &r, &t, q, -(q / 3), "stale Pyth (61 s) + right keys: close proceeds");
+}
