@@ -114,3 +114,40 @@ The engine is compiled into the wrapper, so a rollback is one wrapper program up
   vault LP does not take) cuts the opposite side's `A` again and freezes opens on that asset until a
   side is flat. Record the rollback in the ledger and tell the app team (tag-44 copy).
 
+
+## 6. Long-tail pins and the RC27-3 vault rule (prog#841, councils rc-longtail-f3 / g1)
+
+The rule (Khubair 13 Dec 2026): the shared Earn vault is excluded on long-tail markets. On a
+DEX-pinned asset (tag 123, `DEPTH_DEX_PINNED`), and on mainnet builds on EVERY growth asset from
+creation, pinned or not yet (`growth_v19::longtail_vault_closed`, council g1 finding 1), the LP
+vault takes money only from its sole holder (the bound vault LP's junior owner): tags 75 / 112 by
+anyone else and every tag 108 are refused `LpVaultPaused` (32); tag 94 refuses a vault with Earn
+shares; tag 123 op 1 refuses (129) a vault with outside Earn or bond shares. Exits are never gated.
+
+- **Pin order.** Pin a long-tail asset (tag 123 op 1, upgrade authority) BEFORE its vault takes
+  any money: before the launch bundle (74 / 94 / 107) where the operator controls the launch, and
+  at the latest before any tag 75 / 96 deposit. Op 1 accepts an uninitialised registry (no vault).
+  Mainnet builds enforce this themselves (no outsider can hold shares before the pin, so nobody
+  can block it). On devnet (pin optional) an outsider's deposit on an unpinned asset makes the pin
+  wait (129) until that outsider has redeemed; opens are not affected there (gate `Off`).
+- **Only growth assets can be pinned.** Op 1 refuses (129) an asset with no growth record (growth
+  off, or an index past the growth slots; council g1 finding 2): such a pin would be inert.
+- **Tooling.** Tag 123 op 1 carries, after `[10]` (and `[11]` when the pin moves pool), the
+  registry `["lp_vault", market]`, vault-LP state `["vault_lp", market]` and bond tranche
+  `["bond_tranche", market]` PDAs (each may be uninitialised), plus the junior owner's LP token
+  account when the vault has Earn shares. SDK: `buildSetDepthSourceIxV22` (sdk#769) appends them.
+- **Pre-upgrade audit (council g1 note 3).** Pins made before this upgrade are not re-checked, and
+  a legacy pin without the bit gains it at its first PushAuthMark mode-2 reading
+  (`set_dex_pinned(true)`, v16_program.rs:32419 at 41916315) without an RC27-3 check. Before the
+  upgrade, list every `["depth_src", market]` PDA of the program; for each ACTIVE pin, check its
+  asset's vault: Earn shares above the 1,000 floor only in one token account of the bound junior
+  owner, and no bond shares. If not, clear it (op 0) and re-pin after the outsiders have redeemed,
+  or record the exception. Devnet today: 0 of 6 live markets pinned (operator RPC read, REPORT 6.6).
+- **Stated residuals (not closed by the program).** (a) The junior owner can move its own LP
+  shares to anyone with a plain SPL transfer (C15). (b) The junior owner can be a PDA of any
+  program (written at tag 94, v16_program.rs:41388), which can pool outside users' money behind
+  the sole holder through CPI 75: the same class as (a), a choice of the junior (council g1 note 4).
+  (c) Tag 111 G9 backstop can lend asset-0 insurance into a pinned single-LP vault's capital
+  (`g9_vault_eligible`, v16_program.rs:44194-44345): insurance money, not depositor money, bounded
+  by the epoch cap and outside the RC27-3 definition (council g1 note 5). (d) The sole-holder read
+  is one token account (f3-4).
