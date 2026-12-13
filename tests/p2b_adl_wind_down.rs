@@ -853,15 +853,6 @@ fn j1_d8_tag104_during_a_held_run() {
     let mut stair = fork_clone_state(&f);
     for k in 1..=4u64 {
         stair.warp(50);
-        // U13 (upstream f6d0bc57 INV-045): a CHANGED target on an exposed asset more than one
-        // accrual window behind is refused (EngineStale) until a crank has accrued the older
-        // slots at the target in force, so the keeper cranks first (same tx in practice).
-        for _ in 0..256 {
-            if stair.group().assets[0].slot_last >= stair.clock.slot {
-                break;
-            }
-            let _ = stair.crank(&target);
-        }
         stair.push_mark_flagged(px - k, 1);
     }
     assert_eq!(stair.last_good_oracle_slot(), unheld, "HELD left the slot");
