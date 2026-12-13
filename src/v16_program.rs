@@ -16040,9 +16040,11 @@ pub mod processor {
     ///    asset (and its oracle accounts for a Hybrid/external oracle), each of which returns
     ///    `Ok` after committing one segment. `ceil((now - slot_last) / max_accrual_dt_slots)`
     ///    is only the MINIMUM: a funding-bearing segment also stops at a pending funding mark
-    ///    inside it (`crank_single_segment_end_slot_view`), so up to 2 more calls can be needed
-    ///    per crank slot (the code allows 3 in theory; see that function). Plan
-    ///    `ceil(lag / max_accrual_dt_slots) + 2`, or better loop until `slot_last == now`.
+    ///    inside it (`crank_single_segment_end_slot_view`), so up to 2 more calls are needed per
+    ///    crank slot (tests/fundfix_crank_pending_mark.rs fundfix_7; a third was suspected by
+    ///    review but not reproduced). Count the schedule exactly, or re-read the market and
+    ///    repeat until `slot_last == now`. Do NOT pad: a crank with nothing to accrue
+    ///    (`slot_last == now`) is refused with `EngineNonProgress` (22) and reverts its tx.
     /// 2. Then, in the SAME transaction as the last observe-crank (so no slot passes between
     ///    them), the refresh / liquidation crank of the target portfolio with the same hint. A
     ///    Hybrid asset additionally needs an authenticated report IN THAT SLOT
@@ -53744,8 +53746,9 @@ pub mod processor {
     /// cap, so `ceil(lag / max_accrual_dt_slots)` calls can fall short. There is one pending
     /// slot per profile; the stop promotes it (`advance_funding_mark_checkpoint_view`) and a
     /// mark re-pushed in the same crank slot can become pending again, so the bound is up to
-    /// 2 extra calls per crank slot (3 is reachable only by the code path, not seen in tests).
-    /// Callers must not assume `ceil(lag / dt)` cranks reach `slot_last == now`.
+    /// 2 extra calls per crank slot (fundfix_7 reproduces 2; a third was suspected, not reproduced).
+    /// Callers must not assume `ceil(lag / dt)` cranks reach `slot_last == now`, and must not pad
+    /// the count either: a crank at `slot_last == now` is refused 22 (fundfix_6).
     fn crank_single_segment_end_slot_view(
         profile: &state::AssetOracleProfileV16,
         group: &state::MarketViewMutV16<'_>,
