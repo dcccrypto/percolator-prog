@@ -32702,7 +32702,9 @@ pub mod processor {
             // feeds no volatility sample: a withhold run must not decay the variance (and loosen the
             // λ fallback cap) just before fresh pushes resume. The next unheld push samples the move
             // from the last mark over the whole gap (`vol_prev_slot` above).
-            let vol_sample = if held { None } else { Some(vol_prev) };
+            // f2 item 2: only a HELD push that leaves the mark unchanged (the heartbeat) is skipped; a
+            // HELD push that moves it (a breaker edge) is a real move and is sampled.
+            let vol_sample = if held && mark_e6 == vol_prev.0 { None } else { Some(vol_prev) };
             push_auth_mark_depth_view(&mut group, asset_index_usize, depth, authenticated_slot, vol_sample)?;
             if asset_index_usize == 0 {
                 // #379/#501: the market-wide stale clock is the BASE asset's. Scoping this

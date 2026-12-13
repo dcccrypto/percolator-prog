@@ -3254,6 +3254,43 @@ fn rc27_3_pin_refused_while_vault_is_shared() {
     assert!(s.env.record().unwrap().is_active());
 }
 
+// =====================================================================================================
+// f2 item 2 (rc-longtail-f2 LOW): RC29-1 skips the vol sample only for a HELD push that leaves the mark
+// unchanged (the heartbeat). A HELD push that MOVES the mark (a breaker edge) is sampled exactly like an
+// unheld push of the same move. RED on the pre-fix .so: the HELD move leaves the variance unchanged.
+// =====================================================================================================
+#[test]
+fn f2_held_breaker_edge_move_is_sampled() {
+    println!("f2-2 .so under test: {}", program_path().display());
+    use percolator_prog::lev_guard_v22 as lg;
+    let hot = (9_500u64 * 9_500 * 100 / lg::LAMBDA_VOL_HORIZON_SLOTS) as u32;
+    let run = |held: bool| {
+        let mut c = pinned(if held { "f2-2-held" } else { "f2-2-unheld" });
+        c.s.env.poke_vol_var(hot);
+        let before = vol_view(&c.s.env);
+        let m = c.s.env.eff_price();
+        let edge = m + m / 100; // +1 %: the breaker-edge mark
+        for _ in 0..40 {
+            c.s.env.next_slot();
+        }
+        if held {
+            c.s.env.push_held(edge).expect("HELD push that moves the mark");
+        } else {
+            let pool = c.pool;
+            c.s.env.push_dex_at(&pool, edge).expect("unheld push of the same move");
+        }
+        assert_eq!(c.s.env.profile0().oracle_target_price_e6, edge, "the push moved the mark");
+        let after = vol_view(&c.s.env);
+        println!("f2-2 held={held} before {before:?} after {after:?}");
+        (before, after)
+    };
+    let (b_h, a_h) = run(true);
+    let (b_u, a_u) = run(false);
+    assert_eq!(b_h, b_u, "setup: same start");
+    assert_ne!(a_u.0, b_u.0, "control: an unheld +1 % push is sampled");
+    assert_eq!(a_h.0, a_u.0, "a HELD +1 % push is sampled like the unheld one (same variance)");
+}
+
 impl Env {
     /// Tag 112 RescueDeposit (tranche 0) by `d`, bound tail [11] vault_lp_state, [12] vault LP.
     fn rescue_deposit(&mut self, d: &Depositor, amount: u64, lp: Pubkey) -> Result<(), String> {
