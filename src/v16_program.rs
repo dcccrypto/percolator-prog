@@ -44550,7 +44550,11 @@ pub mod processor {
         bound: Option<(&AccountInfo<'_>, &state::VaultLpStateV18)>,
         own_ledger: &[u8],
         sib_ledger: &[u8],
-    ) -> Result<(u128, u128, u128), ProgramError> {
+        // order C-4 A: Phase 3b passes Phase 1's vault-LP reading (`better`). The deposit moves
+        // only the pots, but its fresh backing advances `risk_epoch`, so a re-read of the LP
+        // certificate there was always stale with inventory (85 after the SPL transfer).
+        pinned_lp_better: Option<i128>,
+    ) -> Result<(u128, u128, u128, i128), ProgramError> {
         match bound {
             Some((lp_ai, st)) => {
                 let nav = lp_vault_combined_nav_parts_p3(
@@ -44563,15 +44567,17 @@ pub mod processor {
                     sib_ledger,
                 )?
                 .1;
-                let better =
-                    with_portfolio_header_ro(lp_ai, |h| vault_lp_equity_lag_bounds_ro(group, h))?.1;
+                let better = match pinned_lp_better {
+                    Some(b) => b,
+                    None => with_portfolio_header_ro(lp_ai, |h| vault_lp_equity_lag_bounds_ro(group, h))?.1,
+                };
                 let (v_raw, v) = crate::p4_rescue_ins::rescue_bound_readings(
                     st.senior_claim_atoms,
                     nav,
                     better,
                     st.backstop_outstanding_atoms as u128,
                 );
-                Ok((v_raw, v, st.senior_claim_atoms))
+                Ok((v_raw, v, st.senior_claim_atoms, better))
             }
             None => {
                 let v = lp_vault_combined_nav_atoms(
@@ -44603,7 +44609,7 @@ pub mod processor {
                     sib_ledger,
                 )?;
                 let v = v.checked_add(m).ok_or(PercolatorError::EngineArithmeticOverflow)?;
-                Ok((v, v, par))
+                Ok((v, v, par, 0))
             }
         }
     }
@@ -44878,7 +44884,7 @@ pub mod processor {
             )?;
         }
         // ── Phase 1: certified readings + admission (no mutation). ──
-        let (v_raw_before, v, par) = {
+        let (v_raw_before, v, par, lp_better) = {
             let mut market_data = market_ai.try_borrow_mut_data()?;
             let (cfg_v, group) = state::market_view_mut(&mut market_data)?;
             // v2.2 D-1 (combined release): the rescue prices from the certified vault value at
@@ -44916,6 +44922,7 @@ pub mod processor {
                     .and_then(|(_, lp, st)| lp.map(|l| (l, st))),
                 &ledger_data,
                 &sibling_ledger_data,
+                None,
             )?
         };
         match crate::p4_rescue_ins::rescue_admitted(amount, v, par, shares_before) {
@@ -44929,7 +44936,8 @@ pub mod processor {
         transfer_tokens(token_program, source_token, vault_token, rescuer, amount_u64)?;
         // ── Phase 3: backing + ledger principal (identical to tag 75 phase 3, own pot). ──
         rescue_pot_deposit(market_ai, ledger_ai, &registry_pda, registry.domain, amount)?;
-        // ── Phase 3b: the value the deposit actually added, on the SAME reading. ──
+        // ── Phase 3b: the value the deposit actually added, on the SAME reading (Phase 1's
+        //    vault-LP value: Phase 3 moved only the pots; order C-4 A). ──
         let v_raw_after = {
             let mut market_data = market_ai.try_borrow_mut_data()?;
             let (_cfg_v, group) = state::market_view_mut(&mut market_data)?;
@@ -44945,6 +44953,7 @@ pub mod processor {
                     .and_then(|(_, lp, st)| lp.map(|l| (l, st))),
                 &ledger_data,
                 &sibling_ledger_data,
+                Some(lp_better),
             )?
             .0
         };
