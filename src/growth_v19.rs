@@ -463,7 +463,7 @@ pub fn growth_required_imr_bps(g: &GrowthGateIn) -> Result<u64, GrowthVerdict> {
             // gaudit cover-C-4: the h-lock closes every open that moves the LP's SIGNED net
             // away from flat, a flip's opening part included (`crowd` misses LP -P -> +P).
             // The IMR pricing below keeps `crowd` (thin-side design, cover-C-4 part C).
-            if g.crowd_blocked && crate::vault_lp_v18::lp_risk_increasing(lp.mid_q, lp.after_q) {
+            if g.crowd_blocked && crate::vault_lp_v18::lp_moves_away_from_flat(lp.mid_q, lp.after_q) {
                 return Err(GrowthVerdict::CapacityFull);
             }
             let n = n_cap_q(lp.equity, g.lambda_bps, g.price_e6, g.pos_scale)

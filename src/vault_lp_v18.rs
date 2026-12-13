@@ -361,7 +361,7 @@ pub fn joins_crowd(lp_before_q: i128, lp_after_q: i128) -> bool {
 /// misses an equal-or-smaller flip: LP -P -> +P passed every "only reduce" gate, and the
 /// taker's later exempt close then doubled |LP|. A fill that is not risk-increasing here only
 /// moves the LP toward flat (or leaves it), so a gate keyed on it never refuses a reduction.
-pub fn lp_risk_increasing(lp_before_q: i128, lp_after_q: i128) -> bool {
+pub fn lp_moves_away_from_flat(lp_before_q: i128, lp_after_q: i128) -> bool {
     lp_after_q != 0
         && (lp_before_q == 0
             || (lp_before_q > 0) != (lp_after_q > 0)
@@ -1253,20 +1253,20 @@ mod tests {
     #[test]
     fn lp_risk_increasing_flips_and_growth_only() {
         // cover-C-4: a flip of any size is risk-increasing; joins_crowd misses equal / smaller flips.
-        assert!(lp_risk_increasing(-20, 20) && !joins_crowd(-20, 20));
-        assert!(lp_risk_increasing(-20, 5) && !joins_crowd(-20, 5));
-        assert!(lp_risk_increasing(0, -1) && lp_risk_increasing(7, 8) && lp_risk_increasing(-7, -8));
+        assert!(lp_moves_away_from_flat(-20, 20) && !joins_crowd(-20, 20));
+        assert!(lp_moves_away_from_flat(-20, 5) && !joins_crowd(-20, 5));
+        assert!(lp_moves_away_from_flat(0, -1) && lp_moves_away_from_flat(7, 8) && lp_moves_away_from_flat(-7, -8));
         // toward flat / unchanged / to flat: never.
         for (b, a) in [(-20i128, -5i128), (-20, 0), (20, 1), (0, 0), (9, 9), (-9, -9)] {
-            assert!(!lp_risk_increasing(b, a), "{b}->{a}");
+            assert!(!lp_moves_away_from_flat(b, a), "{b}->{a}");
         }
         // exhaustive small grid: superset of joins_crowd; not risk-increasing => |a| <= |b|, same side or flat.
         for b in -6i128..=6 {
             for a in -6i128..=6 {
                 if joins_crowd(b, a) {
-                    assert!(lp_risk_increasing(b, a));
+                    assert!(lp_moves_away_from_flat(b, a));
                 }
-                if !lp_risk_increasing(b, a) {
+                if !lp_moves_away_from_flat(b, a) {
                     assert!(a == 0 || (a.signum() == b.signum() && a.abs() <= b.abs()));
                 }
             }

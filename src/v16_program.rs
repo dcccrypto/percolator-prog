@@ -22163,7 +22163,7 @@ pub mod processor {
                     .ok_or(PercolatorError::EngineArithmeticOverflow)?
             };
             let lp_grows = lp_after.unsigned_abs() > lp_before.unsigned_abs()
-                || vault_lp_v18::lp_risk_increasing(lp_mid, lp_after);
+                || vault_lp_v18::lp_moves_away_from_flat(lp_mid, lp_after);
             // S-2 (security review 2026-10-03): the skew-funding numerator must be the vault LP's
             // ADL-EFFECTIVE position, the same measure as its denominator
             // `max(oi_eff_long_q, oi_eff_short_q)`; the raw basis overstates |LP| while A < 1.
@@ -22190,7 +22190,7 @@ pub mod processor {
                 // EVERY bound asset (growth: effective, already in `lp_before`; non-growth: the
                 // raw positions `pre` holds), so a taker's own reducing part is never "growth".
                 // cover-C-4: signed, so a flip's opening part is growth too.
-                if vault_lp_v18::lp_risk_increasing(lp_mid, lp_after) {
+                if vault_lp_v18::lp_moves_away_from_flat(lp_mid, lp_after) {
                     p2b_senior_capital_halt_check(&group, &b, idx)?;
                 }
             }
