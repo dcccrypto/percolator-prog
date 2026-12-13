@@ -42648,7 +42648,7 @@ pub mod processor {
 
     /// Q2: recompute and store the senior floor `T = C - nav` (saturating) for the vault's
     /// asset. Called after every instruction that can raise T relative to the LP's capital
-    /// (103, 102, draw booking / recovery) and after 98 (keeps it tight).
+    /// (103, 102, 112, draw booking / recovery) and after 98 (keeps it tight).
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn p2b_refresh_senior_floor<'a>(
@@ -44991,6 +44991,9 @@ pub mod processor {
                 .checked_add(dc)
                 .ok_or(PercolatorError::EngineArithmeticOverflow)?;
             state::write_vault_lp_state(&mut vault_lp_ai.try_borrow_mut_data()?, &st)?;
+            // order C-4 B: dC > x while impaired, so T = C - nav rises; refresh the Q2 floor or the
+            // trade-path halt reads the old, lower T.
+            p2b_refresh_senior_floor(market_ai, &registry, &registry_pda, &st, ledger_ai, sibling_ledger_ai)?;
         }
         solana_program::log::sol_log(&alloc::format!(
             "p4_rescue x={} x_eff={} v={} par={} S={} minted={} dC={}",
