@@ -7358,3 +7358,182 @@ fn r572_att647r2_resolved_close_with_tagged_occupancy_checkpoint() {
         assert!(*w <= live_slot, "last_fee_slot is a real slot <= now: {w} > {live_slot}");
     }
 }
+
+// ── flipfix round 2 (PR #857): the lev-guard size cap counts an LP flip as growth ───────────
+
+/// A month-old guarded market whose LP is short $300 (trader `t` long $300, opened with no
+/// floor binding), then a permissionless mint proof: `mint_auth` = a live mint authority (the
+/// D12 floors bind: N_floor $200) or a clean mint (PROVEN only, no floor). The pin record and
+/// the mint / vault token accounts are STATE-SET exactly as in
+/// `lev_guard_permissionless_proofs_against_the_pin` (tag 123 needs real pool bytes); every
+/// position change is a real TradeCpi.
+fn flipfix_r2_flip_world(mint_auth: bool) -> (Env, Lp, (Keypair, Pubkey)) {
+    use percolator_prog::{depth_src_v22 as ds, lev_guard_v22 as lg};
+    let (mut env, lp) = lgt::world(lg::AGE_MONTH_SLOTS);
+    let (mint, vault, quote_mint, quote_vault, pool) =
+        (Pubkey::new_unique(), Pubkey::new_unique(), Pubkey::new_unique(), Pubkey::new_unique(), Pubkey::new_unique());
+    let mut md = vec![0u8; 82];
+    if mint_auth {
+        md[0] = 1;
+        md[4..36].copy_from_slice(&[7u8; 32]);
+    }
+    md[44] = 6;
+    md[45] = 1;
+    env.svm.set_account(mint, solana_sdk::account::Account { lamports: 1_000_000_000, data: md, owner: spl_token::ID, executable: false, rent_epoch: 0 }).unwrap();
+    let mut td = vec![0u8; 165];
+    td[0..32].copy_from_slice(mint.as_ref());
+    td[32..64].copy_from_slice(&[9u8; 32]);
+    td[64..72].copy_from_slice(&1_000_000u64.to_le_bytes());
+    td[108] = 1;
+    env.svm.set_account(vault, solana_sdk::account::Account { lamports: 1_000_000_000, data: td, owner: spl_token::ID, executable: false, rent_epoch: 0 }).unwrap();
+    let (src, bump) = state::derive_depth_source(&env.program_id, &env.market);
+    let rec = ds::DepthSourceV22 {
+        market: env.market.to_bytes(),
+        amm_program: ds::PUMPSWAP_AMM_PROGRAM_ID.to_bytes(),
+        pool: pool.to_bytes(),
+        base_vault: vault.to_bytes(),
+        quote_vault: quote_vault.to_bytes(),
+        base_mint: mint.to_bytes(),
+        quote_mint: quote_mint.to_bytes(),
+        market_id: 1,
+        set_slot: 1,
+        asset_index: 0,
+        base_decimals: 6,
+        quote_decimals: 6,
+        flags: ds::DEPTH_SRC_FLAG_ACTIVE,
+        version: ds::DEPTH_SOURCE_VERSION,
+        bump,
+        amm_kind: ds::AMM_PUMPSWAP,
+        _reserved: [0; 8],
+    };
+    let mut d = vec![0u8; state::depth_source_account_len()];
+    state::write_depth_source(&mut d, &rec, true).unwrap();
+    env.svm.set_account(src, solana_sdk::account::Account { lamports: 1_000_000_000, data: d, owner: env.program_id, executable: false, rent_epoch: 0 }).unwrap();
+    // t opens long $300 BEFORE any proof (no floor binds): LP -$300
+    let t = env.trader(1_000 * USD);
+    lgt::tg(&mut env, &t, &lp, lgt::usd_q(300)).expect("t long $300 with no floor binding");
+    assert_eq!(env.pos(lp.account), -lgt::usd_q(300), "LP short $300");
+    let (mk, g, p) = (env.market, lgt::guard_key(&env), env.payer.pubkey());
+    env.send(
+        ProgInstruction::LevGuard { op: lg::OP_TIGHTEN, t0: 0, key: [0; 32], report: [0; 4] },
+        vec![
+            AccountMeta::new(p, true),
+            AccountMeta::new_readonly(mk, false),
+            AccountMeta::new(g, false),
+            AccountMeta::new_readonly(src, false),
+            AccountMeta::new_readonly(mint, false),
+            AccountMeta::new_readonly(vault, false),
+        ],
+        &[],
+    )
+    .expect("permissionless mint proof");
+    let want = if mint_auth { lg::GUARD_FLAG_PERM_PROVEN | lg::GUARD_FLAG_MINT_AUTH } else { lg::GUARD_FLAG_PERM_PROVEN };
+    assert_eq!(lgt::guard(&env).flags, want);
+    (env, lp, t)
+}
+
+/// flipfix round 2 (PR #857, `lev_trade_post`): with the N_floor ($200) binding, a taker open
+/// that FLIPS the LP (-$300 -> +$300, and the thinner -$300 -> +$250) moves the LP's signed net
+/// away from flat (from `lp_mid`) past N_floor and is refused "size". OLD (|after| > |before|
+/// only) let it land because |+300| = |-300|. Controls: the same-side growth is refused (the
+/// floor binds), a toward-flat open (-$300 -> -$200) lands, the opener's re-close and `t`'s own
+/// close land, and the identical flip lands when the floor does not bind (clean mint).
+#[test]
+fn flipfix_r2_lev_guard_size_cap_refuses_an_lp_flip_past_n_floor() {
+    let size_refused = |r: &Result<u64, String>| lgt::has(r, lgt::REFUSED) && r.as_ref().unwrap_err().contains("lev_guard_refused size");
+    // ── floor binds (live mint authority) ──
+    let (mut env, lp, t) = flipfix_r2_flip_world(true);
+    let lp0 = env.pos(lp.account);
+    // control (gate on): growing the LP's short past N_floor is refused "size" on both builds
+    let t3 = env.trader(1_000 * USD);
+    let r = lgt::tg(&mut env, &t3, &lp, lgt::usd_q(10));
+    assert!(size_refused(&r), "same-side growth -$300 -> -$310 > N_floor: {r:?}");
+    assert_eq!(env.pos(lp.account), lp0);
+    // the regression: t2 short $600 flips the LP -$300 -> +$300 (> N_floor $200)
+    let t2 = env.trader(1_000 * USD);
+    let r = lgt::tg(&mut env, &t2, &lp, -lgt::usd_q(600));
+    assert!(size_refused(&r), "LP flip -$300 -> +$300 past N_floor must be refused 'size': {r:?} (LP now {})", env.pos(lp.account));
+    assert_eq!(env.pos(lp.account), lp0, "refused flip left the LP unchanged");
+    // a thinner flip -$300 -> +$250 is refused the same way
+    let r = lgt::tg(&mut env, &t2, &lp, -lgt::usd_q(550));
+    assert!(size_refused(&r), "LP flip -$300 -> +$250 past N_floor must be refused 'size': {r:?} (LP now {})", env.pos(lp.account));
+    assert_eq!(env.pos(lp.account), lp0);
+    // control: toward flat (t2 short $100: LP -$300 -> -$200) lands under the floor
+    lgt::tg(&mut env, &t2, &lp, -lgt::usd_q(100)).expect("toward-flat open lands under the floor");
+    assert_eq!(env.pos(lp.account), -lgt::usd_q(200));
+    // control: t2's close (taker reduce) and t's own close land under the floor
+    lgt::tg(&mut env, &t2, &lp, lgt::usd_q(100)).expect("t2 close lands");
+    assert_eq!(env.pos(t2.1), 0);
+    assert_eq!(env.pos(lp.account), lp0);
+    lgt::tg(&mut env, &t, &lp, -lgt::usd_q(300)).expect("t's own close lands under the floor");
+    assert_eq!(env.pos(t.1), 0);
+    assert_eq!(env.pos(lp.account), 0);
+    env.assert_conservation();
+    // ── floor does not bind (clean mint): the identical flip lands ──
+    let (mut env, lp, _t) = flipfix_r2_flip_world(false);
+    let t2 = env.trader(1_000 * USD);
+    lgt::tg(&mut env, &t2, &lp, -lgt::usd_q(600)).expect("identical flip lands with no floor binding");
+    assert_eq!(env.pos(lp.account), lgt::usd_q(300), "LP flipped to long $300");
+    env.assert_conservation();
+}
+
+/// flipfix round 2 (PR #857, `lev_trade_post`): while a W1 round is LIVE, a taker open that
+/// FLIPS the LP (-$100 -> +$100, and the smaller -$100 -> +$50) moves its signed net away from
+/// flat (from `lp_mid`) and is refused "lp_stop_round". OLD (|after| > |before| only) let it
+/// land. The live round is a guard STATE POKE exactly as in
+/// `lev_guard_live_w1_round_blocks_lp_growing_opens_f3_f4`; every position change is a real
+/// TradeCpi. Controls: same-side growth is refused (the round binds), a toward-flat open and a
+/// close land during the round, and the identical flip lands with no round live.
+#[test]
+fn flipfix_r2_lev_guard_w1_round_refuses_an_lp_flip() {
+    use percolator_prog::lev_guard_v22 as lg;
+    let w1_refused = |r: &Result<u64, String>| lgt::has(r, lgt::REFUSED) && r.as_ref().unwrap_err().contains("lev_guard_refused lp_stop_round");
+    // ── round live ──
+    let (mut env, lp) = lgt::world(lg::AGE_MONTH_SLOTS);
+    let long = env.trader(1_000 * USD);
+    let short = env.trader(1_000 * USD);
+    lgt::tg(&mut env, &long, &lp, lgt::usd_q(100)).expect("open long before any round");
+    let lp0 = env.pos(lp.account);
+    assert_eq!(lp0, -lgt::usd_q(100), "LP short $100");
+    let now = env.slot;
+    lgt::poke_guard(&mut env, |g| {
+        g.round_active = 1;
+        g.round_open_slot = now;
+        g.round_keep_bps = 5_000;
+        g.round_lp_long = 0;
+    });
+    env.warp(1);
+    env.push(PRICE);
+    assert!(lg::w1_round_live(1, now, env.slot));
+    // control (gate on): growing the LP's short is refused on both builds
+    let r = lgt::tg(&mut env, &long, &lp, lgt::usd_q(10));
+    assert!(w1_refused(&r), "same-side growth during a live round: {r:?}");
+    assert_eq!(env.pos(lp.account), lp0);
+    // the regression: a short taker flips the LP -$100 -> +$100
+    let r = lgt::tg(&mut env, &short, &lp, -lgt::usd_q(200));
+    assert!(w1_refused(&r), "LP flip -$100 -> +$100 during a live round must be refused 'lp_stop_round': {r:?} (LP now {})", env.pos(lp.account));
+    assert_eq!(env.pos(lp.account), lp0, "refused flip left the LP unchanged");
+    // a smaller flip -$100 -> +$50 is refused the same way
+    let r = lgt::tg(&mut env, &short, &lp, -lgt::usd_q(150));
+    assert!(w1_refused(&r), "LP flip -$100 -> +$50 during a live round must be refused 'lp_stop_round': {r:?} (LP now {})", env.pos(lp.account));
+    assert_eq!(env.pos(lp.account), lp0);
+    // control: toward flat (short $30: LP -$100 -> -$70) lands during the round
+    lgt::tg(&mut env, &short, &lp, -lgt::usd_q(30)).expect("toward-flat open lands during a round");
+    assert_eq!(env.pos(lp.account), -lgt::usd_q(70));
+    // control: a close (the long reduces $10: LP -$70 -> -$60) lands during the round
+    lgt::tg(&mut env, &long, &lp, -lgt::usd_q(10)).expect("close lands during a round");
+    assert_eq!(env.pos(lp.account), -lgt::usd_q(60));
+    assert!(lg::w1_round_live(lgt::guard(&env).round_active, lgt::guard(&env).round_open_slot, env.slot), "round still live");
+    env.assert_conservation();
+    // ── no round live: the identical flip lands ──
+    let (mut env, lp) = lgt::world(lg::AGE_MONTH_SLOTS);
+    let long = env.trader(1_000 * USD);
+    let short = env.trader(1_000 * USD);
+    lgt::tg(&mut env, &long, &lp, lgt::usd_q(100)).expect("open long");
+    env.warp(1);
+    env.push(PRICE);
+    assert_eq!(lgt::guard(&env).round_active, 0);
+    lgt::tg(&mut env, &short, &lp, -lgt::usd_q(200)).expect("identical flip lands with no round live");
+    assert_eq!(env.pos(lp.account), lgt::usd_q(100), "LP flipped to long $100");
+    env.assert_conservation();
+}

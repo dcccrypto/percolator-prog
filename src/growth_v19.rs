@@ -460,7 +460,10 @@ pub fn growth_required_imr_bps(g: &GrowthGateIn) -> Result<u64, GrowthVerdict> {
     match g.lp {
         Some(lp) => {
             let crowd = joins_crowd(lp.mid_q, lp.after_q);
-            if crowd && g.crowd_blocked {
+            // gaudit cover-C-4: the h-lock closes every open that moves the LP's SIGNED net
+            // away from flat, a flip's opening part included (`crowd` misses LP -P -> +P).
+            // The IMR pricing below keeps `crowd` (thin-side design, cover-C-4 part C).
+            if g.crowd_blocked && crate::vault_lp_v18::lp_moves_away_from_flat(lp.mid_q, lp.after_q) {
                 return Err(GrowthVerdict::CapacityFull);
             }
             let n = n_cap_q(lp.equity, g.lambda_bps, g.price_e6, g.pos_scale)
@@ -3649,6 +3652,28 @@ mod tests {
         let mut h = g;
         h.crowd_blocked = true;
         assert_eq!(growth_gate(&h), GrowthVerdict::CapacityFull);
+        // cover-C-4: under the h-lock a flip of the LP (-100 -> +100, or -100 -> +40) is an open
+        // of the new crowd and is closed too; a thin fill toward flat (-100 -> -40) is not.
+        for (after, verdict) in [
+            (100i128, GrowthVerdict::CapacityFull),
+            (40, GrowthVerdict::CapacityFull),
+            (-40, GrowthVerdict::Allow),
+            (0, GrowthVerdict::Allow),
+        ] {
+            let mut hf = h;
+            hf.taker_after_q = -(100 * PS as i128) - after * PS as i128;
+            hf.taker_eff_after_abs_q = hf.taker_after_q.unsigned_abs();
+            hf.lp = Some(GrowthLpIn {
+                before_q: -(100 * PS as i128),
+                mid_q: -(100 * PS as i128),
+                after_q: after * PS as i128,
+                eff_after_abs_q: after.unsigned_abs() * PS,
+                users_oi_side_after_q: 200 * PS,
+                equity: 1_000_000_000,
+            });
+            hf.taker_equity = u128::MAX;
+            assert_eq!(growth_gate(&hf), verdict, "h-lock, LP -100 -> {after}");
+        }
         // flip to a smaller opposite position is risk-increasing (spec §7).
         assert!(taker_risk_increasing(10, -5));
         assert!(!taker_risk_increasing(10, 5));
