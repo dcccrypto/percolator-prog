@@ -20784,8 +20784,10 @@ pub mod processor {
                     signed_position_for_asset_view(&group, &b, idx)?,
                 )
             };
-            if vault_lp_v18::joins_crowd(a_before, a_after)
-                || vault_lp_v18::joins_crowd(b_before, b_after)
+            // flipfix round 2: a flip of either side opens a position that does not face the
+            // vault LP (signed); a reduce or close of both sides still passes.
+            if vault_lp_v18::lp_moves_away_from_flat(a_before, a_after)
+                || vault_lp_v18::lp_moves_away_from_flat(b_before, b_after)
             {
                 return Err(PercolatorError::VaultLpExclusiveCounterparty.into());
             }
@@ -22138,7 +22140,18 @@ pub mod processor {
                 signed_position_for_asset_view(&group, &b, idx)?
             };
             if account_b_ai.key.to_bytes() != rec.vault_lp_portfolio {
-                if vault_lp_v18::joins_crowd(lp_before, lp_after) {
+                // flipfix round 2: an outside LP may not grow on a bound asset, and a flip of
+                // any size is growth (signed, from the point after the taker's reducing part).
+                let taker_after_cmp = if growth_asset {
+                    effective_signed_position_for_asset_view(&group, &a, idx)?
+                } else {
+                    signed_position_for_asset_view(&group, &a, idx)?
+                };
+                let lp_mid = growth_v19::lp_mid_q(lp_before, taker_before, taker_after_cmp)
+                    .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+                if vault_lp_v18::joins_crowd(lp_before, lp_after)
+                    || vault_lp_v18::lp_moves_away_from_flat(lp_mid, lp_after)
+                {
                     return Err(PercolatorError::VaultLpExclusiveCounterparty.into());
                 }
                 continue;
@@ -22153,6 +22166,23 @@ pub mod processor {
             } else {
                 lp_before
             };
+            // gaudit cover-C-4: the M-1 point on EVERY bound asset (growth: already `lp_before`;
+            // non-growth: from the raw positions `pre` holds), and one "the LP takes on risk"
+            // bit for the draw halt, the H2 cap and the step-down. A fill whose opening part
+            // moves the LP's SIGNED net away from flat (open from flat, flip of any size, growth)
+            // faces the same gates as a direct open: |after| > |before| alone let LP -P -> +P
+            // pass, and the taker's exempt close then doubled |LP| per round past Q2 / the draw
+            // halt / the tag-99 cap. A taker close has mid == after, so it never sets the bit
+            // through the signed term; the old |after| > |lp_before| term is kept as is.
+            let lp_mid = if growth_asset {
+                lp_before
+            } else {
+                let taker_after_raw = signed_position_for_asset_view(&group, &a, idx)?;
+                growth_v19::lp_mid_q(lp_before, taker_before, taker_after_raw)
+                    .ok_or(PercolatorError::EngineArithmeticOverflow)?
+            };
+            let lp_grows = lp_after.unsigned_abs() > lp_before.unsigned_abs()
+                || vault_lp_v18::lp_moves_away_from_flat(lp_mid, lp_after);
             // S-2 (security review 2026-10-03): the skew-funding numerator must be the vault LP's
             // ADL-EFFECTIVE position, the same measure as its denominator
             // `max(oi_eff_long_q, oi_eff_short_q)`; the raw basis overstates |LP| while A < 1.
@@ -22166,7 +22196,13 @@ pub mod processor {
                 let outstanding = draw
                     .outstanding_mirror_atoms
                     .saturating_add(draw.pending_moved_atoms);
-                if lp_after.unsigned_abs() > lp_before.unsigned_abs()
+                // flipfix round 2 (product rule): a taker close or reduce is never refused by
+                // the draw halt on any bound asset, so it is keyed on the opening part only
+                // (signed, from `lp_mid`). Bounded: under the halt no fill moves the LP away
+                // from flat, so max(users long, users short) cannot grow. Exempt closes can
+                // still grow |LP| (from |L - S| up to max(L, S) as measured when the halt
+                // began), but no further; the H2 cap below still holds |LP|.
+                if vault_lp_v18::lp_moves_away_from_flat(lp_mid, lp_after)
                     && vault_lp_v18::vault_lp_draw_halts(
                         outstanding,
                         vault_lp_v18::DRAW_OP_LP_RISK_INCREASING_FILL,
@@ -22178,14 +22214,8 @@ pub mod processor {
                 // only reductions / closes. L-4 (security review 2026-10-05): the M-1 measure on
                 // EVERY bound asset (growth: effective, already in `lp_before`; non-growth: the
                 // raw positions `pre` holds), so a taker's own reducing part is never "growth".
-                let q2_before = if growth_asset {
-                    lp_before
-                } else {
-                    let taker_after_raw = signed_position_for_asset_view(&group, &a, idx)?;
-                    growth_v19::lp_mid_q(lp_before, taker_before, taker_after_raw)
-                        .ok_or(PercolatorError::EngineArithmeticOverflow)?
-                };
-                if lp_after.unsigned_abs() > q2_before.unsigned_abs() {
+                // cover-C-4: signed, so a flip's opening part is growth too.
+                if vault_lp_v18::lp_moves_away_from_flat(lp_mid, lp_after) {
                     p2b_senior_capital_halt_check(&group, &b, idx)?;
                 }
             }
@@ -22207,26 +22237,58 @@ pub mod processor {
                     (0, None) => crate::constants::VAULT_LP_DEFAULT_MAX_LEV_BPS,
                     (v, _) => v,
                 };
-                if !vault_lp_v18::vault_lp_exposure_allowed(
-                    lp_before,
-                    lp_after,
-                    lp_equity,
-                    lev,
-                    price,
-                    percolator::POS_SCALE,
-                ) {
+                // A fill that does not grow the LP is always allowed (an over-cap LP must stay
+                // closable); cover-C-4: a flip counts as growth (`lp_grows`).
+                if lp_grows
+                    && !vault_lp_v18::vault_lp_exposure_within_cap(
+                        lp_after.unsigned_abs(),
+                        lp_equity,
+                        lev,
+                        price,
+                        percolator::POS_SCALE,
+                    )
+                {
                     return Err(PercolatorError::VaultLpExposureCapExceeded.into());
                 }
+                // cover-C-4 D: on a growth asset closes are exempt (M-1), so a cap on |LP| alone
+                // ratchets: open to the cap, the old crowd closes, open to the cap again, ...
+                // An explicit tag-99 cap is therefore also held on the users' OI on the side
+                // the LP's opening part faces (the N-1 measure; |LP| <= max(users long, users
+                // short) since the bound vault LP is every user's counterparty). A fill toward
+                // flat keeps that side <= the other one, so only `lp_grows` fills are checked.
+                // The default (lev 0) is λ_eff, already held per side by the growth gate (N-1).
+                if lp_grows && growth_asset && rec.vault_lp_max_lev_bps != 0 {
+                    vault_lp_users_side_cap_check(&group, idx, lp_after, lp_equity, lev, price)?;
+                }
             }
-            if rec.lev_cap_q != 0 && vault_lp_v18::joins_crowd(lp_before, lp_after) {
+            // flipfix round 3: every taker open is priced, not only one that grows the LP, and
+            // on max(|LP after| when it grows, the users' OI on the taker's side after the
+            // fill). Closes are exempt, so |LP| alone ratcheted with no flip: a thin side
+            // opens toward (or past) flat, joiners open at a low step, the thin side closes
+            // and leaves the LP holding the whole joiners' side. That side is the LP's
+            // worst-case exposure to the taker's side (the bound vault LP is every user's
+            // counterparty), the D / N-1 measure. Tighten-only: the step is monotone in the
+            // exposure and a close or reduce is never priced.
+            if rec.lev_cap_q != 0 {
                 let taker_after = if growth_asset {
                     effective_signed_position_for_asset_view(&group, &a, idx)?
                 } else {
                     signed_position_for_asset_view(&group, &a, idx)?
                 };
-                if taker_after.unsigned_abs() > taker_before.unsigned_abs() {
+                // flipfix round 2: a taker flip of any size opens a new position (its opening
+                // part faces the LP like a direct open); |taker_after| > |taker_before| alone
+                // let an equal or smaller flip skip the step-down.
+                if growth_v19::taker_risk_increasing(taker_before, taker_after) {
+                    let exposure = vault_lp_step_exposure_view(
+                        &group,
+                        idx,
+                        lp_grows,
+                        lp_after,
+                        rec.lp_net_q,
+                        taker_after,
+                    )?;
                     let imr = vault_lp_v18::step_imr_bps(
-                        lp_after.unsigned_abs(),
+                        exposure,
                         rec.lev_cap_q,
                         base_imr,
                         rec.lev_max_imr_bps,
@@ -22252,6 +22314,56 @@ pub mod processor {
                 }
             }
             write_asset_vault_lp_to_view(&mut group, idx, &rec)?;
+        }
+        Ok(())
+    }
+
+    /// flipfix round 3: the step-down exposure for a taker open (`taker_after_q` nonzero):
+    /// max(|LP after| if the fill grows the LP, the users' ADL-effective OI on the taker's side).
+    #[inline(never)]
+    fn vault_lp_step_exposure_view(
+        group: &state::MarketViewMutV16<'_>,
+        idx: usize,
+        lp_grows: bool,
+        lp_after_q: i128,
+        lp_eff_after_q: i128,
+        taker_after_q: i128,
+    ) -> Result<u128, ProgramError> {
+        let (oi_long, oi_short) = side_oi_snapshot_view(group, idx)?;
+        let taker_long = taker_after_q > 0;
+        let users = growth_v19::users_side_oi_q(
+            if taker_long { oi_long } else { oi_short },
+            lp_eff_after_q,
+            taker_long,
+        );
+        Ok(vault_lp_v18::step_exposure_q(lp_grows, lp_after_q.unsigned_abs(), users))
+    }
+
+    /// cover-C-4 D: users' ADL-effective OI on the side opposite the vault LP's post-fill
+    /// position (`lp_eff_after`, nonzero) is within `equity * lev_bps` of notional.
+    #[inline(never)]
+    fn vault_lp_users_side_cap_check(
+        group: &state::MarketViewMutV16<'_>,
+        idx: usize,
+        lp_eff_after: i128,
+        lp_equity: u128,
+        lev_bps: u32,
+        price: u64,
+    ) -> ProgramResult {
+        let (oi_long, oi_short) = side_oi_snapshot_view(group, idx)?;
+        let users = if lp_eff_after > 0 {
+            growth_v19::users_side_oi_q(oi_short, lp_eff_after, false)
+        } else {
+            growth_v19::users_side_oi_q(oi_long, lp_eff_after, true)
+        };
+        if !vault_lp_v18::vault_lp_exposure_within_cap(
+            users,
+            lp_equity,
+            lev_bps,
+            price,
+            percolator::POS_SCALE,
+        ) {
+            return Err(PercolatorError::VaultLpExposureCapExceeded.into());
         }
         Ok(())
     }
