@@ -789,7 +789,8 @@ impl CrosscutEnv {
         maker_owner: &Keypair,
     ) -> (Pubkey, Pubkey) {
         let maker_owner_key = maker_owner.pubkey();
-        let ctx = Pubkey::new_unique();
+        let ctx_kp = Keypair::new();
+        let ctx = ctx_kp.pubkey();
         let delegate = matcher_delegate_key(
             &self.program_id,
             &self.market,
@@ -877,7 +878,7 @@ impl CrosscutEnv {
                     AccountMeta::new(maker_owner_key, true),
                     AccountMeta::new_readonly(self.market, false),
                     AccountMeta::new(maker_account, false),
-                    AccountMeta::new(ctx, false),
+                    AccountMeta::new(ctx, true),
                     AccountMeta::new_readonly(self.matcher_program, false),
                     AccountMeta::new_readonly(delegate, false),
                 ],
@@ -895,7 +896,7 @@ impl CrosscutEnv {
                 }
                 .encode(),
             }],
-            &[maker_owner],
+            &[maker_owner, &ctx_kp],
         )
         .expect("init matcher context via wrapper InitMatcherCtx");
         (ctx, delegate)
@@ -1023,6 +1024,11 @@ impl CrosscutEnv {
                     true,
                 )
                 .expect("accrue");
+            // INV-045: this accrual stands in for a real oracle push + crank, and a push moves the
+            // target in force; otherwise the later crank holds the new price back as a changed
+            // target on an asset more than one window behind.
+            group.markets[CROSSCUT_ASSET as usize].engine.asset.raw_oracle_target_price =
+                percolator::V16PodU64::new(effective_price);
         }
         self.svm.set_account(self.market, acct).unwrap();
     }
@@ -1175,6 +1181,7 @@ impl CrosscutEnv {
         lp_ata: Pubkey,
         lp_amount: u128,
     ) {
+        let __x76 = exit_cap_accts::extra(&self.svm, &self.program_id, &self.lp_registry);
         let wix = Instruction {
             program_id: self.program_id,
             accounts: vec![
@@ -1186,7 +1193,7 @@ impl CrosscutEnv {
                 AccountMeta::new(redemption, false),
                 AccountMeta::new_readonly(spl_token_classic_id(), false),
                 AccountMeta::new_readonly(system_program::ID, false),
-            ],
+            ].into_iter().chain(__x76).collect::<Vec<_>>(),
             // v17: RequestRedeemLpShares field renamed lp_amount → shares.
             data: ProgInstruction::RequestRedeemLpSharesV22 { shares: lp_amount, min_payout_atoms: 1, keeper_ok: 0 }.encode(),
         };
@@ -4594,3 +4601,5 @@ fn afr4_single_asset_unsigned_module_key_settle_refused_then_creator_escapes() {
     assert_eq!(env.token_amount(env.vault), 0);
     assert!(env.af_frozen());
 }
+
+mod exit_cap_accts;

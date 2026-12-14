@@ -1520,11 +1520,9 @@ impl World {
             let s = self.slot_at(e.t_ms);
             self.env.warp(s);
             let before = self.env.last_good_oracle_slot();
-            let r = if e.held {
-                self.env.push_auth_mark_held(tr.mark(e.price_e6))
-            } else {
-                self.env.push_auth_mark(tr.mark(e.price_e6))
-            };
+            // INV-045: every trace push is the honest keeper's push (observation cranks around it,
+            // `Env::keeper_push`); the trace records pushes only, the cranks are implied.
+            let r = self.env.keeper_push(tr.mark(e.price_e6), e.held);
             r.unwrap_or_else(|er| panic!("{}: push at t={} (held {}) failed: {er}", tr.name, e.t_ms, e.held));
             // D8: a HELD push moves the mark, never the open-freshness slot.
             assert_eq!(self.env.last_good_oracle_slot(), if e.held { before } else { s });
@@ -1532,6 +1530,40 @@ impl World {
         self.next_t = upto + 1;
         let s = self.slot_at(upto);
         self.env.warp(s);
+    }
+    /// INV-045 re-spec: the honest market before a trade. The keeper has cranked the asset to the
+    /// clock and refreshed every positioned portfolio. A crank that moves the price starts a new K/F
+    /// cohort (`kernel_mark_kf_stale_cohorts`), and until every positioned account on the side is
+    /// settled a risk-increasing trade (e.g. the LP side of A's reduce) is refused EngineLossStale
+    /// (121); before INV-045 these tests never cranked, so the engine price never moved. 22 = nothing
+    /// to do. Does not touch `last_good_oracle_slot` (the open bound).
+    fn refresh(&mut self) {
+        let now = self.env.slot();
+        self.env.keeper_crank_until(now);
+        // Measured: the refresh of one account can answer EngineLockActive (21) until another
+        // positioned account has been refreshed first (staircase k = 9: A before the LP / B side);
+        // the keeper retries those after the others. Every account must end current (Ok / 22).
+        let mut pending: Vec<(usize, Pubkey)> =
+            [self.a, self.b_short, self.fb, self.lp.account].into_iter().enumerate().collect();
+        for _pass in 0..4 {
+            let mut deferred = vec![];
+            for (i, p) in pending {
+                match self.env.crank_hybrid_portfolio(p, None) {
+                    Ok(_) => {}
+                    Err(e) if e.contains("Custom(22)") => {}
+                    Err(e) if e.contains("Custom(21)") => {
+                        println!("refresh at slot {now}: portfolio #{i} (a, b_short, fb, lp) answered 21, retried after the others");
+                        deferred.push((i, p));
+                    }
+                    Err(e) => panic!("refresh crank of positioned portfolio #{i} (a, b_short, fb, lp) at slot {now}: {e}"),
+                }
+            }
+            pending = deferred;
+            if pending.is_empty() {
+                return;
+            }
+        }
+        panic!("refresh at slot {now}: portfolios {pending:?} still answer EngineLockActive (21)");
     }
     fn open_b_cpi(&mut self) -> Result<u64, String> {
         let (tfb, fb) = (self.tfb.insecure_clone(), self.fb);
@@ -1588,6 +1620,7 @@ fn assert_head_at(tr: &Trace, probe: u64, matcher_age: u16) {
         "{} probe t={probe} matcher_age={matcher_age}: mark age {age} slots (last push t={last})",
         tr.name
     );
+    w.refresh();
     let r = w.open_b_cpi();
     expect_refused(&r, &format!("{} t={probe}: B open via TradeCpi", tr.name));
     let r = w.open_b_nocpi();
@@ -1618,6 +1651,7 @@ fn assert_base_at(tr: &Trace, probe: u64, matcher_age: u16) {
     let age = w.env.slot() - w.env.last_good_oracle_slot();
     println!("{} probe t={probe} matcher_age={matcher_age}: mark age {age} slots", tr.name);
     assert!(age <= OPEN_BOUND_SLOTS, "{}: base keeps the mark fresh, age {age}", tr.name);
+    w.refresh();
     let r = w.open_b_cpi();
     println!("{} t={probe}: B open via TradeCpi: {r:?}", tr.name);
     r.unwrap_or_else(|e| panic!("{} t={probe}: base open must fill: {e}", tr.name));
@@ -1642,12 +1676,14 @@ fn assert_head_boundary(tr: &Trace) {
     let last = w.env.last_good_oracle_slot();
     assert_eq!(last, w.slot_at(last_t));
     w.env.warp(last + OPEN_BOUND_SLOTS);
+    w.refresh();
     let r = w.open_b_cpi();
     println!("{} age 150: {r:?}", tr.name);
     r.unwrap_or_else(|e| panic!("{}: age exactly 150 must fill: {e}", tr.name));
     assert_eq!(w.env.pos(w.fb), Q);
     assert_eq!(w.env.last_good_oracle_slot(), last, "a fill does not refresh the bound");
     w.env.warp(last + OPEN_BOUND_SLOTS + 1);
+    w.refresh();
     let r = w.open_b_cpi();
     expect_refused(&r, &format!("{} age 151: B open", tr.name));
     assert_eq!(w.env.pos(w.fb), Q);
@@ -1659,10 +1695,12 @@ fn assert_head_snap_reopens(tr: &Trace) {
     let snap = tr.next_push_after(last_t).expect("trace has a snap push");
     let mut w = world(0);
     w.replay_to(tr, snap - 1);
+    w.refresh();
     let r = w.open_b_cpi();
     expect_refused(&r, &format!("{} just before the snap: B open", tr.name));
     w.replay_to(tr, snap);
     assert_eq!(w.env.last_good_oracle_slot(), w.slot_at(snap));
+    w.refresh();
     let r = w.open_b_cpi();
     println!("{} after snap t={snap}: {r:?}", tr.name);
     r.unwrap_or_else(|e| panic!("{}: after the snap push the open must fill: {e}", tr.name));
@@ -1797,7 +1835,7 @@ fn job1_d6_liquidation_during_a_hold_is_allowed() {
     // longer liquidated (22), so the edge is 150x and the hold liquidates a bankrupt B.
     let s = w.env.slot() + 20;
     w.env.warp(s);
-    w.env.push_auth_mark(150 * PRICE).expect("the pushed clamp edge");
+    w.env.keeper_push(150 * PRICE, false).expect("the pushed clamp edge");
     let last = w.env.last_good_oracle_slot();
     // The hold: no push for 400 slots, well past the 150-slot open bound.
     w.env.warp(last + 400);
@@ -1853,15 +1891,18 @@ fn job1_d6_clamp_edge_push_rearms_opens_for_at_most_150_slots() {
     let last = w.env.last_good_oracle_slot();
     assert_eq!(last, w.slot_at(edge1), "the edge push refreshed the open bound");
     assert_eq!(w.env.mark_ewma().0, tr.mark(70_000_000), "the mark stepped to the band edge");
+    w.refresh();
     let r = w.open_b_cpi();
     r.unwrap_or_else(|e| panic!("open right after a pushed clamp edge must fill (residual): {e}"));
     assert_eq!(w.env.pos(w.fb), Q);
     w.env.warp(last + OPEN_BOUND_SLOTS);
+    w.refresh();
     let r = w.open_b_cpi();
     r.unwrap_or_else(|e| panic!("open at age exactly 150 must fill: {e}"));
     assert_eq!(w.env.pos(w.fb), 2 * Q);
     assert_eq!(w.env.last_good_oracle_slot(), last, "fills do not refresh the bound");
     w.env.warp(last + OPEN_BOUND_SLOTS + 1);
+    w.refresh();
     let r = w.open_b_cpi();
     expect_refused(&r, "age 151 after the clamp edge push");
     assert_eq!(w.env.pos(w.fb), 2 * Q);
@@ -1872,15 +1913,18 @@ fn job1_d6_clamp_edge_push_rearms_opens_for_at_most_150_slots() {
     w.replay_to(&tr, edge1);
     w.env.warp(w.slot_at(edge2) - 1);
     assert!(w.env.slot() - w.env.last_good_oracle_slot() > OPEN_BOUND_SLOTS);
+    w.refresh();
     let r = w.open_b_cpi();
     expect_refused(&r, "hold between the two edges");
     w.env.warp(w.slot_at(edge2));
-    w.env.push_auth_mark(tr.mark(49_000_000)).expect("the second, NEW edge");
+    w.env.keeper_push(tr.mark(49_000_000), false).expect("the second, NEW edge");
     assert_eq!(w.env.last_good_oracle_slot(), w.slot_at(edge2));
+    w.refresh();
     let r = w.open_b_cpi();
     r.unwrap_or_else(|e| panic!("open right after the second clamp edge must fill: {e}"));
     assert_eq!(w.env.pos(w.fb), Q);
     w.env.warp(w.env.last_good_oracle_slot() + OPEN_BOUND_SLOTS + 1);
+    w.refresh();
     let r = w.open_b_cpi();
     expect_refused(&r, "age 151 after the second edge");
 }
@@ -1934,6 +1978,48 @@ impl Env {
         let admin = self.admin.insecure_clone();
         self.push_auth_mark_flag_as(mark, 1, &admin)
     }
+    /// INV-045 (upstream f6d0bc57): the asset's accrual window (`max_accrual_dt_slots`, 1 here).
+    fn accrual_window(&self) -> u64 {
+        state::read_market(&self.svm.get_account(&self.market).unwrap().data).unwrap().1.config.max_accrual_dt_slots
+    }
+    /// The keeper's own flat portfolio, named by its observation cranks (so no trader is touched).
+    fn keeper_crank_portfolio(&mut self) -> Pubkey {
+        if let Some(kp) = self.keeper_portfolio {
+            return kp;
+        }
+        let owner = Keypair::new();
+        let kp = self.portfolio(&owner, 0);
+        self.keeper_portfolio = Some(kp);
+        kp
+    }
+    /// Keeper observation cranks (no oracle tail) until the asset has accrued to `upto`.
+    fn keeper_crank_until(&mut self, upto: u64) {
+        let kp = self.keeper_crank_portfolio();
+        let mut cranks = 0u32;
+        while self.asset_slot_last() < upto {
+            cranks += 1;
+            assert!(cranks < 5_000, "keeper catch-up did not finish");
+            self.crank_hybrid_portfolio(kp, None)
+                .unwrap_or_else(|e| panic!("keeper observation crank at slot {}: {e}", self.slot()));
+        }
+    }
+    /// INV-045 honest keeper push (one transaction in production; here consecutive transactions in
+    /// the same slot): (1) observation cranks until the asset is at most one accrual window behind
+    /// the clock (the push gate, EngineStale 19 otherwise); (2) the push (`held` = the D8 flag byte);
+    /// (3) one more observation crank, which applies the pushed mark to that last window, so the
+    /// new mark is the engine's price in the push slot.
+    /// `held = false` sends the 35-byte form (as `push_auth_mark`), `held = true` the HELD flag byte.
+    fn keeper_push(&mut self, mark: u64, held: bool) -> Result<u64, String> {
+        self.keeper_push_with(|env| if held { env.push_auth_mark_held(mark) } else { env.push_auth_mark(mark) })
+    }
+    fn keeper_push_with(&mut self, push: impl FnOnce(&mut Self) -> Result<u64, String>) -> Result<u64, String> {
+        let now = self.slot();
+        let window = self.accrual_window();
+        self.keeper_crank_until(now.saturating_sub(window));
+        let r = push(self)?;
+        self.keeper_crank_until(now);
+        Ok(r)
+    }
     fn cfg_last_good_oracle_slot(&self) -> u64 {
         state::read_market_config_mode_and_capacity(&self.svm.get_account(&self.market).unwrap().data)
             .unwrap()
@@ -1970,12 +2056,13 @@ fn j1_d8_staircase_held_edges_refuse_opens_after_150_slots_exits_succeed() {
             w.env.warp(s);
             let edge = d8_stair_edge(k);
             w.env
-                .push_auth_mark_held(edge)
+                .keeper_push(edge, true)
                 .unwrap_or_else(|e| panic!("HELD edge push {k} at slot {s} refused: {e}"));
             assert_eq!(w.env.mark_ewma(), (edge, s), "push {k}: the HELD push wrote the mark and its slot");
             assert_eq!(w.env.last_good_oracle_slot(), unheld, "push {k}: HELD left the profile slot");
             assert_eq!(w.env.cfg_last_good_oracle_slot(), cfg_unheld, "push {k}: HELD left the config slot");
             let age = w.env.slot() - unheld;
+            w.refresh();
             let r = w.open_b_cpi();
             if age > OPEN_BOUND_SLOTS {
                 // Via the matcher: the wrapper's 140, or (matcher mark-age check on) the matcher's own stale-mark
@@ -2000,6 +2087,7 @@ fn j1_d8_staircase_held_edges_refuse_opens_after_150_slots_exits_succeed() {
         assert!(refused >= 50, "most of the clamp lies past the 150-slot bound: {refused}");
         assert!(last_ok_open_age <= OPEN_BOUND_SLOTS);
         // Exits during the HELD run, at the stepped mark.
+        w.refresh();
         w.a_cpi(-3 * Q).unwrap_or_else(|e| panic!("A reduce during the HELD run refused: {e}"));
         assert_eq!(w.env.pos(w.a), 2 * Q);
         w.a_cpi(-2 * Q).unwrap_or_else(|e| panic!("A close during the HELD run refused: {e}"));
@@ -2027,11 +2115,343 @@ fn j1_d8_staircase_held_edges_refuse_opens_after_150_slots_exits_succeed() {
         // The snap: the next UNHELD push re-arms opens.
         let s = w.env.slot() + 1;
         w.env.warp(s);
-        w.env.push_auth_mark(PRICE / 10).expect("unheld snap push");
+        w.env.keeper_push(PRICE / 10, false).expect("unheld snap push");
         assert_eq!(w.env.last_good_oracle_slot(), s);
         assert_eq!(w.env.cfg_last_good_oracle_slot(), s);
+        w.refresh();
         w.open_b_cpi().unwrap_or_else(|e| panic!("open after the unheld snap must fill: {e}"));
     }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────────────────
+// PROBE 6 (council inv045-pr848-r1 finding 6): does the order of the keeper's refresh cranks matter?
+// ─────────────────────────────────────────────────────────────────────────────────────────
+
+/// The "Program ..." log lines inside a failed transaction's Debug string.
+fn p6_logs(e: &str) -> Vec<String> {
+    e.split('"').filter(|s| s.starts_with("Program ")).map(|s| s.to_string()).collect()
+}
+
+/// Short outcome of one refresh crank: "Ok", "22", "21", or the raw error.
+fn p6_code(r: &Result<u64, String>) -> String {
+    match r {
+        Ok(_) => "Ok".into(),
+        Err(e) if e.contains("Custom(22)") => "22".into(),
+        Err(e) if e.contains("Custom(21)") => "21".into(),
+        Err(e) => format!("other:{e}"),
+    }
+}
+
+const P6_NAMES: [&str; 4] = ["A", "Bshort", "fb", "LP"];
+
+impl World {
+    fn p6_portfolio(&self, i: usize) -> Pubkey {
+        [self.a, self.b_short, self.fb, self.lp.account][i]
+    }
+    /// One single pass of refresh cranks in `order` (indices into P6_NAMES), no retry.
+    fn p6_pass(&mut self, order: &[usize]) -> Vec<(usize, Result<u64, String>)> {
+        order
+            .iter()
+            .map(|&i| {
+                let p = self.p6_portfolio(i);
+                (i, self.env.crank_hybrid_portfolio(p, None))
+            })
+            .collect()
+    }
+    /// The staircase step `k`: warp, HELD edge push (keeper_push), no refresh yet.
+    fn p6_stair_push(&mut self, tr_start: u64, k: u64) {
+        let s = tr_start + 1 + (k * D8_STAIR_STEP_MS) / MS_PER_SLOT;
+        self.env.warp(s);
+        self.env.keeper_push(d8_stair_edge(k), true).unwrap_or_else(|e| panic!("HELD edge push {k}: {e}"));
+    }
+}
+
+/// Replay the staircase exactly as `j1_d8_staircase_...` does up to and including the HELD push `k`,
+/// stopping BEFORE the refresh of step `k`. Returns the world and the slot of the unheld push.
+fn p6_stair_to(matcher_age: u16, k: u64) -> (World, u64) {
+    let mut w = world(matcher_age);
+    let tr_start = w.start_slot;
+    w.env.warp(tr_start);
+    w.env.push_auth_mark(PRICE).expect("last unheld push");
+    let unheld = w.env.last_good_oracle_slot();
+    for j in 0..=k {
+        w.p6_stair_push(tr_start, j);
+        if j == k {
+            break;
+        }
+        let age = w.env.slot() - unheld;
+        w.refresh();
+        let _ = w.open_b_cpi();
+        if age > OPEN_BOUND_SLOTS {
+            let _ = w.open_b_nocpi();
+        }
+    }
+    (w, unheld)
+}
+
+impl World {
+    /// Diagnostic one-liner of a portfolio's engine state.
+    fn p6_dump(&self, i: usize) -> String {
+        let p = state::read_portfolio(&self.env.svm.get_account(&self.p6_portfolio(i)).unwrap().data).unwrap();
+        let c = &p.health_cert;
+        let mut doms: Vec<String> = vec![];
+        for d in 0..p.source_claim_bound_num.len() {
+            if p.source_claim_bound_num[d] != 0
+                || p.source_claim_liened_num[d] != 0
+                || p.source_lien_effective_reserved[d] != 0
+                || p.source_lien_fee_last_slot[d] != 0
+                || p.source_claim_impaired_num[d] != 0
+            {
+                doms.push(format!(
+                    "d{d}[mkt={} bound={} liened={} cp_l={} ins_l={} eff_res={} feeslot={} impaired={}]",
+                    p.source_claim_market_id[d],
+                    p.source_claim_bound_num[d],
+                    p.source_claim_liened_num[d],
+                    p.source_claim_counterparty_liened_num[d],
+                    p.source_claim_insurance_liened_num[d],
+                    p.source_lien_effective_reserved[d],
+                    p.source_lien_fee_last_slot[d],
+                    p.source_claim_impaired_num[d]
+                ));
+            }
+        }
+        format!(
+            "{} cap={} pnl={} res_pnl={} fee_cr={} last_fee_slot={} cert[eq={} imr={} mmr={} liqdef={} valid={} epochs={}/{}/{}/{}] stale={} bstale={} reblock={} liqlock={} {:?}",
+            P6_NAMES[i],
+            p.capital,
+            p.pnl,
+            p.reserved_pnl,
+            p.fee_credits,
+            p.last_fee_slot,
+            c.certified_equity,
+            c.certified_initial_req,
+            c.certified_maintenance_req,
+            c.certified_liq_deficit,
+            c.valid,
+            c.cert_oracle_epoch,
+            c.cert_funding_epoch,
+            c.cert_risk_epoch,
+            c.cert_asset_set_epoch,
+            p.stale_state,
+            p.b_stale_state,
+            p.rebalance_lock,
+            p.liquidation_lock,
+            doms
+        )
+    }
+    fn p6_dump_all(&self, tag: &str) {
+        println!("P6D {tag}: slot={} asset_slot_last={} mark={:?}", self.env.slot(), self.env.asset_slot_last(), self.env.mark_ewma());
+        for i in 0..4 {
+            println!("P6D {tag}:   {}", self.p6_dump(i));
+        }
+    }
+}
+
+impl World {
+    /// (status, expiry_slot, fresh_unliened_backing_num) of backing bucket `d` (domain 0 = asset 0 long side).
+    fn p6_bucket(&self, d: usize) -> (String, u64, u128) {
+        let g = state::read_market(&self.env.svm.get_account(&self.env.market).unwrap().data).unwrap().1;
+        let b = g.source_backing_buckets[d];
+        (format!("{:?}", b.status), b.expiry_slot, b.fresh_unliened_backing_num)
+    }
+    /// A backing bucket that is still `Fresh` although its expiry slot has passed (nobody ran the expiry).
+    fn p6_lapsed_domains(&self) -> Vec<usize> {
+        let now = self.env.slot();
+        (0..2).filter(|&d| {
+            let (st, exp, _) = self.p6_bucket(d);
+            st == "Fresh" && exp <= now
+        }).collect()
+    }
+    /// ExpireBackingBucket (tag 89): permissionless, names only the market.
+    fn p6_expire_bucket(&mut self, domain: u16) -> Result<u64, String> {
+        let m = self.env.market;
+        self.env.send(ProgInstruction::ExpireBackingBucket { domain }, vec![AccountMeta::new(m, false)], &[])
+    }
+    /// Walk the whole staircase. Each step: HELD edge push, then ONE pass of refresh cranks in `order`
+    /// (no retry), then the opens as in the real test. Returns the (step, portfolio index) of every 21.
+    /// With `tag89` the keeper first sends ExpireBackingBucket for each lapsed Fresh bucket.
+    fn p6_walk(matcher_age: u16, order: &[usize], tag89: bool) -> Vec<(u64, usize)> {
+        let mut w = world(matcher_age);
+        let tr_start = w.start_slot;
+        w.env.warp(tr_start);
+        w.env.push_auth_mark(PRICE).expect("last unheld push");
+        let unheld = w.env.last_good_oracle_slot();
+        let mut hits = vec![];
+        for k in 0..D8_STAIR_PUSHES {
+            w.p6_stair_push(tr_start, k);
+            let now = w.env.slot();
+            let age = now - unheld;
+            w.env.keeper_crank_until(now);
+            if tag89 {
+                for d in w.p6_lapsed_domains() {
+                    w.p6_expire_bucket(d as u16).unwrap_or_else(|e| panic!("tag 89 domain {d} at k={k}: {e}"));
+                }
+            }
+            for (i, r) in w.p6_pass(order) {
+                match p6_code(&r).as_str() {
+                    "Ok" | "22" => {}
+                    "21" => hits.push((k, i)),
+                    other => panic!("k={k} {}: {other}", P6_NAMES[i]),
+                }
+            }
+            let _ = w.open_b_cpi();
+            if age > OPEN_BOUND_SLOTS {
+                let _ = w.open_b_nocpi();
+            }
+        }
+        hits
+    }
+}
+
+fn p6_permutations() -> Vec<Vec<usize>> {
+    let mut out = vec![];
+    for a in 0..4 {
+        for b in 0..4 {
+            for c in 0..4 {
+                for d in 0..4 {
+                    let v = vec![a, b, c, d];
+                    if (0..4).all(|x| v.contains(&x)) {
+                        out.push(v);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// (1)+(2) At staircase step 9 (slot 10104) the refresh of A is refused EngineLockActive (21) when it runs
+/// before any other positioned portfolio, under program logs that show only the plain failure. The
+/// state the other refreshes change is the source-backing bucket of the long-side domain: it is still
+/// `Fresh` but past its expiry slot, A's realized loss cannot be reserved against it
+/// (`prepare_counterparty_backing_add_delta`, engine v16.rs:5217), and a refresh of an account that
+/// holds a claim on that domain first commits the expiry transition (v16.rs:14096, called at :20245).
+#[test]
+fn p6_order_matrix_at_step_9() {
+    let mut table = vec![];
+    for order in p6_permutations() {
+        let (mut w, _) = p6_stair_to(0, 9);
+        let now = w.env.slot();
+        w.env.keeper_crank_until(now);
+        assert_eq!(now, 10104);
+        let before = (w.p6_bucket(0), w.p6_bucket(1));
+        let res = w.p6_pass(&order);
+        let codes: Vec<String> = res.iter().map(|(i, r)| format!("{}={}", P6_NAMES[*i], p6_code(r))).collect();
+        println!("P6 order {order:?} {} -> {codes:?}; buckets before {before:?}; after {:?}", order.iter().map(|i| P6_NAMES[*i]).collect::<Vec<_>>().join(","), (w.p6_bucket(0), w.p6_bucket(1)));
+        table.push((order, res.iter().map(|(i, r)| (*i, p6_code(r))).collect::<Vec<_>>(), before));
+    }
+    // Before any refresh the long-side bucket is Fresh and lapsed (expiry <= now).
+    for (_, _, before) in &table {
+        assert_eq!(before.0 .0, "Fresh");
+        assert!(before.0 .1 <= 10104, "expiry {} must be <= the slot 10104", before.0 .1);
+    }
+    // The rule, for all 24 orders: a LOSER (A, fb) is refused 21 exactly when it runs before BOTH
+    // claim-holders (Bshort, LP); a claim-holder is never refused.
+    for (order, res, _) in &table {
+        let pos = |x: usize| order.iter().position(|&i| i == x).unwrap();
+        let first_holder = pos(1).min(pos(3));
+        for (i, c) in res {
+            let expect_21 = (*i == 0 || *i == 2) && pos(*i) < first_holder;
+            assert_eq!(c == "21", expect_21, "order {order:?}: {} answered {c}", P6_NAMES[*i]);
+            assert!(c == "21" || c == "Ok" || c == "22", "order {order:?}: {} answered {c}", P6_NAMES[*i]);
+        }
+    }
+    let refused = table.iter().filter(|(_, res, _)| res.iter().any(|(_, c)| c == "21")).count();
+    println!("P6 step 9: {refused} of 24 orders contain a 21");
+    assert_eq!(refused, 12, "the 12 orders that start with a claim-holder are never refused");
+}
+
+/// A claim-holder's refresh at the lapse only commits the expiry transition (engine v16.rs:20231, returns
+/// `SourceBackingExpired` before valuation): Ok, but its own certificate is NOT renewed; a second crank is.
+#[test]
+fn p6_claim_holder_refresh_at_the_lapse_only_expires_the_bucket() {
+    let (mut w, _) = p6_stair_to(0, 9);
+    let now = w.env.slot();
+    w.env.keeper_crank_until(now);
+    let lp = w.lp.account;
+    let lp_before = w.env.snapshot(&[lp]);
+    assert_eq!(w.p6_lapsed_domains(), vec![0]);
+    assert_eq!(p6_code(&w.p6_pass(&[3])[0].1), "Ok");
+    assert_eq!(w.p6_bucket(0).0, "Expired", "the LP refresh expired the lapsed bucket");
+    assert_eq!(w.env.snapshot(&[lp]), lp_before, "...and wrote nothing to the LP portfolio (cert not renewed)");
+    let second = p6_code(&w.p6_pass(&[3])[0].1);
+    println!("P6 second LP crank: {second}; LP bytes changed: {}", w.env.snapshot(&[lp]) != lp_before);
+    assert!(second == "Ok" && w.env.snapshot(&[lp]) != lp_before, "the second crank renews the LP certificate");
+}
+
+/// A's own trade at the lapse with nothing refreshed is refused EngineStale (19, A's certificate is old),
+/// not 21; the refresh that would fix that is the one refused 21 (A first, lapsed bucket).
+#[test]
+fn p6_user_trade_of_a_at_the_lapse() {
+    let (mut w, _) = p6_stair_to(0, 9);
+    let now = w.env.slot();
+    w.env.keeper_crank_until(now);
+    let r = w.a_cpi(-Q);
+    match &r {
+        Err(e) => assert!(e.contains("InstructionError(2, Custom(19))"), "expected EngineStale 19: {}", e.chars().take(200).collect::<String>()),
+        Ok(_) => panic!("A's reduce filled with nothing refreshed"),
+    }
+    assert_eq!(p6_code(&w.p6_pass(&[0])[0].1), "21");
+}
+
+/// (3) A alone cannot clear the lapse: time passing does not either; tag 89 (permissionless, names only
+/// the market) does, and afterwards A refreshes first with Ok and reopens a fresh bucket.
+#[test]
+fn p6_lapsed_bucket_blocks_a_until_someone_expires_it() {
+    let (mut w, _) = p6_stair_to(0, 9);
+    let now = w.env.slot();
+    w.env.keeper_crank_until(now);
+    let lapsed = w.p6_lapsed_domains();
+    println!("P6 lapsed domains at slot {now}: {lapsed:?}; buckets {:?} {:?}", w.p6_bucket(0), w.p6_bucket(1));
+    assert_eq!(lapsed, vec![0], "exactly the long-side bucket is Fresh past its expiry");
+    let logs_state_before = w.env.snapshot(&[w.a, w.env.market]);
+    for _ in 0..3 {
+        assert_eq!(p6_code(&w.p6_pass(&[0])[0].1), "21", "A alone stays refused");
+    }
+    assert_eq!(w.env.snapshot(&[w.a, w.env.market]), logs_state_before, "refusals are atomic: no state change");
+    // 50 more slots (keeper cranks the asset to the clock): the bucket is still lapsed, A still refused.
+    let later = now + 50;
+    w.env.warp(later);
+    w.env.keeper_crank_until(later);
+    assert_eq!(w.p6_lapsed_domains(), vec![0]);
+    assert_eq!(p6_code(&w.p6_pass(&[0])[0].1), "21", "50 slots later A is still refused");
+    // Tag 89, no signer, only the market account.
+    w.p6_expire_bucket(0).expect("tag 89 on the lapsed bucket");
+    assert_eq!(w.p6_bucket(0).0, "Expired");
+    assert_eq!(w.p6_lapsed_domains(), Vec::<usize>::new());
+    assert_eq!(p6_code(&w.p6_pass(&[0])[0].1), "Ok", "A first now succeeds");
+    let (st, exp, _) = w.p6_bucket(0);
+    println!("P6 after A: bucket 0 = {st} expiry {exp} (now {later})");
+    assert_eq!(st, "Fresh");
+    assert!(exp > later, "A's loss opened a new bucket with a future expiry");
+}
+
+/// (3) Keeper rules over the whole 66-step staircase (7 lapses): the plain order A,Bshort,fb,LP is refused at
+/// every lapse; any order that refreshes a claim-holder (LP or Bshort) before A never is; and
+/// "tag 89 for every lapsed bucket, then A first" never is.
+#[test]
+fn p6_fixed_keeper_orders_over_the_whole_staircase() {
+    const A: usize = 0;
+    const BS: usize = 1;
+    const FB: usize = 2;
+    const LP: usize = 3;
+    let plain = World::p6_walk(0, &[A, BS, FB, LP], false);
+    println!("P6 walk A,Bshort,fb,LP: {plain:?}");
+    assert!(!plain.is_empty() && plain.iter().all(|&(_, i)| i == A), "only A is ever refused: {plain:?}");
+    assert_eq!(plain.iter().map(|x| x.0).collect::<Vec<_>>(), vec![9, 18, 27, 36, 45, 54, 63]);
+    // A claim-holder (LP or Bshort) refreshed before every loser: no refusal at any of the 7 lapses.
+    for order in [[LP, FB, BS, A], [BS, A, FB, LP], [LP, A, BS, FB]] {
+        let hits = World::p6_walk(0, &order, false);
+        println!("P6 walk {order:?}: {hits:?}");
+        assert!(hits.is_empty(), "order {order:?}: {hits:?}");
+    }
+    // fb (the other loser) first: fb is the one refused, at every lapse.
+    let fb_first = World::p6_walk(0, &[FB, BS, A, LP], false);
+    println!("P6 walk [FB, BS, A, LP]: {fb_first:?}");
+    assert_eq!(fb_first, vec![(9, FB), (18, FB), (27, FB), (36, FB), (45, FB), (54, FB), (63, FB)]);
+    let t89 = World::p6_walk(0, &[A, BS, FB, LP], true);
+    println!("P6 walk tag89-first then A,Bshort,fb,LP: {t89:?}");
+    assert!(t89.is_empty(), "tag 89 first, then A first: no refusal at any step: {t89:?}");
 }
 
 /// One HELD push after a fresh push does not extend the open window: the open still fills at age
@@ -2044,13 +2464,15 @@ fn j1_d8_one_held_push_does_not_extend_the_open_window() {
     w.env.warp(s0);
     w.env.push_auth_mark(PRICE).expect("fresh push");
     w.env.warp(s0 + 100);
-    w.env.push_auth_mark_held(PRICE * 70 / 100).expect("HELD push 100 slots later");
+    w.env.keeper_push(PRICE * 70 / 100, true).expect("HELD push 100 slots later");
     assert_eq!(w.env.last_good_oracle_slot(), s0);
     assert_eq!(w.env.mark_ewma(), (PRICE * 70 / 100, s0 + 100));
     w.env.warp(s0 + OPEN_BOUND_SLOTS);
+    w.refresh();
     w.open_b_cpi().unwrap_or_else(|e| panic!("age 150 from the fresh push must fill: {e}"));
     assert_eq!(w.env.pos(w.fb), Q);
     w.env.warp(s0 + OPEN_BOUND_SLOTS + 1);
+    w.refresh();
     let r = w.open_b_cpi();
     expect_refused(&r, "age 151 from the fresh push, 51 after a HELD push");
     let r = w.open_b_nocpi();
@@ -2064,10 +2486,13 @@ fn j1_d8_one_held_push_does_not_extend_the_open_window() {
     w.env.push_auth_mark(PRICE).expect("fresh push");
     w.env.warp(s0 + 100);
     let admin = w.env.admin.insecure_clone();
-    w.env.push_auth_mark_flag_as(PRICE * 70 / 100, 0, &admin).expect("flag 0 push");
+    w.env
+        .keeper_push_with(|env| env.push_auth_mark_flag_as(PRICE * 70 / 100, 0, &admin))
+        .expect("flag 0 push");
     assert_eq!(w.env.last_good_oracle_slot(), s0 + 100, "flag 0 advances the slot like the 35-byte form");
     assert_eq!(w.env.cfg_last_good_oracle_slot(), s0 + 100);
     w.env.warp(s0 + OPEN_BOUND_SLOTS + 1);
+    w.refresh();
     w.open_b_cpi().unwrap_or_else(|e| panic!("control: an unheld push re-arms opens: {e}"));
 }
 
@@ -2203,7 +2628,7 @@ fn j1_d8_liquidation_runs_during_a_held_run() {
     for k in 1..=75u64 {
         s += 11;
         w.env.warp(s);
-        w.env.push_auth_mark_held(PRICE * (1 + 2 * k)).expect("HELD edge");
+        w.env.keeper_push(PRICE * (1 + 2 * k), true).expect("HELD edge");
     }
     assert_eq!(w.env.last_good_oracle_slot(), unheld);
     assert!(w.env.slot() - unheld > OPEN_BOUND_SLOTS);

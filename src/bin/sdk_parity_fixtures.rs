@@ -90,7 +90,8 @@ fn variant_name(ix: &Instruction) -> &'static str {
         Instruction::InitPortfolio { .. } => "InitPortfolio",
         Instruction::Deposit { .. } => "DepositCollateral",
         Instruction::Withdraw { .. } => "WithdrawCollateral",
-        Instruction::PermissionlessCrank { .. } => "KeeperCrank",
+        // inv045r2: the catch-up flag byte is the same tag 5, same name.
+        Instruction::PermissionlessCrank { .. } | Instruction::PermissionlessCrankCatchup { .. } => "KeeperCrank",
         Instruction::TradeNoCpi { .. } => "TradeNoCpi",
         Instruction::TradeCpi { .. } => "TradeCpi",
         Instruction::BatchTradeNoCpi { .. } => "BatchTradeNoCpi",

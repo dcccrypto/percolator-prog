@@ -744,6 +744,8 @@ impl Env {
     /// RequestRedeemLpSharesV22 (tag 76, V22 form). NO gate accounts.
     fn earn_request(&mut self, d: &Depositor, shares: u128) -> Result<(), String> {
         let kp = d.kp.insecure_clone();
+        // U13 (audit2/upstream exit cap): tag 76 on a Live cooldown vault carries the pricing tail.
+        let x76 = exit_cap_accts::extra(&self.svm, &self.pid, &self.registry);
         self.send(
             ProgInstruction::RequestRedeemLpSharesV22 {
                 shares,
@@ -759,7 +761,10 @@ impl Env {
                 AccountMeta::new(d.redemption, false),
                 AccountMeta::new_readonly(spl_token::ID, false),
                 AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
-            ],
+            ]
+            .into_iter()
+            .chain(x76)
+            .collect::<Vec<_>>(),
             &[&kp],
         )
     }
@@ -1175,3 +1180,5 @@ fn beta_lp_exits_succeed_in_every_gate_state() {
         }
     }
 }
+
+mod exit_cap_accts;

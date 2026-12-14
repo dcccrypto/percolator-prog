@@ -53,6 +53,18 @@ mod inv_045_staged_target_cap_anchor;
 #[path = "invariants/cu/inv_031_provider_protection_floor.rs"]
 mod inv_031_provider_protection_floor;
 
+#[path = "invariants/cu/sync_prog_f6d0bc57_idle_catchup.rs"]
+mod sync_prog_f6d0bc57_idle_catchup;
+
+#[path = "invariants/cu/sync_prog_fdd2519c_header_check.rs"]
+mod sync_prog_fdd2519c_header_check;
+
+#[path = "invariants/cu/inv045_keeper_crank_before_push.rs"]
+mod inv045_keeper_crank_before_push;
+
+#[path = "invariants/cu/inv045_catchup_crank.rs"]
+mod inv045_catchup_crank;
+
 
 thread_local! {
     /// v2.2 fill events: logs of the last transaction (success or failure) sent by this test thread.
@@ -401,6 +413,8 @@ struct V16CuEnv {
     vault: Pubkey,
     vault_authority: Pubkey,
     portfolio_account_len: usize,
+    /// Portfolios created on this market (in order); INV-045 catch-up cranks try them in turn.
+    created_portfolios: Vec<Pubkey>,
 }
 
 #[derive(Clone, Copy)]
@@ -637,6 +651,7 @@ impl V16CuEnv {
             mint,
             vault,
             vault_authority,
+            created_portfolios: Vec::new(),
             portfolio_account_len: state::portfolio_account_len_for_market_slots(
                 params.max_portfolio_assets as usize,
             )
@@ -676,6 +691,7 @@ impl V16CuEnv {
                 &[owner, &portfolio_kp],
             )
             .expect("init portfolio");
+        self.created_portfolios.push(portfolio);
         (portfolio, cu)
     }
 
@@ -1928,7 +1944,8 @@ impl V16CuEnv {
         maker_account: Pubkey,
         init_data: Vec<u8>,
     ) -> (Pubkey, Pubkey, u64) {
-        let ctx = Pubkey::new_unique();
+        let ctx_kp = Keypair::new();
+        let ctx = ctx_kp.pubkey();
         let delegate = matcher_delegate_key(
             &self.program_id,
             &self.market,
@@ -2037,11 +2054,11 @@ impl V16CuEnv {
                 AccountMeta::new(maker_owner.pubkey(), true),
                 AccountMeta::new_readonly(self.market, false),
                 AccountMeta::new(maker_account, false),
-                AccountMeta::new(ctx, false),
+                AccountMeta::new(ctx, true),
                 AccountMeta::new_readonly(matcher_program, false),
                 AccountMeta::new_readonly(delegate, false),
             ],
-            &[maker_owner],
+            &[maker_owner, &ctx_kp],
         )
         .expect("init matcher context via wrapper InitMatcherCtx");
         (ctx, delegate, cu)
@@ -2568,7 +2585,99 @@ impl V16CuEnv {
         .expect("configure ewma_mark mark")
     }
 
+    /// INV-045 (upstream f6d0bc57): the program refuses a changed target on an exposed asset whose
+    /// accrual is more than one window (`max_accrual_dt_slots`) behind, so the push helpers crank
+    /// the asset to within one window first (one crank call accrues at most one window).
+    fn crank_asset_before_push(&mut self, asset_index: u16, now_slot: u64) {
+        let now_slot = now_slot.min(self.svm.get_sysvar::<Clock>().slot);
+        for _ in 0..50_000 {
+            let group = self.market_state().1;
+            let window = group.config.max_accrual_dt_slots;
+            let asset = group.assets[asset_index as usize];
+            if group.mode != MarketModeV16::Live
+                || !matches!(
+                    asset.lifecycle,
+                    AssetLifecycleV16::Active | AssetLifecycleV16::DrainOnly
+                )
+                || (asset.oi_eff_long_q == 0 && asset.oi_eff_short_q == 0)
+                || asset.slot_last.saturating_add(window) >= now_slot
+            {
+                return;
+            }
+            let mut advanced = false;
+            for portfolio in self.created_portfolios.clone() {
+                if self.svm.get_account(&portfolio).map_or(true, |a| a.data.is_empty()) {
+                    continue;
+                }
+                self.svm.expire_blockhash();
+                let hint = vec![CrankObservationHint { asset_index, oracle_accounts: 0 }];
+                let r = self.send(
+                    ProgInstruction::PermissionlessCrank { now_slot, observations: hint },
+                    vec![
+                        AccountMeta::new(self.payer.pubkey(), true),
+                        AccountMeta::new(self.market, false),
+                        AccountMeta::new(portfolio, false),
+                    ],
+                    &[],
+                );
+                // A crank toward an authority mark needs a fresh reading. If the mark in force is
+                // too old for the crank, re-publish the SAME target (unchanged, so INV-045 lets it
+                // through) at the current slot, then crank again.
+                if r.is_err() && asset.raw_oracle_target_price != 0 {
+                    self.svm.expire_blockhash();
+                    let seq = self.control_sequences(asset_index).oracle_observation + 1;
+                    let market_id = state::read_market_trade_preflight(
+                        &self.svm.get_account(&self.market).unwrap().data,
+                        asset_index as usize,
+                    )
+                    .unwrap()
+                    .3;
+                    let _ = send_tx(
+                        &mut self.svm,
+                        self.program_id,
+                        &self.payer,
+                        ProgInstruction::PushAuthMark {
+                            market_id,
+                            asset_index,
+                            now_slot,
+                            mark_e6: asset.raw_oracle_target_price,
+                            observation_sequence: seq,
+                        },
+                        vec![
+                            AccountMeta::new(self.admin.pubkey(), true),
+                            AccountMeta::new(self.market, false),
+                        ],
+                        &[&self.admin],
+                    );
+                    self.svm.expire_blockhash();
+                    let hint = vec![CrankObservationHint { asset_index, oracle_accounts: 0 }];
+                    let _ = self.send(
+                        ProgInstruction::PermissionlessCrank { now_slot, observations: hint },
+                        vec![
+                            AccountMeta::new(self.payer.pubkey(), true),
+                            AccountMeta::new(self.market, false),
+                            AccountMeta::new(portfolio, false),
+                        ],
+                        &[],
+                    );
+                }
+                if self.market_state().1.assets[asset_index as usize].slot_last
+                    != asset.slot_last
+                {
+                    advanced = true;
+                    // a fresh blockhash so the caller's next (possibly byte-identical) tx is not a replay
+                    self.svm.expire_blockhash();
+                    break;
+                }
+            }
+            if !advanced {
+                return;
+            }
+        }
+    }
+
     fn push_ewma_mark_with_cu(&mut self, now_slot: u64, mark_e6: u64) -> u64 {
+        self.crank_asset_before_push(0, now_slot);
         let observation_sequence = self.control_sequences(0).oracle_observation + 1;
         send_tx(
             &mut self.svm,
@@ -2613,6 +2722,7 @@ impl V16CuEnv {
     }
 
     fn push_auth_mark_with_cu(&mut self, now_slot: u64, mark_e6: u64) -> u64 {
+        self.crank_asset_before_push(0, now_slot);
         let observation_sequence = self.control_sequences(0).oracle_observation + 1;
         send_tx(
             &mut self.svm,
@@ -2668,6 +2778,7 @@ impl V16CuEnv {
         now_slot: u64,
         mark_e6: u64,
     ) -> u64 {
+        self.crank_asset_before_push(asset_index, now_slot);
         let observation_sequence = self.control_sequences(asset_index).oracle_observation + 1;
         let market_id = state::read_market_trade_preflight(&self.svm.get_account(&self.market).unwrap().data, asset_index as usize).unwrap().3;
         send_tx(
@@ -2727,6 +2838,7 @@ impl V16CuEnv {
         now_slot: u64,
         mark_e6: u64,
     ) -> u64 {
+        self.crank_asset_before_push(asset_index, now_slot);
         self.ensure_signer_account(authority.pubkey());
         let observation_sequence = self.control_sequences(asset_index).oracle_observation + 1;
         let market_id = state::read_market_trade_preflight(&self.svm.get_account(&self.market).unwrap().data, asset_index as usize).unwrap().3;
@@ -8152,6 +8264,18 @@ ProgInstruction::PermissionlessCrank {
 // a trade, with no further crank of ANY kind (liquidation or refresh),
 // demonstrating that the position-changing route itself now settles the
 // deterministic zero-move funding that accrued in the interim.
+// INV-045 re-spec (prog#848, council inv045-pr848-r1 finding 1; was #[ignore]d in a7d8c676):
+// the rc23 setup pushed the changed mark at slot 51 while the pair was already open (slot_last 0,
+// window 50). INV-045 refuses that push (EngineStale, the asset is exposed and 51 > one window
+// behind), and the push helper's catch-up crank then leaves slot_last 51 >= the push slot, so the
+// pending checkpoint the property needs was never built. The ignore reason ("a checkpoint still
+// pending after a crank cannot be built") holds only for an EXPOSED asset: INV-045 refuses only
+// with effective open interest. So the pair is flattened (same slot 0) before the push, the push
+// and the setup crank run on a flat asset exactly as before (slot_last capped at 50, price
+// converged, checkpoint pending at 51), and the pair re-opens at slot 51 before any further crank;
+// a no-OI open settles nothing (`zero_move_funding_path_for_profile_view` needs OI on both
+// sides), so the close below meets the identical state: slot_last 50, pending 51, price at the
+// mark, checkpoint at the old mark. Every rc23 assertion and constant is unchanged.
 #[test]
 fn v16_bpf_zero_move_funding_accrues_across_trade_without_crank() {
     const INITIAL_PRICE: u64 = 1_000_000;
@@ -8237,6 +8361,24 @@ fn v16_bpf_zero_move_funding_accrues_across_trade_without_crank() {
     assert_eq!(group_after_open.assets[0].slot_last, 0);
     assert_eq!(group_after_open.assets[0].effective_price, INITIAL_PRICE);
 
+    // INV-045 re-spec: flatten in the same slot so the push below lands on an asset with no
+    // effective open interest (INV-045 admits it at any lag); the pair re-opens after the setup
+    // crank.
+    env.svm.expire_blockhash();
+    env.trade_with_cu(
+        &long_owner,
+        long_account,
+        &short_owner,
+        short_account,
+        -(POS_SCALE as i128),
+        INITIAL_PRICE,
+        env.market_max_fee_bps(),
+    );
+    let (_, group_flat) = env.market_state();
+    assert_eq!(group_flat.assets[0].oi_eff_long_q, 0);
+    assert_eq!(group_flat.assets[0].oi_eff_short_q, 0);
+    assert_eq!(group_flat.assets[0].slot_last, 0);
+
     // Push the mark ABOVE the entry price, at the slot the setup crank below
     // will also run at (51) -- deliberately beyond what that crank will
     // advance the asset's own clock to (50), so `record_funding_mark_
@@ -8301,6 +8443,38 @@ ProgInstruction::PermissionlessCrank {
         group_after_setup_crank.assets[0].f_long_num, 0,
         "no funding index movement from the setup crank itself"
     );
+    // INV-045 re-spec, added checks: the precondition the property needs, stated directly.
+    let setup_profile =
+        state::read_asset_oracle_profile(&env.svm.get_account(&env.market).unwrap().data, 0)
+            .unwrap();
+    assert_eq!(setup_profile.funding_mark_pending_slot, PUSH_SLOT, "checkpoint pending at the push slot");
+    assert!(setup_profile.funding_mark_pending_slot > SETUP_CRANK_SLOT_LAST, "pending ahead of slot_last");
+    assert_eq!(setup_profile.funding_mark_e6, INITIAL_PRICE, "active checkpoint still the old mark");
+    assert_eq!(converged_price, setup_profile.mark_ewma_e6, "price fully converged to the pushed mark");
+
+    // INV-045 re-spec: re-open the same pair (same size and price as the slot-0 open) before
+    // any further crank. No OI existed before this trade, so it settles nothing.
+    env.svm.expire_blockhash();
+    env.trade_with_cu(
+        &long_owner,
+        long_account,
+        &short_owner,
+        short_account,
+        POS_SCALE as i128,
+        INITIAL_PRICE,
+        env.market_max_fee_bps(),
+    );
+    let (_, group_reopened) = env.market_state();
+    let reopened_profile =
+        state::read_asset_oracle_profile(&env.svm.get_account(&env.market).unwrap().data, 0)
+            .unwrap();
+    assert_eq!(group_reopened.assets[0].slot_last, SETUP_CRANK_SLOT_LAST, "the re-open did not accrue");
+    assert_eq!(group_reopened.assets[0].effective_price, converged_price);
+    assert_eq!(group_reopened.assets[0].f_long_num, 0);
+    assert_eq!(group_reopened.funding_epoch, 0);
+    assert_eq!(reopened_profile.funding_mark_pending_slot, PUSH_SLOT, "still pending");
+    assert_eq!(reopened_profile.funding_mark_e6, INITIAL_PRICE);
+    assert_eq!(reopened_profile.mark_ewma_e6, setup_profile.mark_ewma_e6, "the re-open did not move the mark");
 
     // NOW: no crank of any kind runs again for the rest of this test. `slot_last`
     // is frozen at 50 (only an accrual can move it), while `mark_ewma_e6` /
@@ -8437,6 +8611,23 @@ struct AccrualCarryWorld {
     wash_long_account: Pubkey,
     wash_short_owner: Keypair,
     wash_short_account: Pubkey,
+    wash_open_size: i128,
+}
+
+impl AccrualCarryWorld {
+    /// INV-045 re-spec: opens the wash pair at the current slot (see `setup_accrual_carry_world`).
+    fn open_wash_pair(&mut self, initial_price: u64) {
+        self.env.svm.expire_blockhash();
+        self.env.trade_with_cu(
+            &self.wash_long_owner,
+            self.wash_long_account,
+            &self.wash_short_owner,
+            self.wash_short_account,
+            self.wash_open_size,
+            initial_price,
+            0,
+        );
+    }
 }
 
 /// Also opens a SEPARATE "wash" long/short pair alongside the main position --
@@ -8492,29 +8683,18 @@ fn setup_accrual_carry_world(
     env.deposit(&wash_long_owner, wash_long_account, deposit);
     env.deposit(&wash_short_owner, wash_short_account, deposit);
 
-    // Open both pairs at slot 0. No open interest existed before these
-    // trades, so the zero-move hook is a strict no-op here regardless of
-    // mark/price state.
-    env.trade_with_cu(
-        &long_owner,
-        long_account,
-        &short_owner,
-        short_account,
-        POS_SCALE as i128,
-        initial_price,
-        0,
-    );
-    env.svm.expire_blockhash();
-    env.trade_with_cu(
-        &wash_long_owner,
-        wash_long_account,
-        &wash_short_owner,
-        wash_short_account,
-        wash_open_size,
-        initial_price,
-        0,
-    );
-
+    // INV-045 re-spec: rc23 opened both pairs here, at slot 0, before the push. INV-045 refuses a
+    // changed mark on an EXPOSED asset more than one window behind (slot 51, window 50), and the
+    // push helper's catch-up crank would leave slot_last at 51 (no pending checkpoint). With no
+    // open interest the push is admitted at any lag, so the push and the setup crank run on the
+    // flat asset; the main pair opens after the crank (below) and the wash pair is opened by the
+    // caller (`open_wash_pair`) at the slot its schedule needs. With the main pair already
+    // open, the stepped world's wash OPEN is the call that settles the first one-slot step, and
+    // the funding it books is an unsettled K/F amount on the main legs: the engine refuses that
+    // risk-increasing trade 121 (LossStale) unless insurance covers it
+    // (`asset_hidden_kf_loss_is_insurance_covered`). Insurance enters no funding rate, price or
+    // K/F index, so both worlds get the same top-up.
+    env.top_up_insurance(deposit);
     env.svm.warp_to_slot(push_and_setup_crank_slot);
     env.push_auth_mark_with_cu(push_and_setup_crank_slot, pushed_mark);
 
@@ -8558,6 +8738,33 @@ fn setup_accrual_carry_world(
         setup_profile.funding_mark_pending_slot,
         setup_profile.mark_ewma_e6,
     );
+    // INV-045 re-spec, added checks: the precondition, stated directly.
+    assert_eq!(group_after_setup_crank.assets[0].effective_price, pushed_mark, "price converged to the mark");
+    assert_eq!(setup_profile.funding_mark_e6, initial_price, "active checkpoint still the old mark");
+    assert_eq!(setup_profile.funding_mark_pending_e6, pushed_mark);
+    assert_eq!(setup_profile.funding_mark_pending_slot, push_and_setup_crank_slot);
+    assert!(setup_profile.funding_mark_pending_slot > max_accrual_dt_slots, "pending ahead of slot_last");
+
+    // INV-045 re-spec: the main pair opens now, before any further crank. No open interest
+    // existed before this trade, so the zero-move hook is a strict no-op (asserted).
+    env.svm.expire_blockhash();
+    env.trade_with_cu(
+        &long_owner,
+        long_account,
+        &short_owner,
+        short_account,
+        POS_SCALE as i128,
+        initial_price,
+        0,
+    );
+    let (_, group_after_main_open) = env.market_state();
+    let main_open_profile =
+        state::read_asset_oracle_profile(&env.svm.get_account(&env.market).unwrap().data, 0)
+            .unwrap();
+    assert_eq!(group_after_main_open.assets[0].slot_last, max_accrual_dt_slots, "the main open did not accrue");
+    assert_eq!(group_after_main_open.assets[0].f_long_num, 0);
+    assert_eq!(group_after_main_open.funding_epoch, 0);
+    assert_eq!(main_open_profile.funding_mark_pending_slot, push_and_setup_crank_slot, "still pending");
 
     AccrualCarryWorld {
         env,
@@ -8569,6 +8776,7 @@ fn setup_accrual_carry_world(
         wash_long_account,
         wash_short_owner,
         wash_short_account,
+        wash_open_size,
     }
 }
 
@@ -8603,6 +8811,16 @@ fn setup_accrual_carry_world(
 /// stepped calls compute one at a time -- so total funding transferred, the
 /// terminal effective price, and the terminal `price_move_remainder_bps_num`
 /// carry are IDENTICAL regardless of call-boundary placement.
+///
+/// INV-045 re-spec (prog#848, council inv045-pr848-r1 finding 1; was #[ignore]d in a7d8c676):
+/// see `setup_accrual_carry_world`. Both pairs used to be open before the push, which INV-045
+/// refuses (exposed asset more than one window behind). The push and setup crank now run on a
+/// flat asset; the main pair opens at slot 51 (settles nothing: no OI before it). Coalesced: the
+/// main close at slot 55 is still the ONE call that settles 50 -> 55. Stepped: the wash pair
+/// opens at slot 51 (this call settles the straddled slot 50 -> 51, asserted), then the
+/// unchanged five wash reduces at 51..=55 settle 52..55 one slot each (the one at 51 has dt 0).
+/// Same interval, same pending boundary, one call vs five one-slot calls; every rc23 assertion
+/// is unchanged.
 #[test]
 fn v16_bpf_canonical_accrual_path_matches_regardless_of_call_split_across_pending_mark_transition()
 {
@@ -8620,10 +8838,11 @@ fn v16_bpf_canonical_accrual_path_matches_regardless_of_call_split_across_pendin
     const WASH_STEP_Q: i128 = 200_000;
     const WASH_OPEN_SIZE: i128 = WASH_STEP_Q * STEPS as i128;
 
-    // Coalesced world: the wash pair opens but is never touched again -- the
-    // MAIN position's single close at FINAL_SLOT is the only call that ever
-    // settles the elapsed interval, as ONE segment_dt = FINAL_SLOT - 50 = 5
-    // call.
+    // Coalesced world: the MAIN position's single close at FINAL_SLOT is the
+    // only call that ever settles the elapsed interval, as ONE segment_dt =
+    // FINAL_SLOT - 50 = 5 call. (INV-045 re-spec: the wash pair is not opened
+    // here; at the main close both worlds hold the main pair only, since the
+    // stepped world's wash pair is fully reduced by then.)
     let mut coalesced = setup_accrual_carry_world(
         INITIAL_PRICE,
         PUSHED_MARK,
@@ -8663,6 +8882,22 @@ fn v16_bpf_canonical_accrual_path_matches_regardless_of_call_split_across_pendin
         PUSH_AND_SETUP_CRANK_SLOT,
         WASH_OPEN_SIZE,
     );
+    // INV-045 re-spec: the wash pair opens at slot 51; with the main pair already open, this
+    // call settles the first one-slot step 50 -> 51 (the one straddling the pending mark).
+    stepped.open_wash_pair(INITIAL_PRICE);
+    let (_, stepped_after_wash_open) = stepped.env.market_state();
+    let stepped_wash_open_profile = state::read_asset_oracle_profile(
+        &stepped.env.svm.get_account(&stepped.env.market).unwrap().data,
+        0,
+    )
+    .unwrap();
+    assert_eq!(
+        stepped_after_wash_open.assets[0].slot_last, PUSH_AND_SETUP_CRANK_SLOT,
+        "the wash open settled exactly one slot"
+    );
+    assert_eq!(stepped_wash_open_profile.funding_mark_pending_e6, 0, "the pending mark activated at slot 51");
+    assert_eq!(stepped_wash_open_profile.funding_mark_e6, PUSHED_MARK);
+    assert_ne!(stepped_after_wash_open.assets[0].f_long_num, 0, "the straddled slot carried funding");
     for slot in PUSH_AND_SETUP_CRANK_SLOT..=FINAL_SLOT {
         stepped.env.svm.warp_to_slot(slot);
         stepped.env.svm.expire_blockhash();
@@ -8759,8 +8994,8 @@ fn v16_bpf_canonical_accrual_path_matches_regardless_of_call_split_across_pendin
     // accounts/size/price/slot) in both worlds, but this market's real
     // EWMA_MARK externality-floor trade fee and any ADL-scaling term are
     // ADDITIONALLY sensitive to the WASH pair's own open-interest trajectory
-    // (open throughout in the coalesced world vs progressively closed to zero
-    // in the stepped world) -- a confound belonging entirely to the
+    // (never opened in the coalesced world vs opened at slot 51 and stepped
+    // down to zero in the stepped world; INV-045 re-spec) -- a confound belonging entirely to the
     // fee/ADL-scaling subsystem, orthogonal to the canonical accrual carry
     // this unit ports. Reported for visibility, not asserted equal.
     eprintln!(
@@ -16540,7 +16775,7 @@ fn v16_attack_live_insurance_withdraw_rejects_while_stressed_or_hlocked() {
 // the liened-winner case covers the LIVE lien path, not resolved-mode open capital. Non-vacuous: the same
 // withdrawal succeeds on the live empty market first.
 #[test]
-fn v16_attack_resolved_backing_withdraw_requires_full_user_wind_down() {
+fn v16_attack_resolved_backing_withdraw_takes_only_surplus_while_users_open() {
     let mut env = V16CuEnv::new();
     env.top_up_backing_bucket(1, 1_000, 100_000); // domain 1 (asset-0 short) backing, admin-authorized
     let dest = env.token_account(env.admin.pubkey(), 0);
@@ -16586,20 +16821,24 @@ fn v16_attack_resolved_backing_withdraw_requires_full_user_wind_down() {
         ],
         &[&env.admin.insecure_clone()],
     );
-    assert!(
-        r.is_err(),
-        "resolved-mode backing withdrawal must reject while users still hold capital/claims"
-    );
+    // PORT upstream a13094c9 (#451, audit2 U8): with portfolios or capital left, the SIGNED provider
+    // may take the engine's resolved surplus (withdraw_resolved_counterparty_backing_surplus_not_atomic:
+    // Fresh backing no source claim or junior receipt can still need, capped at principal). This
+    // user holds capital only (no position, no claim on the backing), so the 100 atoms are surplus.
+    // The security property this test guards is unchanged: users' senior claims stay covered.
+    r.expect("resolved: signed provider withdraws unneeded backing surplus while user capital is open");
     let g_after = env.market_state().1;
     assert_eq!(
-        g_after.vault, vault_before,
-        "rejected resolved backing withdrawal must leave the vault untouched"
+        g_after.vault,
+        vault_before - 100,
+        "exactly the withdrawn surplus leaves the vault"
     );
     assert_eq!(
         env.token_amount(dest),
-        dest_before,
-        "no backing tokens may leave to the authority before users are wound down"
+        dest_before + 100,
+        "the provider receives exactly the surplus"
     );
+    assert_eq!(g_after.c_tot, g.c_tot, "user capital untouched");
     assert!(
         g_after.vault >= g_after.c_tot + g_after.insurance,
         "senior conservation intact"
@@ -26931,7 +27170,8 @@ mod p3_vault_lp_skew {
             .unwrap();
         let (vault_lp_state, _) = state::derive_vault_lp_state(&program_id, &market);
         // Tag 94 auto-pins the canonical matcher (tail [8] program, [9] ctx, [10] delegate).
-        let pin_ctx = Pubkey::new_unique();
+        let pin_ctx_kp = Keypair::new();
+        let pin_ctx = pin_ctx_kp.pubkey();
         env.svm
             .set_account(
                 pin_ctx,
@@ -26960,10 +27200,10 @@ mod p3_vault_lp_skew {
                 AccountMeta::new_readonly(own_ledger, false),
                 AccountMeta::new_readonly(sibling_ledger, false),
                 AccountMeta::new_readonly(matcher_program, false),
-                AccountMeta::new(pin_ctx, false),
+                AccountMeta::new(pin_ctx, true),
                 AccountMeta::new_readonly(pin_delegate, false),
             ],
-            &[&admin, &lp_kp],
+            &[&admin, &lp_kp, &pin_ctx_kp],
         )
         .expect("init vault lp (+ auto-pin)");
         // Harness-only state write (no instruction creates a ProgramData account): the mocked
@@ -27008,7 +27248,8 @@ mod p3_vault_lp_skew {
             &[&admin],
         )
         .expect("approve matcher (tag 99)");
-        let ctx = Pubkey::new_unique();
+        let ctx_kp = Keypair::new();
+        let ctx = ctx_kp.pubkey();
         let delegate =
             matcher_delegate_key(&program_id, &market, &lp, &registry, &matcher_program, &ctx);
         env.svm
@@ -27050,10 +27291,10 @@ mod p3_vault_lp_skew {
                 AccountMeta::new_readonly(vault_lp_state, false),
                 AccountMeta::new(lp, false),
                 AccountMeta::new_readonly(matcher_program, false),
-                AccountMeta::new(ctx, false),
+                AccountMeta::new(ctx, true),
                 AccountMeta::new_readonly(delegate, false),
             ],
-            &[&admin],
+            &[&admin, &ctx_kp],
         )
         .expect("vault lp set matcher");
         let junior_src = env.token_account(admin.pubkey(), junior);
@@ -27593,12 +27834,12 @@ fn issue_668_init_portfolio_refuses_a_non_rent_exempt_account() {
 }
 
 #[test]
-fn v22_market_realloc_ceiling_is_absolute_on_a_system_created_account() {
+fn v22_market_realloc_appends_past_10k_on_a_system_created_account() {
     // A market created by a REAL system `createAccount` at capacity 1. ActivateAsset appends by
     // `realloc`: indexes 1 and 2 (new lengths 6,656 / 9,285 B in the -rem layout) succeed; index 3
-    // needs 11,914 B, an INCREASE of only ~2.6 kB over the real prior length -- far inside
-    // MAX_PERMITTED_DATA_INCREASE if the runtime's incremental rule applied -- yet it is refused,
-    // because the program's `realloc` measures against `original_data_len == 0`.
+    // needs 11,914 B, an INCREASE of only ~2.6 kB over the real prior length, inside
+    // MAX_PERMITTED_DATA_INCREASE. It was refused before upstream b40bd9a0 because `realloc`
+    // measured against `original_data_len == 0`.
     let mut env = V16CuEnv::new_with_init_params(V16CuMarketParams {
         system_created_market: true,
         ..V16CuMarketParams::default()
@@ -27613,10 +27854,12 @@ fn v22_market_realloc_ceiling_is_absolute_on_a_system_created_account() {
             .unwrap_or_else(|e| panic!("append to capacity {} must work: {e}", i + 1));
     }
     assert_eq!(env.svm.get_account(&env.market).unwrap().data.len(), cap3);
-    let r = env.try_activate_asset_with_authorities(3, 7, 100, admin, admin, admin, admin);
-    let e = r.expect_err("capacity 4 (> 10,240 B) is refused although the real delta is small");
-    assert!(e.contains("InvalidRealloc"), "expected InvalidRealloc, got {e}");
-    assert_eq!(env.svm.get_account(&env.market).unwrap().data.len(), cap3, "no partial growth");
+    // PORT upstream b40bd9a0 (#436, audit2 U5): with anchor-lang-v2/account-resize the entrypoint
+    // records the original data length, so the runtime's incremental rule applies and the append to
+    // capacity 4 (past 10,240 B total) succeeds. Before the port this was refused InvalidRealloc.
+    env.try_activate_asset_with_authorities(3, 7, 100, admin, admin, admin, admin)
+        .unwrap_or_else(|e| panic!("append to capacity 4 (> 10,240 B) must work after the port: {e}"));
+    assert_eq!(env.svm.get_account(&env.market).unwrap().data.len(), cap4, "grown to capacity 4");
 }
 
 
@@ -32769,22 +33012,48 @@ fn v16_bpf_hybrid_split_catchup_omitted_refresh_rejects_partial_price() {
     )
     .expect("open victim long vs maker short at the opening mark");
 
-    // Idle past the bounded-catch-up horizon, then commit the full downward target via a fresh
-    // authenticated Pyth report.
-    let attack_slot = 2 + ROW461_IDLE_GAP_SLOTS;
-    set_test_clock(&mut env, attack_slot, 101 + ROW461_IDLE_GAP_SLOTS as i64);
+    // INV-045 re-spec: a crank on an exposed asset more than one window behind holds a CHANGED
+    // target back, so a fresh report can no longer commit the downward target in the same crank
+    // as a long catch-up. Commit it first while the asset is within one window (slot 3, lag 1):
+    // the crank stages the full downward target and moves the price one bounded step.
+    let keeper_owner = Keypair::new();
+    let keeper = env.create_portfolio(&keeper_owner);
+    set_test_clock(&mut env, 3, 102);
+    let committed_early = env.set_pyth_price(&feed, ROW461_COMMITTED_TARGET_E6 as i64, -6, 102);
+    env.crank_with_oracle_tail(
+        keeper,
+        ProgInstruction::PermissionlessCrank {
+            now_slot: 3,
+            observations: vec![CrankObservationHint {
+                asset_index: 0,
+                oracle_accounts: 1,
+            }],
+        },
+        std::slice::from_ref(&committed_early),
+    );
+    {
+        let (_, group) = env.market_state();
+        assert_eq!(
+            group.assets[0].raw_oracle_target_price, ROW461_COMMITTED_TARGET_E6,
+            "a crank within one window must stage the downward target"
+        );
+        assert_eq!(group.assets[0].slot_last, 3, "the within-window crank reaches the clock");
+    }
+
+    // Idle past the bounded-catch-up horizon, then a fresh authenticated Pyth report of the SAME
+    // downward target (unchanged against the staged one, so INV-045 does not hold it back).
+    let attack_slot = 3 + ROW461_IDLE_GAP_SLOTS;
+    set_test_clock(&mut env, attack_slot, 102 + ROW461_IDLE_GAP_SLOTS as i64);
     let committed = env.set_pyth_price(
         &feed,
         ROW461_COMMITTED_TARGET_E6 as i64,
         -6,
-        101 + ROW461_IDLE_GAP_SLOTS as i64,
+        102 + ROW461_IDLE_GAP_SLOTS as i64,
     );
 
     // One hinted crank: it performs only the bounded catch-up and returns early, but it has already
     // set last_good_oracle_slot = now and overwritten mark_ewma_e6 with the partial effective
     // price, while raw_oracle_target_price carries the full committed target.
-    let keeper_owner = Keypair::new();
-    let keeper = env.create_portfolio(&keeper_owner);
     env.crank_with_oracle_tail(
         keeper,
         ProgInstruction::PermissionlessCrank {
@@ -33084,12 +33353,26 @@ fn v16_bpf_risk_seat_short_mirror_catchup_omitted_rejects_then_converges() {
         -(POS_SCALE as i128), ROW461_PRICE_E6, 0)
         .expect("open victim SHORT vs maker long");
     let up_target: u64 = 1_150_000;
-    let attack_slot = 2 + ROW461_IDLE_GAP_SLOTS;
-    let ts = 101 + ROW461_IDLE_GAP_SLOTS as i64;
-    set_test_clock(&mut env, attack_slot, ts);
-    let committed = env.set_pyth_price(&feed, up_target as i64, -6, ts);
+    // INV-045 re-spec: a changed target is held back on an exposed asset more than one window
+    // behind. Stage the upward target while within one window (slot 3, lag 1), then idle and
+    // re-report the same (unchanged, so not held) target at the attack slot.
     let keeper_owner = Keypair::new();
     let keeper = env.create_portfolio(&keeper_owner);
+    set_test_clock(&mut env, 3, 102);
+    let committed_early = env.set_pyth_price(&feed, up_target as i64, -6, 102);
+    env.crank_with_oracle_tail(keeper, ProgInstruction::PermissionlessCrank {
+        now_slot: 3,
+        observations: vec![CrankObservationHint { asset_index: 0, oracle_accounts: 1 }],
+    }, std::slice::from_ref(&committed_early));
+    {
+        let (_, g0) = env.market_state();
+        assert_eq!(g0.assets[0].raw_oracle_target_price, up_target, "within-window crank stages the target");
+        assert_eq!(g0.assets[0].slot_last, 3, "the within-window crank reaches the clock");
+    }
+    let attack_slot = 3 + ROW461_IDLE_GAP_SLOTS;
+    let ts = 102 + ROW461_IDLE_GAP_SLOTS as i64;
+    set_test_clock(&mut env, attack_slot, ts);
+    let committed = env.set_pyth_price(&feed, up_target as i64, -6, ts);
     env.crank_with_oracle_tail(keeper, ProgInstruction::PermissionlessCrank {
         now_slot: attack_slot,
         observations: vec![CrankObservationHint { asset_index: 0, oracle_accounts: 1 }],

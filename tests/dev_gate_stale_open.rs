@@ -2106,6 +2106,32 @@ fn r4_hybrid_old_but_newer_900s_publish_does_not_rearm_opens() {
 fn r4_hybrid_old_but_newer_59s_publish_expires_by_its_own_age() {
     let (mut env, ta, a, _tb, b, lp) = shaped_hybrid_mss(CREATOR_MAX_STALENESS_SECS);
     env.set_matcher_mark_age(&lp, 0);
+    // INV-045 re-spec: after the stall the asset is ~1,000 windows behind, so a crank of a
+    // CHANGED target is held back and only the last catch-up window (1 bps at this cap) moves
+    // toward it; the open then sees a mark that lags its target and is refused for that lag
+    // (21), not for the publish age. Isolate the age bound: the keeper first walks the staged
+    // target and the mark to the cherry-picked price (fresh publishes, one slot each, so every
+    // crank is within one window), and only then stalls. The 59 s old publish below carries the
+    // same price, so it is not held back and the catch-up leaves no mark lag.
+    let cherry = PRICE - PRICE / 100;
+    let mut walk = 0;
+    loop {
+        let data = env.svm.get_account(&env.market).unwrap().data;
+        let (_, group) = state::read_market(&data).unwrap();
+        let asset = &group.assets[0];
+        if asset.raw_oracle_target_price == cherry && asset.effective_price == cherry {
+            break;
+        }
+        walk += 1;
+        assert!(walk < 2_000, "keeper walk to the cherry-picked price did not finish");
+        let s = env.slot() + 1;
+        env.warp(s);
+        env.publish_and_crank(cherry);
+    }
+    for p in [a, b, lp.account] {
+        // 22 (nothing to do) is fine, as in `crank_legs_and_catch_up`.
+        let _ = env.crank_hybrid_portfolio(p, None);
+    }
     env.keeper_stalls();
     let now = env.slot();
     let published = env.unix_ts() - 59;
@@ -2123,6 +2149,71 @@ fn r4_hybrid_old_but_newer_59s_publish_expires_by_its_own_age() {
     let r = env.trade_cpi(&ta, a, &lp, Q);
     assert_stale_open_refused(&r, "publish age 209 s (150 slots after the crank): open");
     env.trade_cpi(&ta, a, &lp, -Q).expect("publish age 209 s: a reduce fills");
+}
+
+/// INV-045 sibling of the test above (prog#848, council inv045-pr848-r1 finding 5): the rc23
+/// scenario WITHOUT the pre-walk. Alice is long; the keeper stalls 1,000 slots; someone cranks a
+/// genuine but 59 s old (never observed) publish at a cherry-picked price 1% lower, a CHANGED
+/// target. The catch-up holds that target back for every window but the last (INV-045), so after
+/// it the mark still lags the staged target. Alice's open at publish age 59 s is then refused for
+/// that lag (21 EngineLockActive, engine `trade_preflight_risk_gate`: risk-increasing with
+/// target/effective lag), and writes nothing; at 61 s and 209 s the open is refused 140 (age); a
+/// reduce that shrinks both legs fills. Nobody opens on the cherry-picked, lagging price.
+#[test]
+fn r4_hybrid_old_but_newer_59s_changed_publish_after_stall_cannot_open() {
+    let (mut env, ta, a, tb, b, lp) = shaped_hybrid_mss(CREATOR_MAX_STALENESS_SECS);
+    env.set_matcher_mark_age(&lp, 0);
+    env.keeper_stalls();
+    let now = env.slot();
+    let published = env.unix_ts() - 59;
+    let cherry = PRICE - PRICE / 100;
+    let before_stall_asset = {
+        let data = env.svm.get_account(&env.market).unwrap().data;
+        state::read_market(&data).unwrap().1.assets[0]
+    };
+    assert_eq!(before_stall_asset.raw_oracle_target_price, PRICE, "the target before the stall");
+    let old = env.set_pyth(cherry, published);
+    env.crank_legs_and_catch_up(&[old], &[a, b, lp.account])
+        .expect("crank of a 59 s old but newer publish");
+    assert_eq!(env.last_good_oracle_slot(), now, "the read advanced");
+    let asset = {
+        let data = env.svm.get_account(&env.market).unwrap().data;
+        state::read_market(&data).unwrap().1.assets[0]
+    };
+    println!(
+        "after catch-up: slot_last={} effective_price={} raw_target={} now={now}",
+        asset.slot_last, asset.effective_price, asset.raw_oracle_target_price
+    );
+    assert_eq!(asset.slot_last, now, "the catch-up reached the clock");
+    assert_eq!(asset.raw_oracle_target_price, cherry, "the last window staged the changed target");
+    assert!(
+        asset.effective_price > cherry && asset.effective_price < PRICE,
+        "INV-045: only the last window moved the mark toward the held target, so it still lags"
+    );
+    let keys = [env.market, a, lp.account, lp.ctx];
+    let snap = env.snapshot(&keys);
+    let r = env.trade_cpi(&ta, a, &lp, Q);
+    println!("publish age 59 s, lagging mark: open: {r:?}");
+    assert!(
+        r.as_ref().is_err_and(|e| e.contains("InstructionError(2, Custom(21))")),
+        "publish age 59 s after a stall, changed price: the open must be refused for mark lag \
+         (21 EngineLockActive), got {r:?}"
+    );
+    assert_eq!(env.snapshot(&keys), snap, "the refused open writes nothing");
+    env.warp(now + 2);
+    assert_eq!(env.unix_ts() - published, 61);
+    let r = env.trade_cpi(&ta, a, &lp, Q);
+    assert_stale_open_refused(&r, "lagging mark, publish age 61 s: open");
+    env.warp(now + 150);
+    assert_eq!(env.unix_ts() - published, 209);
+    let r = env.trade_cpi(&ta, a, &lp, Q);
+    assert_stale_open_refused(&r, "lagging mark, publish age 209 s: open");
+    // Exit: B (short 10) buys back; the LP (long 5) sells, so both legs reduce and the lag gate
+    // (risk-increasing only) does not apply. (A's own -Q would grow the LP's long, which the
+    // lag gate refuses 21 until a crank closes the lag; not asserted here.)
+    let b_before = env.pos(b);
+    env.trade_cpi(&tb, b, &lp, Q).expect("lagging mark, publish age 209 s: a reduce fills");
+    assert_eq!(env.pos(b), b_before + Q);
 }
 
 /// A creator's `max_staleness_secs` = 86,400 does NOT loosen the 60 s open bound (kills council

@@ -226,6 +226,7 @@ impl P3 {
 
     fn request_redeem(&mut self, who: &Keypair, ata: Pubkey, shares: u128) -> Result<u64, String> {
         let red = state::derive_lp_redemption(&self.env.program_id, &self.registry, &who.pubkey()).0;
+        let __x76 = exit_cap_accts::extra(&self.env.svm, &self.env.program_id, &self.registry);
         let metas = vec![
             AccountMeta::new(who.pubkey(), true),
             AccountMeta::new(self.registry, false),
@@ -235,7 +236,7 @@ impl P3 {
             AccountMeta::new(red, false),
             AccountMeta::new_readonly(spl_token::ID, false),
             AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
-        ];
+        ].into_iter().chain(__x76).collect::<Vec<_>>();
         let r = self.send(ProgInstruction::RequestRedeemLpSharesV22 { shares, min_payout_atoms: 1, keeper_ok: 0 }, metas, &[who]);
         if r.is_ok() { bound_cooldown_note(&self.env.svm); }
         r
@@ -289,10 +290,11 @@ impl P3 {
             AccountMeta::new(self.ledger1, false),
         ];
         let mut metas = metas;
+        let ctx_kp = Keypair::new();
         if !std::env::var("P3_LEGACY_BIND").map_or(false, |v| v == "1") {
             // 07a1d0eb auto-pin tail: [8] canonical matcher, [9] ctx (w, zeroed, matcher-owned),
             // [10] delegate ["matcher", market, lp, registry, matcher, ctx].
-            let ctx = Pubkey::new_unique();
+            let ctx = ctx_kp.pubkey();
             self.env.svm.set_account(ctx, Account { lamports: 1_000_000_000, data: vec![0; 320], owner: self.matcher, executable: false, rent_epoch: 0 }).unwrap();
             let delegate = Pubkey::find_program_address(
                 &[b"matcher", self.env.market.as_ref(), self.lp.as_ref(), self.registry.as_ref(), self.matcher.as_ref(), ctx.as_ref()],
@@ -303,10 +305,12 @@ impl P3 {
             self.ctx = ctx;
             self.delegate = delegate;
             metas.push(AccountMeta::new_readonly(self.matcher, false));
-            metas.push(AccountMeta::new(ctx, false));
+            metas.push(AccountMeta::new(ctx, true));
             metas.push(AccountMeta::new_readonly(delegate, false));
         }
-        self.send_raw(raw(94, &floor_bps.to_le_bytes()), metas, &[signer, &lp_kp])
+        let all_signers = [signer, &lp_kp, &ctx_kp];
+        let n_signers = if std::env::var("P3_LEGACY_BIND").map_or(false, |v| v == "1") { 2 } else { 3 };
+        self.send_raw(raw(94, &floor_bps.to_le_bytes()), metas, &all_signers[..n_signers])
     }
 
     /// 99 SetVaultLpRisk.
@@ -325,7 +329,8 @@ impl P3 {
 
     /// 95 VaultLpSetMatcher (passive kind 0, finite caps).
     fn set_matcher(&mut self, signer: &Keypair) -> Result<u64, String> {
-        let ctx = Pubkey::new_unique();
+        let ctx_kp = Keypair::new();
+        let ctx = ctx_kp.pubkey();
         self.env.svm.set_account(ctx, Account { lamports: 1_000_000_000, data: vec![0; 320], owner: self.matcher, executable: false, rent_epoch: 0 }).unwrap();
         let delegate = Pubkey::find_program_address(
             &[b"matcher", self.env.market.as_ref(), self.lp.as_ref(), self.registry.as_ref(), self.matcher.as_ref(), ctx.as_ref()],
@@ -359,10 +364,10 @@ impl P3 {
             AccountMeta::new_readonly(self.state_pda, false),
             AccountMeta::new(self.lp, false),
             AccountMeta::new_readonly(self.matcher, false),
-            AccountMeta::new(ctx, false),
+            AccountMeta::new(ctx, true),
             AccountMeta::new_readonly(delegate, false),
         ];
-        self.send_raw(raw(95, &b), metas, &[signer])
+        self.send_raw(raw(95, &b), metas, &[signer, &ctx_kp])
     }
 
     /// 96 DepositJuniorTranche.
@@ -1439,6 +1444,11 @@ fn conserved(w: &P3, tag: &str) {
 /// the trader cranked (the vault LP is NOT refreshed during the move). Returns before any close.
 fn underwater_world(d0: u64, d1: u64, junior: u64, pushes: usize) -> (P3, Vec<(Keypair, Pubkey)>, (Keypair, Pubkey)) {
     let mut w = P3::new();
+    // INV-045: the push helpers crank an exposed, lagging asset to within the window first. Do
+    // that through a flat bystander portfolio, so the scenario's own accounts (the trader, the
+    // vault LP) are not dispatched by those catch-up cranks.
+    let bystander = Keypair::new();
+    w.env.crank_via = Some(w.env.create_portfolio(&bystander));
     w.create_vault();
     let s0 = Keypair::new();
     let s1 = Keypair::new();
@@ -1456,6 +1466,9 @@ fn underwater_world(d0: u64, d1: u64, junior: u64, pushes: usize) -> (P3, Vec<(K
         let m = MARK.with(|c| c.get()) * 124 / 100;
         MARK.with(|c| c.set(m));
         w.push(m);
+        // INV-045: apply the new target within the window (through the bystander), so the same-mark
+        // re-pushes in `catch_up` are unchanged-vs-target and the trader is not dispatched.
+        w.env.crank_bystander(0);
         w.catch_up(&[tp], 30);
     }
     (w, vec![(s0, a0), (s1, a1)], (t, tp))
@@ -1888,6 +1901,7 @@ fn g9_restore_repays_backstop_first() {
         let m = MARK.with(|c| c.get()) * 80 / 100;
         MARK.with(|c| c.set(m.max(PRICE / 4)));
         w.push(m.max(PRICE / 4));
+        w.env.crank_bystander(0); // INV-045: apply the new target within the window (bystander, no dispatch of the scenario's accounts)
         let lp = w.lp;
         w.catch_up(&[tp, lp], 30);
     }
@@ -2290,6 +2304,7 @@ fn xprog_insurance_loss_spreads_pro_rata_over_stakers_and_classes() {
         let m = MARK.with(|c| c.get()) * 124 / 100;
         MARK.with(|c| c.set(m));
         w.push(m);
+        w.env.crank_bystander(0); // INV-045: apply the new target within the window (bystander, no dispatch of the scenario's accounts)
         w.catch_up(&[tp_xp2], 30);
     }
     let (l0, d0, sup0) = pool_view(&w, &p);
@@ -2387,6 +2402,7 @@ fn g9_resolved_settle_repays_backstop_first() {
         let m = MARK.with(|c| c.get()) * 80 / 100;
         MARK.with(|c| c.set(m.max(PRICE / 4)));
         w.push(m.max(PRICE / 4));
+        w.env.crank_bystander(0); // INV-045: apply the new target within the window (bystander, no dispatch of the scenario's accounts)
         let lp = w.lp;
         w.catch_up(&[tp, lp], 30);
     }
@@ -2603,6 +2619,7 @@ fn sec_d7_junior_only_vault_never_g9() {
         let m = MARK.with(|c| c.get()) * 124 / 100;
         MARK.with(|c| c.set(m));
         w.push(m);
+        w.env.crank_bystander(0); // INV-045: apply the new target within the window (bystander, no dispatch of the scenario's accounts)
         w.catch_up(&[tp], 30);
     }
     seed_units(&mut w, 20_000_000);
@@ -2717,6 +2734,7 @@ fn w4_restore_from_positioned_lp() {
         let m = MARK.with(|c| c.get()) * 80 / 100;
         MARK.with(|c| c.set(m.max(PRICE / 4)));
         w.push(m.max(PRICE / 4));
+        w.env.crank_bystander(0); // INV-045: apply the new target within the window (bystander, no dispatch of the scenario's accounts)
         let lp = w.lp;
         w.catch_up(&[tp, lp], 30);
     }
@@ -3167,10 +3185,14 @@ fn sec2_g9_dust_seniors_epochs() {
         assert!(b <= drawn(&w), "R-1 (2): outstanding {b} <= senior drawn {}", drawn(&w));
         assert!(b <= 150_000, "dust seniors unlock only dust: {b}");
         g9_wait(&mut w, &[tp], G9_EPOCH_SLOTS);
+        // INV-045: a push may reach back at most one window; the idle epoch is 216,000 slots with a
+        // 1-slot window, so fixture the asset's accrual clock to the Clock slot (constant price).
+        w.env.poke_asset_accrued_to_clock(0);
         for _ in 0..4 {
             let m = MARK.with(|c| c.get()) * 124 / 100;
             MARK.with(|c| c.set(m));
             w.push(m);
+            w.env.crank_bystander(0); // INV-045: apply the new target within the window (bystander, no dispatch of the scenario's accounts)
             let lp = w.lp;
             w.catch_up(&[tp, lp], 30);
         }
@@ -3220,6 +3242,7 @@ fn r6_restore_leaves_im_buffer() {
         let m = MARK.with(|c| c.get()) * 80 / 100;
         MARK.with(|c| c.set(m.max(PRICE / 4)));
         w.push(m.max(PRICE / 4));
+        w.env.crank_bystander(0); // INV-045: apply the new target within the window (bystander, no dispatch of the scenario's accounts)
         let lp = w.lp;
         w.catch_up(&[tp, lp], 30);
     }
@@ -4361,3 +4384,5 @@ fn gh_654_bad_debt_recredit_is_shared_pro_rata_in_either_order() {
     assert_eq!(seen[0], seen[1], "same payout and creator share in either order");
 }
 
+
+mod exit_cap_accts;

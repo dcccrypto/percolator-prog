@@ -163,6 +163,9 @@ struct Params {
     cooldown: u64,
     /// Liquidation fee (bps of the closed notional). 0 (default) => no fee; nonzero => cap 10^6 atoms.
     liq_fee_bps: u64,
+    /// sync-lean-f55ecf6: asset 0 on a HYBRID (external Pyth feed) oracle profile instead of
+    /// AuthMark. Default false: every other test keeps the AuthMark world byte for byte.
+    hybrid: bool,
 }
 
 impl Default for Params {
@@ -179,6 +182,7 @@ impl Default for Params {
             price: PRICE,
             cooldown: percolator_prog::constants::MIN_BOUND_VAULT_REDEMPTION_COOLDOWN_SLOTS,
             liq_fee_bps: 0,
+            hybrid: false,
         }
     }
 }
@@ -211,6 +215,13 @@ struct Env {
     /// (a refusal, then recall / harvest, then the same 77 again) must not warp a second cooldown:
     /// that would land past the bound execute window. Reset by `earn_request`.
     exec_warped: bool,
+    /// `Params::hybrid`: the Pyth PriceUpdateV2 account the crank passes as its oracle tail
+    /// (None on the AuthMark default, whose crank passes no oracle account).
+    pyth: Option<Pubkey>,
+    /// `Params::hybrid`: the feed id, the clock / publish time of the last feed write, the price.
+    pyth_feed: [u8; 32],
+    pyth_ts: i64,
+    pyth_price: u64,
 }
 
 #[allow(dead_code)]
@@ -318,6 +329,10 @@ impl Env {
             price: p.price,
             cooldown: p.cooldown,
             exec_warped: false,
+            pyth: None,
+            pyth_feed: [0x5f; 32],
+            pyth_ts: 1_000,
+            pyth_price: p.price,
         };
         env.svm.warp_to_slot(1);
         let admin = env.admin.insecure_clone();
@@ -364,6 +379,9 @@ impl Env {
             &[&admin, &market_kp],
         )
         .expect("init market");
+        if p.hybrid {
+            env.configure_hybrid(p.price);
+        } else {
         let seq = env.oracle_seq() + 1;
         env.send(
             ProgInstruction::ConfigureAuthMark {
@@ -380,6 +398,7 @@ impl Env {
             &[&admin],
         )
         .expect("configure auth mark");
+        }
         env.send(
             ProgInstruction::CreateLpVault {
                 fee_share_bps: 5_000,
@@ -602,7 +621,7 @@ impl Env {
         // #684: the LP portfolio signs tag 94 (D26).
         let lp_kp = self.new_program_account_kp(self.plen);
         let lp = lp_kp.pubkey();
-        let (accts, ctx, delegate) = self.init_vault_lp_accounts(signer, lp, matcher_prog, extra);
+        let (accts, ctx, delegate, ctx_kp) = self.init_vault_lp_accounts(signer, lp, matcher_prog, extra);
         self.svm.expire_blockhash();
         let ix = match (l_launch_x100, tiers) {
             (None, _) => ProgInstruction::InitVaultLp {
@@ -618,7 +637,7 @@ impl Env {
                 tiers,
             },
         };
-        self.send(ix, accts, &[signer, &lp_kp])
+        self.send(ix, accts, &[signer, &lp_kp, &ctx_kp])
         .map(|_| Lp {
             portfolio: lp,
             owner_key: self.registry,
@@ -635,8 +654,9 @@ impl Env {
         lp: Pubkey,
         matcher_prog: Pubkey,
         extra: &[AccountMeta],
-    ) -> (Vec<AccountMeta>, Pubkey, Pubkey) {
-        let ctx = Pubkey::new_unique();
+    ) -> (Vec<AccountMeta>, Pubkey, Pubkey, Keypair) {
+        let ctx_kp = Keypair::new();
+        let ctx = ctx_kp.pubkey();
         self.svm
             .set_account(
                 ctx,
@@ -671,11 +691,11 @@ impl Env {
             AccountMeta::new_readonly(self.ledger, false),
             AccountMeta::new_readonly(self.sibling, false),
             AccountMeta::new_readonly(matcher_prog, false),
-            AccountMeta::new(ctx, false),
+            AccountMeta::new(ctx, true),
             AccountMeta::new_readonly(delegate, false),
         ];
         accts.extend_from_slice(extra);
-        (accts, ctx, delegate)
+        (accts, ctx, delegate, ctx_kp)
     }
 
     /// Client path for the LP portfolio: a REAL top-level system `createAccount` of exactly
@@ -690,7 +710,7 @@ impl Env {
         let lp_kp = Keypair::new();
         let lp = lp_kp.pubkey();
         let matcher = self.matcher;
-        let (accts, _, _) = self.init_vault_lp_accounts(signer, lp, matcher, &[]);
+        let (accts, _, _, ctx_kp) = self.init_vault_lp_accounts(signer, lp, matcher, &[]);
         let instructions = vec![
             ComputeBudgetInstruction::request_heap_frame(128 * 1024),
             ComputeBudgetInstruction::set_compute_unit_limit(1_400_000),
@@ -711,7 +731,7 @@ impl Env {
         let tx = Transaction::new_signed_with_payer(
             &instructions,
             Some(&self.payer.pubkey()),
-            &[&self.payer, signer, &lp_kp],
+            &[&self.payer, signer, &lp_kp, &ctx_kp],
             self.svm.latest_blockhash(),
         );
         self.svm
@@ -738,7 +758,8 @@ impl Env {
         lp: Pubkey,
         base_spread_bps: u32,
     ) -> Result<Lp, String> {
-        let ctx = Pubkey::new_unique();
+        let ctx_kp = Keypair::new();
+        let ctx = ctx_kp.pubkey();
         let delegate = Pubkey::find_program_address(
             &[
                 b"matcher",
@@ -812,10 +833,10 @@ impl Env {
                 AccountMeta::new_readonly(self.vault_lp, false),
                 AccountMeta::new(lp, false),
                 AccountMeta::new_readonly(self.matcher, false),
-                AccountMeta::new(ctx, false),
+                AccountMeta::new(ctx, true),
                 AccountMeta::new_readonly(delegate, false),
             ],
-            &[signer],
+            &[signer, &ctx_kp],
         )
         .map(|_| Lp {
             portfolio: lp,
@@ -1035,6 +1056,7 @@ impl Env {
     fn earn_request(&mut self, d: &Depositor, shares: u128) {
         self.exec_warped = false;
         let kp = d.kp.insecure_clone();
+        let __x76 = exit_cap_accts::extra(&self.svm, &self.pid, &self.registry);
         self.send(
             ProgInstruction::RequestRedeemLpSharesV22 { shares, min_payout_atoms: 1, keeper_ok: 0 },
             vec![
@@ -1046,7 +1068,7 @@ impl Env {
                 AccountMeta::new(d.redemption, false),
                 AccountMeta::new_readonly(spl_token::ID, false),
                 AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
-            ],
+            ].into_iter().chain(__x76).collect::<Vec<_>>(),
             &[&kp],
         )
         .expect("request redeem");
@@ -1236,19 +1258,28 @@ impl Env {
 
     fn crank(&mut self, portfolio: Pubkey) -> Result<(), String> {
         let payer_key = self.payer.pubkey();
+        let mut accts = vec![
+            AccountMeta::new(payer_key, true),
+            AccountMeta::new(self.market, false),
+            AccountMeta::new(portfolio, false),
+        ];
+        // Hybrid world only: the crank reads the external feed (the AuthMark default passes none).
+        if let Some(pyth) = self.pyth {
+            accts.push(AccountMeta::new_readonly(pyth, false));
+        }
+        let two = RISK_LEG2.with(|c| c.get());
+        if let Some(k2) = two {
+            accts.push(AccountMeta::new_readonly(k2, false));
+        }
         self.send(
             ProgInstruction::PermissionlessCrank {
                 now_slot: self.slot,
                 observations: vec![CrankObservationHint {
                     asset_index: 0,
-                    oracle_accounts: 0,
+                    oracle_accounts: self.pyth.is_some() as u8 + two.is_some() as u8,
                 }],
             },
-            vec![
-                AccountMeta::new(payer_key, true),
-                AccountMeta::new(self.market, false),
-                AccountMeta::new(portfolio, false),
-            ],
+            accts,
             &[],
         )
     }
@@ -1372,10 +1403,10 @@ fn issue_684_vault_lp_init_requires_the_lp_portfolio_to_sign() {
     let lp_before = env.svm.get_account(&lp).unwrap().data;
 
     // Unsigned [4]: refused with ExpectedSigner (Custom 6), nothing written.
-    let (mut accts, _, _) = env.init_vault_lp_accounts(&admin, lp, matcher, &[]);
+    let (mut accts, _, _, ctx_kp) = env.init_vault_lp_accounts(&admin, lp, matcher, &[]);
     assert!(accts[4].pubkey == lp && accts[4].is_signer && accts[4].is_writable);
     accts[4].is_signer = false;
-    let r = env.send(ProgInstruction::InitVaultLp { junior_floor_bps: 1_000 }, accts, &[&admin]);
+    let r = env.send(ProgInstruction::InitVaultLp { junior_floor_bps: 1_000 }, accts, &[&admin, &ctx_kp]);
     err_has(&r, PercolatorError::ExpectedSigner);
     assert_eq!(env.market_state().1.materialized_portfolio_count, count_before);
     assert_eq!(env.registry_state()._reserved[0], 0, "registry must stay unbound");
@@ -1383,18 +1414,18 @@ fn issue_684_vault_lp_init_requires_the_lp_portfolio_to_sign() {
     assert_eq!(env.svm.get_account(&lp).unwrap().data, lp_before, "LP portfolio untouched");
 
     // The V19 trailer variant shares the handler: refused the same way.
-    let (mut accts, _, _) = env.init_vault_lp_accounts(&admin, lp, matcher, &[]);
+    let (mut accts, _, _, ctx_kp) = env.init_vault_lp_accounts(&admin, lp, matcher, &[]);
     accts[4].is_signer = false;
     let r = env.send(
         ProgInstruction::InitVaultLpV19 { junior_floor_bps: 1_000, l_launch_x100: 500 },
         accts,
-        &[&admin],
+        &[&admin, &ctx_kp],
     );
     err_has(&r, PercolatorError::ExpectedSigner);
 
     // Same account, signed: binds.
-    let (accts, _, _) = env.init_vault_lp_accounts(&admin, lp, matcher, &[]);
-    env.send(ProgInstruction::InitVaultLp { junior_floor_bps: 1_000 }, accts, &[&admin, &lp_kp])
+    let (accts, _, _, ctx_kp) = env.init_vault_lp_accounts(&admin, lp, matcher, &[]);
+    env.send(ProgInstruction::InitVaultLp { junior_floor_bps: 1_000 }, accts, &[&admin, &lp_kp, &ctx_kp])
         .expect("a signed LP portfolio binds");
     assert_eq!(env.market_state().1.materialized_portfolio_count, count_before + 1);
     assert_eq!(env.asset_rec().vault_lp_portfolio, lp.to_bytes());
@@ -7973,4 +8004,1028 @@ fn issue749_settle_resolved_junior_payout_is_primary_mint_unless_the_junior_sign
     let stranger = run(false);
     err_has(&stranger, PercolatorError::InvalidMint);
     run(true).expect("the junior owner, signing, may name the secondary mint");
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════════════
+// sync-lean-f55ecf6 (upstream percolator-lean f55ecf6: a vault deposit needs a live mark, so
+// nobody buys vault shares at a stale NAV). Ours: tag 75 on a BOUND vault with a senior draw
+// outstanding adds the recovery the vault LP's better lag bound would restore
+// (`vault_lp_equity_lag_bounds_ro`), reading the target through
+// `asset_next_crank_raw_target_view`, which on a HYBRID profile returns the COMMITTED target.
+// ═══════════════════════════════════════════════════════════════════════════════════════
+
+/// The custom error code and the program's own log lines of a failed transaction.
+fn f55h_short(e: &str) -> String {
+    let code = e.find("Custom(").map(|i| e[i..].split(')').next().unwrap_or("").to_string() + ")").unwrap_or_default();
+    let logs: Vec<&str> = e.split("\"").filter(|l| l.starts_with("Program log:")).collect();
+    format!("{code} {logs:?}")
+}
+
+/// Pyth receiver `PriceUpdateV2` bytes (same layout as tests/v16_cu.rs `make_pyth_data`).
+fn f55h_pyth_data(feed_id: &[u8; 32], price: i64, expo: i32, conf: u64, publish_time: i64) -> Vec<u8> {
+    let mut data = vec![0u8; 134];
+    data[0..8].copy_from_slice(&[0x22, 0xf1, 0x23, 0x63, 0x9d, 0x7e, 0xf4, 0xcd]);
+    data[40] = 1;
+    data[41..73].copy_from_slice(feed_id);
+    data[73..81].copy_from_slice(&price.to_le_bytes());
+    data[81..89].copy_from_slice(&conf.to_le_bytes());
+    data[89..93].copy_from_slice(&expo.to_le_bytes());
+    data[93..101].copy_from_slice(&publish_time.to_le_bytes());
+    data
+}
+
+impl Env {
+    /// The Pyth feed publishes `price` (e6): a NEW publish time one second later, and the clock's
+    /// unix time moves with it (always fresh; `warp_to_slot` keeps the unix time). Nothing on the
+    /// market changes until a crank reads the account.
+    fn write_feed(&mut self, price: u64) {
+        let key = self.pyth.expect("hybrid world");
+        self.pyth_ts += 1;
+        let mut clock = self.svm.get_sysvar::<solana_sdk::clock::Clock>();
+        clock.unix_timestamp = self.pyth_ts;
+        self.svm.set_sysvar(&clock);
+        self.svm
+            .set_account(
+                key,
+                Account {
+                    lamports: 1_000_000_000,
+                    data: f55h_pyth_data(&self.pyth_feed, price as i64, -6, 1, self.pyth_ts),
+                    owner: percolator_prog::oracle_v16::PYTH_RECEIVER_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                },
+            )
+            .unwrap();
+        self.pyth_price = price;
+        let ts = self.pyth_ts;
+        risk_write_leg2(self, ts);
+    }
+
+    /// ConfigureHybridOracle on asset 0: one Pyth leg at `price`, 60 s staleness, soft-stale
+    /// window far beyond the test so every crank stages the feed's reading.
+    fn configure_hybrid(&mut self, price: u64) {
+        self.pyth = Some(Pubkey::new_unique());
+        if RISK_TWO_LEG.with(|c| c.get()) {
+            RISK_LEG2.with(|c| c.set(Some(Pubkey::new_unique())));
+        }
+        self.write_feed(price);
+        let two = RISK_LEG2.with(|c| c.get());
+        let admin = self.admin.insecure_clone();
+        let market_id =
+            state::read_market_trade_preflight(&self.svm.get_account(&self.market).unwrap().data, 0)
+                .unwrap()
+                .3;
+        let seq = self.oracle_seq() + 1;
+        let (m, pyth, slot, ts, feed) = (self.market, self.pyth.unwrap(), self.slot, self.pyth_ts, self.pyth_feed);
+        self.send(
+            ProgInstruction::ConfigureHybridOracle {
+                market_id,
+                asset_index: 0,
+                now_slot: slot,
+                now_unix_ts: ts,
+                oracle_leg_count: if two.is_some() { 2 } else { 1 },
+                oracle_leg_flags: 0,
+                max_staleness_secs: 60,
+                hybrid_soft_stale_slots: U11_SOFT_STALE.with(|c| c.get()),
+                mark_ewma_halflife_slots: 1,
+                mark_min_fee: 0,
+                invert: 0,
+                unit_scale: 0,
+                conf_filter_bps: 500,
+                oracle_leg_feeds: [feed, if two.is_some() { RISK_LEG2_FEED } else { [0u8; 32] }, [0u8; 32]],
+                observation_sequence: seq,
+            },
+            {
+                let mut v = vec![
+                    AccountMeta::new(admin.pubkey(), true),
+                    AccountMeta::new(m, false),
+                    AccountMeta::new_readonly(pyth, false),
+                ];
+                if let Some(k2) = two { v.push(AccountMeta::new_readonly(k2, false)); }
+                v
+            },
+            &[&admin],
+        )
+        .expect("configure hybrid oracle");
+    }
+
+    /// Every slot the feed publishes `target` (a Hybrid refresh needs a report in its own slot,
+    /// `reject_incomplete_asset_health_observation_view`) and every listed portfolio is cranked
+    /// with it, until the effective price reaches it. Crank errors are returned per step.
+    fn hybrid_move(&mut self, target: u64, crank: &[Pubkey]) -> Vec<String> {
+        let mut errs = vec![];
+        for _ in 0..400 {
+            self.slot += 1;
+            self.svm.warp_to_slot(self.slot);
+            self.write_feed(target);
+            for p in crank {
+                if let Err(e) = self.crank(*p) {
+                    errs.push(format!("slot {} crank {}: {}", self.slot, &p.to_string()[..6], f55h_short(&e)));
+                }
+            }
+            if self.market_state().1.assets[0].effective_price == target {
+                break;
+            }
+        }
+        errs
+    }
+
+    /// Same transaction as `send`, returning the program's log lines on success.
+    fn f55h_send_logs(&mut self, ix: ProgInstruction, accounts: Vec<AccountMeta>, extra: &[&Keypair]) -> Result<Vec<String>, String> {
+        let instructions = vec![
+            ComputeBudgetInstruction::request_heap_frame(128 * 1024),
+            ComputeBudgetInstruction::set_compute_unit_limit(1_400_000),
+            Instruction { program_id: self.pid, accounts, data: ix.encode() },
+        ];
+        let mut signers = vec![&self.payer];
+        signers.extend_from_slice(extra);
+        self.svm.expire_blockhash();
+        let tx = Transaction::new_signed_with_payer(&instructions, Some(&self.payer.pubkey()), &signers, self.svm.latest_blockhash());
+        self.svm
+            .send_transaction(tx)
+            .map(|m| m.logs.into_iter().filter(|l| l.starts_with("Program log:")).collect())
+            .map_err(|e| f55h_short(&format!("{e:?}")))
+    }
+
+    /// `crank` with the feed tail, returning its logs.
+    fn f55h_crank_logs(&mut self, portfolio: Pubkey) -> Result<Vec<String>, String> {
+        let accts = vec![
+            AccountMeta::new(self.payer.pubkey(), true),
+            AccountMeta::new(self.market, false),
+            AccountMeta::new(portfolio, false),
+            AccountMeta::new_readonly(self.pyth.expect("hybrid world"), false),
+        ];
+        let mut accts = accts;
+        let two = RISK_LEG2.with(|c| c.get());
+        if let Some(k2) = two { accts.push(AccountMeta::new_readonly(k2, false)); }
+        let slot = self.slot;
+        self.f55h_send_logs(
+            ProgInstruction::PermissionlessCrank {
+                now_slot: slot,
+                observations: vec![CrankObservationHint { asset_index: 0, oracle_accounts: 1 + two.is_some() as u8 }],
+            },
+            accts,
+            &[],
+        )
+    }
+
+    fn f55h_dump(&self, label: &str, lp: Pubkey) {
+        let (_, g) = self.market_state();
+        let st = self.vlp();
+        let p = self.portfolio(lp);
+        let reg = self.registry_state();
+        eprintln!(
+            "F55H[{label}] slot {} feed {} committed_target {} eff {} | C {} drawn {} outstanding {} backstop {} | shares {} nav {} | lp pos {} cap {} pnl {} | vault {}",
+            self.slot,
+            self.pyth_price,
+            g.assets[0].raw_oracle_target_price,
+            g.assets[0].effective_price,
+            st.senior_claim_atoms,
+            st.senior_drawn_atoms,
+            st.senior_draw_outstanding_atoms,
+            st.backstop_outstanding_atoms,
+            reg.total_lp_shares_outstanding,
+            self.backing_nav(),
+            self.position(lp),
+            p.capital,
+            p.pnl,
+            g.vault,
+        );
+    }
+}
+
+/// First favourable reading, cranked inside the world: exactly one slot's cap (9.5%) below $2.50,
+/// so the LP crank commits AND reaches it (no lag) and the equity-0 short comes back above
+/// maintenance (1,900 x 0.2375 = 451.25 >= MM 10% x 1,900 x 2.2625 = 429.9): the LP is
+/// re-certified, not liquidated.
+const F55H_STEP_PX: u64 = 2_262_500;
+/// The reading the branches race on: within one slot's cap below `F55H_STEP_PX` (step 214,937),
+/// so a crank commits and reaches it with no lag left.
+const F55H_RECOVERY_PX: u64 = 2_050_000;
+
+/// One deterministic hybrid world, the state both branches start from: Earn seniors 10,000 (pot 0),
+/// bound vault LP with junior 2,000, a trader long 1,900 units against it at $1.00, the Pyth feed
+/// moved to $2.50 (LP loss 2,850 > junior 2,000), and the deficit (850) drawn from the seniors and
+/// booked: C cut, `senior_draw_outstanding_atoms` = 850, the LP still short 1,900. Then a first
+/// favourable reading ($2.2625) cranked into the LP, which re-certifies it: every branch starts
+/// from a CURRENT certificate, the effective price equal to the committed target, a draw
+/// outstanding.
+fn f55h_world() -> (Env, Lp, Trader) {
+    // move_bps 950 (1,000 is refused at InitMarket): one favourable slot step of 9.5% brings an
+    // equity-0 short back above 10% maintenance, so a crank re-certifies the LP instead of
+    // liquidating it flat.
+    let (mut env, lp, _d) = p2b_world(Params { hybrid: true, move_bps: 950, funding: U11_FUNDING.with(|c| c.get()), ..Params::default() }, 10_000, 2_000);
+    let t = env.new_trader(5_000 * U);
+    env.trade(&t, &lp, 1_000 * UQ).expect("open 1");
+    env.svm.expire_blockhash();
+    env.trade(&t, &lp, 900 * UQ).expect("open 2");
+    // Only the trader is cranked during the move (the vault LP is not refreshed), so the LP's
+    // first refresh at the top sees the whole deficit (tests/p3_senior_draw.rs shape).
+    let errs = env.hybrid_move(2_500_000, &[t.portfolio]);
+    assert!(errs.is_empty(), "adverse move: {errs:?}");
+    env.slot += 1;
+    env.svm.warp_to_slot(env.slot);
+    env.write_feed(2_500_000);
+    env.crank(t.portfolio).expect("trader crank at the top");
+    // The draw: a setup senior deposit passes the vault LP WRITABLE, so tag 75's
+    // `vault_lp_draw_then_book` refreshes it, draws its deficit from the pots and books it (C cut,
+    // outstanding set). A crank draw would be followed by the engine liquidating the equity-0 LP
+    // flat in the same instruction, leaving no position for a recovery to act on.
+    let s2 = env.new_depositor();
+    let mut accts = env.deposit_accounts(&s2, Some(lp.portfolio));
+    let n = accts.len();
+    accts[n - 1] = AccountMeta::new(lp.portfolio, false);
+    let kp = s2.kp.insecure_clone();
+    let logs = env
+        .f55h_send_logs(ProgInstruction::DepositToLpVault { amount: (100 * U) as u128, domain: DOMAIN }, accts, &[&kp])
+        .expect("setup 75 with the LP writable draws and books");
+    env.paid_in += (100 * U) as u128;
+    eprintln!("F55H setup draw logs: {logs:?}");
+    env.f55h_dump("drawn", lp.portfolio);
+    assert!(env.vlp().senior_draw_outstanding_atoms > 0, "vacuity: a senior draw is outstanding");
+    assert!(env.position(lp.portfolio) < 0, "vacuity: the vault LP still holds its short");
+    env.slot += 1;
+    env.svm.warp_to_slot(env.slot);
+    env.write_feed(F55H_STEP_PX);
+    let logs = env.f55h_crank_logs(lp.portfolio).expect("first favourable reading cranked into the LP");
+    eprintln!("F55H step crank logs: {logs:?}");
+    env.f55h_dump("stepped", lp.portfolio);
+    assert!(env.position(lp.portfolio) < 0, "vacuity: the crank re-certified the LP, did not liquidate it");
+    assert!(env.vlp().senior_draw_outstanding_atoms > 0, "vacuity: the draw is still outstanding");
+    let (_, g) = env.market_state();
+    assert_eq!(
+        (g.assets[0].raw_oracle_target_price, g.assets[0].effective_price),
+        (F55H_STEP_PX, F55H_STEP_PX),
+        "vacuity: no lag before the raced reading"
+    );
+    env.assert_conserved("f55h world");
+    (env, lp, t)
+}
+
+/// The feed publishes `F55H_RECOVERY_PX` at the next slot. A: the LP is cranked with the feed,
+/// then D is deposited (tag 75, LP read-only). B: D is deposited first, then the LP is cranked.
+/// Returns tag 75's result: the shares minted, or the refusal.
+fn f55h_branch(crank_first: bool, amount: u64) -> Result<u128, String> {
+    let tag = if crank_first { "A crank->75" } else { "B 75->crank" };
+    let (mut env, lp, _t) = f55h_world();
+    env.slot += 1;
+    env.svm.warp_to_slot(env.slot);
+    env.write_feed(F55H_RECOVERY_PX);
+    if crank_first {
+        let logs = env.f55h_crank_logs(lp.portfolio).expect("A: the LP crank with the feed");
+        eprintln!("F55H[{tag}] crank logs {logs:?}");
+        let (_, g) = env.market_state();
+        assert_eq!(
+            (g.assets[0].raw_oracle_target_price, g.assets[0].effective_price),
+            (F55H_RECOVERY_PX, F55H_RECOVERY_PX),
+            "A: the crank committed and reached the feed (no lag left)"
+        );
+        assert!(env.position(lp.portfolio) < 0, "A: the crank did not liquidate the LP");
+    } else {
+        let (_, g) = env.market_state();
+        assert_ne!(g.assets[0].raw_oracle_target_price, F55H_RECOVERY_PX, "B: the feed reading is uncommitted");
+    }
+    env.f55h_dump(&format!("{tag} before 75"), lp.portfolio);
+    let total = env.registry_state().total_lp_shares_outstanding;
+    let (c0, o0) = (env.vlp().senior_claim_atoms, env.vlp().senior_draw_outstanding_atoms);
+    let d = env.new_depositor();
+    let accts = env.deposit_accounts(&d, Some(lp.portfolio));
+    let kp = d.kp.insecure_clone();
+    let r = env.f55h_send_logs(ProgInstruction::DepositToLpVault { amount: amount as u128, domain: DOMAIN }, accts, &[&kp]);
+    eprintln!("F55H[{tag}] 75 -> {r:?}");
+    let r = r.map(|_| {
+        env.paid_in += amount as u128;
+        env.lp_shares(&d)
+    });
+    let (c1, o1) = (env.vlp().senior_claim_atoms, env.vlp().senior_draw_outstanding_atoms);
+    let (_, g) = env.market_state();
+    eprintln!(
+        "F55H[{tag}] 75 {:?} for {amount}; total shares before {total}; C {c0} -> {c1}; outstanding {o0} -> {o1}; implied c_eff {}; feed {} committed target {} eff {}",
+        r,
+        r.as_ref().map_or(0, |s| (amount as u128) * total / (*s).max(1)),
+        env.pyth_price,
+        g.assets[0].raw_oracle_target_price,
+        g.assets[0].effective_price,
+    );
+    if !crank_first {
+        let logs = env.f55h_crank_logs(lp.portfolio);
+        eprintln!("F55H[{tag}] crank after -> {logs:?}");
+        let _ = env.crank_fees(true);
+        env.f55h_dump(&format!("{tag} cranked after"), lp.portfolio);
+    }
+    env.assert_conserved(tag);
+    r
+}
+
+/// sync-lean-f55ecf6 (upstream percolator-lean f55ecf6: a vault deposit needs a live mark). On a
+/// HYBRID bound vault with a senior draw outstanding, a favourable Pyth reading restores C
+/// seniors-first once a crank commits it. The shares a tag-75 deposit mints must not depend on
+/// whether the permissionless crank ran first: B (deposit, then crank) may not mint more than A
+/// (crank, then deposit), up to rounding. A refusal of B satisfies it (nothing minted).
+#[test]
+fn sync_lean_f55ecf6_hybrid_entry_ahead_of_uncranked_recovery() {
+    let amount = 1_000 * U;
+    let shares_a = f55h_branch(true, amount).expect("A (crank first) is admitted");
+    let b = f55h_branch(false, amount);
+    eprintln!("F55H SUMMARY shares_A {shares_a} shares_B {b:?}");
+    if let Err(e) = &b {
+        // U11 port: an entry ahead of the crank is refused "crank first" (85), nothing else.
+        err_has(&Err::<(), String>(e.clone()), PercolatorError::VaultLpValuationStale);
+    }
+    if let Ok(shares_b) = b {
+        assert!(
+            shares_b <= shares_a + 2,
+            "a deposit ahead of the crank bought at the pre-recovery C: shares_B {shares_b} > shares_A {shares_a} \
+             (Hybrid: `asset_next_crank_raw_target_view` returns the committed target, so tag 75 does not see \
+             the uncranked feed reading)"
+        );
+    }
+}
+
+/// U11 variant (Fable verifier, 19:33 11 Dec): no prior draw needed. The vault LP is in deficit at
+/// the committed price and the Pyth feed has already moved back favourably, uncranked. A deposit
+/// that passes the LP WRITABLE draws the deficit at the stale committed price and buys at the cut C
+/// in the same instruction. Returns (tag 75 result of that first deposit, the original senior's
+/// value after a later crank and a booking deposit).
+fn u11v_world(crank_first: bool) -> (Result<Vec<String>, String>, u128) {
+    let (mut env, lp, d0) = p2b_world(Params { hybrid: true, move_bps: 950, ..Params::default() }, 10_000, 2_000);
+    let t = env.new_trader(5_000 * U);
+    env.trade(&t, &lp, 1_000 * UQ).expect("open 1");
+    env.svm.expire_blockhash();
+    env.trade(&t, &lp, 900 * UQ).expect("open 2");
+    let errs = env.hybrid_move(2_500_000, &[t.portfolio]);
+    assert!(errs.is_empty(), "adverse move: {errs:?}");
+    env.slot += 1;
+    env.svm.warp_to_slot(env.slot);
+    env.write_feed(2_500_000);
+    env.crank(t.portfolio).expect("trader crank at the top");
+    assert_eq!(env.vlp().senior_draw_outstanding_atoms, 0, "vacuity: no draw before the raced deposit");
+    // the feed moves back favourably; nobody has cranked it
+    env.slot += 1;
+    env.svm.warp_to_slot(env.slot);
+    env.write_feed(F55H_STEP_PX);
+    let dep = |env: &mut Env, d: &Depositor| {
+        let mut accts = env.deposit_accounts(d, Some(lp.portfolio));
+        let n = accts.len();
+        accts[n - 1] = AccountMeta::new(lp.portfolio, false);
+        let kp = d.kp.insecure_clone();
+        let r = env.f55h_send_logs(ProgInstruction::DepositToLpVault { amount: (100 * U) as u128, domain: DOMAIN }, accts, &[&kp]);
+        if r.is_ok() {
+            env.paid_in += (100 * U) as u128;
+        }
+        r
+    };
+    if crank_first {
+        env.f55h_crank_logs(lp.portfolio).expect("LP crank with the feed");
+    }
+    let s2 = env.new_depositor();
+    let first = dep(&mut env, &s2);
+    if !crank_first {
+        env.f55h_crank_logs(lp.portfolio).expect("LP crank after the raced deposit");
+    }
+    let s3 = env.new_depositor();
+    dep(&mut env, &s3).expect("booking deposit after the crank");
+    env.assert_conserved("u11v");
+    let (c, s) = (env.vlp().senior_claim_atoms, env.registry_state().total_lp_shares_outstanding);
+    (first, env.lp_shares(&d0) * c / s)
+}
+
+#[test]
+fn sync_lean_f55ecf6_hybrid_writable_draw_and_deposit_ahead_of_crank_refused() {
+    let (a, senior_a) = u11v_world(true);
+    assert!(a.is_ok(), "crank-first writable deposit is accepted: {a:?}");
+    let (b, senior_b) = u11v_world(false);
+    eprintln!("U11V crank-first senior value {senior_a}; ahead-of-crank result {b:?} senior value {senior_b}");
+    assert!(
+        matches!(&b, Err(e) if e.starts_with("Custom(85)")),
+        "a deposit passing the LP writable ahead of the crank must be refused 85 (it draws at the stale \
+         committed price and buys at the cut C): {b:?}"
+    );
+    assert_eq!(senior_b, senior_a, "the original senior loses nothing to deposit-before-crank ordering");
+}
+
+/// Hybrid soft-stale window used by `configure_hybrid` (default: beyond every test).
+thread_local! { static RISK_TWO_LEG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+thread_local! { static RISK_LEG2: std::cell::Cell<Option<Pubkey>> = const { std::cell::Cell::new(None) }; }
+const RISK_LEG2_FEED: [u8; 32] = [0x6a; 32];
+fn risk_write_leg2(env: &mut Env, publish_time: i64) {
+    if let Some(k2) = RISK_LEG2.with(|c| c.get()) {
+        env.svm.set_account(k2, Account { lamports: 1_000_000_000, data: f55h_pyth_data(&RISK_LEG2_FEED, 1_000_000, -6, 1, publish_time), owner: percolator_prog::oracle_v16::PYTH_RECEIVER_PROGRAM_ID, executable: false, rent_epoch: 0 }).unwrap();
+    }
+}
+thread_local! { static U11_SOFT_STALE: std::cell::Cell<u64> = const { std::cell::Cell::new(1_000_000_000) }; }
+
+fn u11s_profile(env: &Env) -> (u64, u64, u64) {
+    let p = state::read_asset_oracle_profile(&env.svm.get_account(&env.market).unwrap().data, 0).unwrap();
+    (p.last_good_oracle_slot, p.oracle_target_price_e6, p.mark_ewma_e6)
+}
+
+/// Council u11 r1 (attacker/risk): the U11 world with a short soft-stale window (5 slots) that
+/// has MATURED when a favourable feed reading arrives (a reopen after a quiet feed), the asset
+/// 8 slots behind. `cranks` LP cranks with the feed run in the deposit's slot before tag 75 (LP
+/// read-only): 0 = deposit ahead of any crank; 1 = one crank, which reads the feed but is held
+/// back by INV-045 (the asset is more than one window behind); 40 = cranks until the asset has
+/// accrued to now (the reading staged). Returns (tag 75 result as shares, (last_good, staged
+/// raw target, slot_last), now).
+fn u11s_branch(cranks: usize) -> (Result<u128, String>, (u64, u64, u64), u64) {
+    U11_SOFT_STALE.with(|c| c.set(5));
+    let (mut env, lp, _t) = f55h_world();
+    U11_SOFT_STALE.with(|c| c.set(1_000_000_000));
+    env.slot += 8;
+    env.svm.warp_to_slot(env.slot);
+    env.write_feed(F55H_RECOVERY_PX);
+    for i in 0..cranks {
+        env.svm.expire_blockhash();
+        let l = env.f55h_crank_logs(lp.portfolio);
+        assert!(l.is_ok(), "crank {i}: {l:?}");
+        if env.market_state().1.assets[0].slot_last == env.slot {
+            break;
+        }
+    }
+    let (_, g) = env.market_state();
+    let st = (u11s_profile(&env).0, g.assets[0].raw_oracle_target_price, g.assets[0].slot_last);
+    eprintln!("U11S[{cranks}] now {} (last_good, staged target, slot_last) {st:?} outstanding {}",
+        env.slot, env.vlp().senior_draw_outstanding_atoms);
+    let d = env.new_depositor();
+    let accts = env.deposit_accounts(&d, Some(lp.portfolio));
+    let kp = d.kp.insecure_clone();
+    let r = env
+        .f55h_send_logs(ProgInstruction::DepositToLpVault { amount: (1_000 * U) as u128, domain: DOMAIN }, accts, &[&kp])
+        .map(|_| {
+            env.paid_in += (1_000 * U) as u128;
+            env.lp_shares(&d)
+        });
+    eprintln!("U11S[{cranks}] 75 -> {r:?}");
+    if r.is_ok() {
+        env.assert_conserved("u11s");
+    }
+    (r, st, env.slot)
+}
+
+#[test]
+fn sync_lean_f55ecf6_hybrid_soft_stale_matured_entry_ahead_of_crank_refused() {
+    let is85 = |r: &Result<u128, String>| matches!(r, Err(e) if e.starts_with("Custom(85)"));
+    // Ahead of any crank: the profile is matured (no soft-stale exemption any more).
+    let (b, st_b, now_b) = u11s_branch(0);
+    assert!(now_b - st_b.0 > 5, "vacuity: soft-stale matured before the deposit ({st_b:?}, now {now_b})");
+    assert!(is85(&b), "deposit ahead of the crank on a matured Hybrid profile, draw outstanding, must be refused 85: {b:?}");
+    // One crank: it reads the feed (last_good = now) but the INV-045 hold-back keeps the old
+    // target, so the deposit would still buy at the pre-recovery C.
+    let (h, st_h, now_h) = u11s_branch(1);
+    assert_eq!(st_h.0, now_h, "vacuity: the held crank read the feed (last_good = now)");
+    assert_ne!(st_h.1, F55H_RECOVERY_PX, "vacuity: the held crank did not stage the reading");
+    assert!(st_h.2 < now_h, "vacuity: the held crank left the asset behind now");
+    assert!(is85(&h), "deposit after a held-back crank (reading not staged) must be refused 85: {h:?}");
+    // Catch-up cranks in the same slot: the reading is staged, the deposit is accepted and
+    // mints fewer shares than the stale price would have given.
+    let (a, st_a, now_a) = u11s_branch(40);
+    assert_eq!((st_a.0, st_a.1, st_a.2), (now_a, F55H_RECOVERY_PX, now_a), "vacuity: caught up, reading staged");
+    let sa = a.expect("deposit after the catch-up cranks is accepted");
+    assert!(sa < 1_042_060_519, "the caught-up deposit prices the recovery (stale price minted 1,042,060,519): {sa}");
+}
+
+/// Council u11 r1 (risk, low): tag 112 bound RescueDeposit prices from the same better lag bound
+/// (`rescue_readings` -> `vault_lp_equity_lag_bounds_ro`), which on Hybrid reads the committed
+/// target. f55h world (impaired: draw outstanding, C cut), the feed publishes the recovery
+/// reading next slot. `crank_first`: the LP is cranked with the feed before the rescue.
+fn u11r_branch(crank_first: bool) -> Result<u128, String> {
+    let (mut env, lp, _t) = f55h_world();
+    env.slot += 1;
+    env.svm.warp_to_slot(env.slot);
+    env.write_feed(2_200_000); // partial recovery: the vault stays impaired after the crank
+    if crank_first {
+        env.f55h_crank_logs(lp.portfolio).expect("LP crank with the feed");
+    }
+    let r = env.new_depositor();
+    let mut accts = env.deposit_accounts(&r, Some(lp.portfolio));
+    let n = accts.len();
+    accts[n - 1] = AccountMeta::new(lp.portfolio, false);
+    let kp = r.kp.insecure_clone();
+    let amount = 1_000 * U;
+    let res = env
+        .f55h_send_logs(ProgInstruction::RescueDeposit { tranche: 0, amount, min_shares: 0 }, accts, &[&kp])
+        .map(|_| {
+            env.paid_in += amount as u128;
+            env.lp_shares(&r)
+        });
+    eprintln!("U11R[{}] 112 -> {res:?}", if crank_first { "crank->112" } else { "112 ahead" });
+    if res.is_ok() {
+        env.assert_conserved("u11r");
+    }
+    res
+}
+
+#[test]
+fn sync_lean_f55ecf6_hybrid_bound_rescue_ahead_of_crank_refused() {
+    // The rescue books any deficit at the committed price first (`vault_lp_draw_then_book`), so
+    // in this world it is not impaired after the crank (114): no value-gain RED could be built.
+    // This pins the gate: ahead of the crank 85 (crank first), crank-first never 85.
+    let a = u11r_branch(true);
+    assert!(!matches!(&a, Err(e) if e.starts_with("Custom(85)")), "crank-first is not refused by the live-mark gate: {a:?}");
+    let b = u11r_branch(false);
+    assert!(
+        matches!(&b, Err(e) if e.starts_with("Custom(85)")),
+        "a bound rescue ahead of the crank (favourable Hybrid reading not committed) must be refused 85; \
+         crank-first minted {a:?}: {b:?}"
+    );
+}
+
+/// Council u11 r2 ATTACKER break attempt: reach the gate's predicate (last_good == now AND
+/// slot_last == now) WITHOUT staging the feed reading. A held crank (asset > 1 window behind,
+/// INV-045 hold-back) sets last_good = now; then a trade's zero-move accrual
+/// (`stored_mark_target_for_zero_move_accrual_view` -> committed raw target) carries slot_last to
+/// now at the OLD target. mode 0: deposit right after; mode 1: catch-up LP cranks first (honest).
+thread_local! { static U11_FUNDING: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+fn atk_branch(mode: u8) -> (Result<u128, String>, (u64, u64, u64), u64) {
+    let fu = 1_000u64; // funded config (single-slot P3 growth markets need funding > 0)
+    U11_FUNDING.with(|c| c.set(fu));
+    let (mut env, lp, t) = f55h_world();
+    U11_FUNDING.with(|c| c.set(0));
+    eprintln!("ATK[{mode}] funding cap {fu}");
+    env.slot += 8;
+    env.svm.warp_to_slot(env.slot);
+    env.write_feed(F55H_RECOVERY_PX);
+    env.svm.expire_blockhash();
+    let l = env.f55h_crank_logs(lp.portfolio);
+    eprintln!("ATK[{mode}] held crank -> {:?}", l.as_ref().map(|_| "ok"));
+    let (_, g) = env.market_state();
+    eprintln!("ATK[{mode}] after held crank: last_good {} now {} raw target {} eff {} slot_last {}",
+        u11s_profile(&env).0, env.slot, g.assets[0].raw_oracle_target_price, g.assets[0].effective_price, g.assets[0].slot_last);
+    // Held cranks until the asset is exactly one window (1 slot) behind: every one of them is
+    // more than one window behind, so INV-045 holds the reading back.
+    for i in 0..40 {
+        if env.market_state().1.assets[0].slot_last + 1 >= env.slot {
+            break;
+        }
+        env.svm.expire_blockhash();
+        let l = env.f55h_crank_logs(lp.portfolio);
+        assert!(l.is_ok(), "held crank {i}: {l:?}");
+    }
+    let (_, g) = env.market_state();
+    eprintln!("ATK[{mode}] after held cranks: last_good {} now {} raw target {} eff {} slot_last {}",
+        u11s_profile(&env).0, env.slot, g.assets[0].raw_oracle_target_price, g.assets[0].effective_price, g.assets[0].slot_last);
+    env.svm.expire_blockhash();
+    let mut tr = env.trade(&t, &lp, UQ as i128);
+    eprintln!("ATK[{mode}] trade +1 -> {tr:?}");
+    if tr.is_err() {
+        env.svm.expire_blockhash();
+        tr = env.trade(&t, &lp, -(UQ as i128));
+        eprintln!("ATK[{mode}] trade -1 -> {tr:?}");
+    }
+    let (_, g) = env.market_state();
+    eprintln!("ATK[{mode}] after trade: last_good {} now {} raw target {} eff {} slot_last {}",
+        u11s_profile(&env).0, env.slot, g.assets[0].raw_oracle_target_price, g.assets[0].effective_price, g.assets[0].slot_last);
+    if mode == 1 {
+        for i in 0..40 {
+            env.svm.expire_blockhash();
+            let l = env.f55h_crank_logs(lp.portfolio);
+            assert!(l.is_ok(), "catch-up crank {i}: {l:?}");
+            let (_, g) = env.market_state();
+            if g.assets[0].slot_last == env.slot && g.assets[0].raw_oracle_target_price == F55H_RECOVERY_PX {
+                break;
+            }
+        }
+    }
+    let (_, g) = env.market_state();
+    let st = (u11s_profile(&env).0, g.assets[0].raw_oracle_target_price, g.assets[0].slot_last);
+    eprintln!("ATK[{mode}] before 75: now {} (last_good, raw target, slot_last) {st:?} eff {} outstanding {}",
+        env.slot, g.assets[0].effective_price, env.vlp().senior_draw_outstanding_atoms);
+    let d = env.new_depositor();
+    let accts = env.deposit_accounts(&d, Some(lp.portfolio));
+    let kp = d.kp.insecure_clone();
+    let r = env
+        .f55h_send_logs(ProgInstruction::DepositToLpVault { amount: (1_000 * U) as u128, domain: DOMAIN }, accts, &[&kp])
+        .map(|_| {
+            env.paid_in += (1_000 * U) as u128;
+            env.lp_shares(&d)
+        });
+    eprintln!("ATK[{mode}] 75 -> {r:?}");
+    (r, st, env.slot)
+}
+
+/// From the council u11 r2 attacker (seats/attacker-artifacts/atk-test.patch), made fail-first:
+/// held crank(s) set last_good = now, a reducing trade's zero-move accrual carries slot_last to
+/// now at the OLD target; tag 75 must still be refused 85 (the reading was held, never staged).
+/// Honest path (catch-up cranks stage the reading) is accepted.
+#[test]
+fn sync_lean_f55ecf6_hybrid_held_crank_then_trade_accrual_refused() {
+    let (a, st_a, now_a) = atk_branch(0);
+    let (h, st_h, now_h) = atk_branch(1);
+    eprintln!("ATK SUMMARY attack {a:?} st {st_a:?} now {now_a} | honest {h:?} st {st_h:?} now {now_h}");
+    assert!(st_a.0 == now_a && st_a.2 == now_a && st_a.1 != F55H_RECOVERY_PX,
+        "vacuity: the attack reached last_good == slot_last == now with the reading not staged: {st_a:?} now {now_a}");
+    assert!(matches!(&a, Err(e) if e.starts_with("Custom(85)")),
+        "deposit after held cranks + trade-time accrual (reading not staged) must be refused 85: {a:?}");
+    assert_eq!((st_h.1, st_h.2), (F55H_RECOVERY_PX, now_h), "vacuity: honest catch-up staged the reading");
+    // The honest deposit may still be refused by the #570 entry rule (74, senior impaired at the
+    // worse price after the funded trade); it must not be refused by the live-mark gate.
+    assert!(!matches!(&h, Err(e) if e.starts_with("Custom(85)")), "honest crank-first deposit is not refused by the gate: {h:?}");
+}
+
+mod exit_cap_accts;
+/// U12 bound path (variant of upstream percolator-lean 33d34cd story 12, one-share truncation):
+/// a bound Earn entry is priced at par against the senior claim C (`senior_shares_for_deposit`).
+/// C grows with every harvested LP fee leg while the share count only grows with deposits, so a
+/// thinly held bound vault reaches a high price per share. STATE POKE (as `poke_senior_claim`
+/// documents): C is set to 2e9 directly over 2,000 shares, standing for harvested fees; the
+/// junior covers it so the senior is not impaired. On 452e48f7 a 1,900,000-atom entry minted ONE
+/// share (worth ~1e6); expected: refused, nothing minted; an exact two-share entry is admitted.
+#[test]
+fn sync_lean_33d34cd_bound_tag75_one_share_truncation_refused() {
+    let mut env = Env::new(Params::default());
+    let lp = env.bind(1_000);
+    let admin = env.admin.insecure_clone();
+    let d1 = env.new_depositor();
+    env.earn_deposit(&d1, 2_000, Some(lp.portfolio)).expect("genesis");
+    assert_eq!(env.registry_state().total_lp_shares_outstanding, 2_000);
+    env.junior_deposit_as(&admin, lp.portfolio, 4_000_000_000).expect("junior");
+    poke_senior_claim(&mut env, 2_000_000_000);
+    let t = env.registry_state().total_lp_shares_outstanding;
+    let d2 = env.new_depositor();
+    let r = env.earn_deposit(&d2, 1_900_000, Some(lp.portfolio));
+    let minted = env.lp_shares(&d2);
+    println!("bound 1.9-share entry: {r:?} minted={minted}");
+    assert!(r.is_err(), "bound tag 75 accepted 1,900,000 atoms for {minted} share(s) of T={t}");
+    assert_eq!(minted, 0);
+    assert_eq!(env.registry_state().total_lp_shares_outstanding, t);
+    env.earn_deposit(&d2, 2_000_000, Some(lp.portfolio)).expect("exact 2 shares: no loss");
+    assert_eq!(env.lp_shares(&d2), 2);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────────────────────
+// audit2/v22-apply (12 Dec 2026): upstream percolator-lean 9b5196f (#95-C) mid-ramp deposit.
+//
+// Upstream's bug: the mark moves at most `maxMoveBps` per crank, so after a spot move faster than
+// the clamp the mark lags spot for many cranks even though the oracle was cranked in this slot;
+// a vault deposit priced off that lagging mark buys the incumbents' not-yet-marked gain. Their fix
+// requires markPrice == live feed price on deposit.
+//
+// Our analog: an Earn (tag 75) deposit into a BOUND vault while a senior draw is outstanding is the
+// only entry whose price depends on the vault LP's mark-to-market (the recovery to seniors). Here
+// the Pyth feed jumps far past one slot's cap (9.5%), ONE crank stages the reading (the U11 Hybrid
+// gate passes: last_good == now, slot_last == now, nothing held) but the effective price has moved
+// one step only. Branch MID deposits at that point; branch CAUGHT deposits after the effective
+// price has reached the feed. Both then catch up, book, and the newcomer exits in full.
+// Property: the newcomer gets no more shares, and realises no more, in MID than in CAUGHT (up to
+// rounding), and the incumbent senior's realised value is not lower in MID.
+const V22A_RAMP_PX: u64 = 1_400_000;
+/// Adverse top: LP loss 2.0 x 1,900 = 3,800 > junior 2,000, so 1,800 is drawn from the seniors.
+const V22A_TOP_PX: u64 = 3_000_000;
+/// First favourable reading, within one slot cap of the top: re-certifies the LP (equity 541.5 >=
+/// MM 515.85) without liquidating it. One more 9.5% step recovers ~1,032 < 1,800, so after the
+/// staging crank part of the draw is still outstanding and only the catch-up repays it.
+const V22A_STEP_PX: u64 = 2_715_000;
+
+fn v22a_world() -> (Env, Lp, Trader, Depositor) {
+    let (mut env, lp, d0) = p2b_world(Params { hybrid: true, move_bps: 950, ..Params::default() }, 10_000, 2_000);
+    let t = env.new_trader(5_000 * U);
+    env.trade(&t, &lp, 1_000 * UQ).expect("open 1");
+    env.svm.expire_blockhash();
+    env.trade(&t, &lp, 900 * UQ).expect("open 2");
+    let errs = env.hybrid_move(V22A_TOP_PX, &[t.portfolio]);
+    assert!(errs.is_empty(), "adverse move: {errs:?}");
+    env.slot += 1;
+    env.svm.warp_to_slot(env.slot);
+    env.write_feed(V22A_TOP_PX);
+    env.crank(t.portfolio).expect("trader crank at the top");
+    let s2 = env.new_depositor();
+    let mut accts = env.deposit_accounts(&s2, Some(lp.portfolio));
+    let n = accts.len();
+    accts[n - 1] = AccountMeta::new(lp.portfolio, false);
+    let kp = s2.kp.insecure_clone();
+    env.f55h_send_logs(ProgInstruction::DepositToLpVault { amount: (100 * U) as u128, domain: DOMAIN }, accts, &[&kp])
+        .expect("setup 75 with the LP writable draws and books");
+    env.paid_in += (100 * U) as u128;
+    assert!(env.vlp().senior_draw_outstanding_atoms > 0, "vacuity: a senior draw is outstanding");
+    env.slot += 1;
+    env.svm.warp_to_slot(env.slot);
+    env.write_feed(V22A_STEP_PX);
+    env.crank(t.portfolio).expect("trader crank");
+    env.f55h_crank_logs(lp.portfolio).expect("first favourable reading cranked into the LP");
+    assert!(env.position(lp.portfolio) < 0, "vacuity: LP still short");
+    assert!(env.vlp().senior_draw_outstanding_atoms > 0, "vacuity: draw still outstanding");
+    (env, lp, t, d0)
+}
+
+/// Catch the effective price up to the feed: every slot publishes and cranks LP + trader.
+fn v22a_catch_up(env: &mut Env, lp: &Lp, t: &Trader) -> u32 {
+    let mut n = 0;
+    for _ in 0..400 {
+        if env.market_state().1.assets[0].effective_price == V22A_RAMP_PX {
+            break;
+        }
+        env.slot += 1;
+        env.svm.warp_to_slot(env.slot);
+        env.write_feed(V22A_RAMP_PX);
+        env.crank(t.portfolio).expect("catch-up trader crank");
+        env.f55h_crank_logs(lp.portfolio).expect("catch-up LP crank");
+        n += 1;
+    }
+    assert_eq!(env.market_state().1.assets[0].effective_price, V22A_RAMP_PX, "caught up");
+    n
+}
+
+/// Returns (newcomer shares, newcomer realised payout, incumbent senior value after booking,
+/// effective price at the deposit, catch-up cranks).
+fn v22a_branch(mid: bool) -> Result<(u128, u64, u128, u64, u32), String> {
+    let tag = if mid { "MID" } else { "CAUGHT" };
+    let (mut env, lp, t, d0) = v22a_world();
+    env.slot += 1;
+    env.svm.warp_to_slot(env.slot);
+    env.write_feed(V22A_RAMP_PX);
+    env.crank(t.portfolio).expect("trader staging crank");
+    env.f55h_crank_logs(lp.portfolio).expect("staging crank");
+    let (_, g) = env.market_state();
+    assert_eq!(g.assets[0].raw_oracle_target_price, V22A_RAMP_PX, "the reading is staged");
+    assert_ne!(g.assets[0].effective_price, V22A_RAMP_PX, "vacuity: the mark lags the feed after one crank");
+    let mut cranks = 0;
+    if !mid {
+        cranks = v22a_catch_up(&mut env, &lp, &t);
+    }
+    let eff_at_deposit = env.market_state().1.assets[0].effective_price;
+    let outstanding_at_deposit = env.vlp().senior_draw_outstanding_atoms;
+    env.f55h_dump(&format!("v22a {tag} before 75"), lp.portfolio);
+    let carol = env.new_depositor();
+    let amount = 1_000 * U;
+    let accts = env.deposit_accounts(&carol, Some(lp.portfolio));
+    let kp = carol.kp.insecure_clone();
+    let r = env.f55h_send_logs(ProgInstruction::DepositToLpVault { amount: amount as u128, domain: DOMAIN }, accts, &[&kp]);
+    eprintln!("V22A[{tag}] 75 -> {r:?}");
+    if let Err(e) = r {
+        // refused: nothing minted, nothing moved
+        assert_eq!(env.lp_shares(&carol), 0);
+        return Err(e);
+    }
+    env.paid_in += amount as u128;
+    let shares = env.lp_shares(&carol);
+    let c_after_entry = env.vlp().senior_claim_atoms;
+    eprintln!("V22A[{tag}] outstanding before 75 {outstanding_at_deposit}; C after 75 {c_after_entry}");
+    if mid {
+        assert!(outstanding_at_deposit > 0, "vacuity: a draw is outstanding at the MID deposit");
+    }
+    if mid {
+        cranks = v22a_catch_up(&mut env, &lp, &t);
+    }
+    // book: a small deposit with the LP writable runs vault_lp_draw_then_book, then the fee crank.
+    let s3 = env.new_depositor();
+    let mut accts = env.deposit_accounts(&s3, Some(lp.portfolio));
+    let n = accts.len();
+    accts[n - 1] = AccountMeta::new(lp.portfolio, false);
+    let kp3 = s3.kp.insecure_clone();
+    env.f55h_send_logs(ProgInstruction::DepositToLpVault { amount: (10 * U) as u128, domain: DOMAIN }, accts, &[&kp3])
+        .expect("booking deposit");
+    env.paid_in += (10 * U) as u128;
+    let _ = env.crank_fees(true);
+    env.f55h_dump(&format!("v22a {tag} booked"), lp.portfolio);
+    let (c, s) = (env.vlp().senior_claim_atoms, env.registry_state().total_lp_shares_outstanding);
+    let d0_value = env.lp_shares(&d0) * c / s;
+    // full exit of the newcomer: request, let the cooldown elapse with the keeper loop, execute.
+    env.earn_request(&carol, shares);
+    for _ in 0..env.cooldown {
+        env.slot += 1;
+        env.svm.warp_to_slot(env.slot);
+        env.write_feed(V22A_RAMP_PX);
+        env.f55h_crank_logs(lp.portfolio).expect("cooldown LP crank");
+    }
+    let paid = env.earn_execute_nowarp(&carol, Some(lp.portfolio)).expect("77 newcomer full exit");
+    env.assert_conserved(tag);
+    eprintln!(
+        "V22A[{tag}] eff_at_deposit {eff_at_deposit} shares {shares} paid {paid} for {amount}; incumbent value {d0_value}; catch-up cranks {cranks}"
+    );
+    Ok((shares, paid, d0_value, eff_at_deposit, cranks))
+}
+
+#[test]
+fn v22apply_95c_hybrid_mid_ramp_deposit_does_not_dilute_seniors() {
+    let (s_caught, paid_caught, d0_caught, eff_caught, _) = v22a_branch(false).expect("CAUGHT (deposit after catch-up) is admitted");
+    let mid = v22a_branch(true);
+    eprintln!("V22A MID result {mid:?}");
+    let (s_mid, paid_mid, d0_mid, eff_mid, k) = match mid {
+        Err(e) => {
+            // A refusal satisfies the property (nothing minted); only the senior-impaired (74) or
+            // crank-first (85) refusals are expected.
+            assert!(
+                e.contains(&code(PercolatorError::VaultLpSeniorImpaired)) || e.contains(&code(PercolatorError::VaultLpValuationStale)),
+                "unexpected MID refusal {e}"
+            );
+            eprintln!("V22A SUMMARY MID refused ({e}) | CAUGHT shares {s_caught} paid {paid_caught} incumbent {d0_caught} eff {eff_caught}");
+            return;
+        }
+        Ok(v) => v,
+    };
+    eprintln!(
+        "V22A SUMMARY MID shares {s_mid} paid {paid_mid} incumbent {d0_mid} eff {eff_mid} | CAUGHT shares {s_caught} paid {paid_caught} incumbent {d0_caught} eff {eff_caught} | catch-up cranks after MID {k}"
+    );
+    assert!(eff_mid != eff_caught && k >= 2, "vacuity: MID deposited at a lagging mark with >= 2 catch-up cranks left");
+    assert!(
+        s_mid <= s_caught + 2,
+        "mid-ramp deposit bought cheaper senior shares: MID {s_mid} > CAUGHT {s_caught} (#95-C dilution)"
+    );
+    assert!(
+        (paid_mid as u128) <= (paid_caught as u128) + 2,
+        "mid-ramp newcomer realised more: MID {paid_mid} > CAUGHT {paid_caught}"
+    );
+    assert!(d0_mid + 2 >= d0_caught, "incumbent senior lost value: MID {d0_mid} < CAUGHT {d0_caught}");
+}
+
+// ─────────────────────────────────────────────────────────────────────────────────────────────
+// audit2/v22-apply (12 Dec 2026): exit-side twin of #95-C / U11 (audit2/upstream U11-X).
+// Hybrid bound vault, seniors d0 10,000 + Bob 2,000, junior 2,000, the vault LP short 1,900 vs a
+// trader at $1. Bob's request has matured. The Pyth feed publishes an adverse $2.50 (LP loss
+// 2,850 > junior 2,000: seniors impaired by ~850 once booked). EXIT_FIRST: Bob executes tag 77
+// before anyone cranks. CRANK_FIRST: the LP is cranked with the feed (reading staged, mark one
+// step), then Bob executes. Property: Bob's payout must not depend on whether he moved ahead of the
+// permissionless crank (EXIT_FIRST <= CRANK_FIRST + rounding); a refusal of EXIT_FIRST satisfies it.
+const V22X_ADVERSE_PX: u64 = 2_500_000;
+
+fn v22x_branch(exit_first: bool) -> (Result<u64, String>, u128) {
+    let tag = if exit_first { "EXIT_FIRST" } else { "CRANK_FIRST" };
+    let (mut env, lp, d0) = p2b_world(Params { hybrid: true, move_bps: 950, ..Params::default() }, 10_000, 2_000);
+    let bob = env.new_depositor();
+    env.earn_deposit(&bob, 2_000 * U, Some(lp.portfolio)).expect("Bob bound 75");
+    let t = env.new_trader(5_000 * U);
+    env.trade(&t, &lp, 1_000 * UQ).expect("open 1");
+    env.svm.expire_blockhash();
+    env.trade(&t, &lp, 900 * UQ).expect("open 2");
+    let shares = env.lp_shares(&bob);
+    env.earn_request(&bob, shares);
+    for _ in 0..env.cooldown {
+        env.slot += 1;
+        env.svm.warp_to_slot(env.slot);
+        env.write_feed(PRICE);
+        env.f55h_crank_logs(lp.portfolio).expect("cooldown LP crank");
+    }
+    // adverse reading published in the next slot
+    env.slot += 1;
+    env.svm.warp_to_slot(env.slot);
+    env.write_feed(V22X_ADVERSE_PX);
+    if !exit_first {
+        env.crank(t.portfolio).expect("trader crank with the feed");
+        env.f55h_crank_logs(lp.portfolio).expect("LP crank with the feed");
+        let (_, g) = env.market_state();
+        assert_eq!(g.assets[0].raw_oracle_target_price, V22X_ADVERSE_PX, "CRANK_FIRST: reading staged");
+    } else {
+        let (_, g) = env.market_state();
+        assert_ne!(g.assets[0].raw_oracle_target_price, V22X_ADVERSE_PX, "EXIT_FIRST: reading not committed");
+    }
+    env.f55h_dump(&format!("v22x {tag} before 77"), lp.portfolio);
+    let first = env.earn_execute_nowarp(&bob, Some(lp.portfolio));
+    eprintln!("V22X[{tag}] 77 -> {first:?} for {} paid in", 2_000 * U);
+    // A refusal must be the crank-first one (85), and the same exit bundled behind a crank in the
+    // same slot must then execute (liveness control).
+    let paid = match first {
+        Err(e) => {
+            assert!(e.contains(&code(PercolatorError::VaultLpValuationStale)), "{tag}: unexpected 77 refusal {e}");
+            env.crank(t.portfolio).expect("retry: trader crank with the feed");
+            env.f55h_crank_logs(lp.portfolio).expect("retry: LP crank with the feed");
+            let r = env.earn_execute_nowarp(&bob, Some(lp.portfolio));
+            eprintln!("V22X[{tag}] 77 retried after the crank -> {r:?}");
+            Ok(r.expect("77 bundled behind the crank executes"))
+        }
+        ok => ok,
+    };
+    // catch up and book, then value the remaining senior d0
+    let errs = env.hybrid_move(V22X_ADVERSE_PX, &[t.portfolio, lp.portfolio]);
+    eprintln!("V22X[{tag}] catch-up errs {errs:?}");
+    let s3 = env.new_depositor();
+    let mut accts = env.deposit_accounts(&s3, Some(lp.portfolio));
+    let n = accts.len();
+    accts[n - 1] = AccountMeta::new(lp.portfolio, false);
+    let kp3 = s3.kp.insecure_clone();
+    let book = env.f55h_send_logs(ProgInstruction::DepositToLpVault { amount: (10 * U) as u128, domain: DOMAIN }, accts, &[&kp3]);
+    if book.is_ok() {
+        env.paid_in += (10 * U) as u128;
+    }
+    eprintln!("V22X[{tag}] booking 75 -> {book:?}");
+    env.f55h_dump(&format!("v22x {tag} after"), lp.portfolio);
+    let (c, s) = (env.vlp().senior_claim_atoms, env.registry_state().total_lp_shares_outstanding);
+    let d0_value = if s == 0 { 0 } else { env.lp_shares(&d0) * c / s };
+    eprintln!("V22X[{tag}] d0 value {d0_value} (C {c} S {s})");
+    (paid, d0_value)
+}
+
+#[test]
+fn v22apply_u11x_hybrid_bound_exit_ahead_of_uncranked_adverse_reading() {
+    let (crank_first, d0_cf) = v22x_branch(false);
+    let (exit_first, d0_ef) = v22x_branch(true);
+    eprintln!("V22X SUMMARY CRANK_FIRST {crank_first:?} d0 {d0_cf} | EXIT_FIRST {exit_first:?} d0 {d0_ef}");
+    let cf = crank_first.expect("CRANK_FIRST exit executes (impaired value)");
+    let ef = exit_first.expect("EXIT_FIRST pays (directly or after the crank-first retry)");
+    assert!(
+        ef <= cf + 2,
+        "exit ahead of the uncranked adverse reading paid more: EXIT_FIRST {ef} > CRANK_FIRST {cf} (remaining senior {d0_ef} vs {d0_cf})"
+    );
+    assert!(d0_ef + 2 >= d0_cf, "remaining senior lost value: EXIT_FIRST {d0_ef} < CRANK_FIRST {d0_cf}");
+}
+
+// upstream percolator-lean b0a15c8 (#113) round 2, from the Fable U11X seat (~/audit2/verify/
+// upstream-U11X.out): e140dc2e only needs SOME reading newer than the last committed one staged
+// this slot, and the exiter picks which. Keeper-stall form: the last commit is at T, 30 s pass
+// (staleness 60 s), the adverse reading exists off-chain; the exiter cranks an old-price reading
+// published at T+1 and executes 77. Before: paid at the old price (par). After: 85 (staged
+// reading older than the live-mark age bound), and the same exit bundled behind a fresh reading
+// pays no more than the crank-first value. Residual (accepted, same as upstream's pinned feed):
+// a reading inside the age bound can still be chosen.
+#[test]
+fn sync_lean_b0a15c8_hybrid_exit_with_old_chosen_reading_refused() {
+    let (cf, _) = v22x_branch(false);
+    let cf = cf.expect("CRANK_FIRST exit executes");
+    let (mut env, lp, _d0) = p2b_world(Params { hybrid: true, move_bps: 950, ..Params::default() }, 10_000, 2_000);
+    let bob = env.new_depositor();
+    env.earn_deposit(&bob, 2_000 * U, Some(lp.portfolio)).expect("Bob bound 75");
+    let t = env.new_trader(5_000 * U);
+    env.trade(&t, &lp, 1_000 * UQ).expect("open 1");
+    env.svm.expire_blockhash();
+    env.trade(&t, &lp, 900 * UQ).expect("open 2");
+    let shares = env.lp_shares(&bob);
+    env.earn_request(&bob, shares);
+    for _ in 0..env.cooldown {
+        env.slot += 1;
+        env.svm.warp_to_slot(env.slot);
+        env.write_feed(PRICE);
+        env.f55h_crank_logs(lp.portfolio).expect("cooldown LP crank");
+    }
+    env.slot += 1;
+    env.svm.warp_to_slot(env.slot);
+    // R1: old price, published one second after the last commit.
+    env.write_feed(PRICE);
+    // Keeper stall: 30 s pass; the adverse reading is public but nobody has posted/cranked it.
+    let stall_ts = env.pyth_ts + 30;
+    let mut clock = env.svm.get_sysvar::<solana_sdk::clock::Clock>();
+    clock.unix_timestamp = stall_ts;
+    env.svm.set_sysvar(&clock);
+    let c1 = env.crank(t.portfolio);
+    let c2 = env.f55h_crank_logs(lp.portfolio);
+    eprintln!("B0A1 old-reading cranks -> trader {:?} lp {:?}", c1.as_ref().map(|_| ()), c2.as_ref().map(|_| ()));
+    let (_, g) = env.market_state();
+    assert_eq!(g.assets[0].raw_oracle_target_price, PRICE, "the chosen old reading is what is committed");
+    let r = env.earn_execute_nowarp(&bob, Some(lp.portfolio));
+    eprintln!("B0A1 77 after cranking the old chosen reading -> {r:?} (crank-first value {cf})");
+    assert!(
+        matches!(&r, Err(e) if e.contains(&code(PercolatorError::VaultLpValuationStale))),
+        "exit priced on an old chosen reading must be refused 85, got {r:?} (crank-first value {cf})"
+    );
+    // Liveness control: post the fresh (adverse) reading at the stall clock, crank, exit.
+    env.pyth_ts = stall_ts - 1;
+    env.write_feed(V22X_ADVERSE_PX);
+    env.crank(t.portfolio).expect("trader crank with the fresh reading");
+    env.f55h_crank_logs(lp.portfolio).expect("LP crank with the fresh reading");
+    let paid = env.earn_execute_nowarp(&bob, Some(lp.portfolio)).expect("77 behind a fresh reading executes");
+    eprintln!("B0A1 77 behind the fresh reading -> {paid} (crank-first value {cf})");
+    assert!(paid <= cf + 2, "fresh-reading exit paid {paid} > crank-first value {cf}");
+}
+
+// b0a15c8 r3, from the council audit2-upstream-b0a1 Risk seat: two-leg Hybrid (volatile leg x stable 1.0 leg).
+// read_external_price_e6_profile returns the MAX leg publish time, so the 10 s age bound only
+// needs the freshest leg recent. The exiter stages the volatile leg's OLD reading (T+1) and the
+// stable leg's FRESH reading (T+31): expected 85 if the fix holds, Ok(par) if bypassed.
+#[test]
+fn sync_lean_b0a15c8_two_leg_old_volatile_leg_with_fresh_stable_leg_refused() {
+    RISK_TWO_LEG.with(|c| c.set(true));
+    let (mut env, lp, _d0) = p2b_world(Params { hybrid: true, move_bps: 950, ..Params::default() }, 10_000, 2_000);
+    assert!(RISK_LEG2.with(|c| c.get()).is_some(), "vacuity: two-leg profile");
+    let bob = env.new_depositor();
+    env.earn_deposit(&bob, 2_000 * U, Some(lp.portfolio)).expect("Bob bound 75");
+    let t = env.new_trader(5_000 * U);
+    env.trade(&t, &lp, 1_000 * UQ).expect("open 1");
+    env.svm.expire_blockhash();
+    env.trade(&t, &lp, 900 * UQ).expect("open 2");
+    let shares = env.lp_shares(&bob);
+    env.earn_request(&bob, shares);
+    for _ in 0..env.cooldown {
+        env.slot += 1;
+        env.svm.warp_to_slot(env.slot);
+        env.write_feed(PRICE);
+        env.f55h_crank_logs(lp.portfolio).expect("cooldown LP crank");
+    }
+    env.slot += 1;
+    env.svm.warp_to_slot(env.slot);
+    env.write_feed(PRICE); // both legs published at T+1, old price
+    let stall_ts = env.pyth_ts + 30;
+    let mut clock = env.svm.get_sysvar::<solana_sdk::clock::Clock>();
+    clock.unix_timestamp = stall_ts;
+    env.svm.set_sysvar(&clock);
+    risk_write_leg2(&mut env, stall_ts); // only the stable leg is fresh
+    let c1 = env.crank(t.portfolio);
+    let c2 = env.f55h_crank_logs(lp.portfolio);
+    eprintln!("RISK2L cranks -> trader {:?} lp {:?}", c1.as_ref().map(|_| ()), c2.as_ref().map(|_| ()));
+    let (_, g) = env.market_state();
+    assert_eq!(g.assets[0].raw_oracle_target_price, PRICE, "old volatile reading staged");
+    let r = env.earn_execute_nowarp(&bob, Some(lp.portfolio));
+    eprintln!("RISK2L 77 after old volatile leg + fresh stable leg -> {r:?}");
+    assert!(
+        matches!(&r, Err(e) if e.contains(&code(PercolatorError::VaultLpValuationStale))),
+        "two-leg: exit priced on an old volatile leg must be refused 85, got {r:?}"
+    );
+    // Liveness control: both legs fresh at the stall clock (adverse volatile reading), crank, exit.
+    env.pyth_ts = stall_ts - 1;
+    env.write_feed(V22X_ADVERSE_PX);
+    env.crank(t.portfolio).expect("trader crank with both legs fresh");
+    env.f55h_crank_logs(lp.portfolio).expect("LP crank with both legs fresh");
+    let paid = env.earn_execute_nowarp(&bob, Some(lp.portfolio));
+    eprintln!("RISK2L 77 behind both fresh legs -> {paid:?}");
+    RISK_TWO_LEG.with(|c| c.set(false));
+    RISK_LEG2.with(|c| c.set(None));
+    let paid = paid.expect("two-leg: 77 behind fresh legs executes");
+    assert!(paid < 2_000 * U as u64, "two-leg: fresh-leg exit must carry the adverse move, paid {paid}");
 }

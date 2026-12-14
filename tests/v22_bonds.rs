@@ -733,7 +733,8 @@ impl Env {
         // #684: the LP portfolio signs tag 94 (D26).
         let lp_kp = self.new_program_account_kp(self.plen);
         let lp = lp_kp.pubkey();
-        let ctx = Pubkey::new_unique();
+        let ctx_kp = Keypair::new();
+        let ctx = ctx_kp.pubkey();
         self.svm
             .set_account(
                 ctx,
@@ -768,7 +769,7 @@ impl Env {
             AccountMeta::new_readonly(self.ledger, false),
             AccountMeta::new_readonly(self.sibling, false),
             AccountMeta::new_readonly(matcher_prog, false),
-            AccountMeta::new(ctx, false),
+            AccountMeta::new(ctx, true),
             AccountMeta::new_readonly(delegate, false),
         ];
         accts.extend_from_slice(extra);
@@ -782,7 +783,7 @@ impl Env {
                 l_launch_x100: l,
             },
         };
-        self.send(ix, accts, &[signer, &lp_kp])
+        self.send(ix, accts, &[signer, &lp_kp, &ctx_kp])
         .map(|_| Lp {
             portfolio: lp,
             owner_key: self.registry,
@@ -806,7 +807,8 @@ impl Env {
         lp: Pubkey,
         base_spread_bps: u32,
     ) -> Result<Lp, String> {
-        let ctx = Pubkey::new_unique();
+        let ctx_kp = Keypair::new();
+        let ctx = ctx_kp.pubkey();
         let delegate = Pubkey::find_program_address(
             &[
                 b"matcher",
@@ -880,10 +882,10 @@ impl Env {
                 AccountMeta::new_readonly(self.vault_lp, false),
                 AccountMeta::new(lp, false),
                 AccountMeta::new_readonly(self.matcher, false),
-                AccountMeta::new(ctx, false),
+                AccountMeta::new(ctx, true),
                 AccountMeta::new_readonly(delegate, false),
             ],
-            &[signer],
+            &[signer, &ctx_kp],
         )
         .map(|_| Lp {
             portfolio: lp,
@@ -1101,6 +1103,7 @@ impl Env {
 
     fn earn_request(&mut self, d: &Depositor, shares: u128) {
         let kp = d.kp.insecure_clone();
+        let __x76 = exit_cap_accts::extra(&self.svm, &self.pid, &self.registry);
         self.send(
             ProgInstruction::RequestRedeemLpSharesV22 { shares, min_payout_atoms: 1, keeper_ok: 0 },
             vec![
@@ -1112,7 +1115,7 @@ impl Env {
                 AccountMeta::new(d.redemption, false),
                 AccountMeta::new_readonly(spl_token::ID, false),
                 AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
-            ],
+            ].into_iter().chain(__x76).collect::<Vec<_>>(),
             &[&kp],
         )
         .expect("request redeem");
@@ -1255,10 +1258,26 @@ impl Env {
         )
     }
 
+    /// INV-045 (upstream f6d0bc57): a changed target on an exposed asset more than one window behind
+    /// is refused. These worlds idle for hundreds of thousands of slots with open interest and
+    /// `max_accrual_dt_slots = 1`, so cranking the asset current would take that many crank calls
+    /// (one window each). The idle interval is a constant-price, zero-funding no-op for the asset, so
+    /// fixture it directly (STATE POKE, like `poke_flat_asset_price` in v22_band_rent): the asset's
+    /// accrual clock is set to the current slot.
+    fn poke_asset_accrued_to_now(&mut self) {
+        let mut acct = self.svm.get_account(&self.market).unwrap();
+        {
+            let (_, g) = state::market_view_mut(&mut acct.data).unwrap();
+            g.markets[0].engine.asset.slot_last = percolator::V16PodU64::new(self.slot);
+        }
+        self.svm.set_account(self.market, acct).unwrap();
+    }
+
     /// Push a new auth mark and advance one slot per `move_bps` step until the engine's
     /// effective price reaches it, cranking every listed portfolio at each step.
     fn move_price(&mut self, target: u64, crank: &[Pubkey]) {
         let admin = self.admin.insecure_clone();
+        self.poke_asset_accrued_to_now();
         for _ in 0..200 {
             self.slot += 1;
             self.svm.warp_to_slot(self.slot);
@@ -3261,7 +3280,7 @@ fn sec2_n2_atomic_launch_bundle_cannot_be_front_run() {
             AccountMeta::new_readonly(env.ledger, false),
             AccountMeta::new_readonly(env.sibling, false),
             AccountMeta::new_readonly(env.matcher, false),
-            AccountMeta::new(ctx, false),
+            AccountMeta::new(ctx, true),
             AccountMeta::new_readonly(delegate, false),
         ]),
         ix(env.pid, ProgInstruction::InitBondTranche { coupon_bps: 800, util_bonus_bps: 0, cooldown_slots: COOLDOWN, cap_bps: 5_000 }, vec![
@@ -3321,6 +3340,7 @@ fn bond_coupon_gate_uses_the_lag_worse_value_like_108_110() {
         env.trade(&t, &lp, 1_000 * UQ).expect("long 1,000 vs the vault LP");
         let target = if lag { 2 * PRICE } else { PRICE };
         let admin = env.admin.insecure_clone();
+        env.poke_asset_accrued_to_now();
         env.slot += 1;
         env.svm.warp_to_slot(env.slot);
         let seq = env.oracle_seq() + 1;
@@ -3332,7 +3352,11 @@ fn bond_coupon_gate_uses_the_lag_worse_value_like_108_110() {
         )
         .expect("push mark");
         env.crank(lp.portfolio).expect("crank vault LP");
-        env.crank(t.portfolio).expect("crank trader");
+        // the asset is current (fixture poke above), so with no jump (the control) the trader has
+        // nothing to advance: EngineNonProgress (22) is the only accepted refusal
+        if let Err(e) = env.crank(t.portfolio) {
+            assert!(!lag && e.contains("Custom(22)"), "crank trader: {e}");
+        }
         let g = env.market_state().1;
         if lag {
             assert!(g.assets[0].effective_price < g.assets[0].raw_oracle_target_price, "vacuity: a pending lag");
@@ -4927,6 +4951,7 @@ fn settle_expect(tr: &state::BondTrancheV20, now: u64, rate: u32, open: bool) ->
 
 fn pending_push_2x(env: &mut Env) {
     let admin = env.admin.insecure_clone();
+    env.poke_asset_accrued_to_now();
     env.slot += 1;
     env.svm.warp_to_slot(env.slot);
     let seq = env.oracle_seq() + 1;
@@ -4976,6 +5001,8 @@ fn bond_coupon_gate_and_108_see_a_pending_push_like_crank_first() {
     err_has(&r108_w, PercolatorError::BondTrancheImpaired);
     assert_eq!(coupon_w, 0, "78 before the crank paid a coupon of {coupon_w} into an impaired tranche");
 }
+
+mod exit_cap_accts;
 
 // ---------------------------------------------------------------------------
 // bondfix (gaudit-1213 math C-1 / cover C-2A, C-2B): the coupon meter `U` must respect the

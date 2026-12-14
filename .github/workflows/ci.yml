@@ -308,7 +308,7 @@ jobs:
   test:
     name: build + test
     runs-on: ubuntu-latest
-    timeout-minutes: 90  # day1 2026-10-28: + building the test-only reference programs (~10 min)
+    timeout-minutes: 120  # day1 2026-10-28: + building the test-only reference programs (~10 min). inv045 2026-12-13: job1 trace replay now cranks before each changed push (+~5 min); the job ran 84 of 90 min on 5d5453ae
     strategy:
       fail-fast: false
       # ONE NFT PIN, as of 2026-08-29.
@@ -434,6 +434,11 @@ jobs:
       - name: checkout P2 matcher (tests only, not deployed; pinned, was the moving branch feat/p2-matcher-v2)
         uses: actions/checkout@v4
         with: { repository: dcccrypto/percolator-match, path: percolator-match-p2, ref: '${{ steps.refs.outputs.MATCHER_P2_CI_SIBLING }}', token: '${{ secrets.GITHUB_TOKEN }}' }
+      # u13rc 2026-12-13: the U2 matcher (ctx signs its own init, upstream match 2b47512), tests only, NOT deployed.
+      # Built as U2_MATCHER_SO for matcher_inventory_sync's audit2_* ctx tests; the suite keeps MATCHER_DEPLOYED.
+      - name: checkout U2 matcher (tests only, not deployed)
+        uses: actions/checkout@v4
+        with: { repository: dcccrypto/percolator-match, path: percolator-match-u2, ref: '${{ steps.refs.outputs.MATCHER_U2_CI_SIBLING }}', token: '${{ secrets.GITHUB_TOKEN }}' }
       # day1 2026-10-28: the test-only REFERENCE programs ~25 tests need (v1 matcher, v2.1 wrapper on its own
       # engine). Built from these pins by scripts/ci-build-test-artifacts.sh below; nothing is downloaded and
       # none of those tests is allowlisted.
@@ -512,6 +517,7 @@ jobs:
           V1_MATCHER_SO: /tmp/ci-test-so/v1-matcher.so
           INDEP_V1_MATCHER_SO: /tmp/ci-test-so/v1-matcher.so
           INDEP_P2_MATCHER_SO: /tmp/ci-test-so/p2-matcher.so
+          U2_MATCHER_SO: /tmp/ci-test-so/u2-matcher.so
           P2_MATCHER_SO: ${{ github.workspace }}/percolator-match/target/deploy/percolator_match.so
           CI_TEST_ARTIFACTS_REQUIRED: "1"
           GATE_BASE_DIR: ${{ github.workspace }}/gate-base/percolator-prog

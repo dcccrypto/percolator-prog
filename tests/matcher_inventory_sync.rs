@@ -390,8 +390,15 @@ impl Env {
 
     /// `lp` with a caller-chosen owner (same-owner / taker-reducing tests).
     fn lp_owned(&mut self, owner: &Keypair, cap: i128) -> Lp {
+        self.lp_owned_ctx(owner, cap, true).expect("init matcher ctx")
+    }
+
+    /// audit2/upstream: `ctx_signs` = whether the context keypair co-signs tag 83 (the matcher
+    /// requires a context to sign its own initialization, match 2b47512 / lean 5292359 #14b).
+    fn lp_owned_ctx(&mut self, owner: &Keypair, cap: i128, ctx_signs: bool) -> Result<Lp, String> {
         let account = self.portfolio(owner, DEPOSIT);
-        let ctx = Pubkey::new_unique();
+        let ctx_kp = Keypair::new();
+        let ctx = ctx_kp.pubkey();
         let delegate = matcher_delegate_key(
             &self.program_id,
             &self.market,
@@ -438,6 +445,7 @@ impl Env {
             &[owner],
         )
         .expect("set matcher config");
+        let signers: Vec<&Keypair> = if ctx_signs { vec![owner, &ctx_kp] } else { vec![owner] };
         self.send(
             ProgInstruction::InitMatcherCtx {
                 kind: 0,
@@ -455,18 +463,17 @@ impl Env {
                 AccountMeta::new(owner.pubkey(), true),
                 AccountMeta::new_readonly(market, false),
                 AccountMeta::new(account, false),
-                AccountMeta::new(ctx, false),
+                AccountMeta::new(ctx, ctx_signs),
                 AccountMeta::new_readonly(mp, false),
                 AccountMeta::new_readonly(delegate, false),
             ],
-            &[owner],
-        )
-        .expect("init matcher ctx");
-        Lp {
+            &signers,
+        )?;
+        Ok(Lp {
             account,
             ctx,
             delegate,
-        }
+        })
     }
 
     fn trader(&mut self) -> (Keypair, Pubkey) {
@@ -701,6 +708,26 @@ impl Env {
 
 fn canonical_env() -> Env {
     Env::new(CANONICAL_MATCHER, matcher_path())
+}
+
+/// U2 (upstream match 2b47512): the matcher that requires a context to sign its own init. Not the
+/// deployed matcher, so CI builds it apart (ci/deployed-refs.env MATCHER_U2_CI_SIBLING) and passes
+/// `U2_MATCHER_SO`; in CI a missing one fails rather than falling back to the pre-U2 sibling.
+fn u2_matcher_path() -> PathBuf {
+    if let Some(p) = std::env::var_os("U2_MATCHER_SO") {
+        let p = PathBuf::from(p);
+        assert!(p.exists(), "U2_MATCHER_SO not found at {p:?}");
+        return p;
+    }
+    assert!(
+        std::env::var("CI_TEST_ARTIFACTS_REQUIRED").as_deref() != Ok("1"),
+        "U2_MATCHER_SO is required in CI"
+    );
+    matcher_path()
+}
+
+fn canonical_u2_env() -> Env {
+    Env::new(CANONICAL_MATCHER, u2_matcher_path())
 }
 
 /// The LP's side fully drains through tag 44 (no matcher): the engine resets that side, the LP
@@ -1217,4 +1244,75 @@ fn trade_on_prior_epoch_reset_leg_refused_before_plan_delta() {
     env.trade_cpi(&t.0, t.1, &lp2, Q).expect("fresh buy after settle");
     assert_eq!(env.eff(t.1), Q, "opens from 0: the prior-epoch basis never resurfaced");
     assert_eq!(env.eff(lp2.account), -Q);
+}
+
+// ── audit2/upstream (percolator-lean 5292359 #56 #14b; percolator-match 2b47512) ──────────────
+// A matcher context must sign its own initialization, and tag 83 must carry that signature
+// through its CPI. Before the port the wrapper hard-codes the context as a non-signer in the init
+// CPI, so a signing context still reaches the matcher unsigned.
+
+#[test]
+fn audit2_tag83_init_with_signing_ctx_succeeds() {
+    let mut env = canonical_u2_env();
+    let owner = Keypair::new();
+    let lp = env.lp_owned_ctx(&owner, CAP, true);
+    assert!(lp.is_ok(), "tag 83 must forward the context's own signature: {:?}", lp.err());
+}
+
+#[test]
+fn audit2_tag83_init_without_ctx_signature_is_refused() {
+    let mut env = canonical_u2_env();
+    let owner = Keypair::new();
+    let lp = env.lp_owned_ctx(&owner, CAP, false);
+    assert!(lp.is_err(), "an unsigned context must not be initialized");
+}
+
+#[test]
+fn audit2_front_runner_cannot_init_a_fresh_ctx() {
+    let mut env = canonical_u2_env();
+    // Victim's freshly created, matcher-owned context (CreateAccount landed in an earlier tx).
+    let victim_ctx = Pubkey::new_unique();
+    env.svm
+        .set_account(
+            victim_ctx,
+            Account {
+                lamports: 1_000_000_000,
+                data: vec![0u8; MATCHER_CONTEXT_LEN],
+                owner: env.matcher_program,
+                executable: false,
+                rent_epoch: 0,
+            },
+        )
+        .unwrap();
+    // Front-runner calls the matcher's tag 2 directly, signing as its own `lp_pda`.
+    let attacker = Keypair::new();
+    let mut data = vec![0u8; 78];
+    data[0] = 2; // MATCHER_INIT_VAMM_TAG
+    data[1] = 0; // passive
+    data[6..10].copy_from_slice(&10u32.to_le_bytes());
+    data[10..14].copy_from_slice(&100u32.to_le_bytes());
+    data[34..50].copy_from_slice(&(u128::MAX >> 1).to_le_bytes());
+    data[50..66].copy_from_slice(&(CAP as u128).to_le_bytes());
+    data[70..78].copy_from_slice(&7u64.to_le_bytes());
+    let ix = Instruction {
+        program_id: env.matcher_program,
+        accounts: vec![
+            AccountMeta::new_readonly(attacker.pubkey(), true),
+            AccountMeta::new(victim_ctx, false),
+        ],
+        data,
+    };
+    env.svm.expire_blockhash();
+    let tx = Transaction::new_signed_with_payer(
+        &[ix],
+        Some(&env.payer.pubkey()),
+        &[&env.payer, &attacker],
+        env.svm.latest_blockhash(),
+    );
+    let r = env.svm.send_transaction(tx);
+    assert!(r.is_err(), "a third party initialized the victim's fresh matcher context");
+    assert!(
+        env.svm.get_account(&victim_ctx).unwrap().data.iter().all(|b| *b == 0),
+        "refused init leaves the context untouched"
+    );
 }

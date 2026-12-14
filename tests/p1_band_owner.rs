@@ -526,7 +526,8 @@ impl Env {
     /// `spread_bps` (the real matcher fills buys at `ceil(oracle * (1 + spread))`).
     fn init_matcher(&mut self, lp_owner: &Keypair, lp_account: Pubkey, spread_bps: u32) -> (Pubkey, Pubkey) {
         let matcher_program = self.matcher_program;
-        let ctx = Pubkey::new_unique();
+        let ctx_kp = Keypair::new();
+        let ctx = ctx_kp.pubkey();
         let delegate = matcher_delegate_key(
             &self.program_id,
             &self.market,
@@ -601,11 +602,11 @@ impl Env {
                 AccountMeta::new(lp_owner.pubkey(), true),
                 AccountMeta::new_readonly(self.market, false),
                 AccountMeta::new(lp_account, false),
-                AccountMeta::new(ctx, false),
+                AccountMeta::new(ctx, true),
                 AccountMeta::new_readonly(matcher_program, false),
                 AccountMeta::new_readonly(delegate, false),
             ],
-            &[lp_owner],
+            &[lp_owner, &ctx_kp],
         )
         .expect("init matcher context via wrapper InitMatcherCtx");
         (ctx, delegate)

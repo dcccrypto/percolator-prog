@@ -341,6 +341,10 @@ pub mod constants {
     //     STOP-and-report; it also bounds how large a market can ever grow
     //     via this exact code path in PRODUCTION, not just in tests, which
     //     makes this a HIGH-PRIORITY finding independent of this unit.
+    //     FIXED (PORT upstream b40bd9a0, #436): Cargo.toml enables
+    //     `anchor-lang-v2/account-resize`, so Pinocchio records the original
+    //     data length that legacy `AccountInfo::realloc` reads; one-slot
+    //     appends now grow past 10 KiB (tests/sync_prog_b40bd9a0_realloc_probe.rs).
     //
     //   - `sync/w2-tb3` ("adopt intent_id one-shot replay nonce on top-up
     //     instructions") appends `insurance_top_up: u64` +
@@ -946,10 +950,38 @@ pub mod constants {
     /// (carried by every profile rebuild). See `insurance_auth_freeze_v22`.
     pub const P4_FLAG_INSURANCE_AUTH_FROZEN: u8 =
         crate::insurance_auth_freeze_v22::P4_FLAG_INSURANCE_AUTH_FROZEN;
+    /// U11 r3 (upstream percolator-lean f55ecf6 strict live mark): bit5 = a Hybrid crank read a
+    /// FRESH feed reading but the INV-045 hold-back kept the old target (the reading is not
+    /// staged). Set and cleared only by the crank (`crank_accrue_asset_view`): cleared when a
+    /// crank stages a fresh reading. While set, tag 75 / bound tag 112 priced from the better
+    /// lag bound refuse 85 (`require_hybrid_live_mark_view`). A trade-time zero-move accrual
+    /// never clears it, so it cannot carry `slot_last` to now at the held target and pass.
+    /// Carried by a profile rebuild (fail-closed).
+    pub const P4_FLAG_HYBRID_READING_HELD: u8 = 1 << 5;
+    /// upstream percolator-lean b0a15c8 (#113) round 2 (Fable U11X seat): the Hybrid live-mark
+    /// gate (`require_hybrid_live_mark_view`, tags 75 / 77 / bound 112) also needs the STAGED
+    /// reading's publish time AND every oracle leg's publish time (r3: the staged time is the max
+    /// over the legs) within this many seconds of the clock. The crank accepts any reading
+    /// newer than the last committed one and younger than `max_staleness_secs` (up to 24 h), and
+    /// the caller chooses which; without an age bound a holder could stage an old pre-move reading
+    /// after a keeper stall and exit (or enter) at it. Inside the bound the choice is limited to
+    /// the move over these seconds (the same oracle-latency residual as upstream's pinned feed).
+    pub const HYBRID_LIVE_MARK_MAX_AGE_SECS: i64 = 10;
     pub const P4_FLAGS_KNOWN_MASK: u8 = P4_FLAG_INS_UNITS_REQUIRED
         | P4_FLAG_EXIT_REQUIRES_LOSS_CURRENT
         | P4_FLAG_CREATOR_FEE_PAYEE
-        | P4_FLAG_INSURANCE_AUTH_FROZEN;
+        | P4_FLAG_INSURANCE_AUTH_FROZEN
+        | P4_FLAG_HYBRID_READING_HELD;
+    const _: () = assert!(
+        P4_FLAG_HYBRID_READING_HELD.count_ones() == 1
+            && P4_FLAG_HYBRID_READING_HELD
+                & (P4_FLAG_INS_UNITS_REQUIRED
+                    | (1 << 1)
+                    | P4_FLAG_EXIT_REQUIRES_LOSS_CURRENT
+                    | P4_FLAG_CREATOR_FEE_PAYEE
+                    | P4_FLAG_INSURANCE_AUTH_FROZEN)
+                == 0
+    );
     const _: () = assert!(
         P4_FLAG_INSURANCE_AUTH_FROZEN.count_ones() == 1
             && P4_FLAG_INSURANCE_AUTH_FROZEN
@@ -4972,7 +5004,8 @@ pub mod state {
             )
             || config.conf_filter_bps > 10_000
             || config.invert > 1
-            || config._padding0 != 0
+            // PORT upstream 4760ce35 (#386): `_padding0` holds the one-bit maintenance-fee split carry.
+            || config._padding0 > 1
             || config.fee_redirect_to_market_0_bps > 10_000
             || config.oracle_leg_count as usize > ORACLE_LEG_CAP
             || (config.oracle_leg_flags & !ORACLE_LEG_FLAGS_MASK) != 0
@@ -5504,10 +5537,55 @@ pub mod state {
         config: &WrapperConfigV16,
     ) -> Result<(), ProgramError> {
         validate_wrapper_config(config)?;
-        data.get_mut(HEADER_LEN..HEADER_LEN + WRAPPER_CONFIG_LEN)
-            .ok_or(PercolatorError::InvalidAccountLen)?
-            .copy_from_slice(bytemuck::bytes_of(config));
+        let bytes = data
+            .get_mut(HEADER_LEN..HEADER_LEN + WRAPPER_CONFIG_LEN)
+            .ok_or(PercolatorError::InvalidAccountLen)?;
+        // PORT upstream 4760ce35 (#386): the maintenance-fee split carry is owned by
+        // `MaintenanceFeeSplitCarry` and written in place; a handler writing back an earlier
+        // config copy must not roll it back.
+        let carry = bytes[MAINTENANCE_FEE_SPLIT_CARRY_OFF];
+        bytes.copy_from_slice(bytemuck::bytes_of(config));
+        bytes[MAINTENANCE_FEE_SPLIT_CARRY_OFF] = carry;
         Ok(())
+    }
+
+    /// PORT upstream 4760ce35 (#386): offset, within the wrapper config, of the one-bit
+    /// maintenance-fee split carry. The field keeps its historical `_padding0` name so the account
+    /// layout is unchanged.
+    pub const MAINTENANCE_FEE_SPLIT_CARRY_OFF: usize =
+        core::mem::offset_of!(WrapperConfigV16, _padding0);
+
+    /// In-place handle to the market's maintenance-fee split carry (0 or 1).
+    pub struct MaintenanceFeeSplitCarry<'a>(&'a mut u8);
+
+    impl MaintenanceFeeSplitCarry<'_> {
+        /// Split `amount` between the long and short domains so that any partition of the same
+        /// cumulative amount yields the same allocation: odd atoms alternate sides across calls.
+        pub fn split(&mut self, amount: u128) -> (u128, u128) {
+            let odd = amount & 1 == 1;
+            let long = amount / 2 + u128::from(odd && *self.0 == 1);
+            if odd {
+                *self.0 ^= 1;
+            }
+            (long, amount - long)
+        }
+    }
+
+    /// `market_view_mut` plus the maintenance-fee split carry, which lives in the config region
+    /// and is therefore disjoint from the market group view.
+    pub fn market_view_mut_with_fee_carry(
+        data: &mut [u8],
+    ) -> Result<(WrapperConfigV16, MarketViewMutV16<'_>, MaintenanceFeeSplitCarry<'_>), ProgramError> {
+        if data.len() < MIN_MARKET_ACCOUNT_LEN {
+            return Err(PercolatorError::InvalidAccountLen.into());
+        }
+        check_header(data, KIND_MARKET)?;
+        let config = read_wrapper_config_from_bytes(data)?;
+        let capacity = validate_market_dynamic_len(data)?;
+        let (head, state_data) = data.split_at_mut(MARKET_GROUP_OFF);
+        let carry = &mut head[HEADER_LEN + MAINTENANCE_FEE_SPLIT_CARRY_OFF];
+        let group = market_group_view_from_state(state_data, capacity)?;
+        Ok((config, group, MaintenanceFeeSplitCarry(carry)))
     }
 
     #[inline]
@@ -5665,6 +5743,13 @@ pub mod state {
         let state_data = data
             .get_mut(MARKET_GROUP_OFF..)
             .ok_or(PercolatorError::InvalidAccountLen)?;
+        Ok((config, market_group_view_from_state(state_data, capacity)?))
+    }
+
+    fn market_group_view_from_state(
+        state_data: &mut [u8],
+        capacity: usize,
+    ) -> Result<MarketViewMutV16<'_>, ProgramError> {
         let header_len = core::mem::size_of::<MarketGroupV16HeaderAccount>();
         let (header_bytes, market_bytes) = state_data.split_at_mut(header_len);
         let header = bytemuck::try_from_bytes_mut::<MarketGroupV16HeaderAccount>(header_bytes)
@@ -5682,7 +5767,7 @@ pub mod state {
         let markets =
             bytemuck::try_cast_slice_mut::<u8, Market<AssetOracleStorageV16>>(markets_bytes)
                 .map_err(|_| ProgramError::InvalidAccountData)?;
-        Ok((config, MarketGroupV16ViewMut::new(header, markets)))
+        Ok(MarketGroupV16ViewMut::new(header, markets))
     }
 
     pub fn activate_dynamic_asset_slot(
@@ -7414,6 +7499,59 @@ pub mod state {
         data.get_mut(lp_redemption_account_len()..lp_redemption_v22_account_len())
             .ok_or(PercolatorError::InvalidAccountLen)?
             .copy_from_slice(bytemuck::bytes_of(ext));
+        Ok(())
+    }
+
+    /// audit2/upstream exit cap (Toly percolator-lean f09ce3f6 `pvExitCapLimit`, 9f417372
+    /// `exitCapLimit`): a queued exit is paid `min(live value, value when requested)`. Queued
+    /// shares stay exposed to losses but earn nothing after the request, so a matured request is
+    /// no longer a free standing exit option (#569's cooldown brake). Created only for a Live
+    /// request on a vault with a non-zero redemption cooldown; it trails the v2.2 extension
+    /// (which is then present and all-zero on a legacy-wire request, i.e. legacy semantics).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+    pub struct LpRedemptionExtV23 {
+        /// The request's quoted payout in collateral atoms at the request slot.
+        pub exit_cap_atoms: u64, // 112..120
+        /// 1 = `exit_cap_atoms` is binding.
+        pub cap_set: u8, // 120
+        pub _reserved: [u8; 7], // 121..128
+    }
+    const _: () = assert!(core::mem::size_of::<LpRedemptionExtV23>() == 16);
+
+    pub const fn lp_redemption_v23_account_len() -> usize {
+        lp_redemption_v22_account_len() + core::mem::size_of::<LpRedemptionExtV23>()
+    }
+
+    /// The request's exit cap, or `None` for a request created without one.
+    pub fn read_lp_redemption_exit_cap(data: &[u8]) -> Result<Option<u64>, ProgramError> {
+        if data.len() < lp_redemption_v23_account_len() {
+            return Ok(None);
+        }
+        check_header(data, KIND_LP_REDEMPTION)?;
+        let bytes = data
+            .get(lp_redemption_v22_account_len()..lp_redemption_v23_account_len())
+            .ok_or(PercolatorError::InvalidAccountLen)?;
+        let ext: LpRedemptionExtV23 = bytemuck::pod_read_unaligned(bytes);
+        if ext.cap_set > 1 || ext._reserved != [0u8; 7] {
+            return Err(ProgramError::InvalidAccountData);
+        }
+        Ok(if ext.cap_set == 1 { Some(ext.exit_cap_atoms) } else { None })
+    }
+
+    pub fn write_lp_redemption_exit_cap(data: &mut [u8], cap: u64) -> Result<(), ProgramError> {
+        if data.len() < lp_redemption_v23_account_len() {
+            return Err(PercolatorError::InvalidAccountLen.into());
+        }
+        check_header(data, KIND_LP_REDEMPTION)?;
+        let ext = LpRedemptionExtV23 {
+            exit_cap_atoms: cap,
+            cap_set: 1,
+            _reserved: [0u8; 7],
+        };
+        data.get_mut(lp_redemption_v22_account_len()..lp_redemption_v23_account_len())
+            .ok_or(PercolatorError::InvalidAccountLen)?
+            .copy_from_slice(bytemuck::bytes_of(&ext));
         Ok(())
     }
 
@@ -9361,6 +9499,9 @@ pub mod ix {
     /// more hints than this in one call.
     const CRANK_OBSERVATION_DECODE_MAX: usize = 16;
 
+    /// inv045r2: tag 5's trailing flag byte that selects `PermissionlessCrankCatchup`.
+    pub const CRANK_FLAG_CATCHUP: u8 = 1;
+
     /// v2.2 Phase 4 (items 1 + 2): the InitMarket trailer after the 4-byte growth block.
     /// Wire: `[rent_max_e9_per_slot u32][rent_kink_bps u16]` (6 B), optionally followed by the
     /// band block `[band_bps u16][band_max_epoch_slots u32][band_max_pin_slots u32]
@@ -9436,6 +9577,21 @@ pub mod ix {
         /// this-slot report (`reject_incomplete_asset_health_observation_view` now
         /// requires `last_good_oracle_slot == now_slot` absent soft-stale maturity).
         PermissionlessCrank {
+            now_slot: u64,
+            observations: Vec<CrankObservationHint>,
+        },
+        /// inv045r2 (INV-045 catch-up, council inv045-pr848-r1 finding 2): tag 5 with ONE trailing
+        /// flag byte `CRANK_FLAG_CATCHUP` (1) after the hints; any other flag value, or no hint, is
+        /// `InvalidInstructionData`. Runs only the crank's observation pass for the hinted assets
+        /// (each accrues at most `max_accrual_dt_slots` toward the target in force, exactly as a
+        /// plain crank's first pass, INV-045 hold-back included), commits it and returns `Ok`. It
+        /// never reads or writes the portfolio (no refresh, liquidation, fee or cranker reward),
+        /// and an asset already at the clock is a no-op instead of `EngineNonProgress` (22). So a
+        /// pusher can put `ceil((lag + landing slack) / window)` of them before a changed AuthMark
+        /// / EWMA push without knowing the landing slot: the extra ones do nothing, and the push
+        /// is never refused by INV-045 when the transaction lands within that slack. Same
+        /// accounts as tag 5 (the portfolio at [2] must still be a portfolio of this market).
+        PermissionlessCrankCatchup {
             now_slot: u64,
             observations: Vec<CrankObservationHint>,
         },
@@ -10728,9 +10884,20 @@ pub mod ix {
                             oracle_accounts: read_u8(&mut rest)?,
                         });
                     }
-                    Self::PermissionlessCrank {
-                        now_slot,
-                        observations,
+                    if rest.is_empty() {
+                        Self::PermissionlessCrank {
+                            now_slot,
+                            observations,
+                        }
+                    } else {
+                        // inv045r2: one trailing flag byte = the catch-up crank (at least one hint).
+                        if read_u8(&mut rest)? != CRANK_FLAG_CATCHUP || observations.is_empty() {
+                            return Err(ProgramError::InvalidInstructionData);
+                        }
+                        Self::PermissionlessCrankCatchup {
+                            now_slot,
+                            observations,
+                        }
                     }
                 }
                 6 => Self::TradeNoCpi {
@@ -11684,6 +11851,19 @@ pub mod ix {
                         push_u16(&mut out, observation.asset_index);
                         out.push(observation.oracle_accounts);
                     }
+                }
+                Self::PermissionlessCrankCatchup {
+                    now_slot,
+                    ref observations,
+                } => {
+                    out.push(5);
+                    push_u64(&mut out, now_slot);
+                    out.push(observations.len() as u8);
+                    for observation in observations.iter() {
+                        push_u16(&mut out, observation.asset_index);
+                        out.push(observation.oracle_accounts);
+                    }
+                    out.push(CRANK_FLAG_CATCHUP);
                 }
                 Self::TradeNoCpi {
                     account_a_portfolio_id,
@@ -15103,6 +15283,7 @@ pub mod lag_policy {
             Instruction::Deposit { .. } => entry("Deposit", LagPolicy::MarkFree, "adds capital; no payout"),
             Instruction::Withdraw { .. } => entry("Withdraw", LagPolicy::FlatOnly, "engine withdraw_not_atomic refuses any active leg: the payout never depends on a mark"),
             Instruction::PermissionlessCrank { .. } => entry("PermissionlessCrank", LagPolicy::MarkDriven, "accrues / certifies / liquidates at P_last: the Band Safety Law is the guarantee"),
+            Instruction::PermissionlessCrankCatchup { .. } => entry("PermissionlessCrankCatchup", LagPolicy::MarkDriven, "the crank's observation pass only (accrues at most one window per hinted asset at P_last); no portfolio, no payout"),
             Instruction::TradeNoCpi { .. } => entry("TradeNoCpi", LagPolicy::Gated, "favourable-side close refused while lagged (band markets); engine refuses risk-increasing fills while lagged"),
             Instruction::TradeCpi { .. } => entry("TradeCpi", LagPolicy::Gated, "favourable-side close refused while lagged (band markets); engine refuses risk-increasing fills while lagged"),
             Instruction::BatchTradeNoCpi { .. } => entry("BatchTradeNoCpi", LagPolicy::Gated, "per leg, as TradeNoCpi"),
@@ -16107,6 +16288,66 @@ pub mod processor {
         state::read_asset_oracle_profile(market_data, asset_index)
     }
 
+    /// U11 (upstream percolator-lean f55ecf6 strict live mark): a minting path priced from the
+    /// vault-LP's BETTER lag bound reads the committed target, which on a Hybrid profile hides a
+    /// feed reading nobody has cranked. Such a path on a Hybrid asset needs this slot's report
+    /// committed (`last_good_oracle_slot == now` and the asset accrued to `now`; bundle the
+    /// crank(s)), else 85. Upstream-strict: no
+    /// soft-stale exemption (a matured profile commits the next reading on the crank, so the
+    /// hidden move is largest at a reopen). Non-Hybrid profiles: no-op (pushed marks are covered
+    /// by #666 / i570).
+    fn require_hybrid_live_mark_view(
+        group: &state::MarketViewMutV16<'_>,
+        cfg: &WrapperConfigV16,
+        asset_index: usize,
+    ) -> ProgramResult {
+        let profile = read_oracle_profile_from_view(group, cfg, asset_index)?;
+        if !oracle_v16::profile_is_hybrid(&profile) {
+            return Ok(());
+        }
+        let clock = Clock::get()?;
+        let now = clock.slot;
+        let slot_last = group
+            .markets
+            .get(asset_index)
+            .ok_or(PercolatorError::InvalidInstruction)?
+            .engine
+            .asset
+            .slot_last
+            .get();
+        // `slot_last == now` as well: a crank on an exposed asset more than one window behind
+        // reads the feed (last_good = now) but holds the changed target back (INV-045 hold-back
+        // in `crank_accrue_asset_view`) and accrues one window, so it always leaves
+        // slot_last < now. Only a crank that reached `now` within one window staged the reading.
+        // U11 r3: and no fresh reading held back since the last staged one. A held crank sets
+        // last_good = now; a trade-time zero-move accrual can then carry slot_last to now at the
+        // OLD target (council u11 r2), so the two slots alone do not prove the reading is staged.
+        if profile.last_good_oracle_slot != now
+            || slot_last != now
+            || state::profile_p4_flags(&profile) & crate::constants::P4_FLAG_HYBRID_READING_HELD != 0
+            // b0a15c8 r2: the staged reading itself must be recent, not merely newer than the
+            // last commit (the caller picks which posted reading the crank stages).
+            || clock.unix_timestamp.saturating_sub(profile.oracle_target_publish_time)
+                > crate::constants::HYBRID_LIVE_MARK_MAX_AGE_SECS
+            // b0a15c8 r3 (council audit2-upstream-b0a1): the staged publish time is the MAX over
+            // the legs, so a composite could pair a fresh leg with an old pre-move one. Every leg
+            // of the staged composite must be recent too (per-leg times only move forward,
+            // `read_external_price_e6_profile`).
+            || clock.unix_timestamp.saturating_sub(oldest_leg_publish_time(&profile))
+                > crate::constants::HYBRID_LIVE_MARK_MAX_AGE_SECS
+        {
+            return Err(PercolatorError::VaultLpValuationStale.into());
+        }
+        Ok(())
+    }
+
+    /// Oldest publish time among the profile's configured oracle legs (`i64::MIN` when none is
+    /// configured, which the age bound then refuses).
+    fn oldest_leg_publish_time(profile: &state::AssetOracleProfileV16) -> i64 {
+        let n = (profile.oracle_leg_count as usize).min(constants::ORACLE_LEG_CAP);
+        profile.oracle_leg_publish_times[..n].iter().copied().min().unwrap_or(i64::MIN)
+    }
+
     fn read_oracle_profile_from_view(
         group: &state::MarketViewMutV16<'_>,
         cfg: &WrapperConfigV16,
@@ -16793,7 +17034,7 @@ pub mod processor {
     }
 
     fn credit_maintenance_fee_to_active_market_budgets_view(
-        cfg: &WrapperConfigV16,
+        fee_carry: &mut state::MaintenanceFeeSplitCarry<'_>,
         group: &mut state::MarketViewMutV16<'_>,
         amount: u128,
     ) -> ProgramResult {
@@ -16810,8 +17051,19 @@ pub mod processor {
         // O(1) in N — the per-active-asset loop was the wrapper's only per-instruction O(N)-in-
         // max_market_slots cost, which a parasite-append bloat could push over the CU limit, bricking
         // SyncMaintenanceFee/CloseResolved and the market's eventual closability.
-        let _ = cfg;
-        credit_market_insurance_budget_view(group, 0, amount)
+        //
+        // PORT upstream 4760ce35 (#386): SyncMaintenanceFee is permissionless, so call boundaries
+        // are attacker-chosen. Splitting each call independently gave every odd atom to the short
+        // domain, letting a caller pick the side allocation by cadence. The market-level carry
+        // alternates odd atoms across calls, so any partition of the same cumulative fee allocates
+        // identically (asset-0 domains, as before).
+        let (long_amount, short_amount) = fee_carry.split(amount);
+        group
+            .credit_domain_insurance_budget_not_atomic(0, long_amount)
+            .map_err(map_v16_error)?;
+        group
+            .credit_domain_insurance_budget_not_atomic(1, short_amount)
+            .map_err(map_v16_error)
     }
 
     /// FIX (ADOPT upstream `a84b45dd` "collect maintenance before value debits", FOLDED with
@@ -16839,6 +17091,7 @@ pub mod processor {
     /// call site that already relies on that fallback.
     fn collect_maintenance_fee_to_slot_before_value_debit_view(
         cfg: &WrapperConfigV16,
+        fee_carry: &mut state::MaintenanceFeeSplitCarry<'_>,
         group: &mut state::MarketViewMutV16<'_>,
         portfolio: &mut percolator::PortfolioV16ViewMut<'_>,
         now_slot: u64,
@@ -16855,17 +17108,18 @@ pub mod processor {
         // there is no checkpoint (`checkpoint == 0`) or the account is already past it.
         let charged =
             sync_maintenance_fee_checkpointed(group, cfg, portfolio, now_slot, cfg.maintenance_fee_per_slot)?;
-        credit_maintenance_fee_to_active_market_budgets_view(cfg, group, charged)?;
+        credit_maintenance_fee_to_active_market_budgets_view(fee_carry, group, charged)?;
         Ok(charged)
     }
 
     fn collect_maintenance_fee_before_value_debit_view(
         cfg: &WrapperConfigV16,
+        fee_carry: &mut state::MaintenanceFeeSplitCarry<'_>,
         group: &mut state::MarketViewMutV16<'_>,
         portfolio: &mut percolator::PortfolioV16ViewMut<'_>,
     ) -> Result<u128, ProgramError> {
         let now_slot = authenticated_market_slot_or_fallback_view(group);
-        collect_maintenance_fee_to_slot_before_value_debit_view(cfg, group, portfolio, now_slot)
+        collect_maintenance_fee_to_slot_before_value_debit_view(cfg, fee_carry, group, portfolio, now_slot)
     }
 
     /// Trade-path name for `collect_maintenance_fee_before_value_debit_view`. Upstream originally
@@ -16878,10 +17132,27 @@ pub mod processor {
     /// call sites for anyone diffing against it.
     fn collect_maintenance_fee_before_trade_view(
         cfg: &WrapperConfigV16,
+        fee_carry: &mut state::MaintenanceFeeSplitCarry<'_>,
         group: &mut state::MarketViewMutV16<'_>,
         portfolio: &mut percolator::PortfolioV16ViewMut<'_>,
     ) -> Result<u128, ProgramError> {
-        collect_maintenance_fee_before_value_debit_view(cfg, group, portfolio)
+        collect_maintenance_fee_before_value_debit_view(cfg, fee_carry, group, portfolio)
+    }
+
+    /// Both trade sides, in order (a then b): one out-of-line call keeps the two fee collections'
+    /// temporaries out of the pinned trade executors' frames (frame gate, audit2 413d; the
+    /// 4760ce35 split-carry port grew handle_trade_nocpi_zero_copy 3776 -> 3840 B).
+    #[inline(never)]
+    fn collect_maintenance_fees_before_trade_pair_view(
+        cfg: &WrapperConfigV16,
+        fee_carry: &mut state::MaintenanceFeeSplitCarry<'_>,
+        group: &mut state::MarketViewMutV16<'_>,
+        account_a: &mut percolator::PortfolioV16ViewMut<'_>,
+        account_b: &mut percolator::PortfolioV16ViewMut<'_>,
+    ) -> ProgramResult {
+        collect_maintenance_fee_before_trade_view(cfg, fee_carry, group, account_a)?;
+        collect_maintenance_fee_before_trade_view(cfg, fee_carry, group, account_b)?;
+        Ok(())
     }
 
     /// Item 7 precision floor on EVERY ConfigureAuthMark of a growth asset (security review
@@ -16908,19 +17179,31 @@ pub mod processor {
         if asset_index >= group.markets.len()
             || group.markets[asset_index].engine.asset.lifecycle != 2
             || asset_local_has_position_or_loss_state_view(group, asset_index)
-            || group.header.pnl_pos_tot.get() != 0
-            || group.header.stale_certificate_count.get() != 0
-            || group.header.b_stale_account_count.get() != 0
-            || group.header.negative_pnl_account_count.get() != 0
             || group.header.bankruptcy_hlock_active != 0
             || group.header.threshold_stress_active != 0
-            || group.header.loss_stale_active != 0
             || group
                 .header
                 .recovery_reason
                 .try_to_runtime()
                 .map_err(map_v16_error)?
                 .is_some()
+        {
+            return Err(PercolatorError::EngineLockActive.into());
+        }
+        // PORT upstream 780e1138 (#447): asset 0's profile is mirrored into the market's base
+        // config, so reconfiguring it still requires the whole market to be quiet. Any other asset
+        // is target-scoped: once it holds no positions, loss or backing state (checked above), no
+        // account's PnL, certificate or loss attribution depends on its oracle, and requiring
+        // market-wide quiescence would block permissionless listing whenever any trader anywhere
+        // has open PnL. Ours-specific: the v2.2 band lag gate (`reject_market_price_lagged_view`)
+        // counts only exposed assets (`asset_price_lagged_view` requires open interest), so an
+        // empty asset's reconfiguration cannot hold the market's lag-gated routes.
+        if asset_index == 0
+            && (group.header.pnl_pos_tot.get() != 0
+                || group.header.stale_certificate_count.get() != 0
+                || group.header.b_stale_account_count.get() != 0
+                || group.header.negative_pnl_account_count.get() != 0
+                || group.header.loss_stale_active != 0)
         {
             return Err(PercolatorError::EngineLockActive.into());
         }
@@ -17515,7 +17798,14 @@ pub mod processor {
             } => with_position_epoch_bumps(accounts, &[2], || {
                 // AUD-S1-23: a liquidation (incl. the F1 follow-on) or a Recovery step reshaped
                 // the target portfolio without its owner.
-                handle_permissionless_crank(program_id, accounts, now_slot, observations)
+                handle_permissionless_crank(program_id, accounts, now_slot, observations, false)
+            }),
+            Instruction::PermissionlessCrankCatchup {
+                now_slot,
+                observations,
+            } => with_position_epoch_bumps(accounts, &[2], || {
+                // Never moves the portfolio's positions (it is not read); kept in the same sweep.
+                handle_permissionless_crank(program_id, accounts, now_slot, observations, true)
             }),
             Instruction::TradeNoCpi {
                 account_a_portfolio_id,
@@ -19214,7 +19504,7 @@ pub mod processor {
         ensure_portfolio_storage_for_market_slots(portfolio_ai, max_market_slots)?;
         let withdrawn_amount = {
             let mut market_data = market_ai.try_borrow_mut_data()?;
-            let (cfg, mut group) = state::market_view_mut(&mut market_data)?;
+            let (cfg, mut group, mut fee_carry) = state::market_view_mut_with_fee_carry(&mut market_data)?;
             if group.header.mode != 0 {
                 return Err(PercolatorError::EngineLockActive.into());
             }
@@ -19256,7 +19546,7 @@ pub mod processor {
                 // `EngineBStale`) is acceptable: this is a user-initiated action, and the caller
                 // can crank the account current and retry.
                 let capital_before_fee = portfolio.header.capital.get();
-                collect_maintenance_fee_before_value_debit_view(&cfg, &mut group, &mut portfolio)?;
+                collect_maintenance_fee_before_value_debit_view(&cfg, &mut fee_carry, &mut group, &mut portfolio)?;
                 // Preserve an atomic withdraw-all path when the submitted balance became stale
                 // only because this instruction just crystallized its fee: a caller who asked to
                 // withdraw exactly their pre-fee capital still gets everything left after the
@@ -19400,7 +19690,7 @@ pub mod processor {
         let fill_out: FillOut;
         {
             let mut market_data = market_ai.try_borrow_mut_data()?;
-            let (mut cfg, mut group) = state::market_view_mut(&mut market_data)?;
+            let (mut cfg, mut group, mut fee_carry) = state::market_view_mut_with_fee_carry(&mut market_data)?;
             require_asset_generation_view(&group, asset_index as usize, expected_market_id)?;
             let mut oracle_profile =
                 read_oracle_profile_from_view(&group, &cfg, asset_index as usize)?;
@@ -19612,8 +19902,7 @@ pub mod processor {
             // below, so that snapshot (and the value debit further down) reflect
             // post-fee-crystallization state; a revert here (including `EngineBStale`) is
             // acceptable on this user-initiated path -- the caller cranks first, then retries.
-            collect_maintenance_fee_before_trade_view(&cfg, &mut group, &mut account_a)?;
-            collect_maintenance_fee_before_trade_view(&cfg, &mut group, &mut account_b)?;
+            collect_maintenance_fees_before_trade_pair_view(&cfg, &mut fee_carry, &mut group, &mut account_a, &mut account_b)?;
             // P3 senior draw: fund an insolvent vault LP from the vault's pots before the fill.
             let vault_lp_trade = vault_lp_trade_pre_draw(
                 program_id,
@@ -20036,7 +20325,7 @@ pub mod processor {
         let mut cfg_after = None;
         {
             let mut market_data = market_ai.try_borrow_mut_data()?;
-            let (mut cfg, mut group) = state::market_view_mut(&mut market_data)?;
+            let (mut cfg, mut group, mut fee_carry) = state::market_view_mut_with_fee_carry(&mut market_data)?;
             // v1 scope: per-leg backing-domain trade fees are not split in a batch yet. If a backing
             // fee policy is configured, reject so we never silently skip those fees.
             if cfg.backing_trade_fee_policy_count != 0 {
@@ -20263,8 +20552,7 @@ pub mod processor {
             // immediately below for the same reason as the single-trade path; a revert here
             // (including `EngineBStale`) is acceptable on this user-initiated path -- the
             // caller cranks first, then retries.
-            collect_maintenance_fee_before_trade_view(&cfg, &mut group, &mut account_a)?;
-            collect_maintenance_fee_before_trade_view(&cfg, &mut group, &mut account_b)?;
+            collect_maintenance_fees_before_trade_pair_view(&cfg, &mut fee_carry, &mut group, &mut account_a, &mut account_b)?;
             // P3 senior draw: fund an insolvent vault LP from the vault's pots before the batch.
             let vault_lp_trade = vault_lp_trade_pre_draw(
                 program_id,
@@ -21157,7 +21445,7 @@ pub mod processor {
         ensure_portfolio_storage_for_market_slots(account_b_ai, max_market_slots)?;
 
         let mut market_data = market_ai.try_borrow_mut_data()?;
-        let (cfg, mut group) = state::market_view_mut(&mut market_data)?;
+        let (cfg, mut group, mut fee_carry) = state::market_view_mut_with_fee_carry(&mut market_data)?;
         if group.header.mode != 0
             || asset_index_usize >= group.header.config.max_market_slots.get() as usize
             || asset_index_usize >= group.markets.len()
@@ -21211,8 +21499,8 @@ pub mod processor {
         // this permissionless force-close path is retried after a plain crank makes the
         // account current again, unlike the crank handler itself which must never revert on
         // this specific error (see `handle_permissionless_crank_zero_copy`).
-        collect_maintenance_fee_before_value_debit_view(&cfg, &mut group, &mut account_a)?;
-        collect_maintenance_fee_before_value_debit_view(&cfg, &mut group, &mut account_b)?;
+        collect_maintenance_fee_before_value_debit_view(&cfg, &mut fee_carry, &mut group, &mut account_a)?;
+        collect_maintenance_fee_before_value_debit_view(&cfg, &mut fee_carry, &mut group, &mut account_b)?;
         let leg_a = active_leg_for_asset_view(&account_a, asset_index_usize)?;
         let leg_b = active_leg_for_asset_view(&account_b, asset_index_usize)?;
         if leg_a.side == leg_b.side {
@@ -21357,7 +21645,8 @@ pub mod processor {
         ensure_portfolio_storage_for_market_slots(portfolio_ai, max_market_slots)?;
 
         let mut market_data = market_ai.try_borrow_mut_data()?;
-        let (mut cfg, mut group) = state::market_view_mut(&mut market_data)?;
+        let (mut cfg, mut group, mut fee_carry) =
+            state::market_view_mut_with_fee_carry(&mut market_data)?;
         if group.header.mode != 0
             || asset_index_usize >= group.header.config.max_market_slots.get() as usize
             || asset_index_usize >= group.markets.len()
@@ -21396,7 +21685,7 @@ pub mod processor {
             .validate_with_market(&group.as_view())
             .map_err(map_v16_error)?;
         // As tag 64: crystallize the accrued maintenance fee before any value debit.
-        collect_maintenance_fee_before_value_debit_view(&cfg, &mut group, &mut portfolio)?;
+        collect_maintenance_fee_before_value_debit_view(&cfg, &mut fee_carry, &mut group, &mut portfolio)?;
         // RC7: every other held asset accrued to now first (best effort, never a refusal).
         accrue_held_assets_before_recovery_exit_view(
             &mut cfg,
@@ -22662,7 +22951,8 @@ pub mod processor {
         // matcher's process_init accounts: [lp_pda (signer), ctx_account (writable)]
         let metas = [
             AccountMeta::new_readonly(*matcher_delegate.key, true),
-            AccountMeta::new(*matcher_ctx.key, false),
+            // The matcher requires the context to sign its own init (match 2b47512); forward it.
+            AccountMeta::new(*matcher_ctx.key, matcher_ctx.is_signer),
         ];
         let ix = SolInstruction {
             program_id: *matcher_prog.key,
@@ -25077,16 +25367,23 @@ pub mod processor {
             let (cfg, mut group) = state::market_view_mut(&mut market_data)?;
             require_asset_generation_view(&group, domain_usize / 2, expected_market_id)?;
             let authorities = domain_authorities_from_view(&group, &cfg, domain_usize)?;
+            // PORT upstream a13094c9 (#451). Resolved: with no portfolio or capital left,
+            // nothing can claim the backing. Otherwise the provider may take only the engine's
+            // resolved surplus: Fresh backing that no domain source claim or junior receipt can
+            // still need (capped at provider principal). Portfolios close only by owner
+            // signature, so the old zero-portfolio gate let any idle owner hold the provider's
+            // principal until the bucket lapsed and was forfeited. Unsigned resolved reserve
+            // payments keep requiring the full wind-down; the early surplus exit needs the
+            // provider's own signature.
+            let resolved_surplus_only = group.header.mode == 1
+                && (group.header.materialized_portfolio_count.get() != 0
+                    || group.header.c_tot.get() != 0);
+            if resolved_surplus_only && !authority.is_signer {
+                return Err(PercolatorError::EngineLockActive.into());
+            }
             let shutdown_drain = match group.header.mode {
                 0 => live_domain_withdraw_health_or_shutdown_view(&cfg, &group, domain_usize)?,
-                1 => {
-                    if group.header.materialized_portfolio_count.get() != 0
-                        || group.header.c_tot.get() != 0
-                    {
-                        return Err(PercolatorError::EngineLockActive.into());
-                    }
-                    false
-                }
+                1 => false,
                 _ => return Err(PercolatorError::EngineLockActive.into()),
             };
             let local_authorized =
@@ -25166,9 +25463,15 @@ pub mod processor {
                 if amount > ledger.total_principal_atoms {
                     return Err(PercolatorError::EngineCounterUnderflow.into());
                 }
-                group
-                    .withdraw_fresh_counterparty_backing_not_atomic(domain_usize, amount)
-                    .map_err(map_v16_error)?;
+                if resolved_surplus_only {
+                    group.withdraw_resolved_counterparty_backing_surplus_not_atomic(
+                        domain_usize,
+                        amount,
+                    )
+                } else {
+                    group.withdraw_fresh_counterparty_backing_not_atomic(domain_usize, amount)
+                }
+                .map_err(map_v16_error)?;
                 ledger.total_principal_atoms = ledger
                     .total_principal_atoms
                     .checked_sub(amount)
@@ -29513,7 +29816,7 @@ pub mod processor {
 
         {
             let mut market_data = market_ai.try_borrow_mut_data()?;
-            let (cfg, mut group) = state::market_view_mut(&mut market_data)?;
+            let (cfg, mut group, mut fee_carry) = state::market_view_mut_with_fee_carry(&mut market_data)?;
             if group.header.mode == 0 {
                 reject_permissionless_resolve_matured_live_view(&cfg, &group)?;
             }
@@ -29582,8 +29885,7 @@ pub mod processor {
                     let retained = charged
                         .checked_sub(reward)
                         .ok_or(PercolatorError::EngineCounterUnderflow)?;
-                    credit_maintenance_fee_to_active_market_budgets_view(
-                        &cfg, &mut group, retained,
+                    credit_maintenance_fee_to_active_market_budgets_view(&mut fee_carry, &mut group, retained,
                     )?;
                     group.validate_shape().map_err(map_v16_error)?;
                     portfolio
@@ -29638,8 +29940,7 @@ pub mod processor {
                     let retained = charged
                         .checked_sub(reward)
                         .ok_or(PercolatorError::EngineCounterUnderflow)?;
-                    credit_maintenance_fee_to_active_market_budgets_view(
-                        &cfg, &mut group, retained,
+                    credit_maintenance_fee_to_active_market_budgets_view(&mut fee_carry, &mut group, retained,
                     )?;
                     group.validate_shape().map_err(map_v16_error)?;
                     portfolio
@@ -29657,7 +29958,7 @@ pub mod processor {
                     authenticated_now_slot,
                     cfg_pre.maintenance_fee_per_slot,
                 )?;
-                credit_maintenance_fee_to_active_market_budgets_view(&cfg, &mut group, charged)?;
+                credit_maintenance_fee_to_active_market_budgets_view(&mut fee_carry, &mut group, charged)?;
                 group.validate_shape().map_err(map_v16_error)?;
                 portfolio
                     .validate_with_market(&group.as_view())
@@ -32377,6 +32678,20 @@ pub mod processor {
             if next_mark == 0 || next_mark > percolator::MAX_ORACLE_PRICE {
                 return Err(PercolatorError::OracleInvalid.into());
             }
+            // PORT upstream f6d0bc57 (INV-045, catch-up after idle slots): a changed target on an
+            // exposed asset more than one window behind waits until a crank has accrued the older
+            // slots toward the target in force; the pusher may crank first in the same transaction.
+            if next_mark
+                != group.markets[asset_index_usize]
+                    .engine
+                    .asset
+                    .raw_oracle_target_price
+                    .get()
+                && asset_has_effective_open_interest_view(&group, asset_index_usize)
+                && !asset_accrual_within_one_window_view(&group, asset_index_usize, authenticated_slot)
+            {
+                return Err(PercolatorError::EngineStale.into());
+            }
             // FIX (ADOPT upstream 06192caa, adapted): record the mark transition
             // in the funding checkpoint BEFORE committing it as the live
             // `mark_ewma_e6` -- a push that lands ahead of the engine's own
@@ -32772,6 +33087,20 @@ pub mod processor {
                 ControlSequenceLane::OracleObservation,
                 observation_sequence,
             )?;
+            // PORT upstream f6d0bc57 (INV-045, catch-up after idle slots): a changed target on an
+            // exposed asset more than one window behind waits until a crank has accrued the older
+            // slots toward the target in force; the pusher may crank first in the same transaction.
+            if mark_e6
+                != group.markets[asset_index_usize]
+                    .engine
+                    .asset
+                    .raw_oracle_target_price
+                    .get()
+                && asset_has_effective_open_interest_view(&group, asset_index_usize)
+                && !asset_accrual_within_one_window_view(&group, asset_index_usize, authenticated_slot)
+            {
+                return Err(PercolatorError::EngineStale.into());
+            }
             // Round 3 item 6 / D8: the slot of the previous push for the volatility sample. An
             // unflagged AUTH_MARK push sets `last_good_oracle_slot` on every push and
             // `mark_ewma_last_slot` only on a change, so without HELD pushes the max is
@@ -32846,7 +33175,7 @@ pub mod processor {
 
         let (cfg_after, payout, portfolio_owner, market_group, portfolio_id_now) = {
             let mut market_data = market_ai.try_borrow_mut_data()?;
-            let (cfg, mut group) = state::market_view_mut(&mut market_data)?;
+            let (cfg, mut group, mut fee_carry) = state::market_view_mut_with_fee_carry(&mut market_data)?;
             let max_market_slots = group.header.config.max_market_slots.get() as usize;
             ensure_portfolio_storage_for_market_slots(portfolio_ai, max_market_slots)?;
             let mut portfolio_data = portfolio_ai.try_borrow_mut_data()?;
@@ -32956,7 +33285,7 @@ pub mod processor {
                         .map_err(map_v16_error)?
                         .saturating_sub(rent_unrouted_before),
                 );
-            credit_maintenance_fee_to_active_market_budgets_view(&cfg, &mut group, retained)?;
+            credit_maintenance_fee_to_active_market_budgets_view(&mut fee_carry, &mut group, retained)?;
             group.validate_shape().map_err(map_v16_error)?;
             let payout = match outcome {
                 percolator::ResolvedCloseOutcomeV16::ProgressOnly => 0,
@@ -33159,6 +33488,7 @@ pub mod processor {
         max_market_slots: usize,
         s10_refresh_budget: bool,
         vault_lp_counterparty_ai: Option<&AccountInfo<'a>>,
+        catchup_only: bool,
     ) -> Result<Option<CrankStepReport>, ProgramError> {
         // ADOPT upstream Group-B subsystem #2 (AutoCrankObservation). Full rewrite: the caller
         // no longer picks the action/asset -- it supplies a bounded set of raw-evidence hints and
@@ -33216,13 +33546,18 @@ pub mod processor {
         let cfg_after;
         {
             let mut market_data = market_ai.try_borrow_mut_data()?;
-            let (mut cfg, mut group) = state::market_view_mut(&mut market_data)?;
+            let (mut cfg, mut group, mut fee_carry) = state::market_view_mut_with_fee_carry(&mut market_data)?;
             // S10: the engine's Refresh crank takes an explicit unclaimed-backing move budget
             // (2 firings, about 33k CU each; `S10_MAX_MOVES_PER_INSTRUCTION`). The tag-5 crank passes
             // it. The tag-77 redemption runs its refreshes inline as a prelude (two 14-leg refreshes
             // are about 1.25M CU, A6) and has no compute to spare, so it passes 0; a move left
             // pending there is made by the next tag-5 refresh crank of any leg of the asset.
             let s10_grant: u8 = if s10_refresh_budget { percolator::S10_MAX_MOVES_PER_INSTRUCTION } else { 0 };
+            // inv045r2: the catch-up crank is the observation pass of a Live market only (Recovery
+            // keeps its single public step below, Resolved its close path) and needs a hint.
+            if catchup_only && (group.header.mode != 0 || observation_hints.is_empty()) {
+                return Err(PercolatorError::InvalidInstruction.into());
+            }
             // FIX F-05 (register row C-W-04, PRESERVED VERBATIM): a market in Recovery has
             // exactly ONE bounded public step left -- release the remaining obligation, then the
             // value-neutral transition to Resolved. The engine's escalation valve
@@ -33277,7 +33612,16 @@ pub mod processor {
             // and the market stayed h-locked forever. Recovery then has its own bounded public
             // step to Resolved (the mode == 2 branch above). No signature is involved: this is
             // the engine's own permissionless valve, taken BEFORE any oracle read.
-            {
+            // inv045r2: a catch-up crank checks only that [2] is a portfolio of this market; it
+            // never acts on it (the expired-close escalation stays with the plain crank).
+            if catchup_only {
+                let mut portfolio_data = portfolio_ai.try_borrow_mut_data()?;
+                let portfolio = state::portfolio_view_mut_for_market_slots(
+                    &mut portfolio_data,
+                    max_market_slots,
+                )?;
+                expect_portfolio_view_account_key(&portfolio, portfolio_ai.key)?;
+            } else {
                 let mut portfolio_data = portfolio_ai.try_borrow_mut_data()?;
                 let mut portfolio = state::portfolio_view_mut_for_market_slots(
                     &mut portfolio_data,
@@ -33325,7 +33669,8 @@ pub mod processor {
             // (matching its current shape) this always tries to detect the trailing cranker
             // account whenever the config knob is nonzero, and only decides whether to actually
             // PAY the reward once the engine's plan is known, below.
-            let reward_enabled = cfg.liquidation_cranker_fee_share_bps != 0;
+            // inv045r2: a catch-up crank pays no reward, so it takes no cranker account.
+            let reward_enabled = cfg.liquidation_cranker_fee_share_bps != 0 && !catchup_only;
             let mut oracle_tail = tail;
             let mut cranker_portfolio_ai = None;
             if reward_enabled {
@@ -33463,7 +33808,9 @@ pub mod processor {
             // matches upstream: pass-1's accrual work is real, useful progress that
             // must still be committed -- the caller simply needs to submit another
             // crank ix to make further progress on this asset.
-            if bounded_market_catchup_only {
+            // inv045r2: the catch-up crank stops here too, also when its asset is already at the
+            // clock (a no-op: nothing accrued, nothing written but the same bytes).
+            if bounded_market_catchup_only || catchup_only {
                 group.validate_shape().map_err(map_v16_error)?;
                 drop(group);
                 state::write_wrapper_config(&mut market_data, &cfg)?;
@@ -33490,7 +33837,7 @@ pub mod processor {
                 portfolio.header.active_bitmap.map(percolator::V16PodU64::get),
             );
             let fee_collection_completed =
-                match collect_maintenance_fee_before_value_debit_view(&cfg, &mut group, &mut portfolio)
+                match collect_maintenance_fee_before_value_debit_view(&cfg, &mut fee_carry, &mut group, &mut portfolio)
                 {
                     Ok(_) => true,
                     Err(e) if e == ProgramError::from(PercolatorError::EngineBStale) => false,
@@ -34384,6 +34731,7 @@ pub mod processor {
         accounts: &'a [AccountInfo<'a>],
         now_slot: u64,
         observation_hints: Vec<CrankObservationHint>,
+        catchup_only: bool,
     ) -> ProgramResult {
         let owner = account(accounts, 0)?;
         let market_ai = account(accounts, 1)?;
@@ -34422,6 +34770,7 @@ pub mod processor {
             max_market_slots,
             true,
             vault_lp_counterparty_ai,
+            catchup_only,
         )?;
         // v2.2 F1: a refresh that left the account below maintenance continues into ONE
         // liquidation step in this instruction. The step is the same public crank run once more
@@ -34461,6 +34810,7 @@ pub mod processor {
                     true,
                     // the follow-on is the liquidation step: it is the one that matches
                     vault_lp_counterparty_ai,
+                    false,
                 ) {
                     Ok(_) => {}
                     Err(e)
@@ -35217,6 +35567,16 @@ pub mod processor {
                 // realise restores C seniors-first (`vault_lp_recover`, the booking rule) before
                 // the newcomer's shares are minted, so nobody buys in ahead of it.
                 let c_eff = if st.senior_draw_outstanding_atoms != 0 {
+                    // U11 (upstream percolator-lean f55ecf6: a vault deposit needs a live mark).
+                    // The recovery bound reads the NEXT-crank target, which on a Hybrid profile is
+                    // the committed one: a feed reading nobody has cranked is invisible, so a
+                    // deposit sent ahead of that crank bought at the pre-recovery C. While seniors
+                    // await a recovery, an entry on a Hybrid asset needs this slot's report
+                    // committed (bundle the crank; 85 otherwise), the same predicate the crank's
+                    // own Hybrid refresh gate uses (`reject_incomplete_asset_health_observation_view`).
+                    // No soft-stale exemption (council u11 r1): a matured profile still commits
+                    // the next feed reading on the crank, so the gap is widest at a reopen.
+                    require_hybrid_live_mark_view(&group, &cfg_v, st.asset_index as usize)?;
                     let v_better = nav
                         .checked_add(better.max(0) as u128)
                         .ok_or(PercolatorError::EngineArithmeticOverflow)?;
@@ -35262,19 +35622,41 @@ pub mod processor {
                 if vault_lp_v18::senior_impaired(v, c_eff) {
                     return Err(PercolatorError::VaultLpSeniorImpaired.into());
                 }
-                vault_lp_v18::senior_shares_for_deposit(
+                let shares = vault_lp_v18::senior_shares_for_deposit(
                     amount,
                     registry.total_lp_shares_outstanding,
                     c_eff,
                 )
-                .ok_or(PercolatorError::EngineInvalidConfig)?
+                .ok_or(PercolatorError::EngineInvalidConfig)?;
+                // U12 (upstream percolator-lean 33d34cd, story 12 one-share truncation): same
+                // 1 bp (+1 atom) rounding rule as insurance top-ups, at the senior price.
+                if !vault_lp_v18::lp_mint_admissible(
+                    amount,
+                    shares,
+                    registry.total_lp_shares_outstanding,
+                    c_eff,
+                ) {
+                    return Err(PercolatorError::LpVaultZeroSharesMinted.into());
+                }
+                shares
             } else {
-                percolator::lp_vault::lp_shares_for_deposit(
+                let shares = percolator::lp_vault::lp_shares_for_deposit(
                     amount,
                     registry.total_lp_shares_outstanding,
                     nav,
                 )
-                .map_err(map_v16_error)?
+                .map_err(map_v16_error)?;
+                // U12: a non-bound entry is refused when floor truncation keeps more than 1 bp
+                // (+1 atom) of it (a 1.9-share deposit used to mint 1 share and give ~47% away).
+                if !vault_lp_v18::lp_mint_admissible(
+                    amount,
+                    shares,
+                    registry.total_lp_shares_outstanding,
+                    nav,
+                ) {
+                    return Err(PercolatorError::LpVaultZeroSharesMinted.into());
+                }
+                shares
             }
         };
         // Note 1: never silently mint 0 and absorb the deposit.
@@ -35552,9 +35934,22 @@ pub mod processor {
         if !redemption_ai.data_is_empty() {
             return Err(PercolatorError::AlreadyInitialized.into());
         }
+        // audit2/upstream exit cap: a Live request on a vault with a cooldown records its quoted
+        // payout; tag 77 pays at most that (queued shares earn nothing after the request).
+        let exit_cap = request_redemption_exit_cap_quote(
+            program_id,
+            accounts,
+            &registry,
+            &registry_pda,
+            &market_key,
+            shares,
+        )?;
         {
-            // v2.2: an extended request carries a 16-byte extension after the legacy body.
-            let rlen = if extended {
+            // v2.2: an extended request carries a 16-byte extension after the legacy body;
+            // a capped request also carries the v2.3 exit-cap extension after that.
+            let rlen = if exit_cap.is_some() {
+                state::lp_redemption_v23_account_len()
+            } else if extended {
                 state::lp_redemption_v22_account_len()
             } else {
                 state::lp_redemption_account_len()
@@ -35608,7 +36003,118 @@ pub mod processor {
                 },
             )?;
         }
+        if let Some(cap) = exit_cap {
+            state::write_lp_redemption_exit_cap(&mut redemption_ai.try_borrow_mut_data()?, cap)?;
+        }
         Ok(())
+    }
+
+    /// audit2/upstream exit cap (Toly percolator-lean f09ce3f6 `pvExitCapLimit` /
+    /// 9f417372 `exitCapLimit`). For a Live request on a vault with a non-zero redemption
+    /// cooldown, quote the payout tag 77 would make for `shares` right now (same pricing
+    /// function, read-only) and return it as the request's exit cap. With cooldown 0 there is no
+    /// queue to cap (request and execute can share a slot), and outside Live the terminal paths
+    /// keep their own pricing, so both return `None`.
+    ///
+    /// Extra tag 76 accounts when capped (non-bound vaults only): [8] market (ro) ·
+    /// [9] own backing ledger (ro) · [10] sibling backing ledger (ro). The quote adds the A3
+    /// cross-pot netting tag 77 applies before pricing (read-only, on the HIGHER reading whatever
+    /// the pots' freshness, as the rescue does): without it a hedged pair priced per-pot E3 and an
+    /// honest exit was capped 4.5% below its unchanged value (council audit2-upstream finding 2).
+    /// A high cap only fails to bind; a low one underpays, so every term errs high.
+    #[inline(never)]
+    fn request_redemption_exit_cap_quote<'a>(
+        program_id: &Pubkey,
+        accounts: &'a [AccountInfo<'a>],
+        registry: &state::LpVaultRegistryV16,
+        registry_pda: &Pubkey,
+        market_key: &Pubkey,
+        shares: u128,
+    ) -> Result<Option<u64>, ProgramError> {
+        if registry.redemption_cooldown_slots == 0 {
+            return Ok(None);
+        }
+        let market_ai = account(accounts, 8)?;
+        let ledger_ai = account(accounts, 9)?;
+        let sibling_ledger_ai = account(accounts, 10)?;
+        expect_key(market_ai, market_key)?;
+        expect_owner(market_ai, program_id)?;
+        let (own_ledger, _) = state::derive_lp_backing_ledger(program_id, market_key, registry.domain);
+        expect_key(ledger_ai, &own_ledger)?;
+        let (sibling_ledger, _) =
+            state::derive_lp_backing_ledger(program_id, market_key, registry.domain ^ 1);
+        expect_key(sibling_ledger_ai, &sibling_ledger)?;
+        let mode = state::read_market_config_mode_and_capacity(&market_ai.try_borrow_data()?)?.1;
+        if mode != MarketModeV16::Live {
+            return Ok(None);
+        }
+        // Bound vaults are out of scope: seniors redeem at par (c_eff) behind the junior cushion,
+        // so there is no floating NAV upside to cap, and their pricing depends on draw / harvest /
+        // lag bookkeeping (84/85 refusals, ledger principal ~0) that a read-only request-time
+        // quote cannot reproduce. Capping them paid an honest senior 0 in
+        // indep_p3_f14q::roundtrip_lock_winner_and_seniors_exit_in_full.
+        if state::registry_vault_lp_bound(registry)? {
+            return Ok(None);
+        }
+        // The cap is the request-time ENTRY value of the shares: per pot the ledger principal
+        // (par) plus the LP earnings share, exactly what tag 75 charges for new shares
+        // (lp_vault_combined_entry_nav_atoms). It is never below what tag 77 would pay at the
+        // request (77's exit reading is min(P, phys) per pot, min(ΣP, Σphys) after A3 netting,
+        // with the same earnings term), so with no value change the cap never binds, and no
+        // transient dip (an un-settled winner claim, a K/F-stale book, an unbalanced pot) is
+        // locked in. Gains after the request are capped; losses still flow (77 pays
+        // min(live, cap)). council audit2-upstream r2 finding 1.
+        let entry_nav = {
+            let mut market_data = market_ai.try_borrow_mut_data()?;
+            let (_, group) = state::market_view_mut(&mut market_data)?;
+            lp_vault_combined_entry_nav_atoms(
+                &group,
+                market_key.to_bytes(),
+                registry_pda.to_bytes(),
+                registry.domain,
+                registry.fee_share_bps,
+                &ledger_ai.try_borrow_data()?,
+                &sibling_ledger_ai.try_borrow_data()?,
+            )?
+        };
+        if registry.total_lp_shares_outstanding == 0 {
+            return Err(PercolatorError::EngineArithmeticOverflow.into());
+        }
+        let cap = percolator::wide_math::wide_mul_div_floor_u128(
+            shares,
+            entry_nav,
+            registry.total_lp_shares_outstanding,
+        );
+        Ok(Some(u64::try_from(cap).unwrap_or(u64::MAX)))
+    }
+
+    /// audit2/upstream exit cap, tag 77 side: a Live execute pays `min(live, cap)`; the excess is
+    /// taken from the earnings slice first, then principal, so `principal + earnings == atoms`
+    /// still holds and the forfeited value stays in the vault for the remaining LPs.
+    #[inline(never)]
+    fn apply_redemption_exit_cap(
+        redemption_ai: &AccountInfo<'_>,
+        live: bool,
+        atoms: u128,
+        principal: u128,
+        earnings: u128,
+    ) -> Result<(u128, u128, u128), ProgramError> {
+        if !live {
+            return Ok((atoms, principal, earnings));
+        }
+        let cap = match state::read_lp_redemption_exit_cap(&redemption_ai.try_borrow_data()?)? {
+            Some(c) => c as u128,
+            None => return Ok((atoms, principal, earnings)),
+        };
+        if atoms <= cap {
+            return Ok((atoms, principal, earnings));
+        }
+        let excess = atoms - cap;
+        let from_earnings = core::cmp::min(excess, earnings);
+        let principal = principal
+            .checked_sub(excess - from_earnings)
+            .ok_or(PercolatorError::EngineCounterUnderflow)?;
+        Ok((cap, principal, earnings - from_earnings))
     }
 
     /// v2.2 Wave A item 8 (R3-M1), the exit-side touch-order fix. Runs after the 77 bindings
@@ -35713,6 +36219,7 @@ pub mod processor {
                     max_market_slots,
                     false, // S10: a redemption's inline refreshes carry no move budget
                     None,  // bigtest finding 2: the prelude refreshes only
+                    false,
                 ) {
                     // v2.2 F1: the tag-77 prelude refreshes only; no follow-on liquidation here.
                     Ok(_) => bump_position_epoch_if_reshaped(portfolio_ai, positions_before)?,
@@ -36400,6 +36907,20 @@ pub mod processor {
         // effective price whenever that is worse for the vault LP: the deficit it would
         // realise (beyond the junior's pot surplus) comes off the claim now, exactly as the
         // draw would book it (`vault_lp_senior_pricing_claim`, the booking rule).
+        // audit2/v22-apply U11-X (exit twin of upstream percolator-lean 9b5196f #95-C / f55ecf6):
+        // the worse bound reads the COMMITTED target, which on a Hybrid profile hides a published
+        // feed reading nobody has cranked, so a matured redeemer could exit at par ahead of an
+        // adverse reading and leave the loss to the remaining seniors. While the vault LP holds
+        // inventory, a Live exit on a Hybrid asset needs this slot's reading staged (the tag 75
+        // gate; bundle the crank, else 85). Flat LP: no mark exposure, no gate. Liveness: a dead
+        // feed waits for the feed or the permissionless resolve (Resolved exits are ungated).
+        if !resolved
+            && with_portfolio_header_ro(lp_ai, |h| {
+                Ok(!percolator::active_bitmap_is_empty(h.active_bitmap.map(percolator::V16PodU64::get)))
+            })?
+        {
+            require_hybrid_live_mark_view(group, cfg_nav, st.asset_index as usize)?;
+        }
         let lp_equity_worse = if resolved {
             0
         } else {
@@ -36860,6 +37381,13 @@ pub mod processor {
             asset_index,
             bound_tail.as_ref(),
             redemption.shares,
+        )?;
+        let (atoms, principal_portion, earnings_portion) = apply_redemption_exit_cap(
+            redemption_ai,
+            mode == MarketModeV16::Live,
+            atoms,
+            principal_portion,
+            earnings_portion,
         )?;
         // Dust-share redemption rounding to 0 atoms would burn shares for no
         // payout — reject.
@@ -41850,7 +42378,8 @@ pub mod processor {
         cpi_data[70..78].copy_from_slice(&lp_account_id.to_le_bytes());
         let metas = [
             AccountMeta::new_readonly(*matcher_delegate.key, true),
-            AccountMeta::new(*matcher_ctx.key, false),
+            // The matcher requires the context to sign its own init (match 2b47512); forward it.
+            AccountMeta::new(*matcher_ctx.key, matcher_ctx.is_signer),
         ];
         let ix = SolInstruction {
             program_id: *matcher_prog.key,
@@ -42079,7 +42608,7 @@ pub mod processor {
             return Err(PercolatorError::VaultLpPausedForSeniorDraw.into());
         }
             let mut market_data = market_ai.try_borrow_mut_data()?;
-            let (cfg_v, mut group) = state::market_view_mut(&mut market_data)?;
+            let (cfg_v, mut group, mut fee_carry) = state::market_view_mut_with_fee_carry(&mut market_data)?;
             // v2.2 D-1 (re-review N-3): value here depends on LP / insurance equity at P_last;
             // while any asset's mark lags its target that value is stale, so wait (21).
             reject_market_price_lagged_view(&group)?;
@@ -42092,7 +42621,7 @@ pub mod processor {
             expect_portfolio_view_account_key(&lp, lp_ai.key)?;
             // Same order as handle_withdraw: crystallize the accrued maintenance fee BEFORE the
             // value used for the admission check is read.
-            collect_maintenance_fee_before_value_debit_view(&cfg_v, &mut group, &mut lp)?;
+            collect_maintenance_fee_before_value_debit_view(&cfg_v, &mut fee_carry, &mut group, &mut lp)?;
             let nav = {
                 let own = own_ledger_ai.try_borrow_data()?;
                 let sib = sibling_ledger_ai.try_borrow_data()?;
@@ -42345,7 +42874,7 @@ pub mod processor {
         ensure_portfolio_storage_for_market_slots(lp_ai, max_market_slots)?;
         {
             let mut market_data = market_ai.try_borrow_mut_data()?;
-            let (cfg_v, mut group) = state::market_view_mut(&mut market_data)?;
+            let (cfg_v, mut group, mut fee_carry) = state::market_view_mut_with_fee_carry(&mut market_data)?;
             if group.header.mode != 0 {
                 return Err(PercolatorError::EngineLockActive.into());
             }
@@ -42386,7 +42915,7 @@ pub mod processor {
                 expect_portfolio_view_account_key(&lp, lp_ai.key)?;
                 // Reviewer LOW (39b138c8): the maintenance fee is senior to the recall, so it is
                 // collected FIRST and the cap below is taken on POST-fee equity.
-                collect_maintenance_fee_before_value_debit_view(&cfg_v, &mut group, &mut lp)?;
+                collect_maintenance_fee_before_value_debit_view(&cfg_v, &mut fee_carry, &mut group, &mut lp)?;
                 // D-P3-30: a recall may NEVER take the vault LP's certified equity below zero
                 // (it must not re-open a deficit a draw just funded), and none runs while a draw
                 // is pending. Pure rule: `vault_lp_v18::vault_lp_recall_limit`.
@@ -44328,7 +44857,7 @@ pub mod processor {
         let mut restore_from_pnl: u128 = 0;
         let moved = {
             let mut market_data = market_ai.try_borrow_mut_data()?;
-            let (cfg, mut group) = state::market_view_mut(&mut market_data)?;
+            let (cfg, mut group, mut fee_carry) = state::market_view_mut_with_fee_carry(&mut market_data)?;
             if group.header.mode != 0 {
                 return Err(PercolatorError::EngineLockActive.into());
             }
@@ -44516,7 +45045,7 @@ pub mod processor {
                     return Err(PercolatorError::InsuranceBackstopRefused.into());
                 }
                 // The maintenance fee is senior to the repayment (as for recall 98).
-                collect_maintenance_fee_before_value_debit_view(&cfg, &mut group, &mut lp)?;
+                collect_maintenance_fee_before_value_debit_view(&cfg, &mut fee_carry, &mut group, &mut lp)?;
                 let cert = group
                     .full_account_refresh_not_atomic(&mut lp)
                     .map_err(map_v16_error)?;
@@ -45096,6 +45625,9 @@ pub mod processor {
                 return Err(PercolatorError::RescueRefused.into());
             }
             if let Some((_, _, _)) = bound_tail.as_ref() {
+                // U11 twin (council u11 r1): the bound rescue prices from the better lag bound
+                // (`rescue_readings`), so the same Hybrid live-mark rule applies.
+                require_hybrid_live_mark_view(&group, &cfg_v, asset_index)?;
                 let rec = read_vault_lp_draw_from_view(&group, asset_index)?;
                 if rec.pending_moved_atoms != 0
                     || rec.pending_out_even_atoms != 0
@@ -45481,7 +46013,7 @@ pub mod processor {
         let mut backstop_settled = false;
         let to_junior = {
             let mut market_data = market_ai.try_borrow_mut_data()?;
-            let (cfg, mut group) = state::market_view_mut(&mut market_data)?;
+            let (cfg, mut group, mut fee_carry) = state::market_view_mut_with_fee_carry(&mut market_data)?;
             if group.header.mode != 1 {
                 return Err(PercolatorError::EngineLockActive.into());
             }
@@ -45580,7 +46112,7 @@ pub mod processor {
                                 .map_err(map_v16_error)?
                                 .saturating_sub(rent_unrouted_before),
                         );
-                    credit_maintenance_fee_to_active_market_budgets_view(&cfg, &mut group, retained)?;
+                    credit_maintenance_fee_to_active_market_budgets_view(&mut fee_carry, &mut group, retained)?;
                     match outcome {
                         percolator::ResolvedCloseOutcomeV16::ProgressOnly => 0,
                         percolator::ResolvedCloseOutcomeV16::Closed { payout } => payout,
@@ -47323,7 +47855,7 @@ pub mod processor {
         let own_ledger_ai = account(accounts, 5)?;
         let sibling_ledger_ai = account(accounts, 6)?;
         let mut market_data = market_ai.try_borrow_mut_data()?;
-        let (cfg_v, mut group) = state::market_view_mut(&mut market_data)?;
+        let (cfg_v, mut group, mut fee_carry) = state::market_view_mut_with_fee_carry(&mut market_data)?;
         if group.header.mode != 0 {
             return Err(PercolatorError::EngineLockActive.into());
         }
@@ -47332,7 +47864,7 @@ pub mod processor {
         let mut lp = state::portfolio_view_mut_for_market_slots(&mut lp_data, max_market_slots as usize)?;
         expect_portfolio_view_account_key(&lp, lp_ai.key)?;
         // Same order as 97: crystallize the accrued maintenance fee BEFORE the value is read.
-        collect_maintenance_fee_before_value_debit_view(&cfg_v, &mut group, &mut lp)?;
+        collect_maintenance_fee_before_value_debit_view(&cfg_v, &mut fee_carry, &mut group, &mut lp)?;
         if lp_vault_harvestable_fee_atoms(&cfg_v, &group)? != 0 {
             return Err(PercolatorError::VaultLpHarvestPending.into());
         }
@@ -53705,6 +54237,32 @@ pub mod processor {
         Ok((target, fresh_oracle_read))
     }
 
+    /// PORT upstream f6d0bc57 (INV-045): true when the asset's accrual is at most one window
+    /// (`max_accrual_dt_slots`) behind `now_slot` (or ahead of it). A changed target that nobody
+    /// pays for (an authority push, an EWMA push, the crank's own reading) may reach back at most
+    /// one window; one window of movement is what the solvency envelope sizes maintenance for.
+    fn asset_accrual_within_one_window_view(
+        group: &state::MarketViewMutV16<'_>,
+        asset_index: usize,
+        now_slot: u64,
+    ) -> bool {
+        let window = group.header.config.max_accrual_dt_slots.get();
+        group.markets.get(asset_index).is_some_and(|market| {
+            now_slot
+                .checked_sub(market.engine.asset.slot_last.get())
+                .map_or(true, |lag| lag <= window)
+        })
+    }
+
+    fn asset_has_effective_open_interest_view(
+        group: &state::MarketViewMutV16<'_>,
+        asset_index: usize,
+    ) -> bool {
+        group.markets.get(asset_index).is_some_and(|market| {
+            market.engine.asset.oi_eff_long_q.get() != 0 || market.engine.asset.oi_eff_short_q.get() != 0
+        })
+    }
+
     /// One crank observation of `asset_index`: read the target, move the price toward it and
     /// accrue the asset to `now_slot` (bounded per call). Shared by the permissionless crank
     /// (the price path liquidation uses) and the ADL / settle-rent refresh.
@@ -53734,7 +54292,7 @@ pub mod processor {
         now_unix_ts: i64,
         oracle_accounts: &[AccountInfo],
     ) -> Result<(percolator::AccrueAssetOutcomeV16, AutoCrankObservationV16), ProgramError> {
-        let (target, fresh_oracle_read) = hybrid_target_for_crank_view(
+        let (mut target, mut fresh_oracle_read) = hybrid_target_for_crank_view(
             cfg,
             profile,
             group,
@@ -53743,6 +54301,49 @@ pub mod processor {
             now_unix_ts,
             oracle_accounts,
         )?;
+        // PORT upstream f6d0bc57 (INV-045, catch-up after idle slots): on an exposed asset more
+        // than one window behind, a changed target waits. This crank accrues toward the target in
+        // force (each call accrues at most one window, `asset_segment_dt_view`); the reading is not
+        // consumed (a hybrid re-reads the same price; auth/EWMA marks keep `mark_ewma_e6`), so a
+        // later crank at most one window behind applies it to that last window only.
+        // PORT upstream 5e286a61 (INV-046 second read, finding 7): a hybrid past its soft-stale
+        // window is the exception. Its target is its trade average for every writer (rule A),
+        // which no outside party chose at this moment, and a trade stages it at once; holding it
+        // back here would walk the mark toward the retired feed price over the idle slots, so the
+        // outcome would depend on whether a trade or a crank reached the asset first.
+        let staged_target = group.markets[asset_index]
+            .engine
+            .asset
+            .raw_oracle_target_price
+            .get();
+        let read_was_fresh = fresh_oracle_read;
+        let held = staged_target != 0
+            && target != staged_target
+            && !oracle_v16::profile_hybrid_soft_stale_matured(profile, now_slot)
+            && asset_has_effective_open_interest_view(group, asset_index)
+            && !asset_accrual_within_one_window_view(group, asset_index, now_slot);
+        // U11 r3: record whether this Hybrid crank's fresh reading was staged or held back.
+        if oracle_v16::profile_is_hybrid(profile) {
+            let flags = &mut profile._padding0[crate::constants::PROFILE_P4_FLAGS_IDX];
+            if held && read_was_fresh {
+                *flags |= crate::constants::P4_FLAG_HYBRID_READING_HELD;
+            } else if !held && read_was_fresh {
+                *flags &= !crate::constants::P4_FLAG_HYBRID_READING_HELD;
+            }
+        }
+        if held {
+            target = staged_target;
+            fresh_oracle_read = false;
+            // U9: an AuthMark profile keeps the pushed reading recorded. Its target must equal
+            // `mark_ewma_e6` (validate_asset_oracle_profile), which the push set; overwriting the
+            // target with the staged one fails the profile write and every crank on the asset
+            // (InvalidAccountData) until the authority re-pushes the old mark. Only this accrual
+            // runs toward the staged target (`target`, and the engine's raw target below); a
+            // later crank at most one window behind applies the recorded reading.
+            if !oracle_v16::profile_is_auth_mark(profile) {
+                profile.oracle_target_price_e6 = staged_target;
+            }
+        }
         let asset = group.markets[asset_index].engine.asset;
         let asset_slot = asset.slot_last.get();
         let current = asset.effective_price.get();
@@ -56214,6 +56815,7 @@ pub mod processor {
             // Keeper / engine progress, liquidation and risk-reducing paths (no new money, no
             // new position). CureAndCancelClose is its own class (round 6, RC11-2).
             I::PermissionlessCrank { .. }
+            | I::PermissionlessCrankCatchup { .. }
             | I::ResolveMarket { .. }
             | I::ResolveStalePermissionless { .. }
             | I::ForceCloseAbandonedAsset { .. }
@@ -58911,6 +59513,12 @@ pub mod entrypoint {
         pubkey::Pubkey,
     };
 
+    // PORT upstream b40bd9a0 (#436): the processor grows accounts through the legacy
+    // `AccountInfo::realloc`, whose bounds check reads the original data length from the four bytes
+    // preceding `key` (`RuntimeAccount.padding`). Pinocchio records that length there only with its
+    // `account-resize` feature, which `anchor-lang-v2/account-resize` turns on in Cargo.toml. Without
+    // it the field stays zero and every growth past MAX_PERMITTED_DATA_INCREASE bytes of TOTAL size
+    // fails with InvalidRealloc (tests/sync_prog_b40bd9a0_realloc_probe.rs).
     entrypoint!(process_instruction);
 
     fn process_instruction(

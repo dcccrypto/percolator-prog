@@ -608,6 +608,7 @@ fn request(env: &mut Env, v: &Vault, shares: u128) {
     let payer = env.payer.insecure_clone();
     let (escrow, _) = derive_lp_escrow(&env.program_id, &env.market);
     let (redemption, _) = derive_lp_redemption(&env.program_id, &v.registry, &lp.pubkey());
+    let __x76 = exit_cap_accts::extra(&env.svm, &env.program_id, &v.registry);
     send(
         &mut env.svm,
         env.program_id,
@@ -622,7 +623,7 @@ fn request(env: &mut Env, v: &Vault, shares: u128) {
             AccountMeta::new(redemption, false),
             AccountMeta::new_readonly(spl_token::ID, false),
             AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
-        ],
+        ].into_iter().chain(__x76).collect::<Vec<_>>(),
         &[&lp],
     )
     .expect("request redeem");
@@ -1093,3 +1094,5 @@ fn s10_rescue_deposit_and_seed_drive_the_mirror() {
         assert_eq!(m, o, "after rescue, pot {d}: engine mirror {m} != vault-owned {o}");
     }
 }
+
+mod exit_cap_accts;

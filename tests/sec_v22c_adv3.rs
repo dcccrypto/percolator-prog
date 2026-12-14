@@ -690,7 +690,8 @@ impl Env {
         // #684: the LP portfolio signs tag 94 (D26).
         let lp_kp = self.new_program_account_kp(self.plen);
         let lp = lp_kp.pubkey();
-        let ctx = Pubkey::new_unique();
+        let ctx_kp = Keypair::new();
+        let ctx = ctx_kp.pubkey();
         self.svm
             .set_account(
                 ctx,
@@ -725,7 +726,7 @@ impl Env {
             AccountMeta::new_readonly(self.ledger, false),
             AccountMeta::new_readonly(self.sibling, false),
             AccountMeta::new_readonly(matcher_prog, false),
-            AccountMeta::new(ctx, false),
+            AccountMeta::new(ctx, true),
             AccountMeta::new_readonly(delegate, false),
         ];
         accts.extend_from_slice(extra);
@@ -739,7 +740,7 @@ impl Env {
                 l_launch_x100: l,
             },
         };
-        self.send(ix, accts, &[signer, &lp_kp])
+        self.send(ix, accts, &[signer, &lp_kp, &ctx_kp])
         .map(|_| Lp {
             portfolio: lp,
             owner_key: self.registry,
@@ -763,7 +764,8 @@ impl Env {
         lp: Pubkey,
         base_spread_bps: u32,
     ) -> Result<Lp, String> {
-        let ctx = Pubkey::new_unique();
+        let ctx_kp = Keypair::new();
+        let ctx = ctx_kp.pubkey();
         let delegate = Pubkey::find_program_address(
             &[
                 b"matcher",
@@ -837,10 +839,10 @@ impl Env {
                 AccountMeta::new_readonly(self.vault_lp, false),
                 AccountMeta::new(lp, false),
                 AccountMeta::new_readonly(self.matcher, false),
-                AccountMeta::new(ctx, false),
+                AccountMeta::new(ctx, true),
                 AccountMeta::new_readonly(delegate, false),
             ],
-            &[signer],
+            &[signer, &ctx_kp],
         )
         .map(|_| Lp {
             portfolio: lp,
@@ -1058,6 +1060,7 @@ impl Env {
 
     fn earn_request(&mut self, d: &Depositor, shares: u128) {
         let kp = d.kp.insecure_clone();
+        let __x76 = exit_cap_accts::extra(&self.svm, &self.pid, &self.registry);
         self.send(
             ProgInstruction::RequestRedeemLpSharesV22 { shares, min_payout_atoms: 1, keeper_ok: 0 },
             vec![
@@ -1069,7 +1072,7 @@ impl Env {
                 AccountMeta::new(d.redemption, false),
                 AccountMeta::new_readonly(spl_token::ID, false),
                 AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
-            ],
+            ].into_iter().chain(__x76).collect::<Vec<_>>(),
             &[&kp],
         )
         .expect("request redeem");
@@ -3025,7 +3028,7 @@ fn sec2_n2_atomic_launch_bundle_cannot_be_front_run() {
             AccountMeta::new_readonly(env.ledger, false),
             AccountMeta::new_readonly(env.sibling, false),
             AccountMeta::new_readonly(env.matcher, false),
-            AccountMeta::new(ctx, false),
+            AccountMeta::new(ctx, true),
             AccountMeta::new_readonly(delegate, false),
         ]),
         ix(env.pid, ProgInstruction::InitBondTranche { coupon_bps: 800, util_bonus_bps: 0, cooldown_slots: COOLDOWN, cap_bps: 5_000 }, vec![
@@ -3091,3 +3094,5 @@ fn settle_expect(tr: &state::BondTrancheV20, now: u64, rate: u32, open: bool) ->
     )
     .unwrap()
 }
+
+mod exit_cap_accts;

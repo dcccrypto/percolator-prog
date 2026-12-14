@@ -744,6 +744,34 @@ impl Env {
         )
     }
 
+    /// (engine `slot_last`, engine staged `raw_oracle_target_price`) of `asset`.
+    fn accrual_of(&self, asset: u16) -> (u64, u64) {
+        let a = state::read_market(&self.mdata()).unwrap().1.assets[asset as usize];
+        (a.slot_last, a.raw_oracle_target_price)
+    }
+
+    /// INV-045 setup: crank `asset` through `p` until its accrual reaches the clock (bounded; each
+    /// crank call accrues at most `max_accrual_dt_slots` = 1).
+    fn crank_to_clock(&mut self, p: Pubkey, asset: u16) {
+        for _ in 0..8 {
+            if self.accrual_of(asset).0 >= self.slot() {
+                return;
+            }
+            let r = self.crank(p, asset);
+            assert!(
+                r.is_ok() || code(&r).contains("Custom(22)"),
+                "crank_to_clock {p} asset {asset}: {}",
+                code(&r)
+            );
+        }
+        assert!(
+            self.accrual_of(asset).0 >= self.slot(),
+            "asset {asset} not at the clock: {:?} vs slot {}",
+            self.accrual_of(asset),
+            self.slot()
+        );
+    }
+
     fn has_leg_on(&self, p: Pubkey, asset: u16) -> bool {
         state::read_portfolio(&self.svm.get_account(&p).unwrap().data)
             .unwrap()
@@ -897,17 +925,30 @@ fn exit_cu_at_max_held_assets(owner_forfeit: bool) -> u64 {
         }
     }
     // Four slots without a crank; every other asset is pushed four capped (5%) steps away.
-    env.warp(4);
     let mut target = PRICE;
     for _ in 0..4 {
         target += target / 20;
     }
+    // INV-045 setup: a changed push needs the asset at most one window behind, and a crank more
+    // than one window behind holds a changed target back. So each other asset is brought to the
+    // clock, pushed, and cranked in the same slot (dt = 0: the target is staged in the engine, the
+    // price does not move); then four slots pass with no crank.
     for a in 0..held {
         if a != RA {
+            env.crank_to_clock(s, a);
             env.push(a, target)
                 .unwrap_or_else(|e| panic!("push asset {a}: {}", code(&Err(e))));
+            let r = env.crank(s, a);
+            assert!(r.is_ok(), "same-slot staging crank asset {a}: {}", code(&r));
+            assert_eq!(
+                env.accrual_of(a),
+                (env.slot(), target),
+                "asset {a} at the clock with the pushed target staged"
+            );
+            assert_eq!(env.mark_of(a), PRICE, "the staging crank (dt = 0) does not move asset {a}");
         }
     }
+    env.warp(4);
     let r = if owner_forfeit {
         env.forfeit(&lo, l, &[])
     } else {
@@ -991,6 +1032,11 @@ fn pending_b_market() -> (Env, Keypair, Pubkey, Keypair, Pubkey) {
     for (a, xo, x) in &xs {
         env.trade((&lo, l), (xo, *x), Q, *a, PRICE)
             .unwrap_or_else(|e| panic!("L long asset {a} vs X: {}", code(&Err(e))));
+    }
+    // INV-045 setup: every other asset accrued to the clock (prices unchanged) before the first
+    // changed push, so each one-slot push below is at most one window behind.
+    for (a, _, _) in &xs {
+        env.crank_to_clock(s, *a);
     }
     let before: Vec<(u16, (u128, u128))> =
         xs.iter().map(|(a, _, _)| (*a, b_index(&env, *a))).collect();
