@@ -15,10 +15,14 @@
 //! value. ctl_d shows a restart without an inert ledger is harmless.
 //!
 //! c10b / c10c also run their control in the same test and assert the per-recipient payouts are
-//! identical. Observation, NOT asserted either way (same in the controls, independent of C-10):
-//! the $30 insurance spent on Alice's residual never reaches Bob (pnl 150 converts to +120
-//! capital), so $30 stays in the vault owed to nobody on the books; with an Earn vault (c10c)
-//! the senior redeems it (~$1,029.999 for $1,000 in). Reported to the lead.
+//! identical. C-15 rule (engine percolator #438, upstream #288), same in the controls and
+//! independent of C-10: the $30 insurance spent on Alice's residual backs her loss domain like
+//! her own capital, so Bob's Live convert of pnl 150 pays the full +150 (capital 650). Alice's
+//! $150 loss (120 capital + 30 insurance) equals Bob's $150 gain and nothing is left in the
+//! vault owed to nobody on the books. Before C-15 Bob converted to +120 (capital 620) and the
+//! $30 stayed in the vault, which the Earn senior (c10c) then redeemed (~$1,029.999 for $1,000
+//! in). Both are pinned exactly below (unattributed 0 / the Earn principal, Earn payout =
+//! principal less the 1,000-atom dead-share floor).
 //!
 //! The C-10 steps use soft checks so a run on the unfixed engine lists every failing exit
 //! (Custom(18) and Custom(21)) instead of stopping at the first one.
@@ -1046,12 +1050,14 @@ fn single_asset_exit_flow(test: &'static str, restart: bool) -> Payouts {
     assert!(is_finalized_inert(&l) && l.market_id == 1, "{l:?}");
 
     // Before the exits: $30 insurance left ($60 top-up - $30 spent on Alice's residual) and
-    // Alice's $200 as the only capital. NOTE: Bob (the winner) was paid $620, not $650, so $30
-    // more sits in the vault owed to nobody on the books; it is the same in ctl_b, unrelated to
-    // C-10, and deliberately not asserted here; the exits must leave it untouched.
+    // Alice's $200 as the only capital. C-15 (engine #438): the $30 insurance spend backs Alice's
+    // loss domain, so Bob (the winner) converted the full $150 and was paid $650 (before C-15:
+    // $620, leaving $30 in the vault owed to nobody). Nothing is owed to nobody now, the same in
+    // ctl_b; the exits must leave it so.
     assert_eq!(c.total_insurance(), 30 * U as u128);
     assert_eq!(c.c_tot(), 200 * U as u128, "c_tot = Alice's $200");
     let unattributed0 = c.unattributed();
+    k.eq("C-15: no vault atoms owed to nobody", unattributed0, 0);
     eprintln!(
         "[diag] Bob wallet after withdraw={}",
         token_balance(&c.env, &bob_ata)
@@ -1259,7 +1265,8 @@ fn multi_asset_exit_flow(test: &'static str, reuse: bool) -> Payouts {
     );
 
     // $230 insurance in, $30 spent on Alice's residual -> $200. Capital: Alice $500 + Charlie
-    // $500. (Bob was paid $620 as in ctl_b; the extra $30 owed to nobody is not asserted.)
+    // $500. (Bob was paid $650 as in ctl_b: C-15 books the $30 insured spend into Alice's loss
+    // domain, so his convert is full; before C-15 he got $620 and $30 stayed in the vault.)
     assert_eq!(c.total_insurance(), 200 * U as u128);
     assert_eq!(
         c.c_tot(),
@@ -1267,6 +1274,13 @@ fn multi_asset_exit_flow(test: &'static str, reuse: bool) -> Payouts {
         "c_tot = Alice $500 + Charlie $500"
     );
     let unattributed0 = c.unattributed();
+    // Vault 2,200 = insurance 200 + c_tot 1,000 + the senior's $1,000 Earn principal (off-book);
+    // C-15 leaves no extra $30 owed to nobody (before: 1,030).
+    k.eq(
+        "C-15: off-book part is exactly the Earn principal",
+        unattributed0,
+        1_000 * U as u128,
+    );
     eprintln!(
         "[diag] Bob wallet after withdraw={}",
         token_balance(&c.env, &bob_ata)
@@ -1372,12 +1386,16 @@ fn multi_asset_exit_flow(test: &'static str, reuse: bool) -> Payouts {
     );
     k.ok("C-10 Tag 77 ExecuteRedemption", r77);
     let earn_paid = token_balance(&c.env, &senior_usdc_ata);
-    // Principal back in full. The exact amount is not pinned here: it also carries the ~$30
-    // vault surplus left by Bob's $620 conversion (see module doc / report), the same in ctl_c;
-    // c10c asserts it equals the control instead.
-    k.truth(
-        "Earn senior paid >= $1,000 principal",
-        earn_paid >= 1_000 * U,
+    // Principal back, less the 1,000-atom dead-share floor (SENIOR_DEAD_SHARES: never-minted
+    // shares of the genesis deposit keep 1,000 atoms in the vault). C-15 (engine #438, upstream
+    // #288): the $30 insurance spent on Alice's residual backs her loss domain, Bob's Live
+    // convert pays the full $150 and nothing is left in the vault for the senior. Before C-15 the
+    // $30 stayed in the vault (Bob +120 only) and the senior redeemed ~$1,029.999. Same in ctl_c;
+    // c10c also asserts it equals the control.
+    k.eq(
+        "Earn senior paid (principal less dead-share floor)",
+        earn_paid,
+        1_000 * U - 1_000,
     );
 
     // Tag 41 (old engine after reuse: Custom(21)).
