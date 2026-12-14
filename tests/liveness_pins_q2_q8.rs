@@ -167,7 +167,17 @@ fn q8_engine_liquidation_refusal_surface_is_pinned() {
             // no Recovery. #302 REMOVES refusals (a locked flat close is resolved live, never
             // RecoveryRequired), so the follow-on screen needs no new input.
             "charge_recorded_domain_up_to_capacity",
-            "consume_domain_insurance_for_negative_pnl",
+            // engine #438 C-15 (fef5bfd5), reviewed against `f1_follow_on_wanted` 2026-12-14: replaces
+            // `consume_domain_insurance_for_negative_pnl` in the close. It calls that function unchanged,
+            // then (Live only) books the insurance it paid into the bankrupt leg's loss domain through
+            // `book_realized_loss_backing_for_domain_not_atomic`, the same booking
+            // `settle_negative_pnl_from_principal_core_not_atomic` (pinned below) already does for the
+            // loser's capital, behind the same `loss_domain_accepts_realized_backing` guard. Its other
+            // calls (`insurance_domain_index`, `domain_creditor_claims_final`,
+            // `forfeit_loss_backing_capacity_atoms`) are read-only and refuse only InvalidLeg /
+            // ArithmeticOverflow (pinned above, structural). No new error class, no Recovery, so the
+            // follow-on screen needs no new input.
+            "consume_domain_insurance_backing_loss_domain_not_atomic",
             // bigtest F2 (reviewed against f1_follow_on_wanted, no screen change): READ-ONLY preflight, never errors
             "counterparty_eligible_for_matched_close",
             "declare_permissionless_recovery",

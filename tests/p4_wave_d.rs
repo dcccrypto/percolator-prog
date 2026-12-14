@@ -4216,9 +4216,16 @@ fn trader_withdraw(w: &mut P3, k: &Keypair, p: Pubkey, amount: u128) -> Result<u
 }
 /// FIRST_LOSS units market (creator seed 1,000,000; a staker deposits 4,000,000 and the sync
 /// deploys 2,000,000 as stake units). A and B open 1 unit at 10x; the auth mark doubles while only
-/// A is cranked, so B is touched late and bankrupt and the asset-0 insurance pays its deficit. A
-/// converts its PnL, both withdraw, the market resolves, CloseResolved and tag 8 close every
-/// account. Returns the world and the pool, every account closed.
+/// C (no position) is cranked, so B is touched late and bankrupt and the asset-0 insurance pays its
+/// deficit. The admin shuts asset 0 down and A forfeits her leg (tag 43) with her gain unsettled,
+/// so the insured spend has no claimant; all withdraw, the market resolves, CloseResolved and
+/// tag 8 close every account, and the lapsed loss-domain bucket is expired (tag 89). Returns the
+/// world and the pool, every account closed.
+///
+/// engfix5 (C-15, percolator #438): A used to convert her PnL in Live instead. That convert burned
+/// the face the insurance had paid for, which is what left the claim-free residual. The insurance
+/// now backs A's claim and the convert is paid in full (residual 1 atom), so the world makes the
+/// insured spend claim-free the way that still does: the claim is forfeited.
 fn bad_debt_resolved_world() -> (P3, Pool) {
     TL_IM.with(|c| c.set(1_000));
     let mut w = P3::new();
@@ -4233,6 +4240,7 @@ fn bad_debt_resolved_world() -> (P3, Pool) {
     let px = w.env.market_state().1.assets[0].effective_price;
     let (ka, pa) = w.trader(110_000);
     let (kb, pb) = w.trader(110_000);
+    let (kc, pc) = w.trader(110_000);
     w.env.svm.expire_blockhash();
     w.env.try_trade_asset_with_cu(0, &ka, pa, &kb, pb, U, px, 0).expect("open");
     let admin = w.env.admin.insecure_clone();
@@ -4246,7 +4254,7 @@ fn bad_debt_resolved_world() -> (P3, Pool) {
         if crank_b {
             let _ = w.crank(pb);
         }
-        let _ = w.crank(pa);
+        let _ = w.crank(pc);
     };
     for _ in 0..2_000 {
         step(&mut w, false);
@@ -4258,32 +4266,62 @@ fn bad_debt_resolved_world() -> (P3, Pool) {
         step(&mut w, true);
     }
     assert!(w.env.market_state().1.insurance < ins0, "the insurance paid B's deficit");
-    for _ in 0..120 {
-        step(&mut w, true);
-        let pnl = w.env.portfolio_state(pa).pnl;
-        if pnl <= 0 {
-            break;
-        }
-        let (pid, _, pep) = w.env.portfolio_identity(pa);
+    assert_eq!(w.env.portfolio_state(pa).pnl, 0, "A's gain is still unsettled K/F");
+    // SHUTDOWN needs a nonzero force-close delay.
+    w.env.svm.expire_blockhash();
+    w.env.configure_permissionless_resolve_with_cu(1_000_000, 1);
+    {
+        let data = w.env.svm.get_account(&w.env.market).unwrap().data;
+        let (market_id, _) = state::read_asset_lifecycle_generation_preflight(&data, 0, false).unwrap();
+        let authority_epoch = state::read_asset_control_sequences(&data, 0).unwrap().authority_epoch;
+        let now_slot = w.slot();
         let m = w.env.market;
-        let _ = w.send(
-            ProgInstruction::ConvertReleasedPnl { portfolio_id: pid, position_epoch: pep, amount: pnl as u128 },
-            vec![AccountMeta::new(ka.pubkey(), true), AccountMeta::new(m, false), AccountMeta::new(pa, false)],
-            &[&ka],
-        );
+        w.send(
+            ProgInstruction::UpdateAssetLifecycle {
+                market_id,
+                action: percolator_prog::processor::ASSET_ACTION_SHUTDOWN,
+                asset_index: 0,
+                authority_epoch,
+                now_slot,
+                initial_price: 0,
+                max_init_fee: u128::MAX,
+                insurance_authority: admin.pubkey().to_bytes(),
+                insurance_operator: admin.pubkey().to_bytes(),
+                backing_bucket_authority: admin.pubkey().to_bytes(),
+                oracle_authority: admin.pubkey().to_bytes(),
+            },
+            vec![AccountMeta::new(admin.pubkey(), true), AccountMeta::new(m, false)],
+            &[&admin],
+        )
+        .expect("40 SHUTDOWN");
     }
-    for (k, tp) in [(&ka, pa), (&kb, pb)] {
+    w.env.svm.expire_blockhash();
+    w.env.forfeit_recovery_leg_with_cu(&ka, pa, 0, u128::MAX);
+    assert_eq!(w.env.portfolio_state(pa).pnl, 0, "A forfeited her gain");
+    for (k, tp) in [(&ka, pa), (&kb, pb), (&kc, pc)] {
         let mut amt = w.env.portfolio_state(tp).capital;
         while amt > 0 && trader_withdraw(&mut w, k, tp, amt).is_err() {
             amt = amt * 9 / 10;
         }
     }
+    // The forfeited claim's insured backing waits in the loss-domain bucket until it lapses (as the
+    // loser's capital always did); let it lapse and expire it (tag 89, permissionless) so the world
+    // resolves with claim-free residual and no Fresh backing.
+    let lapse = w.env.market_state().1.source_backing_buckets.iter().map(|b| b.expiry_slot).max().unwrap_or(0);
+    if w.slot() <= lapse {
+        w.env.svm.warp_to_slot(lapse + 1);
+    }
+    let m = w.env.market;
+    for d in 0..2u16 {
+        let _ = w.send(ProgInstruction::ExpireBackingBucket { domain: d }, vec![AccountMeta::new(m, false)], &[]);
+    }
+    assert_eq!(w.env.market_state().1.source_fresh_backing_total_num, 0, "no Fresh backing left");
     w.env.svm.expire_blockhash();
     w.env.resolve();
     let m = w.env.market;
     let nft = Pubkey::find_program_address(&[b"nft_registry", m.as_ref()], &w.env.program_id).0;
     for _ in 0..4 {
-        for (k, tp) in [(&ka, pa), (&kb, pb)] {
+        for (k, tp) in [(&ka, pa), (&kb, pb), (&kc, pc)] {
             if w.env.svm.get_account(&tp).map_or(true, |a| a.data.is_empty() || a.lamports == 0) {
                 continue;
             }
@@ -4306,8 +4344,21 @@ fn bad_debt_resolved_world() -> (P3, Pool) {
         let s = w.slot() + 50;
         w.env.svm.warp_to_slot(s);
     }
-    for (k, tp) in [(&ka, pa), (&kb, pb)] {
+    for (k, tp) in [(&ka, pa), (&kb, pb), (&kc, pc)] {
         let _ = w.close_portfolio_permissionless(tp, k.pubkey());
+    }
+    // LiteSVM fixture: this harness injects token balances without minting (the mint's supply
+    // starts at 0), so CloseSlab's burn of the retired surplus (B's capital, which backed the
+    // forfeited claim) would underflow the supply. Make the supply cover the vault. Token fixture
+    // only; no program account is touched.
+    {
+        use solana_sdk::program_pack::Pack;
+        let mint = w.env.mint;
+        let mut acct = w.env.svm.get_account(&mint).unwrap();
+        let mut mint_state = spl_token::state::Mint::unpack(&acct.data).unwrap();
+        mint_state.supply = mint_state.supply.max(w.tok(&w.env.vault));
+        spl_token::state::Mint::pack(mint_state, &mut acct.data).unwrap();
+        w.env.svm.set_account(mint, acct).unwrap();
     }
     (w, p)
 }
