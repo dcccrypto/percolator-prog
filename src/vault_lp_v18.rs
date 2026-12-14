@@ -104,6 +104,35 @@ pub fn effective_senior_claim(
     senior_claim.checked_add(bps_floor(harvestable, senior_fee_share_bps)?)
 }
 
+/// Never-minted dead-share floor of every vault that took a genesis deposit. Must equal
+/// `constants::LP_VAULT_MINIMUM_LIQUIDITY` (asserted there; this file is compiled standalone).
+pub const SENIOR_DEAD_SHARES: u128 = 1_000;
+
+/// gaudit-1213 cover C-7: real (minted) senior shares below which a bound vault has "no real
+/// seniors" and tag 78 credits the whole fee leg to the junior. Every senior leg is shared
+/// pro rata with the dead floor, so with `R` real shares the dead floor locks away
+/// `SENIOR_DEAD_SHARES / (R + SENIOR_DEAD_SHARES)` of it for good; a 1-share holder let the
+/// floor take 99.9%. From this many real shares on, the dead slice is below 0.1%.
+pub const MIN_REAL_SENIOR_SHARES: u128 = 1_000 * SENIOR_DEAD_SHARES;
+
+/// The ONE "no real seniors" rule of a bound vault, given `S = total_lp_shares_outstanding`
+/// (dead floor included). Used by tag 78; tag 75 never prices a pending leg (it requires the
+/// harvest first), so a deposit cannot change how a pending leg is split.
+pub fn no_real_seniors(total_shares: u128) -> bool {
+    total_shares.saturating_sub(SENIOR_DEAD_SHARES) < MIN_REAL_SENIOR_SHARES
+}
+
+/// Council nosenior-pr859-r3 F1: true when redeeming `shares` out of `S = total_shares` would
+/// switch the vault from real seniors to `no_real_seniors` while real holders REMAIN. Tag 77
+/// refuses such an exit while an LP fee claim is pending (raw, not clamped): the pending leg
+/// accrued under real seniors and the stayers' share of it must not move to the junior. An exit
+/// that keeps 1M real shares, an exit from a vault already below 1M, and the last holder's full
+/// exit (nobody stays) are not affected.
+pub fn exit_flips_to_no_real_seniors(total_shares: u128, shares: u128) -> bool {
+    let after = total_shares.saturating_sub(shares);
+    !no_real_seniors(total_shares) && no_real_seniors(after) && after > SENIOR_DEAD_SHARES
+}
+
 /// Split one fee crank of `fee` atoms: `(senior_part, junior_part)`, summing to `fee` exactly.
 /// The senior part is floored; rounding dust goes to the junior.
 pub fn split_fee(fee: u128, senior_fee_share_bps: u16) -> Option<(u128, u128)> {
@@ -1074,6 +1103,25 @@ pub fn senior_capital_halt(lp_conservative_equity: u128, floor: u128) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r4_exit_flips_to_no_real_seniors_edges() {
+        let d = SENIOR_DEAD_SHARES;
+        let m = MIN_REAL_SENIOR_SHARES;
+        // 1.1M real, a 600k exit leaves 500k: flips with holders left
+        assert!(exit_flips_to_no_real_seniors(d + 1_100_000, 600_000));
+        // dust exit at exactly 1M real
+        assert!(exit_flips_to_no_real_seniors(d + m, 1));
+        // exit down to exactly 1M real: no flip
+        assert!(!exit_flips_to_no_real_seniors(d + 1_100_000, 100_000));
+        // last holder leaves (only the dead floor stays): nobody to protect
+        assert!(!exit_flips_to_no_real_seniors(d + 1_100_000, 1_100_000));
+        // already below 1M: nothing to flip
+        assert!(!exit_flips_to_no_real_seniors(d + m - 1, 1));
+        assert!(!exit_flips_to_no_real_seniors(d, 0));
+        // over-ask saturates to "nobody left"
+        assert!(!exit_flips_to_no_real_seniors(d + m, u128::MAX));
+    }
 
     #[test]
     fn q2_senior_floor_code() {

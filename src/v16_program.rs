@@ -737,7 +737,9 @@ pub mod constants {
     /// (`SpotGateUnavailable`): a DEX-priced asset must be pinned to get an in-transaction spot.
     /// Devnet builds keep keeper-attested-only assets open (cross-cluster devnet cannot pin a
     /// mainnet pool); they still take the depth cap. Same pattern as the guard above.
-    pub const SPOT_GATE_REQUIRED_ON_EVERY_DEPTH_ASSET: bool = cfg!(not(feature = "devnet"));
+    /// `test-mainnet-gates` (TEST ONLY, never a release): a devnet build with this mainnet value.
+    pub const SPOT_GATE_REQUIRED_ON_EVERY_DEPTH_ASSET: bool =
+        cfg!(any(not(feature = "devnet"), feature = "test-mainnet-gates"));
     /// D12 / GH#614: mainnet builds treat a guard whose base-mint authorities were never proven
     /// (`GUARD_FLAG_PERM_PROVEN` clear) as if the mint/freeze authority were LIVE, so the open gate
     /// applies the authority-live overlay (L 2x, N $200) -- fail tight, never refuse. Tag 124 op 3
@@ -1142,6 +1144,8 @@ pub mod constants {
     /// deliberate defense-in-depth on top of this, not the sole mitigation —
     /// see percolator/src/v16.rs lp_vault module doc).
     pub const LP_VAULT_MINIMUM_LIQUIDITY: u128 = 1_000;
+    const _: () =
+        assert!(crate::vault_lp_v18::SENIOR_DEAD_SHARES == LP_VAULT_MINIMUM_LIQUIDITY);
 
     /// H-1 (security review 2026-10-03): a NON-bound Earn deposit (tag 75) is refused
     /// (Custom 91) when `nav * LP_VAULT_MAX_PRICE_COLLAPSE < total_lp_shares_outstanding`,
@@ -3265,7 +3269,16 @@ pub mod state {
         /// `price_move_remainder_bps_num` immediately above -- the pair together
         /// still occupy exactly the original 8 bytes, so `ASSET_ORACLE_PROFILE_LEN`
         /// and every later field's offset are UNCHANGED.
-        pub _padding1: [u8; 6],
+        ///
+        /// RC27-1 (longtail LT-1): these six bytes are now `exit_live_slot_le`, the authenticated
+        /// slot (u48 LE) of the last HELD PushAuthMark; an unheld push (which stamps
+        /// `last_good_oracle_slot`) zeroes them. The LT-1 exit wait lapses
+        /// `EXIT_WAIT_MAX_ORACLE_AGE_SLOTS` after max(this, `last_good_oracle_slot`), i.e. after the
+        /// last push of any kind: a live keeper's held heartbeat keeps it armed, a dead keeper still
+        /// lets it lapse. Zero on deployed slots (was padding) and after any unheld push. Any value
+        /// is valid here; no offset moves. ROLLBACK: a pre-#841 binary requires these bytes zero, so
+        /// every asset needs one unheld push (keeper HELD flag and withhold off) before it.
+        pub exit_live_slot_le: [u8; 6],
 
         /// FIX (ADOPT upstream `547847ed` "invalidate terminal scan prefix after
         /// backing expiry" + its neighbour test `d134c64d`, adapted --
@@ -3357,6 +3370,20 @@ pub mod state {
     // slot.
     const _: () =
         assert!(core::mem::size_of::<AssetOracleProfileV16>() == ASSET_ORACLE_PROFILE_LEN);
+
+    impl AssetOracleProfileV16 {
+        /// RC27-1: the slot of the last HELD PushAuthMark since the last unheld one; 0 = none.
+        pub fn exit_live_slot(&self) -> u64 {
+            let mut b = [0u8; 8];
+            b[..6].copy_from_slice(&self.exit_live_slot_le);
+            u64::from_le_bytes(b)
+        }
+
+        pub fn set_exit_live_slot(&mut self, slot: u64) {
+            let s = core::cmp::min(slot, (1u64 << 48) - 1);
+            self.exit_live_slot_le.copy_from_slice(&s.to_le_bytes()[..6]);
+        }
+    }
 
     /// TB-2a (W2, "asset control-sequences INFRA"; ADOPTS upstream `ef3b1a55`
     /// "fix: sequence-bind retained market controls" byte-for-byte -- see
@@ -5263,7 +5290,6 @@ pub mod state {
             // asset starts in before ConfigureAuthMark), and Hybrid, whose external price the
             // tiny-price format scales by 10^lot_exp. EwmaMark refuses it.
             || !profile_lot_and_p4_bytes_ok(profile)
-            || profile._padding1 != [0u8; 6]
             // FIX (ADOPT upstream 18f3ae94/2669bf1b, adapted): the carried
             // price-move-cap numerator remainder is a bps-of-10,000 fraction and
             // must never reach or exceed a whole unit -- `set_price_move_remainder_bps_num_view`
@@ -5430,7 +5456,7 @@ pub mod state {
             funding_mark_pending_e6: 0,
             funding_mark_pending_slot: 0,
             price_move_remainder_bps_num: 0,
-            _padding1: [0u8; 6],
+            exit_live_slot_le: [0u8; 6],
             terminal_slab_scan_progress: 0,
             next_portfolio_id: 0,
             _padding2: [0u8; 8],
@@ -5484,7 +5510,7 @@ pub mod state {
             funding_mark_pending_e6: 0,
             funding_mark_pending_slot: 0,
             price_move_remainder_bps_num: 0,
-            _padding1: [0u8; 6],
+            exit_live_slot_le: [0u8; 6],
             terminal_slab_scan_progress: 0,
             next_portfolio_id: 0,
             _padding2: [0u8; 8],
@@ -10038,6 +10064,15 @@ pub mod ix {
             /// backing in the pot that actually needs it.
             domain: u16,
         },
+        /// Tag 78 with the 1-byte trailer `1` (nosenior2, council nosenior-pr859-r1 #1): the
+        /// form a client bundles IN FRONT of a bound tag 75 / 77 (which refuse while a fee leg is
+        /// pending). Identical to `LpVaultCrankFees`, except that "nothing to crank"
+        /// (`LpVaultNoFeesToCrank`, 38) is a success that harvests nothing, so a crank that got
+        /// there first, or an empty leg, cannot fail the user's deposit or redemption. The 3-byte
+        /// form keeps answering 38 (keepers use it to skip a send).
+        LpVaultCrankFeesBundled {
+            domain: u16,
+        },
         SetLpVaultPaused {
             paused: u8,
         },
@@ -11161,9 +11196,18 @@ pub mod ix {
                         }
                     }
                 }
-                78 => Self::LpVaultCrankFees {
-                    domain: read_u16(&mut rest)?,
-                },
+                78 => {
+                    let domain = read_u16(&mut rest)?;
+                    if rest.is_empty() {
+                        Self::LpVaultCrankFees { domain }
+                    } else {
+                        // the only trailer is `1` (bundled); anything else is non-canonical
+                        if read_u8(&mut rest)? != 1 {
+                            return Err(ProgramError::InvalidInstructionData);
+                        }
+                        Self::LpVaultCrankFeesBundled { domain }
+                    }
+                }
                 79 => Self::SetLpVaultPaused {
                     paused: read_u8(&mut rest)?,
                 },
@@ -12334,6 +12378,11 @@ pub mod ix {
                 Self::LpVaultCrankFees { domain } => {
                     out.push(78);
                     push_u16(&mut out, domain);
+                }
+                Self::LpVaultCrankFeesBundled { domain } => {
+                    out.push(78);
+                    push_u16(&mut out, domain);
+                    out.push(1);
                 }
                 Self::SetLpVaultPaused { paused } => {
                     out.push(79);
@@ -15159,6 +15208,7 @@ pub mod lag_policy {
             Instruction::RequestRedeemLpShares { .. } => entry("RequestRedeemLpShares", LagPolicy::MarkFree, "a request; the price is set at ExecuteRedemption"),
             Instruction::ExecuteRedemption { .. } => entry("ExecuteRedemption", LagPolicy::Gated, "Earn exit priced at the worse lag bound (vault_lp_equity_lag_bounds_ro)"),
             Instruction::LpVaultCrankFees { .. } => entry("LpVaultCrankFees", LagPolicy::MarkFree, "distributes realised fee atoms"),
+            Instruction::LpVaultCrankFeesBundled { .. } => entry("LpVaultCrankFeesBundled", LagPolicy::MarkFree, "tag 78; an empty leg is a no-op success"),
             Instruction::SetLpVaultPaused { .. } => entry("SetLpVaultPaused", LagPolicy::MarkFree, "pause dial"),
             Instruction::CloseLpVault => entry("CloseLpVault", LagPolicy::MarkFree, "empty vault only"),
             Instruction::CancelRedemption => entry("CancelRedemption", LagPolicy::MarkFree, "returns escrowed shares"),
@@ -15240,6 +15290,8 @@ pub const PERCOLATOR_BUILD_FLAVOR: &str = "PERCOLATOR_BUILD_FLAVOR=mainnet.";
 // into a mainnet image (no `beta-gate` without `devnet`).
 #[cfg(all(feature = "beta-gate", not(feature = "devnet")))]
 compile_error!("feature `beta-gate` is the devnet beta RC: build it with `--features devnet,beta-gate`");
+#[cfg(all(feature = "test-mainnet-gates", not(feature = "devnet")))]
+compile_error!("feature `test-mainnet-gates` is a TEST build: use `--features devnet,test-mainnet-gates`");
 
 pub mod processor {
     use super::*;
@@ -18200,6 +18252,9 @@ pub mod processor {
             Instruction::LpVaultCrankFees { domain } => {
                 handle_lp_vault_crank_fees(program_id, accounts, domain)
             }
+            Instruction::LpVaultCrankFeesBundled { domain } => {
+                handle_lp_vault_crank_fees_bundled(program_id, accounts, domain)
+            }
             Instruction::SetLpVaultPaused { paused } => {
                 handle_set_lp_vault_paused(program_id, accounts, paused)
             }
@@ -19544,6 +19599,9 @@ pub mod processor {
                         roles.spot,
                     )?;
                 }
+                // longtail LT-1: no favourable-side close vs the pinned spot (same sides; one
+                // out-of-line call keeps this pinned executor frame unchanged).
+                reject_spot_favourable_exit_sides_view(&oracle_profile, &group, asset_index as usize, account_a_position, account_b_position, size_q, roles.cpi, roles.spot)?;
             }
             // v2.2 band: account_b is the asset's BOUND vault LP. It is the one standing
             // counterparty the engine exempts from the band minimum-leg and position-cap rules
@@ -20181,6 +20239,8 @@ pub mod processor {
                         roles.spot,
                     )?;
                 }
+                // longtail LT-1: no favourable-side close vs the pinned spot, per leg.
+                reject_spot_favourable_exit_sides_view(&oracle_profile, &group, asset_index, account_a_position_for_accrual, account_b_position_for_accrual, leg.size_q, roles.cpi, roles.spot)?;
                 let leg_quote = hybrid_trade_fee_quote_view(
                     &cfg,
                     &oracle_profile,
@@ -24138,6 +24198,20 @@ pub mod processor {
     /// claim is only realizable down to whatever the engine and the vault can actually
     /// cover. Pricing against the unclamped claim would overstate NAV whenever the surplus
     /// is dry — trading one mispricing for another, in the opposite direction.
+    ///
+    /// Gates (nosenior3, council nosenior-pr859-r2 F1): the bound ENTRY gates (tag 75 bound,
+    /// tag 94 bind with holders) refuse on the raw claim as well, so no entry can change how a
+    /// backlog that the clamp hides is split once it lifts; waiting costs an entrant nothing.
+    /// The EXIT gate (77) stays on this clamped value on purpose: gating it on the raw claim
+    /// would lock redemptions for as long as the surplus is dry, and an exiter only forfeits its
+    /// share of value that is not realisable while it exits (#411, as non-bound). One exception
+    /// (nosenior4, council nosenior-pr859-r3 F1): a Live bound exit that would take real shares
+    /// below `MIN_REAL_SENIOR_SHARES` with holders remaining waits for the raw claim
+    /// (`vault_lp_v18::exit_flips_to_no_real_seniors`), so it cannot switch the split of a leg
+    /// that accrued under real seniors away from the stayers. Tag 112 (RescueDeposit) and the
+    /// bond-tranche deposit are entries that still read this clamped value (followup-entry-gates.md).
+    /// The pause ends without anyone's help: on a market with a bound vault the other fee legs
+    /// (84, 87, 90) leave the outstanding LP claim in the pool first (`lp_first_reserved_atoms`).
     fn lp_vault_harvestable_fee_atoms(
         cfg: &state::WrapperConfigV16,
         group: &state::MarketViewMutV16<'_>,
@@ -24163,6 +24237,31 @@ pub mod processor {
         Ok(claim_capacity
             .min(engine_available)
             .min(group.header.vault.get()))
+    }
+
+    /// Council nosenior-pr859-r3 F2: atoms of the shared free surplus that the OTHER fee legs
+    /// (protocol tag 84, staker tag 87, creator tag 90) must leave in place for the LP leg.
+    ///
+    /// On a Live market with a bound Earn vault the outstanding LP claim gates bound entries
+    /// (75, 94) and the exits of `exit_flips_to_no_real_seniors` until tag 78 realises it. With
+    /// no priority among the legs, a deficit (insurance short of the summed claims after a loss)
+    /// stayed on whichever leg cranked last, so a staker-leg sweep before every 78 could keep
+    /// that pause on forever. The LP claim is served first instead: the other legs draw only
+    /// from `free - (lp_fee_accrued - lp_fee_withdrawn)`, any deficit falls on legs that gate
+    /// nothing, and the pause ends once fees refill the pool, whatever the crank order. Without
+    /// a deficit the pool covers every claim and nothing changes. 0 off Live or without a bound
+    /// vault (unchanged behaviour). This is a priority among fee claims only; they all stay
+    /// junior to loss coverage (no `additional_reserved`, see tag 87's NO RESERVATION note).
+    fn lp_first_reserved_atoms(
+        cfg: &state::WrapperConfigV16,
+        group: &state::MarketViewMutV16<'_>,
+    ) -> Result<u128, ProgramError> {
+        if group.header.mode != 0 || market_bound_vault_asset(group)?.is_none() {
+            return Ok(0);
+        }
+        cfg.lp_fee_accrued_atoms
+            .checked_sub(cfg.lp_fee_withdrawn_atoms)
+            .ok_or_else(|| PercolatorError::EngineCounterUnderflow.into())
     }
 
     /// EXIT reading (tag 77): E3 per pot. Entries use `lp_vault_combined_entry_nav_atoms`.
@@ -25999,7 +26098,9 @@ pub mod processor {
                 .saturating_sub(group.header.insurance_domain_budget_remaining_total.get())
                 // v2.2 rent: unrouted holding-fee rent is the vault LP's claim on insurance
                 // (I_free = I - rent_unrouted); the engine's surplus withdrawal excludes it too.
-                .saturating_sub(group.rent_unrouted_total().unwrap_or(u128::MAX));
+                .saturating_sub(group.rent_unrouted_total().unwrap_or(u128::MAX))
+                // nosenior4 (council r3 F2): the LP leg is served first on a bound market.
+                .saturating_sub(lp_first_reserved_atoms(&cfg, &group)?);
             let (transfer_amount, next_withdrawn) = protocol_fee_withdraw_amount(
                 cfg.protocol_fee_accrued_atoms,
                 cfg.protocol_fee_withdrawn_atoms,
@@ -26264,6 +26365,22 @@ pub mod processor {
             // domain budget, so it is exactly the "unbudgeted surplus" this
             // primitive is bounded by. It hard-errors if another leg got there
             // first, leaving the counter untouched.
+            // nosenior4 (council r3 F2): on a bound market the LP leg is served first, so the
+            // creator draws only from the free pool above the outstanding LP claim. Same error
+            // as the engine's dry-pool refusal; nothing is debited.
+            let lp_first = lp_first_reserved_atoms(&cfg, &group)?;
+            if lp_first != 0 {
+                let free = group
+                    .header
+                    .insurance
+                    .get()
+                    .saturating_sub(group.header.source_insurance_credit_reserved_total_atoms.get())
+                    .saturating_sub(group.header.insurance_domain_budget_remaining_total.get())
+                    .saturating_sub(group.rent_unrouted_total().unwrap_or(u128::MAX));
+                if amount > free.saturating_sub(lp_first) {
+                    return Err(PercolatorError::EngineLockActive.into());
+                }
+            }
             group
                 .withdraw_insurance_surplus_not_atomic(amount)
                 .map_err(map_v16_error)?;
@@ -27679,7 +27796,9 @@ pub mod processor {
                 .saturating_sub(group.header.insurance_domain_budget_remaining_total.get())
                 // v2.2 rent: unrouted holding-fee rent is the vault LP's claim on insurance
                 // (I_free = I - rent_unrouted); the engine's surplus withdrawal excludes it too.
-                .saturating_sub(group.rent_unrouted_total().unwrap_or(u128::MAX));
+                .saturating_sub(group.rent_unrouted_total().unwrap_or(u128::MAX))
+                // nosenior4 (council r3 F2): the LP leg is served first on a bound market.
+                .saturating_sub(lp_first_reserved_atoms(&cfg, &group)?);
             let transfer_amount = claim_capacity
                 .min(engine_available)
                 .min(group.header.vault.get());
@@ -29073,7 +29192,19 @@ pub mod processor {
             return Err(PercolatorError::InvalidInstruction.into());
         }
         let mut reduced: Option<(u128, bool, u64, u64)> = None;
-        with_one_portfolio_view(
+        // longtail LT-1: an owner-chosen reduce carries the same optional trailing spot proof as a
+        // trade (`[.., pool, base_vault, quote_vault, (Pyth), depth_src]` after the 3 fixed
+        // accounts); read before the market is borrowed below. Recognised only by its program-owned
+        // last account, so every transaction that succeeds today is unchanged.
+        let spot = {
+            let (_, proof) = spot_proof_split(accounts, program_id, 3);
+            match accounts.get(1) {
+                Some(market_ai) => read_spot_proof(program_id, market_ai, proof),
+                None => SpotProof::NONE,
+            }
+        };
+        let mut exit_refusal: Option<PercolatorError> = None;
+        let result = with_one_portfolio_view(
             program_id,
             accounts,
             true,
@@ -29118,6 +29249,25 @@ pub mod processor {
                     return Err(V16Error::BandPinned);
                 }
             }
+            // longtail LT-1: the spot-gated favourable-close rule binds this user-chosen close too,
+            // on band and off-band markets alike (same verdict as the trade executors). An
+            // unreadable leg is left to the engine's reduce below, which refuses it.
+            {
+                if let Some(pos) = position_before {
+                    let magnitude =
+                        i128::try_from(reduce_q.min(pos.unsigned_abs())).unwrap_or(i128::MAX);
+                    let delta = if pos > 0 { magnitude.saturating_neg() } else { magnitude };
+                    let profile = read_oracle_profile_from_view(group, cfg, asset_index as usize)
+                        .map_err(|_| V16Error::InvalidLeg)?;
+                    if let Some(e) =
+                        spot_exit_refusal_view(&profile, group, asset_index as usize, pos, delta, spot)
+                            .map_err(|_| V16Error::InvalidLeg)?
+                    {
+                        exit_refusal = Some(e);
+                        return Err(V16Error::BandPinned);
+                    }
+                }
+            }
             let outcome = group
                 .rebalance_reduce_position_not_atomic(
                     portfolio,
@@ -29136,7 +29286,11 @@ pub mod processor {
                 ));
             }
             Ok(())
-        })?;
+        });
+        if let Some(e) = exit_refusal {
+            return Err(e.into());
+        }
+        result?;
         // v2.2 reduce event (tag 44): the executed size the engine decided (min of the request,
         // the unilateral-close capacity and the position), emitted after the instruction's state
         // change is final.
@@ -31915,7 +32069,7 @@ pub mod processor {
                 funding_mark_pending_e6: 0,
                 funding_mark_pending_slot: 0,
                 price_move_remainder_bps_num: 0,
-            _padding1: [0u8; 6],
+            exit_live_slot_le: [0u8; 6],
                 terminal_slab_scan_progress: 0,
                 // TB-1a: preserve the asset-0 portfolio_id allocator counter
                 // across oracle reconfiguration -- this handler rebuilds the
@@ -32093,7 +32247,7 @@ pub mod processor {
                 funding_mark_pending_e6: 0,
                 funding_mark_pending_slot: 0,
                 price_move_remainder_bps_num: 0,
-            _padding1: [0u8; 6],
+            exit_live_slot_le: [0u8; 6],
                 terminal_slab_scan_progress: 0,
                 // TB-1a: preserve the asset-0 portfolio_id allocator counter
                 // across oracle reconfiguration -- this handler rebuilds the
@@ -32240,7 +32394,7 @@ pub mod processor {
                 funding_mark_pending_e6: 0,
                 funding_mark_pending_slot: 0,
                 price_move_remainder_bps_num: 0,
-            _padding1: [0u8; 6],
+            exit_live_slot_le: [0u8; 6],
                 terminal_slab_scan_progress: 0,
                 // TB-1a: preserve the asset-0 portfolio_id allocator counter
                 // across oracle reconfiguration -- this handler rebuilds the
@@ -32804,10 +32958,22 @@ pub mod processor {
             if !held {
                 profile.last_good_oracle_slot = authenticated_slot;
             }
+            // RC27-1: every push that reaches here proves the keeper is alive. An unheld push already
+            // stamps `last_good_oracle_slot`, so it CLEARS the held stamp: the bytes are non-zero only
+            // during a held run (rollback note: a pre-#841 binary refuses a profile with these bytes
+            // set, so before a rollback every asset gets one unheld push first).
+            profile.set_exit_live_slot(if held { authenticated_slot } else { 0 });
             write_oracle_profile_to_view(&mut group, asset_index_usize, &profile)?;
             // v2.2 growth overnight §1.3 (G8): record the depth on a growth asset (a 35-byte
             // push zeroes it). Growth OFF: nothing is written (the record stays all-zero).
-            push_auth_mark_depth_view(&mut group, asset_index_usize, depth, authenticated_slot, Some(vol_prev))?;
+            // RC29-1: a HELD push (the LT-1 heartbeat included) does not vouch for the mark, so it
+            // feeds no volatility sample: a withhold run must not decay the variance (and loosen the
+            // λ fallback cap) just before fresh pushes resume. The next unheld push samples the move
+            // from the last mark over the whole gap (`vol_prev_slot` above).
+            // f2 item 2: only a HELD push that leaves the mark unchanged (the heartbeat) is skipped; a
+            // HELD push that moves it (a breaker edge) is a real move and is sampled.
+            let vol_sample = if held && mark_e6 == vol_prev.0 { None } else { Some(vol_prev) };
+            push_auth_mark_depth_view(&mut group, asset_index_usize, depth, authenticated_slot, vol_sample)?;
             if asset_index_usize == 0 {
                 // #379/#501: the market-wide stale clock is the BASE asset's. Scoping this
                 // write to asset 0 keeps a non-base refresh from masking base hard-stale
@@ -35012,7 +35178,15 @@ pub mod processor {
         let (vault_authority, _) = derive_vault_authority(program_id, market_ai.key);
         let source_balance = verify_user_token_account(source_token, depositor.key, &mint)?;
         verify_vault_token_account(vault_token, &vault_authority, &mint)?;
-        verify_user_token_account(depositor_lp_ata, depositor.key, mint_ai.key)?;
+        let depositor_lp_balance = verify_user_token_account(depositor_lp_ata, depositor.key, mint_ai.key)?;
+        // RC27-3: a DEX-pinned asset's vault takes no outside money.
+        reject_pinned_vault_outside_money(
+            market_ai,
+            &registry,
+            bound_tail.as_ref().map(|t| t.2.junior_owner),
+            depositor.key,
+            depositor_lp_balance,
+        )?;
         let amount_u64 = amount_to_u64(amount)?;
         require_token_balance(source_balance, amount_u64)?;
 
@@ -35189,14 +35363,22 @@ pub mod processor {
                 return Err(PercolatorError::LpVaultTargetPotImpaired.into());
             }
             if let Some((_, Some(lp_ai), st)) = bound_tail.as_ref() {
-                // P3-L1: the genesis senior deposit mints 1:1, so it must not be able to buy a
-                // pre-existing fee backlog (on a bound vault with no senior shares, tag 78 now
-                // credits that backlog to the junior instead).
-                if registry.total_lp_shares_outstanding == 0 && harvestable != 0 {
+                // P3-L1 / gaudit-1213 cover C-7: a bound deposit requires the harvest first
+                // (bundle tag 78 before 75, as tag 77 does, P3-K1). Tag 78 splits a leg by the
+                // share count AT THE CRANK (`vault_lp_v18::no_real_seniors`) and through the bond
+                // coupon and the G6 cushion, so no entry price can be right for a pending leg: a
+                // deposit before the crank flipped a junior-owned leg to the seniors (most of it
+                // into the dead floor) and was charged C + 100% of H for a leg the seniors only
+                // partly get. With H == 0 the price below is exactly C.
+                // nosenior3 (council nosenior-pr859-r2 F1): gate on the RAW claim, not on H. H is
+                // clamped to the free surplus, so while the surplus is dry H reads 0 with a backlog
+                // still pending; a deposit then (e.g. one that lifts S past MIN_REAL_SENIOR_SHARES)
+                // changed how 78 splits that backlog once the clamp lifts. raw == 0 implies H == 0.
+                // Exit 77 keeps the clamped gate except a mode-flipping exit (see lp_vault_harvestable_fee_atoms).
+                if harvestable != 0 || cfg_v.lp_fee_accrued_atoms != cfg_v.lp_fee_withdrawn_atoms {
                     return Err(PercolatorError::VaultLpHarvestPending.into());
                 }
-                // P3: price against the senior tranche, C_eff = C + senior share of the
-                // harvestable leg (same #411 rule as above, applied to the senior claim).
+                // P3: price against the senior tranche (C_eff == C here: harvestable is 0).
                 let c_eff = vault_lp_v18::effective_senior_claim(
                     st.senior_claim_atoms,
                     harvestable,
@@ -36367,6 +36549,18 @@ pub mod processor {
         // would pay out atoms that are not yet in backing. Require the harvest first
         // (bundle tag 78 before 77 in the same transaction).
         if lp_vault_harvestable_fee_atoms(cfg_nav, group)? != 0 {
+            return Err(PercolatorError::VaultLpHarvestPending.into());
+        }
+        // Council nosenior-pr859-r3 F1: tag 78 decides the no-real-seniors split when the leg
+        // is PAID, from S at that moment. While a raw LP claim is still pending (the clamp can
+        // hide it: H == 0 above), an exit that takes real shares from >= 1M to below 1M with
+        // holders remaining would make that later crank give the stayers' share of a leg that
+        // accrued under real seniors to the junior. Refuse it (84) until the claim is realised;
+        // exits that keep 1M real, exits below 1M already, and the last holder's exit go on.
+        if group.header.mode == 0
+            && cfg_nav.lp_fee_accrued_atoms != cfg_nav.lp_fee_withdrawn_atoms
+            && vault_lp_v18::exit_flips_to_no_real_seniors(registry.total_lp_shares_outstanding, shares)
+        {
             return Err(PercolatorError::VaultLpHarvestPending.into());
         }
         // F-14: on a terminal-flat Resolved market any claim-free residual belongs in
@@ -37574,6 +37768,46 @@ pub mod processor {
         Ok(())
     }
 
+    /// Tag 78, bundled form (`LpVaultCrankFeesBundled`). A client bundles it in front of a bound
+    /// tag 75 / 77, which refuse while a fee leg is pending (C-7 / P3-K1). With the plain form
+    /// the bundle raced: a crank by anyone else first made 78 answer 38 and the whole tx failed,
+    /// and a lone 75 failed 84 once a fee accrued. Here 38 is a success: the harvest is done (by
+    /// whoever got there first) and 75 / 77 then see `harvestable == 0`.
+    ///
+    /// 38 is returned only from the zero case of `lp_vault_crank_fees_book`, after every gate
+    /// (mode, matured, PROG-1 authority, bound tail) has passed, and on the non-terminal path,
+    /// which has mutated nothing by then (no market, registry or ledger write; no booking). The
+    /// one write that can precede it and now persists is maintenance a successful crank makes
+    /// too: the vault-LP mirror sync in `vault_lp_draw_then_book`. An absent target ledger is not
+    /// created on this path (nosenior3, council nosenior-pr859-r2 F2: `lp_vault_crank_is_noop`).
+    /// Every other error still fails the instruction.
+    /// Out of line so tag 78's pinned frame is unchanged.
+    #[inline(never)]
+    fn handle_lp_vault_crank_fees_bundled<'a>(
+        program_id: &Pubkey,
+        accounts: &'a [AccountInfo<'a>],
+        target_domain: u16,
+    ) -> ProgramResult {
+        match handle_lp_vault_crank_fees(program_id, accounts, target_domain) {
+            Err(e) if e == PercolatorError::LpVaultNoFeesToCrank.into() => {
+                solana_program::log::sol_log("lp_crank_bundled: nothing to crank");
+                Ok(())
+            }
+            r => r,
+        }
+    }
+
+    /// Tag 78's "nothing to crank" case, read before the target ledger would be created: not a
+    /// terminal-flat Resolved harvest and no harvestable leg. With no draw booked this is exactly
+    /// the condition under which `lp_vault_crank_fees_book` returns 38 (its `absorbed` is 0 off
+    /// the terminal path). Out of line so tag 78's pinned frame does not hold the market view.
+    #[inline(never)]
+    fn lp_vault_crank_is_noop(market_ai: &AccountInfo<'_>) -> Result<bool, ProgramError> {
+        let mut market_data = market_ai.try_borrow_mut_data()?;
+        let (cfg, group) = state::market_view_mut(&mut market_data)?;
+        Ok(!resolved_terminal_flat(&group)?.0 && lp_vault_harvestable_fee_atoms(&cfg, &group)? == 0)
+    }
+
     /// LP Vault — LpVaultCrankFees (tag 78).
     ///
     /// Permissionless: syncs the backing-domain ledger from the live bucket,
@@ -37753,7 +37987,15 @@ pub mod processor {
             true,)?;
         }
         expect_writable(ledger_ai)?;
-        if ledger_ai.data_is_empty() {
+        // nosenior3 (council nosenior-pr859-r2 F2): an absent ledger is created only when this
+        // crank will book something. On "nothing to crank" (38: no draw booked, not terminal,
+        // H == 0) it stays absent: the book reads an empty account as a fresh ledger and returns
+        // 38 before any write, so the bundled form's Ok persists no PDA (rent stays with the
+        // cranker). If the prediction were ever wrong the book's ledger write fails closed
+        // (InvalidAccountLen on the 0-byte account).
+        let ledger_deferred =
+            ledger_ai.data_is_empty() && !draw_booked && lp_vault_crank_is_noop(market_ai)?;
+        if ledger_ai.data_is_empty() && !ledger_deferred {
             let len = state::backing_domain_ledger_account_len();
             let target_domain_bytes = target_domain.to_le_bytes();
             let ledger_bump_bytes = [ledger_bump];
@@ -37773,7 +38015,9 @@ pub mod processor {
                 ledger_seeds,
             )?;
         }
-        expect_owner(ledger_ai, program_id)?;
+        if !ledger_deferred {
+            expect_owner(ledger_ai, program_id)?;
+        }
         let domain = target_domain as usize;
 
         // ORPHANED-ATOMS GUARD (Finding 3). The crank moves atoms out of
@@ -37807,8 +38051,6 @@ pub mod processor {
         {
             return Err(PercolatorError::LpVaultZeroSharesMinted.into());
         }
-        let no_real_seniors =
-            registry.total_lp_shares_outstanding <= crate::constants::LP_VAULT_MINIMUM_LIQUIDITY;
 
         // Sync the ledger from the live bucket, persist, read current earnings,
         // and compute/consume the wrapper-side LP fee claim.
@@ -37843,7 +38085,7 @@ pub mod processor {
         state::write_wrapper_config(&mut market_ai.try_borrow_mut_data()?, &cfg_after)?;
         if let Some((_, _, st)) = bound_tail.as_ref() {
             // Phase 2b G6 + the senior credit, out of line (this frame is pinned, ci/sbf-frame-baseline.txt).
-            let _ = no_real_seniors;
+            // The "no real seniors" split (`vault_lp_v18::no_real_seniors`) is decided in there.
             p2b_credit_bound_fee_leg(program_id, accounts, st, available)?;
         }
         Ok(())
@@ -38187,8 +38429,7 @@ pub mod processor {
         // [6] vault_lp_state (key-checked by tag 78's bound tail) and [2] the registry.
         let vault_lp_ai = account(accounts, 6)?;
         let registry = state::read_lp_vault_registry(&account(accounts, 2)?.try_borrow_data()?)?;
-        let no_real_seniors =
-            registry.total_lp_shares_outstanding <= crate::constants::LP_VAULT_MINIMUM_LIQUIDITY;
+        let no_real_seniors = vault_lp_v18::no_real_seniors(registry.total_lp_shares_outstanding);
         let mut st = *st;
         // Phase 4 item 3: the bond coupon comes off the TOP of the leg (before the junior
         // cushion, the seniors and the creator's vesting); `(0, available)` without a tranche.
@@ -41347,6 +41588,8 @@ pub mod processor {
             return Err(PercolatorError::VaultLpMatcherNotApproved.into());
         }
         let asset_index = registry.domain as usize / 2;
+        // RC27-3: no bind of a pinned asset's vault that already holds Earn shares.
+        reject_bind_of_pinned_vault_with_shares(market_ai, &registry, asset_index)?;
         // F14-Q2: single-ASSET markets only (the terminal residual is market-wide and is
         // credited to this one vault): exactly one configured asset slot. A second asset can
         // never be activated afterwards (handle_update_asset_lifecycle refuses it).
@@ -41539,18 +41782,27 @@ pub mod processor {
                     &sib,
                 )?.1
             };
-            let harvestable = lp_vault_harvestable_fee_atoms(&cfg_v, &group)?;
-            // C such that C_eff = C + senior_part(H) = nav + H: everything the vault holds or is
-            // about to harvest belongs to the shareholders who were carrying it before binding.
-            let senior_part = vault_lp_v18::bps_floor(
-                harvestable,
-                crate::constants::VAULT_LP_SENIOR_FEE_SHARE_BPS,
-            )
-            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
-            let senior_claim = nav
-                .checked_add(harvestable)
-                .and_then(|v| v.checked_sub(senior_part))
-                .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+            // nosenior2 (council nosenior-pr859-r1 #3): a fee leg pending at bind belongs to the
+            // pre-bind holders, but after binding tag 78 splits it by the bound rule
+            // (`vault_lp_v18::no_real_seniors`: fewer than 1M real shares => all to the junior), so
+            // small holders lost their whole share of it. While real holders exist (S above the
+            // dead floor) bind refuses until the NON-bound tag 78 has harvested the leg into their
+            // NAV. With only the dead floor (or nothing) outstanding no holder owns the leg and the
+            // non-bound crank cannot run (orphan guard, 41): bind proceeds and the bound crank
+            // gives the leg to the junior. Either way C is exactly the NAV (the old seed was
+            // `nav + H - senior_part(H)`, also `nav` at the pinned 100% senior share).
+            // nosenior3 (council nosenior-pr859-r2 F1): the RAW claim, not the clamped H. With a
+            // dry surplus H reads 0 while a backlog is pending; binding then let the bound crank
+            // give that backlog to the junior once the clamp lifted. Bind waits until the
+            // non-bound crank has realised it (raw == 0 implies H == 0).
+            if (lp_vault_harvestable_fee_atoms(&cfg_v, &group)? != 0
+                || cfg_v.lp_fee_accrued_atoms != cfg_v.lp_fee_withdrawn_atoms)
+                && registry.total_lp_shares_outstanding
+                    > crate::constants::LP_VAULT_MINIMUM_LIQUIDITY
+            {
+                return Err(PercolatorError::VaultLpHarvestPending.into());
+            }
+            let senior_claim = nav;
 
             // Portfolio init — mirrors handle_init_portfolio, with owner = registry PDA.
             let last_fee_slot = authenticated_market_slot_or_fallback_view(&group);
@@ -43788,6 +44040,23 @@ pub mod processor {
         state::asset_growth_to_wrapper_bytes(&mut market.wrapper[..], &g, engine_imr)
     }
 
+    /// council rc-longtail-g1 finding 2: tag 123 op 1 refuses (`DepthSourceInvalid`, 129) an asset
+    /// with no growth record (growth off, or an asset index past the configured growth slots), where
+    /// `depth_source_mark_market` could store no `DEPTH_DEX_PINNED` bit: such a pin would be inert and
+    /// leave the RC27-3 vault rule, the spot gate and LT-1 off for that asset.
+    #[inline(never)]
+    fn reject_pin_without_growth_record(market_ai: &AccountInfo<'_>, asset_index: u16) -> ProgramResult {
+        let mut data = market_ai.try_borrow_mut_data()?;
+        let (_cfg, group) = state::market_view_mut(&mut data)?;
+        let has_record = (asset_index as usize) < group.markets.len()
+            && asset_growth_view(&group, asset_index as usize)?.is_some();
+        if !has_record {
+            solana_program::log::sol_log(&alloc::format!("g1_pin_refused no growth record asset={}", asset_index));
+            return Err(PercolatorError::DepthSourceInvalid.into());
+        }
+        Ok(())
+    }
+
     /// Tag 123 op 1: builds the pin from `[5] pool · [6] base vault · [7] quote vault ·
     /// [8] base mint · [9] quote mint` and refuses (`DepthSourceInvalid`) unless: the pool's
     /// owner is on the allow-list and the pool parses as that AMM; both vaults are initialized
@@ -44107,6 +44376,12 @@ pub mod processor {
                 return Err(PercolatorError::DepthSourceInvalid.into());
             }
         }
+        // council rc-longtail-g1 finding 2: no pin of an asset with no growth record (growth off, or
+        // an index past the growth slots). The pin bit lives in that record; without it the pin would
+        // land inert and leave the RC27-3 vault rule and LT-1 off for the asset. Fail closed.
+        reject_pin_without_growth_record(market_ai, asset_index)?;
+        // RC27-3: no pin of an asset whose vault already holds outside money.
+        reject_pin_of_vault_with_outside_money(program_id, accounts, market_ai, asset_index)?;
         let collateral_mint = depth_source_market_collateral(market_ai, asset_index, market_id)?;
         let rec = depth_source_build_pin(
             accounts,
@@ -45053,7 +45328,15 @@ pub mod processor {
         let (vault_authority, _) = derive_vault_authority(program_id, market_ai.key);
         let source_balance = verify_user_token_account(source_token, rescuer.key, &mint)?;
         verify_vault_token_account(vault_token, &vault_authority, &mint)?;
-        verify_user_token_account(rescuer_lp_ata, rescuer.key, mint_ai.key)?;
+        let rescuer_lp_balance = verify_user_token_account(rescuer_lp_ata, rescuer.key, mint_ai.key)?;
+        // RC27-3: a DEX-pinned asset's vault takes no outside money (the rescue mints shares too).
+        reject_pinned_vault_outside_money(
+            market_ai,
+            &registry,
+            bound_tail.as_ref().map(|t| t.2.junior_owner),
+            rescuer.key,
+            rescuer_lp_balance,
+        )?;
         require_token_balance(source_balance, amount_u64)?;
         let (ledger_pda, ledger_bump) =
             state::derive_lp_backing_ledger(program_id, market_ai.key, registry.domain);
@@ -46833,6 +47116,8 @@ pub mod processor {
             return Err(PercolatorError::LpVaultZeroAmount.into());
         }
         let (registry, registry_pda, mut st, mut t) = load_bond_vault_accounts(program_id, accounts)?;
+        // RC27-3: bonds are outside money in the vault LP; none on a DEX-pinned asset.
+        reject_pinned_asset_bond_deposit(market_ai, st.asset_index as usize)?;
         let (cfg, mode, max_market_slots, _) =
             state::read_market_config_mode_and_capacity(&market_ai.try_borrow_data()?)?;
         if mode != MarketModeV16::Live {
@@ -52928,6 +53213,10 @@ pub mod processor {
         pub asset_index: u16,
         pub lo: u64,
         pub hi: u64,
+        /// longtail LT-1: the proof named exactly the pinned accounts (PDA, pool, vaults, Pyth
+        /// feed when WSOL-quoted), whether or not their DATA gave a range. A close on a
+        /// spot-gated asset needs this; an unusable range with the right keys lets it proceed.
+        pub keys_ok: bool,
         /// gate-840 round 3 (D9 part 1): the pool's LIVE +2% depth at this instruction
         /// (`depth_src_v22::d2_depth_e6`, the stored mode-2 formula, at the asset's current mark).
         /// The κ·depth cap of an open on a spot-gated asset uses min(stored, live).
@@ -52935,7 +53224,7 @@ pub mod processor {
     }
 
     impl SpotProof {
-        pub(crate) const NONE: Self = Self { asset_index: u16::MAX, lo: 0, hi: 0, live_depth_e6: 0 };
+        pub(crate) const NONE: Self = Self { asset_index: u16::MAX, lo: 0, hi: 0, keys_ok: false, live_depth_e6: 0 };
     }
 
     /// The split-off spot proof: the depth-source PDA and the pool accounts before it.
@@ -52987,7 +53276,46 @@ pub mod processor {
         if proof.is_none() {
             return SpotProof::NONE;
         }
-        read_spot_proof_inner(program_id, market_ai, proof).unwrap_or(SpotProof::NONE)
+        if let Some(p) = read_spot_proof_inner(program_id, market_ai, proof) {
+            return p;
+        }
+        // longtail LT-1: no usable range. Record whether the proof at least named the pinned
+        // accounts: a close then proceeds (the pool / feed data is unusable, not withheld).
+        spot_proof_keys_only(program_id, market_ai, proof).unwrap_or(SpotProof::NONE)
+    }
+
+    /// longtail LT-1: the canonical, ACTIVE depth-source PDA of `market_ai` and, before it, exactly
+    /// the pinned pool / vault (/ Pyth feed) KEYS. `lo == hi == 0`: no range.
+    fn spot_proof_keys_only<'a>(
+        program_id: &Pubkey,
+        market_ai: &AccountInfo<'a>,
+        proof: SpotProofAccounts<'a>,
+    ) -> Option<SpotProof> {
+        use crate::depth_src_v22 as ds;
+        let (pda_ai, accs) = proof?;
+        if pda_ai.owner != program_id {
+            return None;
+        }
+        let pin = state::read_depth_source(&pda_ai.try_borrow_data().ok()?).ok()?;
+        let pda = Pubkey::create_program_address(
+            &[ds::DEPTH_SOURCE_SEED, market_ai.key.as_ref(), &[pin.bump]],
+            program_id,
+        )
+        .ok()?;
+        if *pda_ai.key != pda {
+            return None;
+        }
+        let mut keys = [[0u8; 32]; 4];
+        if accs.len() > keys.len() {
+            return None;
+        }
+        for (k, a) in keys.iter_mut().zip(accs.iter()) {
+            *k = a.key.to_bytes();
+        }
+        if !ds::spot_proof_keys_match(&pin, &keys[..accs.len()]) {
+            return None;
+        }
+        Some(SpotProof { asset_index: pin.asset_index, lo: 0, hi: 0, keys_ok: true, live_depth_e6: 0 })
     }
 
     /// The checks, all-or-nothing (`None` on the first failure):
@@ -53106,7 +53434,7 @@ pub mod processor {
             return None;
         };
         let (lo, hi) = ds::spot_range_e6(r[b], r[q], conv, exp10)?;
-        Some(SpotProof { asset_index, lo, hi, live_depth_e6 })
+        Some(SpotProof { asset_index, lo, hi, keys_ok: true, live_depth_e6 })
     }
 
     /// jobgate: how an OPEN on `asset_index` is spot-gated.
@@ -53183,6 +53511,109 @@ pub mod processor {
         }
     }
 
+    /// longtail LT-1 (exit-lag cover; the band rule `band_favourable_close_refused_view` brought to
+    /// spot-gated off-band assets and checked against the pinned pool's live spot). On an asset whose
+    /// gate is `Required` (DEX-pinned, had depth), a fill that REDUCES a position for a side that
+    /// chose it (same sides as `reject_spot_open_view`; never a forced close, liquidation, ADL, or
+    /// the passive LP) is refused while it would book at a price better for the closer than the
+    /// true price:
+    /// * the mark lags its target on the closer's favourable side (`target < P_last` for a long,
+    ///   `>` for a short): `PriceBandPinned` (104, "Price catching up"), as band markets;
+    /// * the proof does not name the pinned accounts (`keys_ok`), or prices another asset:
+    ///   `SpotGateUnavailable` (162); the client must pass the pin's public keys;
+    /// * the pinned pool's whole spot range is more than `SPOT_GATE_BPS` on the closer's favourable
+    ///   side of `P_last` (`depth_src_v22::spot_exit_favourable`): `PriceBandPinned` (104).
+    /// It never refuses: a non-reducing fill, an unpinned / `Off` / `Closed` asset, a proof with the
+    /// pinned keys whose data gives no range (pool disabled / migrated, Pyth stale), or a mark that
+    /// has had no PushAuthMark of any kind (held included) for `EXIT_WAIT_MAX_ORACLE_AGE_SLOTS`
+    /// (a dead keeper never traps an exit), or a band market stuck at its floor (RC27-4).
+    /// Returns the refusal instead of erroring so the RebalanceReduce closure can map it.
+    #[inline(never)]
+    fn spot_exit_refusal_view(
+        profile: &state::AssetOracleProfileV16,
+        group: &state::MarketViewMutV16<'_>,
+        asset_index: usize,
+        position_before: i128,
+        delta: i128,
+        spot: SpotProof,
+    ) -> Result<Option<PercolatorError>, ProgramError> {
+        use crate::depth_src_v22 as ds;
+        let after = position_before.saturating_add(delta);
+        let reduces = position_before != 0
+            && delta != 0
+            && (after == 0
+                || (after > 0) != (position_before > 0)
+                || after.unsigned_abs() < position_before.unsigned_abs());
+        if !reduces {
+            return Ok(None);
+        }
+        if asset_spot_gate_view(group, asset_index)? != SpotGate::Required {
+            return Ok(None);
+        }
+        // RC27-1: the lapse measures keeper LIVENESS (the last push of any kind, held included),
+        // not price freshness, so a live keeper withholding a fresh mark keeps the wait armed.
+        let now_slot = authenticated_market_slot_or_fallback_view(group);
+        let live_slot = core::cmp::max(profile.last_good_oracle_slot, profile.exit_live_slot());
+        if now_slot.saturating_sub(live_slot) > ds::EXIT_WAIT_MAX_ORACLE_AGE_SLOTS {
+            return Ok(None);
+        }
+        // RC27-4 (re-review N-2 shape, as `band_favourable_close_refused_view`): at the band floor
+        // the mark can no longer catch up and BandPinExpired settles everyone at P_last anyway, so
+        // the wait only delays the same price: exits stay open.
+        if band_floor_stuck_view(group, asset_index)? {
+            return Ok(None);
+        }
+        let p_last = group.markets[asset_index].engine.asset.effective_price.get();
+        // f2 item 3: the target the NEXT crank commits (a pushed-but-uncranked mark included), not
+        // only the engine's committed one, so a push lands in the lag clause before any crank.
+        let target = asset_next_crank_raw_target_view(group, asset_index)?;
+        let closing_long = position_before > 0;
+        let lag_favourable = target != 0
+            && target != p_last
+            && if closing_long { target < p_last } else { target > p_last };
+        if lag_favourable {
+            return Ok(Some(PercolatorError::PriceBandPinned));
+        }
+        if !spot.keys_ok || spot.asset_index as usize != asset_index {
+            return Ok(Some(PercolatorError::SpotGateUnavailable));
+        }
+        if ds::spot_exit_favourable(p_last, spot.lo, spot.hi, ds::SPOT_GATE_BPS, closing_long) {
+            solana_program::log::sol_log(&alloc::format!(
+                "spot_exit_wait p={} lo={} hi={} g={} long={}",
+                p_last, spot.lo, spot.hi, ds::SPOT_GATE_BPS, closing_long
+            ));
+            return Ok(Some(PercolatorError::PriceBandPinned));
+        }
+        Ok(None)
+    }
+
+    /// `spot_exit_refusal_view` as a `ProgramResult` for the trade executors: account A (the taker
+    /// on CPI routes, a signer on NoCpi) always; account B (the other signer) only on NoCpi, never
+    /// the passive CPI LP. Out of line so the pinned executor frames do not grow (SBF frame gate).
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn reject_spot_favourable_exit_sides_view(
+        profile: &state::AssetOracleProfileV16,
+        group: &state::MarketViewMutV16<'_>,
+        asset_index: usize,
+        position_a: i128,
+        position_b: i128,
+        size_q: i128,
+        cpi: bool,
+        spot: SpotProof,
+    ) -> ProgramResult {
+        if let Some(e) = spot_exit_refusal_view(profile, group, asset_index, position_a, size_q, spot)? {
+            return Err(e.into());
+        }
+        if !cpi {
+            let delta_b = size_q.checked_neg().ok_or(PercolatorError::InvalidInstruction)?;
+            if let Some(e) = spot_exit_refusal_view(profile, group, asset_index, position_b, delta_b, spot)? {
+                return Err(e.into());
+            }
+        }
+        Ok(())
+    }
+
     /// D10 (gate-840 round 4): refuse (`SpotGateUnavailable`, 162) a fill that OPENS risk for
     /// this side on a spot-gated (`Required`) asset unless the market's base fee net of the
     /// creator and insurance shares (D13) is >= the band (`depth_src_v22::spot_net_base_fee_ok`). Defence in depth: tag
@@ -53245,6 +53676,193 @@ pub mod processor {
             }
         }
         Ok(false)
+    }
+
+    /// RC27-3 (Khubair 13 Dec 2026: exclude the shared-vault configuration on long-tail markets).
+    /// Whether asset `asset_index`'s LP vault is closed to outside money
+    /// (`growth_v19::longtail_vault_closed`): its depth is pinned to a DEX pool (tag 123,
+    /// `DEPTH_DEX_PINNED`), or (council rc-longtail-g1 finding 1) it is a growth asset on a build where
+    /// a growth asset cannot open without a pin (`SPOT_GATE_REQUIRED_ON_EVERY_DEPTH_ASSET`, mainnet),
+    /// pinned or not yet, so no outside money can block the pin. No growth record: open (unchanged).
+    /// The market must be writable (every caller's is).
+    #[inline(never)]
+    fn asset_vault_closed_to_outside_money(market_ai: &AccountInfo<'_>, asset_index: usize) -> Result<bool, ProgramError> {
+        let mut data = market_ai.try_borrow_mut_data()?;
+        let (_cfg, group) = state::market_view_mut(&mut data)?;
+        if asset_index >= group.markets.len() {
+            return Ok(false);
+        }
+        Ok(match asset_growth_view(&group, asset_index)? {
+            Some(g) => growth_v19::longtail_vault_closed(
+                g.depth_source,
+                constants::SPOT_GATE_REQUIRED_ON_EVERY_DEPTH_ASSET,
+            ),
+            None => false,
+        })
+    }
+
+    /// RC27-3: whether `holder` (owner of a token account with `holder_lp_balance` LP shares) is the
+    /// vault's only possible holder: the vault LP is bound, `holder` is its junior owner (the seeding
+    /// LP, the stayer of last resort) and it holds every share above the dead-share floor. An UNBOUND
+    /// vault has no sole holder (council rc-longtail-f3: a first depositor there becomes outside money
+    /// once marketauth binds with tag 94), so on a pinned asset it takes no deposit at all.
+    fn vault_sole_holder_ok(
+        registry: &state::LpVaultRegistryV16,
+        junior_owner: Option<[u8; 32]>,
+        holder: &[u8; 32],
+        holder_lp_balance: u64,
+    ) -> bool {
+        let above_floor = registry
+            .total_lp_shares_outstanding
+            .saturating_sub(crate::constants::LP_VAULT_MINIMUM_LIQUIDITY);
+        junior_owner.is_some_and(|j| j == *holder) && holder_lp_balance as u128 >= above_floor
+    }
+
+    /// RC27-3, bind side (council rc-longtail-f3): tag 94 on a DEX-pinned asset (on mainnet builds:
+    /// any growth asset, `asset_vault_closed_to_outside_money`) refuses
+    /// (`LpVaultPaused`, 32) while the vault has any Earn shares above the dead-share floor. On an
+    /// unbound vault those shares are not the binder's junior money, and binding would make them the
+    /// senior claim of a pinned asset's vault LP. With tags 75 / 112 closed on an unbound pinned
+    /// vault and tag 123 refusing to pin an unbound vault with shares, this state is unreachable;
+    /// the check keeps the bind safe on its own.
+    #[inline(never)]
+    fn reject_bind_of_pinned_vault_with_shares(
+        market_ai: &AccountInfo<'_>,
+        registry: &state::LpVaultRegistryV16,
+        asset_index: usize,
+    ) -> ProgramResult {
+        if !asset_vault_closed_to_outside_money(market_ai, asset_index)? {
+            return Ok(());
+        }
+        if registry.total_lp_shares_outstanding <= crate::constants::LP_VAULT_MINIMUM_LIQUIDITY {
+            return Ok(());
+        }
+        solana_program::log::sol_log(&alloc::format!(
+            "rc27_3_bind_refused outstanding={}",
+            registry.total_lp_shares_outstanding
+        ));
+        Err(PercolatorError::LpVaultPaused.into())
+    }
+
+    /// RC27-3 (S8, shared Earn vault on a volatile pinned token; the tag-79 pause is unreachable
+    /// once StakeInitPool moves marketauth to the stake pool PDA). On a DEX-pinned asset (on mainnet
+    /// builds: any growth asset, pinned or not yet; council rc-longtail-g1 finding 1) the LP vault
+    /// is closed to outside money: tags 75 / 112 mint shares only to the vault's sole holder
+    /// (`vault_sole_holder_ok`: the bound vault LP's junior owner, holding every outstanding share
+    /// above the floor; the first deposit of an empty bound vault included; an unbound vault takes
+    /// none). Anyone else gets
+    /// `LpVaultPaused` (32), what a tag-79 pause after seeding gave. Exits (76 / 77 / 81) are never
+    /// gated. Unpinned assets: unchanged.
+    #[inline(never)]
+    fn reject_pinned_vault_outside_money(
+        market_ai: &AccountInfo<'_>,
+        registry: &state::LpVaultRegistryV16,
+        junior_owner: Option<[u8; 32]>,
+        holder: &Pubkey,
+        holder_lp_balance: u64,
+    ) -> ProgramResult {
+        if !asset_vault_closed_to_outside_money(market_ai, registry.domain as usize / 2)? {
+            return Ok(());
+        }
+        if vault_sole_holder_ok(registry, junior_owner, &holder.to_bytes(), holder_lp_balance) {
+            return Ok(());
+        }
+        solana_program::log::sol_log(&alloc::format!(
+            "rc27_3_pinned_vault_closed outstanding={} holder_shares={} junior={}",
+            registry.total_lp_shares_outstanding,
+            holder_lp_balance,
+            junior_owner.map_or(true, |j| j == holder.to_bytes())
+        ));
+        Err(PercolatorError::LpVaultPaused.into())
+    }
+
+    /// RC27-3: bond deposits (tag 108) are outside money in the vault LP's capital; refused
+    /// (`LpVaultPaused`, 32) on a DEX-pinned asset (on mainnet builds: any growth asset, g1-1).
+    #[inline(never)]
+    fn reject_pinned_asset_bond_deposit(market_ai: &AccountInfo<'_>, asset_index: usize) -> ProgramResult {
+        if asset_vault_closed_to_outside_money(market_ai, asset_index)? {
+            solana_program::log::sol_log("rc27_3_pinned_vault_closed bond");
+            return Err(PercolatorError::LpVaultPaused.into());
+        }
+        Ok(())
+    }
+
+    /// RC27-3, pin side: tag 123 op 1 must carry, anywhere after `[10]`, the market's LP-vault
+    /// registry PDA (it may be uninitialised: no vault). If that vault serves `asset_index` it must
+    /// hold no outside money yet: Earn shares above the floor only in ONE classic-SPL token account
+    /// of the LP mint (passed in the same tail) owned by the bound vault LP's junior owner
+    /// (`vault_sole_holder_ok`; an unbound vault must have none), and no bond shares
+    /// (`[vault_lp_state]` and `[bond_tranche]` PDAs in the tail, the tranche may be
+    /// uninitialised). Otherwise `DepthSourceInvalid`.
+    #[inline(never)]
+    fn reject_pin_of_vault_with_outside_money(
+        program_id: &Pubkey,
+        accounts: &[AccountInfo<'_>],
+        market_ai: &AccountInfo<'_>,
+        asset_index: u16,
+    ) -> ProgramResult {
+        let tail = accounts.get(11..).unwrap_or(&[]);
+        let find = |k: &Pubkey| tail.iter().find(|a| a.key == k);
+        let refuse = |why: &str| -> ProgramResult {
+            solana_program::log::sol_log(&alloc::format!("rc27_3_pin_refused {}", why));
+            Err(PercolatorError::DepthSourceInvalid.into())
+        };
+        let (registry_pda, _) = state::derive_lp_vault_registry(program_id, market_ai.key);
+        let Some(registry_ai) = find(&registry_pda) else {
+            return refuse("registry account missing");
+        };
+        if registry_ai.owner != program_id || registry_ai.data_is_empty() {
+            return Ok(());
+        }
+        let registry = state::read_lp_vault_registry(&registry_ai.try_borrow_data()?)?;
+        if registry.domain as usize / 2 != asset_index as usize {
+            return Ok(());
+        }
+        let junior_owner = if state::registry_vault_lp_bound(&registry)? {
+            let (vlp_pda, _) = state::derive_vault_lp_state(program_id, market_ai.key);
+            let Some(vlp_ai) = find(&vlp_pda) else {
+                return refuse("vault_lp_state account missing");
+            };
+            let st = load_vault_lp_state(program_id, vlp_ai, market_ai.key)?;
+            let (bt_pda, _) = state::derive_bond_tranche(program_id, market_ai.key);
+            let Some(bt_ai) = find(&bt_pda) else {
+                return refuse("bond_tranche account missing");
+            };
+            if bt_ai.owner == program_id && !bt_ai.data_is_empty() {
+                let bt = state::read_bond_tranche(&bt_ai.try_borrow_data()?)?;
+                if bt.b_shares_total != 0 {
+                    return refuse("bond shares outstanding");
+                }
+            }
+            Some(st.junior_owner)
+        } else {
+            None
+        };
+        let above_floor = registry
+            .total_lp_shares_outstanding
+            .saturating_sub(crate::constants::LP_VAULT_MINIMUM_LIQUIDITY);
+        if above_floor == 0 {
+            return Ok(());
+        }
+        // Shares outstanding: only a bound vault can prove a sole holder (its junior owner's LP
+        // token account, read through the canonical `verify_user_token_account`); an unbound
+        // vault with shares cannot be pinned.
+        let Some(junior) = junior_owner else {
+            return refuse("unbound vault has Earn shares");
+        };
+        let lp_mint = Pubkey::new_from_array(registry.lp_mint);
+        let junior_key = Pubkey::new_from_array(junior);
+        for a in tail {
+            if a.owner != &spl_token::ID {
+                continue;
+            }
+            if let Ok(amount) = verify_user_token_account(a, &junior_key, &lp_mint) {
+                if vault_sole_holder_ok(&registry, junior_owner, &junior, amount) {
+                    return Ok(());
+                }
+            }
+        }
+        refuse("vault has outside Earn shares")
     }
 
     /// Round 3 item 7 (design GAP-15): the graduation RATCHET alone (no rent routing, no rent
@@ -56228,6 +56846,7 @@ pub mod processor {
             | I::SweepBandDustLeg { .. }
             | I::SettleHoldingRent { .. }
             | I::LpVaultCrankFees { .. }
+            | I::LpVaultCrankFeesBundled { .. }
             | I::ExpireBackingBucket { .. }
             | I::InsuranceBackstopDraw { .. }
             | I::LevGuard { .. }

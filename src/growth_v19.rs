@@ -1113,6 +1113,18 @@ pub fn depth_dex_pinned(depth_source_byte: u8) -> bool {
     depth_source_byte & DEPTH_DEX_PINNED != 0
 }
 
+/// RC27-3 + council rc-longtail-g1 finding 1: whether a growth asset's LP vault is closed to outside
+/// money (tags 75 / 112 mint shares only to the vault's sole holder, tag 108 is refused, tag 94
+/// refuses to bind a vault that already has Earn shares). Always once the asset is DEX-pinned
+/// (`DEPTH_DEX_PINNED`). On a build where a growth asset cannot open without a pin
+/// (`pin_required_to_open`: `SPOT_GATE_REQUIRED_ON_EVERY_DEPTH_ASSET`, mainnet) also BEFORE the pin,
+/// from creation: no outsider can then hold Earn or bond shares when tag 123 op 1 comes, so nobody
+/// can block the pin (op 1 refuses a vault with outside money) and freeze the asset's opens
+/// (`SpotGate::Closed`). Devnet builds (pin optional, an unpinned asset's gate is `Off`): pinned only.
+pub fn longtail_vault_closed(depth_source_byte: u8, pin_required_to_open: bool) -> bool {
+    pin_required_to_open || depth_dex_pinned(depth_source_byte)
+}
+
 /// F-3: may the DEPTH of a PushAuthMark carrying depth `mode` (`None` = the 35 B form) be applied
 /// to an asset whose depth byte is `depth_source_byte`? Everything is applied except a
 /// keeper-attested depth on a DEX-pinned asset, which is ignored (L-RC2-1: the mark still lands).

@@ -150,7 +150,7 @@ fn variant_name(ix: &Instruction) -> &'static str {
         | Instruction::RequestRedeemLpSharesV22 { .. } => "RequestRedeemLpShares",
         Instruction::ExecuteRedemption { .. }
         | Instruction::ExecuteRedemptionV22 { .. } => "ExecuteRedemption",
-        Instruction::LpVaultCrankFees { .. } => "LpVaultCrankFees",
+        Instruction::LpVaultCrankFees { .. } | Instruction::LpVaultCrankFeesBundled { .. } => "LpVaultCrankFees",
         Instruction::SetLpVaultPaused { .. } => "SetLpVaultPaused",
         Instruction::CloseLpVault { .. } => "CloseLpVault",
         Instruction::CancelRedemption { .. } => "CancelRedemption",

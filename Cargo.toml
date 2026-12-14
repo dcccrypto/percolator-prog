@@ -48,6 +48,11 @@ beta-gate = []
 mainnet-ids = []
 # TEST ONLY: dummy ids so the mainnet flavour can be built and exercised. Never for a release.
 mainnet-ids-test-placeholders = ["mainnet-ids"]
+# TEST ONLY (council rc-longtail-g1 finding 1): a devnet build with mainnet's pin-required spot gate
+# (`SPOT_GATE_REQUIRED_ON_EVERY_DEPTH_ASSET`), so LiteSVM can drive the mainnet-only long-tail paths
+# (a mainnet build cannot bind a vault LP in LiteSVM). Stricter than plain devnet; never for a release.
+# Built `--features devnet,test-mainnet-gates` (a compile_error refuses it without `devnet`).
+test-mainnet-gates = []
 
 [dependencies]
 solana-program = "1.18"
