@@ -13,6 +13,11 @@
 //!    surplus (H == 0, backlog pending) cannot let an entry change how the backlog is split; exits
 //!    keep the clamped gate (pinned); a bundled no-op 78 no longer creates an absent ledger PDA;
 //!    CU and tag-78 wire log.
+//!  - round 4 (r4a-r4d): a Live bound exit that would take real shares below 1M with holders left
+//!    waits (84) while a raw LP claim is pending (`exit_flips_to_no_real_seniors`); an honest exit
+//!    across 1M with the bundled 78 is not affected; on a bound market tags 84 / 87 / 90 leave the
+//!    outstanding LP claim in the free pool first (`lp_first_reserved_atoms`), so the pause ends
+//!    whatever the crank order.
 //!
 //! Fixture (helpers below copied unchanged from the finder's harness
 //! ~/gaudit-1213/cover/harness/cover_c7_dead_share_fee_entombment_and_waterfall_overprice.rs):
@@ -106,6 +111,18 @@ impl C7Env {
 
     /// Market + CreateLpVault + Alice's genesis deposit of `alice_atoms`; NOT bound yet.
     fn new_unbound(alice_atoms: u64) -> Self {
+        Self::new_unbound_split(alice_atoms, (0, 6_000, 2_000))
+    }
+
+    /// `new` with a (creator, lp, insurance) fee split set before any money (r4d).
+    fn new_split(alice_usd: u64, junior_usd: u64, split: (u16, u16, u16)) -> Self {
+        let mut this = Self::new_unbound_split(alice_usd * U, split);
+        this.bind_vault_lp().expect("94 InitVaultLp");
+        this.deposit_junior(junior_usd);
+        this
+    }
+
+    fn new_unbound_split(alice_atoms: u64, split: (u16, u16, u16)) -> Self {
         std::env::set_var("INDEP_WRAPPER_SO", devnet_so());
         let mut env = V16CuEnv::new_with_init_params(V16CuMarketParams {
             max_portfolio_assets: 1,
@@ -238,9 +255,9 @@ impl C7Env {
         // 60% LP / 20% insurance / 0% creator (+ 20% protocol = 100%).
         env.send(
             ProgInstruction::UpdateFeeSplit {
-                creator_share_bps: 0,
-                lp_share_bps: 6_000,
-                insurance_share_bps: 2_000,
+                creator_share_bps: split.0,
+                lp_share_bps: split.1,
+                insurance_share_bps: split.2,
                 authority_epoch: 0,
             },
             vec![
@@ -1278,6 +1295,11 @@ impl C7Env {
     /// Tag 76 for all of `user`'s shares, then warp past the cooldown; returns the 77 ix.
     fn request_all_and_ix77(&mut self, user: &Keypair, lp_ata: Pubkey, usdc_ata: Pubkey) -> Instruction {
         let shares = token_balance(&self.env, &lp_ata);
+        self.request_and_ix77(user, lp_ata, usdc_ata, shares)
+    }
+
+    /// Tag 76 for `shares` of `user`'s shares, then warp past the cooldown; returns the 77 ix.
+    fn request_and_ix77(&mut self, user: &Keypair, lp_ata: Pubkey, usdc_ata: Pubkey, shares: u64) -> Instruction {
         let (redemption_pda, _) =
             state::derive_lp_redemption(&self.env.program_id, &self.registry, &user.pubkey());
         self.send(
@@ -1497,4 +1519,250 @@ fn r3e_bundle_cu_and_78_wire_log() {
     for cu in [noop, dep_pending, dep_noop, exit1, exit2] {
         assert!(cu < 1_400_000, "within the tx CU limit");
     }
+}
+
+// ── Round 4 (lane nosenior4, council nosenior-pr859-r3) ─────────────────────────────────────────
+// F1: an EXIT during a dry backlog could take real shares below MIN_REAL_SENIOR_SHARES; the later
+// tag 78 then gave the whole backlog to the junior and the holders who STAYED lost their share.
+// Fix: tag 77 refuses (84) a Live bound exit that would flip the mode with holders left while a
+// raw LP claim is pending. F2: tags 84 / 87 / 90 now leave the outstanding LP claim in the free
+// pool first on a bound market, so the pause ends once fees refill the pool, whatever cranks first.
+
+/// Carol (500k shares) and Dave (600k shares): real = 1.1M >= MIN_REAL_SENIOR_SHARES.
+fn risk_two_small_seniors() -> (C7Env, (Keypair, Pubkey, Pubkey), (Keypair, Pubkey, Pubkey)) {
+    let mut e = after_alice_exit(500);
+    let carol = funded(&mut e, 500_000);
+    e.bundled_deposit(&carol.0, carol.1, carol.2, 500_000).expect("carol 75");
+    let dave = funded(&mut e, 600_000);
+    e.bundled_deposit(&dave.0, dave.1, dave.2, 600_000).expect("dave 75");
+    let (s, c, _) = e.read_registry_and_state();
+    eprintln!("[R4] S={s} C={c}");
+    assert_eq!(s, 1_000 + 1_100_000);
+    assert!(!percolator_prog::vault_lp_v18::no_real_seniors(s), "real seniors mode before the backlog");
+    (e, carol, dave)
+}
+
+/// F1 (Risk seat's case, adopted with assertions): a 20.0M backlog hides behind a dry surplus.
+/// Dave's [78b, 77] would take real shares from 1.1M to 500k. Fixed: refused (84) while the raw
+/// claim is pending; once fees refill the pool tag 78 pays the backlog under the real-seniors
+/// split, Dave exits with his share, and Carol (who stays) gets hers.
+/// RED on e4f7887c: Dave's exit lands, the later 78 gives the backlog to the junior and Carol
+/// redeems 500,000 (principal only) against a fair backlog share of 9,082,652.
+#[test]
+fn r4a_exit_during_dry_backlog_cannot_flip_mode_for_stayers() {
+    let (mut e, carol, dave) = risk_two_small_seniors();
+    let (s0, _, _) = e.read_registry_and_state();
+    let carol_shares = token_balance(&e.env, &carol.1) as u128;
+    let dave_shares = token_balance(&e.env, &dave.1) as u128;
+    e.make_surplus_dry(20_000_000);
+    let _ = e.crank78(true, true);
+    let raw = e.assert_dry_backlog(true);
+    let ix77 = e.request_all_and_ix77(&dave.0, dave.1, dave.2);
+    let ix78 = e.ix78(dave.0.pubkey(), true, true);
+    let before = token_balance(&e.env, &dave.2);
+    let first = e.send_ixs(vec![ix78.clone(), ix77.clone()], &[&dave.0]);
+    let (s1, _, _) = e.read_registry_and_state();
+    eprintln!("[R4A] raw={raw} first_exit={first:?} S_after={s1}");
+    e.accrue_lp_fees_by_round_trips(100, 6);
+    e.crank78(false, true).expect("78 once the surplus is back");
+    assert_eq!(e.read_harvestable(), 0, "backlog realised");
+    if first.is_err() {
+        e.send_ixs(vec![ix78, ix77], &[&dave.0]).expect("Dave's [78b, 77] once the backlog is realised");
+    }
+    let dave_got = (token_balance(&e.env, &dave.2) - before) as u128;
+    let carol_got = e.redeem_all_senior(&carol.0, carol.1, carol.2) as u128;
+    let carol_fair = raw * carol_shares / s0;
+    let dave_fair = raw * dave_shares / s0;
+    let junior_got = junior_full_exit(&mut e) as u128;
+    eprintln!(
+        "[R4A] carol_got={carol_got} carol_fair_backlog={carol_fair} dave_got={dave_got} \
+         dave_fair_backlog={dave_fair} junior_got={junior_got} fee_dist={}",
+        e.fee_dist_total()
+    );
+    assert!(carol_got >= 500_000 + carol_fair, "Carol (stays) keeps her share of the backlog: {carol_got}");
+    assert!(dave_got + 1 >= 600_000 + dave_fair, "Dave waits and leaves with his share: {dave_got}");
+    let err = first.expect_err("F1: the exit that flips the mode is refused while the raw claim is pending");
+    assert!(is_custom(&err, HARVEST_PENDING), "want 84, got {err}");
+    assert_eq!(s1, s0, "the refused exit burned nothing");
+}
+
+/// F1 edges with a dry backlog pending (Carol 500k, Dave 600k, Erin 50k: 1.15M real): Dave's exit
+/// of 150k down to exactly 1M real shares goes through; Carol's 1-share exit at exactly 1M (dust)
+/// is refused; Erin's full exit that would leave 950k with holders is refused. The last holder's
+/// full exit is r3c (still not blocked). Each exit uses its own holder (a redemption PDA stays
+/// after its 77). RED on e4f7887c: the last two exits land.
+#[test]
+fn r4b_flip_exit_edges_during_dry_backlog() {
+    let (mut e, carol, dave) = risk_two_small_seniors();
+    let erin = funded(&mut e, 50_000);
+    e.bundled_deposit(&erin.0, erin.1, erin.2, 50_000).expect("erin 75");
+    e.make_surplus_dry(20_000_000);
+    let _ = e.crank78(true, true);
+    let raw = e.assert_dry_backlog(true);
+    let ix77 = e.request_and_ix77(&dave.0, dave.1, dave.2, 150_000);
+    let ix78 = e.ix78(dave.0.pubkey(), true, true);
+    e.send_ixs(vec![ix78, ix77], &[&dave.0]).expect("exit down to exactly 1M real is not blocked");
+    let (s, _, _) = e.read_registry_and_state();
+    assert_eq!(s - 1_000, MIN_REAL, "exactly 1M real shares left");
+    let ix77 = e.request_and_ix77(&carol.0, carol.1, carol.2, 1);
+    let ix78 = e.ix78(carol.0.pubkey(), true, true);
+    let dust = e.send_ixs(vec![ix78, ix77], &[&carol.0]);
+    let ix77 = e.request_all_and_ix77(&erin.0, erin.1, erin.2);
+    let ix78 = e.ix78(erin.0.pubkey(), true, true);
+    let erin_exit = e.send_ixs(vec![ix78, ix77], &[&erin.0]);
+    let (s2, _, _) = e.read_registry_and_state();
+    eprintln!("[R4B] raw={raw} dust_exit={:?} erin_exit={:?} S={s2}", dust.as_ref().map_err(|x| &x[..x.len().min(90)]), erin_exit.as_ref().map_err(|x| &x[..x.len().min(90)]));
+    for (what, r) in [("1-share exit at exactly 1M", dust), ("Erin's exit leaving 950k with holders", erin_exit)] {
+        let err = r.expect_err(what);
+        assert!(is_custom(&err, HARVEST_PENDING), "{what}: want 84, got {err}");
+    }
+    assert_eq!(s2, s, "nothing burned");
+}
+
+/// F5 honest path (no direct counter write): real fees only. Dave's [78b, 77] takes real shares
+/// from 1.1M to 500k; the bundled 78 realises the whole claim in the same tx, so nothing is pending
+/// and the exit goes through with Dave's share of the fees. Same on both heads.
+#[test]
+fn r4c_honest_flip_exit_with_bundled_crank_not_blocked() {
+    let (mut e, carol, dave) = risk_two_small_seniors();
+    let h = e.accrue_lp_fees_by_round_trips(100, 1);
+    assert!(h > 0, "a real fee leg is pending");
+    let ix77 = e.request_all_and_ix77(&dave.0, dave.1, dave.2);
+    let ix78 = e.ix78(dave.0.pubkey(), true, true);
+    let before = token_balance(&e.env, &dave.2);
+    e.send_ixs(vec![ix78, ix77], &[&dave.0]).expect("honest [78b, 77] across 1M");
+    let dave_got = token_balance(&e.env, &dave.2) - before;
+    assert_eq!(e.read_harvestable(), 0, "the bundled 78 realised the claim");
+    let (s, _, _) = e.read_registry_and_state();
+    assert!(percolator_prog::vault_lp_v18::no_real_seniors(s), "500k real left");
+    let carol_got = e.redeem_all_senior(&carol.0, carol.1, carol.2);
+    eprintln!("[R4C] h={h} dave_got={dave_got} carol_got={carol_got}");
+    assert!(dave_got > 600_000, "Dave leaves with his share of the realised fees");
+    assert!(carol_got > 500_000, "Carol keeps hers");
+}
+
+impl C7Env {
+    /// Tag 85: the protocol fee authority becomes the admin (authority epoch 0 -> 1).
+    fn set_protocol_fee_authority_to_admin(&mut self) {
+        let admin = self.env.admin.insecure_clone();
+        let upgrade = self.upgrade.insecure_clone();
+        let (market, pd) = (self.env.market, self.program_data);
+        self.send(
+            ProgInstruction::SetProtocolFeeAuthority { new_authority: admin.pubkey().to_bytes() },
+            vec![
+                AccountMeta::new_readonly(upgrade.pubkey(), true),
+                AccountMeta::new_readonly(pd, false),
+                AccountMeta::new(market, false),
+            ],
+            &[&upgrade],
+        )
+        .expect("85 SetProtocolFeeAuthority");
+    }
+
+    /// Tag 84, full claim (amount 0); returns the atoms paid.
+    fn try_tag84(&mut self) -> Result<u64, String> {
+        let admin = self.env.admin.insecure_clone();
+        let dest = self.env.token_account_for_mint(self.env.mint, admin.pubkey(), 0);
+        let before = token_balance(&self.env, &dest);
+        let (market, vault, va) = (self.env.market, self.env.vault, self.env.vault_authority);
+        self.send(
+            ProgInstruction::WithdrawProtocolFee { amount: 0, authority_epoch: 1 },
+            vec![
+                AccountMeta::new_readonly(admin.pubkey(), true),
+                AccountMeta::new(market, false),
+                AccountMeta::new(dest, false),
+                AccountMeta::new(vault, false),
+                AccountMeta::new_readonly(va, false),
+                AccountMeta::new_readonly(spl_token::ID, false),
+            ],
+            &[&admin],
+        )?;
+        Ok(token_balance(&self.env, &dest) - before)
+    }
+
+    fn creator_claimable(&self) -> u128 {
+        let mut data = self.env.svm.get_account(&self.env.market).unwrap().data;
+        let (cfg, group) = state::market_view_mut(&mut data).unwrap();
+        let n = core::mem::size_of::<state::AssetOracleProfileV16>();
+        let p0: state::AssetOracleProfileV16 = bytemuck::pod_read_unaligned(&group.markets[0].wrapper[..n]);
+        p0.creator_fee_claimable_atoms as u128 + cfg.creator_fee_claimable_atoms as u128
+    }
+
+    /// Tag 90, the whole claimable creator leg of asset 0 (admin-signed); returns the atoms paid.
+    fn try_tag90(&mut self) -> Result<u64, String> {
+        let amount = self.creator_claimable();
+        if amount == 0 {
+            return Ok(0);
+        }
+        let admin = self.env.admin.insecure_clone();
+        let dest = self.env.token_account_for_mint(self.env.mint, admin.pubkey(), 0);
+        let before = token_balance(&self.env, &dest);
+        let (market, vault, va) = (self.env.market, self.env.vault, self.env.vault_authority);
+        self.send(
+            ProgInstruction::WithdrawCreatorFee { amount, asset_index: 0, authority_epoch: 0 },
+            vec![
+                AccountMeta::new(admin.pubkey(), true),
+                AccountMeta::new(market, false),
+                AccountMeta::new(dest, false),
+                AccountMeta::new(vault, false),
+                AccountMeta::new_readonly(va, false),
+                AccountMeta::new_readonly(spl_token::ID, false),
+            ],
+            &[&admin],
+        )?;
+        Ok(token_balance(&self.env, &dest) - before)
+    }
+
+    /// The clamped LP harvestable H, as the program computes it (`lp_vault_harvestable_fee_atoms`).
+    fn read_clamped_h(&self) -> u128 {
+        let mut data = self.env.svm.get_account(&self.env.market).unwrap().data;
+        let (cfg, group) = state::market_view_mut(&mut data).unwrap();
+        let free = group
+            .header
+            .insurance
+            .get()
+            .saturating_sub(group.header.source_insurance_credit_reserved_total_atoms.get())
+            .saturating_sub(group.header.insurance_domain_budget_remaining_total.get())
+            .saturating_sub(group.rent_unrouted_total().unwrap());
+        (cfg.lp_fee_accrued_atoms - cfg.lp_fee_withdrawn_atoms).min(free).min(group.header.vault.get())
+    }
+}
+
+/// F2 (attacker seat's case, driven through the REAL handlers): split 12% creator / 48% LP / 20%
+/// insurance (+ 20% protocol). A 20.0M LP backlog hides behind a dry surplus (direct counter
+/// write, as r3a; the only lever). Each round: one $100 round trip, then the protocol leg (tag 84)
+/// and the creator leg (tag 90) are cranked BEFORE the LP's bundled 78. Fixed: neither takes the
+/// LP's part of the pool (H after the sweeps == H before), the backlog clears in six rounds, and
+/// Bob's [78b, 75] then enters at par. RED on e4f7887c: tag 84 takes its 20% from the pool first,
+/// H drops in round 1.
+#[test]
+fn r4d_lp_claim_served_first_whatever_the_crank_order() {
+    let mut e = C7Env::new_split(100, 500, (1_200, 4_800, 2_000));
+    let alice = e.alice.0.insecure_clone();
+    let (a_lp, a_usdc) = (e.alice.1, e.alice.2);
+    assert_eq!(e.redeem_all_senior(&alice, a_lp, a_usdc), 99_999_000);
+    e.set_protocol_fee_authority_to_admin();
+    e.make_surplus_dry(20_000_000);
+    let _ = e.crank78(true, true);
+    let raw0 = e.assert_dry_backlog(true);
+    let mut trace = vec![];
+    for round in 0..6 {
+        e.accrue_lp_fees_by_round_trips(100, 1);
+        let h_before = e.read_clamped_h();
+        let p84 = e.try_tag84();
+        let p90 = e.try_tag90();
+        let h_after = e.read_clamped_h();
+        e.crank78(true, true).expect("bundled 78");
+        trace.push((round, h_before, p84.clone(), p90.clone(), h_after, e.read_harvestable()));
+        assert_eq!(h_after, h_before, "round {round}: 84/90 took the LP's part of the pool ({p84:?}, {p90:?})");
+    }
+    eprintln!("[R4D] raw0={raw0} trace(round,h_before,84,90,h_after,raw_after_78)={trace:?}");
+    assert_eq!(e.read_harvestable(), 0, "the LP backlog clears whatever cranks first");
+    let (bob, b_lp, b_usdc) = funded(&mut e, 100 * U);
+    e.bundled_deposit(&bob, b_lp, b_usdc, 100 * U as u128).expect("honest [78b, 75] after the backlog");
+    let bob_got = e.redeem_all_senior(&bob, b_lp, b_usdc);
+    // the other legs are paid from what the pool holds above the LP claim
+    let more84 = e.try_tag84();
+    eprintln!("[R4D] bob_got={bob_got} tag84_after={more84:?} creator_left={}", e.creator_claimable());
+    assert_eq!(bob_got, 100 * U, "Bob at par");
 }

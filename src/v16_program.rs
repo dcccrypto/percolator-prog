@@ -24171,9 +24171,16 @@ pub mod processor {
     /// Gates (nosenior3, council nosenior-pr859-r2 F1): the bound ENTRY gates (tag 75 bound,
     /// tag 94 bind with holders) refuse on the raw claim as well, so no entry can change how a
     /// backlog that the clamp hides is split once it lifts; waiting costs an entrant nothing.
-    /// The EXIT gates (77, 112) stay on this clamped value on purpose: gating them on the raw
-    /// claim would lock redemptions for as long as the surplus is dry, and an exiter only
-    /// forfeits its share of value that is not realisable while it exits (#411, as non-bound).
+    /// The EXIT gate (77) stays on this clamped value on purpose: gating it on the raw claim
+    /// would lock redemptions for as long as the surplus is dry, and an exiter only forfeits its
+    /// share of value that is not realisable while it exits (#411, as non-bound). One exception
+    /// (nosenior4, council nosenior-pr859-r3 F1): a Live bound exit that would take real shares
+    /// below `MIN_REAL_SENIOR_SHARES` with holders remaining waits for the raw claim
+    /// (`vault_lp_v18::exit_flips_to_no_real_seniors`), so it cannot switch the split of a leg
+    /// that accrued under real seniors away from the stayers. Tag 112 (RescueDeposit) and the
+    /// bond-tranche deposit are entries that still read this clamped value (followup-entry-gates.md).
+    /// The pause ends without anyone's help: on a market with a bound vault the other fee legs
+    /// (84, 87, 90) leave the outstanding LP claim in the pool first (`lp_first_reserved_atoms`).
     fn lp_vault_harvestable_fee_atoms(
         cfg: &state::WrapperConfigV16,
         group: &state::MarketViewMutV16<'_>,
@@ -24199,6 +24206,31 @@ pub mod processor {
         Ok(claim_capacity
             .min(engine_available)
             .min(group.header.vault.get()))
+    }
+
+    /// Council nosenior-pr859-r3 F2: atoms of the shared free surplus that the OTHER fee legs
+    /// (protocol tag 84, staker tag 87, creator tag 90) must leave in place for the LP leg.
+    ///
+    /// On a Live market with a bound Earn vault the outstanding LP claim gates bound entries
+    /// (75, 94) and the exits of `exit_flips_to_no_real_seniors` until tag 78 realises it. With
+    /// no priority among the legs, a deficit (insurance short of the summed claims after a loss)
+    /// stayed on whichever leg cranked last, so a staker-leg sweep before every 78 could keep
+    /// that pause on forever. The LP claim is served first instead: the other legs draw only
+    /// from `free - (lp_fee_accrued - lp_fee_withdrawn)`, any deficit falls on legs that gate
+    /// nothing, and the pause ends once fees refill the pool, whatever the crank order. Without
+    /// a deficit the pool covers every claim and nothing changes. 0 off Live or without a bound
+    /// vault (unchanged behaviour). This is a priority among fee claims only; they all stay
+    /// junior to loss coverage (no `additional_reserved`, see tag 87's NO RESERVATION note).
+    fn lp_first_reserved_atoms(
+        cfg: &state::WrapperConfigV16,
+        group: &state::MarketViewMutV16<'_>,
+    ) -> Result<u128, ProgramError> {
+        if group.header.mode != 0 || market_bound_vault_asset(group)?.is_none() {
+            return Ok(0);
+        }
+        cfg.lp_fee_accrued_atoms
+            .checked_sub(cfg.lp_fee_withdrawn_atoms)
+            .ok_or_else(|| PercolatorError::EngineCounterUnderflow.into())
     }
 
     /// EXIT reading (tag 77): E3 per pot. Entries use `lp_vault_combined_entry_nav_atoms`.
@@ -26035,7 +26067,9 @@ pub mod processor {
                 .saturating_sub(group.header.insurance_domain_budget_remaining_total.get())
                 // v2.2 rent: unrouted holding-fee rent is the vault LP's claim on insurance
                 // (I_free = I - rent_unrouted); the engine's surplus withdrawal excludes it too.
-                .saturating_sub(group.rent_unrouted_total().unwrap_or(u128::MAX));
+                .saturating_sub(group.rent_unrouted_total().unwrap_or(u128::MAX))
+                // nosenior4 (council r3 F2): the LP leg is served first on a bound market.
+                .saturating_sub(lp_first_reserved_atoms(&cfg, &group)?);
             let (transfer_amount, next_withdrawn) = protocol_fee_withdraw_amount(
                 cfg.protocol_fee_accrued_atoms,
                 cfg.protocol_fee_withdrawn_atoms,
@@ -26300,6 +26334,22 @@ pub mod processor {
             // domain budget, so it is exactly the "unbudgeted surplus" this
             // primitive is bounded by. It hard-errors if another leg got there
             // first, leaving the counter untouched.
+            // nosenior4 (council r3 F2): on a bound market the LP leg is served first, so the
+            // creator draws only from the free pool above the outstanding LP claim. Same error
+            // as the engine's dry-pool refusal; nothing is debited.
+            let lp_first = lp_first_reserved_atoms(&cfg, &group)?;
+            if lp_first != 0 {
+                let free = group
+                    .header
+                    .insurance
+                    .get()
+                    .saturating_sub(group.header.source_insurance_credit_reserved_total_atoms.get())
+                    .saturating_sub(group.header.insurance_domain_budget_remaining_total.get())
+                    .saturating_sub(group.rent_unrouted_total().unwrap_or(u128::MAX));
+                if amount > free.saturating_sub(lp_first) {
+                    return Err(PercolatorError::EngineLockActive.into());
+                }
+            }
             group
                 .withdraw_insurance_surplus_not_atomic(amount)
                 .map_err(map_v16_error)?;
@@ -27715,7 +27765,9 @@ pub mod processor {
                 .saturating_sub(group.header.insurance_domain_budget_remaining_total.get())
                 // v2.2 rent: unrouted holding-fee rent is the vault LP's claim on insurance
                 // (I_free = I - rent_unrouted); the engine's surplus withdrawal excludes it too.
-                .saturating_sub(group.rent_unrouted_total().unwrap_or(u128::MAX));
+                .saturating_sub(group.rent_unrouted_total().unwrap_or(u128::MAX))
+                // nosenior4 (council r3 F2): the LP leg is served first on a bound market.
+                .saturating_sub(lp_first_reserved_atoms(&cfg, &group)?);
             let transfer_amount = claim_capacity
                 .min(engine_available)
                 .min(group.header.vault.get());
@@ -35236,7 +35288,7 @@ pub mod processor {
                 // clamped to the free surplus, so while the surplus is dry H reads 0 with a backlog
                 // still pending; a deposit then (e.g. one that lifts S past MIN_REAL_SENIOR_SHARES)
                 // changed how 78 splits that backlog once the clamp lifts. raw == 0 implies H == 0.
-                // Entries only: exits (77, 112) keep the clamped gate (see lp_vault_harvestable_fee_atoms).
+                // Exit 77 keeps the clamped gate except a mode-flipping exit (see lp_vault_harvestable_fee_atoms).
                 if harvestable != 0 || cfg_v.lp_fee_accrued_atoms != cfg_v.lp_fee_withdrawn_atoms {
                     return Err(PercolatorError::VaultLpHarvestPending.into());
                 }
@@ -36411,6 +36463,18 @@ pub mod processor {
         // would pay out atoms that are not yet in backing. Require the harvest first
         // (bundle tag 78 before 77 in the same transaction).
         if lp_vault_harvestable_fee_atoms(cfg_nav, group)? != 0 {
+            return Err(PercolatorError::VaultLpHarvestPending.into());
+        }
+        // Council nosenior-pr859-r3 F1: tag 78 decides the no-real-seniors split when the leg
+        // is PAID, from S at that moment. While a raw LP claim is still pending (the clamp can
+        // hide it: H == 0 above), an exit that takes real shares from >= 1M to below 1M with
+        // holders remaining would make that later crank give the stayers' share of a leg that
+        // accrued under real seniors to the junior. Refuse it (84) until the claim is realised;
+        // exits that keep 1M real, exits below 1M already, and the last holder's exit go on.
+        if group.header.mode == 0
+            && cfg_nav.lp_fee_accrued_atoms != cfg_nav.lp_fee_withdrawn_atoms
+            && vault_lp_v18::exit_flips_to_no_real_seniors(registry.total_lp_shares_outstanding, shares)
+        {
             return Err(PercolatorError::VaultLpHarvestPending.into());
         }
         // F-14: on a terminal-flat Resolved market any claim-free residual belongs in

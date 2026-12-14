@@ -122,6 +122,17 @@ pub fn no_real_seniors(total_shares: u128) -> bool {
     total_shares.saturating_sub(SENIOR_DEAD_SHARES) < MIN_REAL_SENIOR_SHARES
 }
 
+/// Council nosenior-pr859-r3 F1: true when redeeming `shares` out of `S = total_shares` would
+/// switch the vault from real seniors to `no_real_seniors` while real holders REMAIN. Tag 77
+/// refuses such an exit while an LP fee claim is pending (raw, not clamped): the pending leg
+/// accrued under real seniors and the stayers' share of it must not move to the junior. An exit
+/// that keeps 1M real shares, an exit from a vault already below 1M, and the last holder's full
+/// exit (nobody stays) are not affected.
+pub fn exit_flips_to_no_real_seniors(total_shares: u128, shares: u128) -> bool {
+    let after = total_shares.saturating_sub(shares);
+    !no_real_seniors(total_shares) && no_real_seniors(after) && after > SENIOR_DEAD_SHARES
+}
+
 /// Split one fee crank of `fee` atoms: `(senior_part, junior_part)`, summing to `fee` exactly.
 /// The senior part is floored; rounding dust goes to the junior.
 pub fn split_fee(fee: u128, senior_fee_share_bps: u16) -> Option<(u128, u128)> {
@@ -1092,6 +1103,25 @@ pub fn senior_capital_halt(lp_conservative_equity: u128, floor: u128) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r4_exit_flips_to_no_real_seniors_edges() {
+        let d = SENIOR_DEAD_SHARES;
+        let m = MIN_REAL_SENIOR_SHARES;
+        // 1.1M real, a 600k exit leaves 500k: flips with holders left
+        assert!(exit_flips_to_no_real_seniors(d + 1_100_000, 600_000));
+        // dust exit at exactly 1M real
+        assert!(exit_flips_to_no_real_seniors(d + m, 1));
+        // exit down to exactly 1M real: no flip
+        assert!(!exit_flips_to_no_real_seniors(d + 1_100_000, 100_000));
+        // last holder leaves (only the dead floor stays): nobody to protect
+        assert!(!exit_flips_to_no_real_seniors(d + 1_100_000, 1_100_000));
+        // already below 1M: nothing to flip
+        assert!(!exit_flips_to_no_real_seniors(d + m - 1, 1));
+        assert!(!exit_flips_to_no_real_seniors(d, 0));
+        // over-ask saturates to "nobody left"
+        assert!(!exit_flips_to_no_real_seniors(d + m, u128::MAX));
+    }
 
     #[test]
     fn q2_senior_floor_code() {
