@@ -1142,6 +1142,8 @@ pub mod constants {
     /// deliberate defense-in-depth on top of this, not the sole mitigation —
     /// see percolator/src/v16.rs lp_vault module doc).
     pub const LP_VAULT_MINIMUM_LIQUIDITY: u128 = 1_000;
+    const _: () =
+        assert!(crate::vault_lp_v18::SENIOR_DEAD_SHARES == LP_VAULT_MINIMUM_LIQUIDITY);
 
     /// H-1 (security review 2026-10-03): a NON-bound Earn deposit (tag 75) is refused
     /// (Custom 91) when `nav * LP_VAULT_MAX_PRICE_COLLAPSE < total_lp_shares_outstanding`,
@@ -10038,6 +10040,15 @@ pub mod ix {
             /// backing in the pot that actually needs it.
             domain: u16,
         },
+        /// Tag 78 with the 1-byte trailer `1` (nosenior2, council nosenior-pr859-r1 #1): the
+        /// form a client bundles IN FRONT of a bound tag 75 / 77 (which refuse while a fee leg is
+        /// pending). Identical to `LpVaultCrankFees`, except that "nothing to crank"
+        /// (`LpVaultNoFeesToCrank`, 38) is a success that harvests nothing, so a crank that got
+        /// there first, or an empty leg, cannot fail the user's deposit or redemption. The 3-byte
+        /// form keeps answering 38 (keepers use it to skip a send).
+        LpVaultCrankFeesBundled {
+            domain: u16,
+        },
         SetLpVaultPaused {
             paused: u8,
         },
@@ -11161,9 +11172,18 @@ pub mod ix {
                         }
                     }
                 }
-                78 => Self::LpVaultCrankFees {
-                    domain: read_u16(&mut rest)?,
-                },
+                78 => {
+                    let domain = read_u16(&mut rest)?;
+                    if rest.is_empty() {
+                        Self::LpVaultCrankFees { domain }
+                    } else {
+                        // the only trailer is `1` (bundled); anything else is non-canonical
+                        if read_u8(&mut rest)? != 1 {
+                            return Err(ProgramError::InvalidInstructionData);
+                        }
+                        Self::LpVaultCrankFeesBundled { domain }
+                    }
+                }
                 79 => Self::SetLpVaultPaused {
                     paused: read_u8(&mut rest)?,
                 },
@@ -12334,6 +12354,11 @@ pub mod ix {
                 Self::LpVaultCrankFees { domain } => {
                     out.push(78);
                     push_u16(&mut out, domain);
+                }
+                Self::LpVaultCrankFeesBundled { domain } => {
+                    out.push(78);
+                    push_u16(&mut out, domain);
+                    out.push(1);
                 }
                 Self::SetLpVaultPaused { paused } => {
                     out.push(79);
@@ -15159,6 +15184,7 @@ pub mod lag_policy {
             Instruction::RequestRedeemLpShares { .. } => entry("RequestRedeemLpShares", LagPolicy::MarkFree, "a request; the price is set at ExecuteRedemption"),
             Instruction::ExecuteRedemption { .. } => entry("ExecuteRedemption", LagPolicy::Gated, "Earn exit priced at the worse lag bound (vault_lp_equity_lag_bounds_ro)"),
             Instruction::LpVaultCrankFees { .. } => entry("LpVaultCrankFees", LagPolicy::MarkFree, "distributes realised fee atoms"),
+            Instruction::LpVaultCrankFeesBundled { .. } => entry("LpVaultCrankFeesBundled", LagPolicy::MarkFree, "tag 78; an empty leg is a no-op success"),
             Instruction::SetLpVaultPaused { .. } => entry("SetLpVaultPaused", LagPolicy::MarkFree, "pause dial"),
             Instruction::CloseLpVault => entry("CloseLpVault", LagPolicy::MarkFree, "empty vault only"),
             Instruction::CancelRedemption => entry("CancelRedemption", LagPolicy::MarkFree, "returns escrowed shares"),
@@ -18199,6 +18225,9 @@ pub mod processor {
             } => handle_execute_redemption(program_id, accounts, domain, min_payout_atoms, n_refresh),
             Instruction::LpVaultCrankFees { domain } => {
                 handle_lp_vault_crank_fees(program_id, accounts, domain)
+            }
+            Instruction::LpVaultCrankFeesBundled { domain } => {
+                handle_lp_vault_crank_fees_bundled(program_id, accounts, domain)
             }
             Instruction::SetLpVaultPaused { paused } => {
                 handle_set_lp_vault_paused(program_id, accounts, paused)
@@ -24138,6 +24167,20 @@ pub mod processor {
     /// claim is only realizable down to whatever the engine and the vault can actually
     /// cover. Pricing against the unclamped claim would overstate NAV whenever the surplus
     /// is dry — trading one mispricing for another, in the opposite direction.
+    ///
+    /// Gates (nosenior3, council nosenior-pr859-r2 F1): the bound ENTRY gates (tag 75 bound,
+    /// tag 94 bind with holders) refuse on the raw claim as well, so no entry can change how a
+    /// backlog that the clamp hides is split once it lifts; waiting costs an entrant nothing.
+    /// The EXIT gate (77) stays on this clamped value on purpose: gating it on the raw claim
+    /// would lock redemptions for as long as the surplus is dry, and an exiter only forfeits its
+    /// share of value that is not realisable while it exits (#411, as non-bound). One exception
+    /// (nosenior4, council nosenior-pr859-r3 F1): a Live bound exit that would take real shares
+    /// below `MIN_REAL_SENIOR_SHARES` with holders remaining waits for the raw claim
+    /// (`vault_lp_v18::exit_flips_to_no_real_seniors`), so it cannot switch the split of a leg
+    /// that accrued under real seniors away from the stayers. Tag 112 (RescueDeposit) and the
+    /// bond-tranche deposit are entries that still read this clamped value (followup-entry-gates.md).
+    /// The pause ends without anyone's help: on a market with a bound vault the other fee legs
+    /// (84, 87, 90) leave the outstanding LP claim in the pool first (`lp_first_reserved_atoms`).
     fn lp_vault_harvestable_fee_atoms(
         cfg: &state::WrapperConfigV16,
         group: &state::MarketViewMutV16<'_>,
@@ -24163,6 +24206,31 @@ pub mod processor {
         Ok(claim_capacity
             .min(engine_available)
             .min(group.header.vault.get()))
+    }
+
+    /// Council nosenior-pr859-r3 F2: atoms of the shared free surplus that the OTHER fee legs
+    /// (protocol tag 84, staker tag 87, creator tag 90) must leave in place for the LP leg.
+    ///
+    /// On a Live market with a bound Earn vault the outstanding LP claim gates bound entries
+    /// (75, 94) and the exits of `exit_flips_to_no_real_seniors` until tag 78 realises it. With
+    /// no priority among the legs, a deficit (insurance short of the summed claims after a loss)
+    /// stayed on whichever leg cranked last, so a staker-leg sweep before every 78 could keep
+    /// that pause on forever. The LP claim is served first instead: the other legs draw only
+    /// from `free - (lp_fee_accrued - lp_fee_withdrawn)`, any deficit falls on legs that gate
+    /// nothing, and the pause ends once fees refill the pool, whatever the crank order. Without
+    /// a deficit the pool covers every claim and nothing changes. 0 off Live or without a bound
+    /// vault (unchanged behaviour). This is a priority among fee claims only; they all stay
+    /// junior to loss coverage (no `additional_reserved`, see tag 87's NO RESERVATION note).
+    fn lp_first_reserved_atoms(
+        cfg: &state::WrapperConfigV16,
+        group: &state::MarketViewMutV16<'_>,
+    ) -> Result<u128, ProgramError> {
+        if group.header.mode != 0 || market_bound_vault_asset(group)?.is_none() {
+            return Ok(0);
+        }
+        cfg.lp_fee_accrued_atoms
+            .checked_sub(cfg.lp_fee_withdrawn_atoms)
+            .ok_or_else(|| PercolatorError::EngineCounterUnderflow.into())
     }
 
     /// EXIT reading (tag 77): E3 per pot. Entries use `lp_vault_combined_entry_nav_atoms`.
@@ -25999,7 +26067,9 @@ pub mod processor {
                 .saturating_sub(group.header.insurance_domain_budget_remaining_total.get())
                 // v2.2 rent: unrouted holding-fee rent is the vault LP's claim on insurance
                 // (I_free = I - rent_unrouted); the engine's surplus withdrawal excludes it too.
-                .saturating_sub(group.rent_unrouted_total().unwrap_or(u128::MAX));
+                .saturating_sub(group.rent_unrouted_total().unwrap_or(u128::MAX))
+                // nosenior4 (council r3 F2): the LP leg is served first on a bound market.
+                .saturating_sub(lp_first_reserved_atoms(&cfg, &group)?);
             let (transfer_amount, next_withdrawn) = protocol_fee_withdraw_amount(
                 cfg.protocol_fee_accrued_atoms,
                 cfg.protocol_fee_withdrawn_atoms,
@@ -26264,6 +26334,22 @@ pub mod processor {
             // domain budget, so it is exactly the "unbudgeted surplus" this
             // primitive is bounded by. It hard-errors if another leg got there
             // first, leaving the counter untouched.
+            // nosenior4 (council r3 F2): on a bound market the LP leg is served first, so the
+            // creator draws only from the free pool above the outstanding LP claim. Same error
+            // as the engine's dry-pool refusal; nothing is debited.
+            let lp_first = lp_first_reserved_atoms(&cfg, &group)?;
+            if lp_first != 0 {
+                let free = group
+                    .header
+                    .insurance
+                    .get()
+                    .saturating_sub(group.header.source_insurance_credit_reserved_total_atoms.get())
+                    .saturating_sub(group.header.insurance_domain_budget_remaining_total.get())
+                    .saturating_sub(group.rent_unrouted_total().unwrap_or(u128::MAX));
+                if amount > free.saturating_sub(lp_first) {
+                    return Err(PercolatorError::EngineLockActive.into());
+                }
+            }
             group
                 .withdraw_insurance_surplus_not_atomic(amount)
                 .map_err(map_v16_error)?;
@@ -27679,7 +27765,9 @@ pub mod processor {
                 .saturating_sub(group.header.insurance_domain_budget_remaining_total.get())
                 // v2.2 rent: unrouted holding-fee rent is the vault LP's claim on insurance
                 // (I_free = I - rent_unrouted); the engine's surplus withdrawal excludes it too.
-                .saturating_sub(group.rent_unrouted_total().unwrap_or(u128::MAX));
+                .saturating_sub(group.rent_unrouted_total().unwrap_or(u128::MAX))
+                // nosenior4 (council r3 F2): the LP leg is served first on a bound market.
+                .saturating_sub(lp_first_reserved_atoms(&cfg, &group)?);
             let transfer_amount = claim_capacity
                 .min(engine_available)
                 .min(group.header.vault.get());
@@ -35189,14 +35277,22 @@ pub mod processor {
                 return Err(PercolatorError::LpVaultTargetPotImpaired.into());
             }
             if let Some((_, Some(lp_ai), st)) = bound_tail.as_ref() {
-                // P3-L1: the genesis senior deposit mints 1:1, so it must not be able to buy a
-                // pre-existing fee backlog (on a bound vault with no senior shares, tag 78 now
-                // credits that backlog to the junior instead).
-                if registry.total_lp_shares_outstanding == 0 && harvestable != 0 {
+                // P3-L1 / gaudit-1213 cover C-7: a bound deposit requires the harvest first
+                // (bundle tag 78 before 75, as tag 77 does, P3-K1). Tag 78 splits a leg by the
+                // share count AT THE CRANK (`vault_lp_v18::no_real_seniors`) and through the bond
+                // coupon and the G6 cushion, so no entry price can be right for a pending leg: a
+                // deposit before the crank flipped a junior-owned leg to the seniors (most of it
+                // into the dead floor) and was charged C + 100% of H for a leg the seniors only
+                // partly get. With H == 0 the price below is exactly C.
+                // nosenior3 (council nosenior-pr859-r2 F1): gate on the RAW claim, not on H. H is
+                // clamped to the free surplus, so while the surplus is dry H reads 0 with a backlog
+                // still pending; a deposit then (e.g. one that lifts S past MIN_REAL_SENIOR_SHARES)
+                // changed how 78 splits that backlog once the clamp lifts. raw == 0 implies H == 0.
+                // Exit 77 keeps the clamped gate except a mode-flipping exit (see lp_vault_harvestable_fee_atoms).
+                if harvestable != 0 || cfg_v.lp_fee_accrued_atoms != cfg_v.lp_fee_withdrawn_atoms {
                     return Err(PercolatorError::VaultLpHarvestPending.into());
                 }
-                // P3: price against the senior tranche, C_eff = C + senior share of the
-                // harvestable leg (same #411 rule as above, applied to the senior claim).
+                // P3: price against the senior tranche (C_eff == C here: harvestable is 0).
                 let c_eff = vault_lp_v18::effective_senior_claim(
                     st.senior_claim_atoms,
                     harvestable,
@@ -36367,6 +36463,18 @@ pub mod processor {
         // would pay out atoms that are not yet in backing. Require the harvest first
         // (bundle tag 78 before 77 in the same transaction).
         if lp_vault_harvestable_fee_atoms(cfg_nav, group)? != 0 {
+            return Err(PercolatorError::VaultLpHarvestPending.into());
+        }
+        // Council nosenior-pr859-r3 F1: tag 78 decides the no-real-seniors split when the leg
+        // is PAID, from S at that moment. While a raw LP claim is still pending (the clamp can
+        // hide it: H == 0 above), an exit that takes real shares from >= 1M to below 1M with
+        // holders remaining would make that later crank give the stayers' share of a leg that
+        // accrued under real seniors to the junior. Refuse it (84) until the claim is realised;
+        // exits that keep 1M real, exits below 1M already, and the last holder's exit go on.
+        if group.header.mode == 0
+            && cfg_nav.lp_fee_accrued_atoms != cfg_nav.lp_fee_withdrawn_atoms
+            && vault_lp_v18::exit_flips_to_no_real_seniors(registry.total_lp_shares_outstanding, shares)
+        {
             return Err(PercolatorError::VaultLpHarvestPending.into());
         }
         // F-14: on a terminal-flat Resolved market any claim-free residual belongs in
@@ -37574,6 +37682,46 @@ pub mod processor {
         Ok(())
     }
 
+    /// Tag 78, bundled form (`LpVaultCrankFeesBundled`). A client bundles it in front of a bound
+    /// tag 75 / 77, which refuse while a fee leg is pending (C-7 / P3-K1). With the plain form
+    /// the bundle raced: a crank by anyone else first made 78 answer 38 and the whole tx failed,
+    /// and a lone 75 failed 84 once a fee accrued. Here 38 is a success: the harvest is done (by
+    /// whoever got there first) and 75 / 77 then see `harvestable == 0`.
+    ///
+    /// 38 is returned only from the zero case of `lp_vault_crank_fees_book`, after every gate
+    /// (mode, matured, PROG-1 authority, bound tail) has passed, and on the non-terminal path,
+    /// which has mutated nothing by then (no market, registry or ledger write; no booking). The
+    /// one write that can precede it and now persists is maintenance a successful crank makes
+    /// too: the vault-LP mirror sync in `vault_lp_draw_then_book`. An absent target ledger is not
+    /// created on this path (nosenior3, council nosenior-pr859-r2 F2: `lp_vault_crank_is_noop`).
+    /// Every other error still fails the instruction.
+    /// Out of line so tag 78's pinned frame is unchanged.
+    #[inline(never)]
+    fn handle_lp_vault_crank_fees_bundled<'a>(
+        program_id: &Pubkey,
+        accounts: &'a [AccountInfo<'a>],
+        target_domain: u16,
+    ) -> ProgramResult {
+        match handle_lp_vault_crank_fees(program_id, accounts, target_domain) {
+            Err(e) if e == PercolatorError::LpVaultNoFeesToCrank.into() => {
+                solana_program::log::sol_log("lp_crank_bundled: nothing to crank");
+                Ok(())
+            }
+            r => r,
+        }
+    }
+
+    /// Tag 78's "nothing to crank" case, read before the target ledger would be created: not a
+    /// terminal-flat Resolved harvest and no harvestable leg. With no draw booked this is exactly
+    /// the condition under which `lp_vault_crank_fees_book` returns 38 (its `absorbed` is 0 off
+    /// the terminal path). Out of line so tag 78's pinned frame does not hold the market view.
+    #[inline(never)]
+    fn lp_vault_crank_is_noop(market_ai: &AccountInfo<'_>) -> Result<bool, ProgramError> {
+        let mut market_data = market_ai.try_borrow_mut_data()?;
+        let (cfg, group) = state::market_view_mut(&mut market_data)?;
+        Ok(!resolved_terminal_flat(&group)?.0 && lp_vault_harvestable_fee_atoms(&cfg, &group)? == 0)
+    }
+
     /// LP Vault — LpVaultCrankFees (tag 78).
     ///
     /// Permissionless: syncs the backing-domain ledger from the live bucket,
@@ -37753,7 +37901,15 @@ pub mod processor {
             true,)?;
         }
         expect_writable(ledger_ai)?;
-        if ledger_ai.data_is_empty() {
+        // nosenior3 (council nosenior-pr859-r2 F2): an absent ledger is created only when this
+        // crank will book something. On "nothing to crank" (38: no draw booked, not terminal,
+        // H == 0) it stays absent: the book reads an empty account as a fresh ledger and returns
+        // 38 before any write, so the bundled form's Ok persists no PDA (rent stays with the
+        // cranker). If the prediction were ever wrong the book's ledger write fails closed
+        // (InvalidAccountLen on the 0-byte account).
+        let ledger_deferred =
+            ledger_ai.data_is_empty() && !draw_booked && lp_vault_crank_is_noop(market_ai)?;
+        if ledger_ai.data_is_empty() && !ledger_deferred {
             let len = state::backing_domain_ledger_account_len();
             let target_domain_bytes = target_domain.to_le_bytes();
             let ledger_bump_bytes = [ledger_bump];
@@ -37773,7 +37929,9 @@ pub mod processor {
                 ledger_seeds,
             )?;
         }
-        expect_owner(ledger_ai, program_id)?;
+        if !ledger_deferred {
+            expect_owner(ledger_ai, program_id)?;
+        }
         let domain = target_domain as usize;
 
         // ORPHANED-ATOMS GUARD (Finding 3). The crank moves atoms out of
@@ -37807,8 +37965,6 @@ pub mod processor {
         {
             return Err(PercolatorError::LpVaultZeroSharesMinted.into());
         }
-        let no_real_seniors =
-            registry.total_lp_shares_outstanding <= crate::constants::LP_VAULT_MINIMUM_LIQUIDITY;
 
         // Sync the ledger from the live bucket, persist, read current earnings,
         // and compute/consume the wrapper-side LP fee claim.
@@ -37843,7 +37999,7 @@ pub mod processor {
         state::write_wrapper_config(&mut market_ai.try_borrow_mut_data()?, &cfg_after)?;
         if let Some((_, _, st)) = bound_tail.as_ref() {
             // Phase 2b G6 + the senior credit, out of line (this frame is pinned, ci/sbf-frame-baseline.txt).
-            let _ = no_real_seniors;
+            // The "no real seniors" split (`vault_lp_v18::no_real_seniors`) is decided in there.
             p2b_credit_bound_fee_leg(program_id, accounts, st, available)?;
         }
         Ok(())
@@ -38187,8 +38343,7 @@ pub mod processor {
         // [6] vault_lp_state (key-checked by tag 78's bound tail) and [2] the registry.
         let vault_lp_ai = account(accounts, 6)?;
         let registry = state::read_lp_vault_registry(&account(accounts, 2)?.try_borrow_data()?)?;
-        let no_real_seniors =
-            registry.total_lp_shares_outstanding <= crate::constants::LP_VAULT_MINIMUM_LIQUIDITY;
+        let no_real_seniors = vault_lp_v18::no_real_seniors(registry.total_lp_shares_outstanding);
         let mut st = *st;
         // Phase 4 item 3: the bond coupon comes off the TOP of the leg (before the junior
         // cushion, the seniors and the creator's vesting); `(0, available)` without a tranche.
@@ -41539,18 +41694,27 @@ pub mod processor {
                     &sib,
                 )?.1
             };
-            let harvestable = lp_vault_harvestable_fee_atoms(&cfg_v, &group)?;
-            // C such that C_eff = C + senior_part(H) = nav + H: everything the vault holds or is
-            // about to harvest belongs to the shareholders who were carrying it before binding.
-            let senior_part = vault_lp_v18::bps_floor(
-                harvestable,
-                crate::constants::VAULT_LP_SENIOR_FEE_SHARE_BPS,
-            )
-            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
-            let senior_claim = nav
-                .checked_add(harvestable)
-                .and_then(|v| v.checked_sub(senior_part))
-                .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+            // nosenior2 (council nosenior-pr859-r1 #3): a fee leg pending at bind belongs to the
+            // pre-bind holders, but after binding tag 78 splits it by the bound rule
+            // (`vault_lp_v18::no_real_seniors`: fewer than 1M real shares => all to the junior), so
+            // small holders lost their whole share of it. While real holders exist (S above the
+            // dead floor) bind refuses until the NON-bound tag 78 has harvested the leg into their
+            // NAV. With only the dead floor (or nothing) outstanding no holder owns the leg and the
+            // non-bound crank cannot run (orphan guard, 41): bind proceeds and the bound crank
+            // gives the leg to the junior. Either way C is exactly the NAV (the old seed was
+            // `nav + H - senior_part(H)`, also `nav` at the pinned 100% senior share).
+            // nosenior3 (council nosenior-pr859-r2 F1): the RAW claim, not the clamped H. With a
+            // dry surplus H reads 0 while a backlog is pending; binding then let the bound crank
+            // give that backlog to the junior once the clamp lifted. Bind waits until the
+            // non-bound crank has realised it (raw == 0 implies H == 0).
+            if (lp_vault_harvestable_fee_atoms(&cfg_v, &group)? != 0
+                || cfg_v.lp_fee_accrued_atoms != cfg_v.lp_fee_withdrawn_atoms)
+                && registry.total_lp_shares_outstanding
+                    > crate::constants::LP_VAULT_MINIMUM_LIQUIDITY
+            {
+                return Err(PercolatorError::VaultLpHarvestPending.into());
+            }
+            let senior_claim = nav;
 
             // Portfolio init — mirrors handle_init_portfolio, with owner = registry PDA.
             let last_fee_slot = authenticated_market_slot_or_fallback_view(&group);
@@ -56228,6 +56392,7 @@ pub mod processor {
             | I::SweepBandDustLeg { .. }
             | I::SettleHoldingRent { .. }
             | I::LpVaultCrankFees { .. }
+            | I::LpVaultCrankFeesBundled { .. }
             | I::ExpireBackingBucket { .. }
             | I::InsuranceBackstopDraw { .. }
             | I::LevGuard { .. }
