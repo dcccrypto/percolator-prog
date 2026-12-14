@@ -8994,8 +8994,8 @@ fn v16_bpf_canonical_accrual_path_matches_regardless_of_call_split_across_pendin
     // accounts/size/price/slot) in both worlds, but this market's real
     // EWMA_MARK externality-floor trade fee and any ADL-scaling term are
     // ADDITIONALLY sensitive to the WASH pair's own open-interest trajectory
-    // (open throughout in the coalesced world vs progressively closed to zero
-    // in the stepped world) -- a confound belonging entirely to the
+    // (never opened in the coalesced world vs opened at slot 51 and stepped
+    // down to zero in the stepped world; INV-045 re-spec) -- a confound belonging entirely to the
     // fee/ADL-scaling subsystem, orthogonal to the canonical accrual carry
     // this unit ports. Reported for visibility, not asserted equal.
     eprintln!(
