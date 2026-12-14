@@ -1114,3 +1114,64 @@ fn c5e_close_slab_completes_after_junior_collects_lp_fees() {
     assert!(closed, "market closes after the junior collected the LP leg");
     assert_eq!(e.env.svm.get_account(&e.registry).map_or(0, |a| a.lamports), 0, "registry drained");
 }
+
+// ── nosenior4 (council nosenior-pr859-r3 F2): LP leg first on a LIVE bound market ──────────────
+
+fn r4_make_lp_claim_dry(e: &mut C5Env, atoms: u128) {
+    let mut acct = e.env.svm.get_account(&e.env.market).unwrap();
+    let mut cfg = state::market_view_mut(&mut acct.data).unwrap().0;
+    cfg.lp_fee_accrued_atoms += atoms;
+    state::write_wrapper_config(&mut acct.data, &cfg).unwrap();
+    e.env.svm.set_account(e.env.market, acct).unwrap();
+}
+
+/// The clamped LP harvestable H, as `lp_vault_harvestable_fee_atoms` computes it.
+fn r4_clamped_h(e: &C5Env) -> u128 {
+    let mut data = e.env.svm.get_account(&e.env.market).unwrap().data;
+    let (cfg, group) = state::market_view_mut(&mut data).unwrap();
+    let free = group
+        .header
+        .insurance
+        .get()
+        .saturating_sub(group.header.source_insurance_credit_reserved_total_atoms.get())
+        .saturating_sub(group.header.insurance_domain_budget_remaining_total.get())
+        .saturating_sub(group.rent_unrouted_total().unwrap());
+    (cfg.lp_fee_accrued_atoms - cfg.lp_fee_withdrawn_atoms).min(free).min(group.header.vault.get())
+}
+
+/// r4e: Live bound vault with a bound stake pool. A 20.0M LP backlog hides behind a dry surplus
+/// (direct counter write, the only lever). After a $100 round trip the permissionless staker leg
+/// (tag 87) is cranked BEFORE tag 78. Fixed: 87 leaves the LP's part of the pool (H unchanged,
+/// 87 answers NoInsuranceReserveToClaim) and 78 takes the whole new pool. Once the LP claim is
+/// covered, 87 is paid from what is left. RED on e4f7887c: 87 takes its leg first and H drops.
+#[test]
+fn r4e_tag87_leaves_the_lp_claim_first_on_a_live_bound_market() {
+    let mut e = C5Env::new(0, 500, 0, Some(1));
+    r4_make_lp_claim_dry(&mut e, 20_000_000);
+    let _ = e.call_tag78();
+    assert_eq!(r4_clamped_h(&e), 0, "dry: nothing harvestable");
+    let (bob, pf, _ata) = e.new_trader(200);
+    e.trade(&bob, pf, q_at_10(100));
+    e.trade(&bob, pf, -q_at_10(100));
+    let h_before = r4_clamped_h(&e);
+    let (_, _, _, ins_wd0, _, _, _, _) = e.read_fee_counters();
+    let r87 = e.call_tag87_permissionless();
+    let h_after = r4_clamped_h(&e);
+    let (_, _, _, ins_wd1, _, _, _, _) = e.read_fee_counters();
+    eprintln!("[R4E] h_before={h_before} h_after={h_after} tag87={:?} staker_paid={}", r87.as_ref().map_err(|x| &x[..x.len().min(120)]), ins_wd1 - ins_wd0);
+    assert!(h_before > 0, "the round trip refilled the pool");
+    assert_eq!(h_after, h_before, "tag 87 took the LP's part of the pool");
+    assert_eq!(ins_wd1, ins_wd0, "the staker leg waits");
+    e.call_tag78().expect("78 takes the refilled pool");
+    // enough fees to cover the LP backlog: then the staker leg is paid from the rest
+    for _ in 0..6 {
+        e.trade(&bob, pf, q_at_10(100));
+        e.trade(&bob, pf, -q_at_10(100));
+        let _ = e.call_tag87_permissionless();
+        let _ = e.call_tag78();
+    }
+    let (lp_acc, lp_wd, _, ins_wd2, _, _, _, _) = e.read_fee_counters();
+    eprintln!("[R4E] lp_left={} staker_paid_total={}", lp_acc - lp_wd, ins_wd2 - ins_wd0);
+    assert_eq!(lp_acc, lp_wd, "the LP backlog clears whatever cranks first");
+    assert!(ins_wd2 > ins_wd0, "the staker leg is paid once the LP claim is covered");
+}
