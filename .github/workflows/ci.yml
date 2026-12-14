@@ -308,7 +308,7 @@ jobs:
   test:
     name: build + test
     runs-on: ubuntu-latest
-    timeout-minutes: 90  # day1 2026-10-28: + building the test-only reference programs (~10 min)
+    timeout-minutes: 120  # day1 2026-10-28: + building the test-only reference programs (~10 min); 2026-12-14: 90 -> 120, run 49210048527 hit 90 min in v16_cu after merging rc23 37045813 (flipfix_*, c12 suites) into the longtail suites (last green 84 min)
     strategy:
       fail-fast: false
       # ONE NFT PIN, as of 2026-08-29.

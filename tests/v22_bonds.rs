@@ -4977,6 +4977,36 @@ fn bond_coupon_gate_and_108_see_a_pending_push_like_crank_first() {
     assert_eq!(coupon_w, 0, "78 before the crank paid a coupon of {coupon_w} into an impaired tranche");
 }
 
+// =====================================================================================================
+// RC27-3 (Khubair 13 Dec 2026: no shared vault on long-tail markets): bonds are outside money in the
+// vault LP's capital, so tag 108 is refused (LpVaultPaused, 32) on a DEX-pinned asset. Control: the same
+// deposit on the unpinned twin fills. STATE POKE (setup only): the DEPTH_DEX_PINNED bit of asset 0's
+// growth record (tag 123 needs pool fixtures this harness does not load; the pin itself is tested in
+// longtail_exit_wait / v22_dex_depth). RED on the pre-fix .so: the pinned deposit fills.
+// =====================================================================================================
+#[test]
+fn rc27_3_bond_deposit_refused_on_pinned_asset() {
+    for pin in [false, true] {
+        let (mut env, lp, _d, _h) = bond_world(growth_params(), 10_000, 1_000, 0, 800);
+        if pin {
+            let mut acc = env.svm.get_account(&env.market).unwrap();
+            let mut g = state::read_asset_growth(&acc.data, 0, 1_000).unwrap().expect("growth on");
+            g.set_dex_pinned(true);
+            state::write_asset_growth(&mut acc.data, 0, &g, 1_000).unwrap();
+            env.svm.set_account(env.market, acc).unwrap();
+        }
+        let h = env.new_bond_holder();
+        let r = env.bond_deposit(&h, lp.portfolio, 2_000 * U, 1);
+        if pin {
+            err_has(&r, PercolatorError::LpVaultPaused);
+            assert_eq!(env.tranche().b_shares_total, 0, "pinned: no bond shares");
+        } else {
+            r.expect("unpinned control: tag 108 fills");
+            assert!(env.tranche().b_shares_total > 0);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // bondfix (gaudit-1213 math C-1 / cover C-2A, C-2B): the coupon meter `U` must respect the
 // documented cap `U <= coupon_due(K - U, rate, 1y)` after every 108 / 110, must not strand once

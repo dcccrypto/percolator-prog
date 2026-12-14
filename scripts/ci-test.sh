@@ -186,6 +186,14 @@ echo "::group::build wrapper BPF"
 cargo build-sbf --features devnet,beta-gate || exit 1
 cp target/deploy/percolator_prog.so target/deploy/percolator_prog_beta_gate.so || exit 1
 echo "  built beta-gate wrapper: target/deploy/percolator_prog_beta_gate.so ($(wc -c < target/deploy/percolator_prog_beta_gate.so | tr -d ' ') B)"
+# rc-longtail-g1 finding 1: the TEST-ONLY devnet build with mainnet's pin-required spot gate
+# (`--features devnet,test-mainnet-gates`) for the g1_* LiteSVM tests of the mainnet-only long-tail
+# vault rule (tests/longtail_exit_wait.rs; they FAIL in CI when this binary is missing). Copied aside
+# before the plain devnet build below overwrites target/deploy/percolator_prog.so.
+cargo build-sbf --features devnet,test-mainnet-gates || exit 1
+cp target/deploy/percolator_prog.so target/deploy/percolator_prog_mainnet_gates.so || exit 1
+export LT_MAINNET_GATES_SO="$PWD/target/deploy/percolator_prog_mainnet_gates.so"
+echo "  built mainnet-gates TEST wrapper: $LT_MAINNET_GATES_SO ($(wc -c < "$LT_MAINNET_GATES_SO" | tr -d ' ') B)"
 cargo build-sbf --features devnet || exit 1
 # prog#840 round 4: the gate golden test (tests/jobgate_open_gate.rs gate_golden_*) runs the same
 # script on the base wrapper (GATE_BASE_WRAPPER, checked out by ci.yml) and on this head, with the
@@ -224,6 +232,13 @@ echo "--- beta-gate CU (beta_cu_report + R3-R7 CU lines) ---"
 cargo test --features devnet --test dev_gate_beta_gate -- --nocapture beta_cu_report beta_r3_bond_refunded beta_r4_idle_empty beta_r5_margin_rescue beta_r6_ beta_r7_ 2>&1 | grep -E '^(CU |R[34567] CU)' || true
 echo "::endgroup::"
 # J1 (#838 r3 LOW): per-test result lines of the J1 / D8 suites, so the CI log of the exact head carries them.
+# RC27-6 (rc-longtail-fb): per-test result lines of the longtail LT-1 suites (and the RC27-4 band test).
+echo "::group::longtail per-test results (longtail_exit_wait, longtail_predicates, longtail_s10_mainnet)"
+awk '/Running (unittests|tests\/)/{on=($0 ~ /tests\/longtail_/)} on && (/Running tests\/longtail_/ || /^test /)' /tmp/ci_test.plain.log || true
+grep -E '^test lt1_band_floor_stuck_pinned_exit_open' /tmp/ci_test.plain.log || true
+# rc-longtail-f3 LOW 3: the RC27-3 tests outside the longtail_ files (v22_bonds) by name.
+grep -E '^test rc27_3_' /tmp/ci_test.plain.log || true
+echo "::endgroup::"
 echo "::group::J1 per-test results (job1_held_mark_open, p2b_adl_wind_down)"
 grep -E "Running tests/(job1_held_mark_open|p2b_adl_wind_down)\.rs|^test (j1_d8_|job1_)" /tmp/ci_test.plain.log || true
 echo "::endgroup::"

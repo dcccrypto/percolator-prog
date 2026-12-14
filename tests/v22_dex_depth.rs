@@ -785,8 +785,23 @@ impl Env {
         } else if let Some(op_) = old_pool {
             accounts.push(AccountMeta::new(self.claim_pda(&op_), false));
         }
+        if op == 1 {
+            accounts.extend(self.rc27_3_pin_tail());
+        }
         let signer = signer.insecure_clone();
         self.send(ProgInstruction::SetDepthSource { op, asset_index: 0, market_id }, accounts, &[&signer])
+    }
+
+    /// RC27-3: tag 123 op 1 carries the vault registry / vault-LP state / bond tranche PDAs.
+    fn rc27_3_pin_tail(&self) -> Vec<AccountMeta> {
+        [
+            state::derive_lp_vault_registry(&self.program_id, &self.market).0,
+            state::derive_vault_lp_state(&self.program_id, &self.market).0,
+            state::derive_bond_tranche(&self.program_id, &self.market).0,
+        ]
+        .into_iter()
+        .map(|a| AccountMeta::new_readonly(a, false))
+        .collect()
     }
 
     fn claim_pda(&self, pool: &[u8; 32]) -> Pubkey {
@@ -1570,6 +1585,7 @@ fn pool_claim_one_market_per_pool() {
         accounts.push(AccountMeta::new_readonly(a, false));
     }
     accounts.push(AccountMeta::new(Pubkey::new_unique(), false));
+    accounts.extend(env.rc27_3_pin_tail());
     env.warp(1);
     let r = env.send(ProgInstruction::SetDepthSource { op: 1, asset_index: 0, market_id: 1 }, accounts, &[&ua]);
     assert!(r.as_ref().err().is_some_and(|e| e.contains("Custom(129)")), "wrong claim PDA: {r:?}");
