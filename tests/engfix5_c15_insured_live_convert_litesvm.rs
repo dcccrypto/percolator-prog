@@ -51,7 +51,9 @@ fn devnet_so() -> std::path::PathBuf {
 
 fn token_balance(env: &V16CuEnv, pk: &Pubkey) -> u64 {
     let acc = env.svm.get_account(pk).expect("token account exists");
-    TokenAccount::unpack(&acc.data).expect("unpack token").amount
+    TokenAccount::unpack(&acc.data)
+        .expect("unpack token")
+        .amount
 }
 
 fn base_market(ins_per_domain_usd: u64) -> (V16CuEnv, u64, u64, u64) {
@@ -217,10 +219,9 @@ fn new_trader(env: &mut V16CuEnv, usd: u64) -> (Keypair, Pubkey, Pubkey) {
 
 fn resolve_market(env: &mut V16CuEnv) {
     let admin = env.admin.insecure_clone();
-    let frontier = state::read_asset_generation_frontier(
-        &env.svm.get_account(&env.market).unwrap().data,
-    )
-    .unwrap();
+    let frontier =
+        state::read_asset_generation_frontier(&env.svm.get_account(&env.market).unwrap().data)
+            .unwrap();
     env.svm.expire_blockhash();
     env.send(
         ProgInstruction::ResolveMarket {
@@ -291,13 +292,23 @@ fn c15a_live_convert_after_insured_bankruptcy_pays_full_and_insurance_pays_once(
 
     env.trade_with_cu(&alice, alice_pf, &carol, carol_pf, 10 * UQ, PRICE0, 0);
     // $100 -> $200: Alice +$1,000, Carol -$1,000 ($900 beyond her capital, insured)
-    step_price_to(&mut env, &mut slot, &mut price, &mut obs_seq, PRICE1, dave_pf);
+    step_price_to(
+        &mut env,
+        &mut slot,
+        &mut price,
+        &mut obs_seq,
+        PRICE1,
+        dave_pf,
+    );
     refresh_pf(&mut env, slot, carol_pf);
     refresh_pf(&mut env, slot, alice_pf);
     env.finalize_reset_side_with_cu(0, 0);
 
     let (_, g_after_liq) = env.market_state();
-    assert_eq!(g_after_liq.assets[0].b_long_num, 0, "fully insured: no B haircut");
+    assert_eq!(
+        g_after_liq.assets[0].b_long_num, 0,
+        "fully insured: no B haircut"
+    );
     assert_eq!(g_after_liq.insurance_domain_spent[0], (900 * U) as u128);
     assert_eq!(g_after_liq.insurance, (3_100 * U) as u128);
     assert_eq!(
@@ -323,17 +334,22 @@ fn c15a_live_convert_after_insured_bankruptcy_pays_full_and_insurance_pays_once(
     env.close_resolved(&dave, dave_pf);
     env.close_portfolio_with_cu(&dave, dave_pf);
 
-    let close_dest = env.token_account_for_mint(env.mint, env.admin.pubkey(), 0);
-    close_slab_step(&mut env, close_dest);
+    // Nothing is left to recredit, so the remaining insurance is withdrawn and CloseSlab
+    // completes in one step (as in c15b). Before the fix step 1 recredited the $900.
     let (_, g_after_close1) = env.market_state();
+    assert_eq!(
+        g_after_close1.vault, g_after_close1.insurance,
+        "only insurance left in the vault"
+    );
     let ins_dest = env.token_account_for_mint(env.mint, env.admin.pubkey(), 0);
     withdraw_ins_no_pool_escape(&mut env, ins_dest, g_after_close1.insurance);
+    let close_dest = env.token_account_for_mint(env.mint, env.admin.pubkey(), 0);
     close_slab_step(&mut env, close_dest);
 
     let alice_out = token_balance(&env, &alice_dest);
     let ins_recovered = token_balance(&env, &ins_dest);
     println!(
-        "C-15A: alice capital {} -> {} (pnl {} -> {}), alice_out={} | insurance after liq={} after CloseSlab step 1={} withdrawn={}",
+        "C-15A: alice capital {} -> {} (pnl {} -> {}), alice_out={} | insurance after liq={} at terminal={} withdrawn={}",
         120 * U,
         alice_post.capital,
         1_000 * U,
@@ -344,12 +360,20 @@ fn c15a_live_convert_after_insured_bankruptcy_pays_full_and_insurance_pays_once(
         ins_recovered
     );
     assert_eq!(alice_post.pnl, 0, "the whole released face converted");
-    assert_eq!(alice_post.capital, (1_120 * U) as u128, "Live convert pays the insured face");
-    assert_eq!(alice_out, 1_120 * U, "Alice paid what resolution pays (c15b)");
+    assert_eq!(
+        alice_post.capital,
+        (1_120 * U) as u128,
+        "Live convert pays the insured face"
+    );
+    assert_eq!(
+        alice_out,
+        1_120 * U,
+        "Alice paid what resolution pays (c15b)"
+    );
     assert_eq!(
         g_after_close1.insurance,
         (3_100 * U) as u128,
-        "nothing recredited: insurance paid the $900 once"
+        "insurance paid the $900 once (nothing to recredit)"
     );
     assert_eq!(ins_recovered, 3_100 * U);
 }
@@ -363,7 +387,14 @@ fn c15b_control_resolve_first_pays_full_and_insurance_pays_once() {
     let (dave, dave_pf, _) = new_trader(&mut env, 1_000);
 
     env.trade_with_cu(&alice, alice_pf, &carol, carol_pf, 10 * UQ, PRICE0, 0);
-    step_price_to(&mut env, &mut slot, &mut price, &mut obs_seq, PRICE1, dave_pf);
+    step_price_to(
+        &mut env,
+        &mut slot,
+        &mut price,
+        &mut obs_seq,
+        PRICE1,
+        dave_pf,
+    );
     refresh_pf(&mut env, slot, carol_pf);
     refresh_pf(&mut env, slot, alice_pf);
     env.finalize_reset_side_with_cu(0, 0);
@@ -406,7 +437,14 @@ fn c15c_two_winners_live_and_resolved_paid_the_same() {
 
     env.trade_with_cu(&alice1, alice1_pf, &carol, carol_pf, 5 * UQ, PRICE0, 0);
     env.trade_with_cu(&alice2, alice2_pf, &carol, carol_pf, 5 * UQ, PRICE0, 0);
-    step_price_to(&mut env, &mut slot, &mut price, &mut obs_seq, PRICE1, dave_pf);
+    step_price_to(
+        &mut env,
+        &mut slot,
+        &mut price,
+        &mut obs_seq,
+        PRICE1,
+        dave_pf,
+    );
     refresh_pf(&mut env, slot, carol_pf);
     refresh_pf(&mut env, slot, alice1_pf);
     refresh_pf(&mut env, slot, alice2_pf);
@@ -426,17 +464,27 @@ fn c15c_two_winners_live_and_resolved_paid_the_same() {
     env.close_resolved(&dave, dave_pf);
     env.close_portfolio_with_cu(&dave, dave_pf);
 
+    let (_, g_post) = env.market_state();
+    assert_eq!(
+        g_post.vault, g_post.insurance,
+        "only insurance left in the vault"
+    );
+    let ins_dest = env.token_account_for_mint(env.mint, env.admin.pubkey(), 0);
+    withdraw_ins_no_pool_escape(&mut env, ins_dest, g_post.insurance);
     let close_dest = env.token_account_for_mint(env.mint, env.admin.pubkey(), 0);
     close_slab_step(&mut env, close_dest);
-    let (_, g_post) = env.market_state();
 
     let a1_out = token_balance(&env, &a1_dest);
     let a2_out = token_balance(&env, &a2_dest);
     println!(
-        "C-15C: alice1_out={} (Live convert) alice2_out={} (resolved) | insurance after CloseSlab step 1={}",
+        "C-15C: alice1_out={} (Live convert) alice2_out={} (resolved) | insurance at terminal={}",
         a1_out, a2_out, g_post.insurance
     );
     assert_eq!(a1_out, 600 * U, "Live converter paid in full");
     assert_eq!(a2_out, 600 * U, "resolved winner paid in full");
-    assert_eq!(g_post.insurance, (3_100 * U) as u128, "insurance paid the $900 once");
+    assert_eq!(
+        g_post.insurance,
+        (3_100 * U) as u128,
+        "insurance paid the $900 once"
+    );
 }
