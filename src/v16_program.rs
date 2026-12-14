@@ -24167,6 +24167,13 @@ pub mod processor {
     /// claim is only realizable down to whatever the engine and the vault can actually
     /// cover. Pricing against the unclamped claim would overstate NAV whenever the surplus
     /// is dry — trading one mispricing for another, in the opposite direction.
+    ///
+    /// Gates (nosenior3, council nosenior-pr859-r2 F1): the bound ENTRY gates (tag 75 bound,
+    /// tag 94 bind with holders) refuse on the raw claim as well, so no entry can change how a
+    /// backlog that the clamp hides is split once it lifts; waiting costs an entrant nothing.
+    /// The EXIT gates (77, 112) stay on this clamped value on purpose: gating them on the raw
+    /// claim would lock redemptions for as long as the surplus is dry, and an exiter only
+    /// forfeits its share of value that is not realisable while it exits (#411, as non-bound).
     fn lp_vault_harvestable_fee_atoms(
         cfg: &state::WrapperConfigV16,
         group: &state::MarketViewMutV16<'_>,
@@ -35225,7 +35232,12 @@ pub mod processor {
                 // deposit before the crank flipped a junior-owned leg to the seniors (most of it
                 // into the dead floor) and was charged C + 100% of H for a leg the seniors only
                 // partly get. With H == 0 the price below is exactly C.
-                if harvestable != 0 {
+                // nosenior3 (council nosenior-pr859-r2 F1): gate on the RAW claim, not on H. H is
+                // clamped to the free surplus, so while the surplus is dry H reads 0 with a backlog
+                // still pending; a deposit then (e.g. one that lifts S past MIN_REAL_SENIOR_SHARES)
+                // changed how 78 splits that backlog once the clamp lifts. raw == 0 implies H == 0.
+                // Entries only: exits (77, 112) keep the clamped gate (see lp_vault_harvestable_fee_atoms).
+                if harvestable != 0 || cfg_v.lp_fee_accrued_atoms != cfg_v.lp_fee_withdrawn_atoms {
                     return Err(PercolatorError::VaultLpHarvestPending.into());
                 }
                 // P3: price against the senior tranche (C_eff == C here: harvestable is 0).
@@ -37615,9 +37627,10 @@ pub mod processor {
     /// 38 is returned only from the zero case of `lp_vault_crank_fees_book`, after every gate
     /// (mode, matured, PROG-1 authority, bound tail) has passed, and on the non-terminal path,
     /// which has mutated nothing by then (no market, registry or ledger write; no booking). The
-    /// writes that can precede it and now persist are maintenance a successful crank makes too:
-    /// the lazy ledger PDA creation (zeroed, read as a fresh ledger) and the vault-LP mirror sync
-    /// in `vault_lp_draw_then_book`. Every other error still fails the instruction.
+    /// one write that can precede it and now persists is maintenance a successful crank makes
+    /// too: the vault-LP mirror sync in `vault_lp_draw_then_book`. An absent target ledger is not
+    /// created on this path (nosenior3, council nosenior-pr859-r2 F2: `lp_vault_crank_is_noop`).
+    /// Every other error still fails the instruction.
     /// Out of line so tag 78's pinned frame is unchanged.
     #[inline(never)]
     fn handle_lp_vault_crank_fees_bundled<'a>(
@@ -37632,6 +37645,17 @@ pub mod processor {
             }
             r => r,
         }
+    }
+
+    /// Tag 78's "nothing to crank" case, read before the target ledger would be created: not a
+    /// terminal-flat Resolved harvest and no harvestable leg. With no draw booked this is exactly
+    /// the condition under which `lp_vault_crank_fees_book` returns 38 (its `absorbed` is 0 off
+    /// the terminal path). Out of line so tag 78's pinned frame does not hold the market view.
+    #[inline(never)]
+    fn lp_vault_crank_is_noop(market_ai: &AccountInfo<'_>) -> Result<bool, ProgramError> {
+        let mut market_data = market_ai.try_borrow_mut_data()?;
+        let (cfg, group) = state::market_view_mut(&mut market_data)?;
+        Ok(!resolved_terminal_flat(&group)?.0 && lp_vault_harvestable_fee_atoms(&cfg, &group)? == 0)
     }
 
     /// LP Vault — LpVaultCrankFees (tag 78).
@@ -37813,7 +37837,15 @@ pub mod processor {
             true,)?;
         }
         expect_writable(ledger_ai)?;
-        if ledger_ai.data_is_empty() {
+        // nosenior3 (council nosenior-pr859-r2 F2): an absent ledger is created only when this
+        // crank will book something. On "nothing to crank" (38: no draw booked, not terminal,
+        // H == 0) it stays absent: the book reads an empty account as a fresh ledger and returns
+        // 38 before any write, so the bundled form's Ok persists no PDA (rent stays with the
+        // cranker). If the prediction were ever wrong the book's ledger write fails closed
+        // (InvalidAccountLen on the 0-byte account).
+        let ledger_deferred =
+            ledger_ai.data_is_empty() && !draw_booked && lp_vault_crank_is_noop(market_ai)?;
+        if ledger_ai.data_is_empty() && !ledger_deferred {
             let len = state::backing_domain_ledger_account_len();
             let target_domain_bytes = target_domain.to_le_bytes();
             let ledger_bump_bytes = [ledger_bump];
@@ -37833,7 +37865,9 @@ pub mod processor {
                 ledger_seeds,
             )?;
         }
-        expect_owner(ledger_ai, program_id)?;
+        if !ledger_deferred {
+            expect_owner(ledger_ai, program_id)?;
+        }
         let domain = target_domain as usize;
 
         // ORPHANED-ATOMS GUARD (Finding 3). The crank moves atoms out of
@@ -41605,7 +41639,12 @@ pub mod processor {
             // non-bound crank cannot run (orphan guard, 41): bind proceeds and the bound crank
             // gives the leg to the junior. Either way C is exactly the NAV (the old seed was
             // `nav + H - senior_part(H)`, also `nav` at the pinned 100% senior share).
-            if lp_vault_harvestable_fee_atoms(&cfg_v, &group)? != 0
+            // nosenior3 (council nosenior-pr859-r2 F1): the RAW claim, not the clamped H. With a
+            // dry surplus H reads 0 while a backlog is pending; binding then let the bound crank
+            // give that backlog to the junior once the clamp lifted. Bind waits until the
+            // non-bound crank has realised it (raw == 0 implies H == 0).
+            if (lp_vault_harvestable_fee_atoms(&cfg_v, &group)? != 0
+                || cfg_v.lp_fee_accrued_atoms != cfg_v.lp_fee_withdrawn_atoms)
                 && registry.total_lp_shares_outstanding
                     > crate::constants::LP_VAULT_MINIMUM_LIQUIDITY
             {

@@ -9,6 +9,10 @@
 //!  - round 2 (r2a-r2f): the bundled tag 78 form (trailer byte 1) is a no-op success when nothing
 //!    is pending, so [78, 75] survives a front-run crank and a fee accruing after the client's read;
 //!    tag 94 refuses while a fee leg is pending and real holders exist (crank the non-bound vault first).
+//!  - round 3 (r3a-r3e): the bound entry gates (75, 94) also refuse on the RAW fee claim, so a dry
+//!    surplus (H == 0, backlog pending) cannot let an entry change how the backlog is split; exits
+//!    keep the clamped gate (pinned); a bundled no-op 78 no longer creates an absent ledger PDA;
+//!    CU and tag-78 wire log.
 //!
 //! Fixture (helpers below copied unchanged from the finder's harness
 //! ~/gaudit-1213/cover/harness/cover_c7_dead_share_fee_entombment_and_waterfall_overprice.rs):
@@ -1221,4 +1225,276 @@ fn r2f_small_prebind_holder_keeps_prebind_fees() {
     let fair = (500_000 + h) * d_shares / 500_000;
     eprintln!("[R2F] h={h} dana_got={got} fair={fair}");
     assert!(got + 2 >= fair && got <= fair, "Dana keeps her pro-rata share of the pre-bind leg: got {got}, fair {fair}");
+}
+
+// ── Round 3 (lane nosenior3, council nosenior-pr859-r2 F1, F2, F5) ────────────────────────────
+// F1: H (`lp_vault_harvestable_fee_atoms`) is clamped to the free surplus. While the surplus is
+// dry H reads 0 with a raw backlog still pending, so the H-only entry gates let a bound deposit or
+// a bind through; once the clamp lifts, tag 78 splits the backlog by the state at the crank. Fix:
+// the bound entry gates (75, 94 with holders) also refuse on the raw claim. The exit gate (77)
+// keeps the clamp on purpose (r3c pins it). RED on ebf18e26 (r3a, r3b).
+// Dry-surplus lever: `lp_fee_accrued_atoms` is raised with nothing behind it in insurance, the
+// state a loss that consumed insurance leaves behind (same direct-write boundary as
+// v16_fork_lp_vault_redeem.rs crank_fees_clamps_to_engine_surplus_and_leaves_remainder_claimable).
+// The clamp then lifts through real trading fees: each round trip adds its whole fee to the free
+// surplus but only the 60% LP leg to the claim, so six $100 round trips cover a 20.0M backlog.
+// F2: the bundled 78 on a domain with no ledger created the ledger PDA (240 zero bytes, rent from
+// the cranker) and its Ok kept it. Fix: the ledger is created only when the crank books something.
+// RED on ebf18e26 (r3d). F5: CU of the app's bundles and the 5-byte 78 rejection, logged (r3e).
+
+impl C7Env {
+    /// Raise the LP fee claim by `atoms` with no insurance behind it (dry surplus).
+    fn make_surplus_dry(&mut self, atoms: u128) {
+        // Only the wrapper config's counter changes (the full read/write_market round trip is
+        // lossy for this market's domain authorities).
+        let mut acct = self.env.svm.get_account(&self.env.market).unwrap();
+        let mut cfg = state::market_view_mut(&mut acct.data).unwrap().0;
+        cfg.lp_fee_accrued_atoms += atoms;
+        state::write_wrapper_config(&mut acct.data, &cfg).unwrap();
+        self.env.svm.set_account(self.env.market, acct).unwrap();
+    }
+
+    /// Clamped H == 0: the plain 78 answers 38 (nothing harvestable) while the raw claim is > 0.
+    fn assert_dry_backlog(&mut self, bound: bool) -> u128 {
+        let err = self.crank78(false, bound).expect_err("dry surplus: nothing harvestable");
+        assert!(is_custom(&err, NO_FEES), "want 38, got {err}");
+        let raw = self.read_harvestable();
+        assert!(raw > 0, "raw backlog pending");
+        raw
+    }
+
+    fn fee_dist_total(&self) -> u128 {
+        state::read_lp_vault_registry(&self.env.svm.get_account(&self.registry).unwrap().data)
+            .unwrap()
+            .fee_distribution_total_atoms
+    }
+
+    fn ix78_domain(&self, cranker: Pubkey, bundled: bool, bound: bool, domain: u16) -> Instruction {
+        let mut ix = self.ix78(cranker, bundled, bound);
+        ix.data[1..3].copy_from_slice(&domain.to_le_bytes());
+        ix
+    }
+
+    /// Tag 76 for all of `user`'s shares, then warp past the cooldown; returns the 77 ix.
+    fn request_all_and_ix77(&mut self, user: &Keypair, lp_ata: Pubkey, usdc_ata: Pubkey) -> Instruction {
+        let shares = token_balance(&self.env, &lp_ata);
+        let (redemption_pda, _) =
+            state::derive_lp_redemption(&self.env.program_id, &self.registry, &user.pubkey());
+        self.send(
+            ProgInstruction::RequestRedeemLpSharesV22 { shares: shares as u128, min_payout_atoms: 1, keeper_ok: 1 },
+            vec![
+                AccountMeta::new(user.pubkey(), true),
+                AccountMeta::new_readonly(self.registry, false),
+                AccountMeta::new_readonly(self.lp_mint, false),
+                AccountMeta::new(lp_ata, false),
+                AccountMeta::new(self.escrow, false),
+                AccountMeta::new(redemption_pda, false),
+                AccountMeta::new_readonly(spl_token::ID, false),
+                AccountMeta::new_readonly(system_program::ID, false),
+            ],
+            &[user],
+        )
+        .expect("76");
+        self.slot += BOUND_COOLDOWN + 2;
+        self.env.svm.warp_to_slot(self.slot);
+        self.push_mark_only(self.price);
+        Instruction {
+            program_id: self.env.program_id,
+            accounts: vec![
+                AccountMeta::new(user.pubkey(), true),
+                AccountMeta::new(self.env.market, false),
+                AccountMeta::new(self.registry, false),
+                AccountMeta::new(redemption_pda, false),
+                AccountMeta::new(self.lp_mint, false),
+                AccountMeta::new(self.escrow, false),
+                AccountMeta::new(self.env.vault, false),
+                AccountMeta::new_readonly(self.env.vault_authority, false),
+                AccountMeta::new(self.ledger0, false),
+                AccountMeta::new(usdc_ata, false),
+                AccountMeta::new_readonly(spl_token::ID, false),
+                AccountMeta::new(self.ledger1, false),
+                AccountMeta::new(user.pubkey(), false),
+                AccountMeta::new(self.state_pda, false),
+                AccountMeta::new_readonly(self.lp, false),
+            ],
+            data: ProgInstruction::ExecuteRedemption { domain: 0 }.encode(),
+        }
+    }
+}
+
+/// F1 deposit: only the dead floor is outstanding (no real seniors) and a 20.0M backlog hides
+/// behind a dry surplus (H == 0). Bob's $100 bundled deposit would lift S past
+/// MIN_REAL_SENIOR_SHARES, so when the clamp lifts tag 78 would credit the backlog to C (Bob)
+/// instead of the junior. Fixed: the deposit is refused (84) until the backlog is realised; then
+/// Bob enters at par and gets exactly his principal, the junior keeps the backlog.
+/// RED on ebf18e26: the deposit lands, Bob redeems ~$120.
+#[test]
+fn r3a_dry_surplus_deposit_cannot_take_hidden_backlog() {
+    let mut e = after_alice_exit(500);
+    e.make_surplus_dry(20_000_000);
+    e.crank78(true, true).expect("bundled 78 takes what the clamp lets through");
+    let raw = e.assert_dry_backlog(true);
+    let (bob, b_lp, b_usdc) = funded(&mut e, 100 * U);
+    let first = e.bundled_deposit(&bob, b_lp, b_usdc, 100 * U as u128);
+    eprintln!("[R3A] raw={raw} first_deposit={first:?}");
+    // the clamp lifts: new fees refill the surplus
+    e.accrue_lp_fees_by_round_trips(100, 6);
+    e.crank78(false, true).expect("78 once the surplus is back");
+    assert_eq!(e.read_harvestable(), 0, "backlog realised");
+    if first.is_err() {
+        e.bundled_deposit(&bob, b_lp, b_usdc, 100 * U as u128).expect("[78b, 75] after the backlog is realised");
+    }
+    let bob_got = e.redeem_all_senior(&bob, b_lp, b_usdc);
+    let junior_got = junior_full_exit(&mut e);
+    eprintln!("[R3A] bob_got={bob_got} junior_got={junior_got} fee_dist={}", e.fee_dist_total());
+    assert_eq!(bob_got, 100 * U, "Bob takes no part of a backlog pending at his entry");
+    assert_eq!(junior_got as u128, 500_000_000 + e.fee_dist_total(), "the junior keeps $500 + every leg, backlog included");
+    let err = first.expect_err("F1: a bound deposit is refused while a raw backlog is pending");
+    assert!(is_custom(&err, HARVEST_PENDING), "want 84, got {err}");
+}
+
+/// F1 bind: Dana (499,000 shares of a non-bound vault) owns an 18.0M backlog hidden by a dry
+/// surplus. Fixed: bind is refused (84) until the non-bound crank has realised it into her NAV.
+/// RED on ebf18e26: bind lands, the bound crank gives the backlog to the junior (no real seniors)
+/// and Dana redeems only her principal.
+#[test]
+fn r3b_dry_surplus_bind_waits_for_prebind_backlog() {
+    let mut e = C7Env::new_unbound(500_000);
+    let dana = e.alice.0.insecure_clone();
+    let (d_lp, d_usdc) = (e.alice.1, e.alice.2);
+    let d_shares = token_balance(&e.env, &d_lp) as u128;
+    assert_eq!(d_shares, 499_000);
+    e.make_surplus_dry(18_000_000);
+    let _ = e.crank78(true, false); // non-bound: takes what the clamp lets through (Dana's NAV)
+    let raw = e.assert_dry_backlog(false);
+    let before = e.snapshot();
+    // everything accrued before the bind is the pre-bind holders' (harvested + still pending)
+    let mut prebind = e.fee_dist_total() + e.read_harvestable();
+    let first = e.bind_vault_lp();
+    eprintln!("[R3B] raw={raw} first_bind={first:?}");
+    if let Err(err) = &first {
+        assert!(is_custom(err, HARVEST_PENDING), "want 84, got {err}");
+        assert_eq!(e.snapshot(), before, "refused bind changed nothing");
+        // the clamp lifts: new pre-bind fees refill the surplus
+        e.accrue_prebind_fees_nocpi(100, 6);
+        e.crank78(false, false).expect("non-bound 78 once the surplus is back");
+        assert_eq!(e.read_harvestable(), 0);
+        prebind = e.fee_dist_total() + e.read_harvestable();
+        e.bind_vault_lp().expect("94 after the backlog is realised");
+    }
+    e.deposit_junior(500);
+    if e.read_harvestable() != 0 {
+        // bound already: the clamp lifts after the bind
+        e.accrue_lp_fees_by_round_trips(100, 6);
+        e.crank78(false, true).expect("bound 78 once the surplus is back");
+    }
+    let got = e.redeem_all_senior(&dana, d_lp, d_usdc) as u128;
+    let fair = (500_000 + prebind) * d_shares / 500_000;
+    eprintln!("[R3B] prebind={prebind} fee_dist={} dana_got={got} fair={fair}", e.fee_dist_total());
+    assert!(got + 2 >= fair && got <= fair, "Dana keeps her share of the pre-bind backlog: got {got}, fair {fair}");
+    assert!(first.is_err(), "F1: bind is refused while a raw backlog is pending and holders exist");
+}
+
+/// F1 exit pin (the clamp is kept on 77 on purpose): with a dry surplus and a raw backlog, Alice's
+/// bound exit is NOT blocked; she leaves at par (C) without a share of the unrealisable backlog,
+/// which stays pending for the holders left (#411, as on a non-bound vault). Same on both heads.
+#[test]
+fn r3c_dry_surplus_exit_not_blocked_pin() {
+    let mut e = C7Env::new(100, 15);
+    e.make_surplus_dry(20_000_000);
+    let _ = e.crank78(true, true);
+    let raw = e.assert_dry_backlog(true);
+    let alice = e.alice.0.insecure_clone();
+    let (a_lp, a_usdc) = (e.alice.1, e.alice.2);
+    let before = token_balance(&e.env, &a_usdc);
+    let ix77 = e.request_all_and_ix77(&alice, a_lp, a_usdc);
+    let ix78 = e.ix78(alice.pubkey(), true, true);
+    let cu = e.send_ixs(vec![ix78, ix77], &[&alice]).expect("[78b, 77] with a dry backlog: exit not blocked");
+    let got = token_balance(&e.env, &a_usdc) - before;
+    eprintln!("[R3C] raw={raw} alice_got={got} cu={cu}");
+    assert_eq!(got, 99_999_000, "Alice exits at par");
+    assert_eq!(e.read_harvestable(), raw, "the backlog stays pending");
+}
+
+/// F2: nothing pending, no ledger on the sibling domain (1). The plain 78 answers 38; the bundled
+/// 78 is Ok and writes nothing (the ledger PDA stays absent: no rent taken from the cranker). With
+/// a fee pending the crank on domain 1 does create the ledger. Honest [78b, 75] / 77 at par after.
+/// RED on ebf18e26: the bundled no-op leaves a 240-byte zero ledger at ledger1.
+#[test]
+fn r3d_bundled_noop_on_absent_sibling_ledger_creates_nothing() {
+    let mut e = C7Env::new(100, 15);
+    assert_eq!(e.read_harvestable(), 0);
+    let absent = |e: &C7Env| e.env.svm.get_account(&e.ledger1).map_or(true, |a| a.lamports == 0 && a.data.is_empty());
+    assert!(absent(&e), "no ledger on domain 1 yet");
+    let before = e.snapshot();
+    let c = Keypair::new();
+    e.env.ensure_signer_account(c.pubkey());
+    let lamports0 = e.env.svm.get_balance(&c.pubkey()).unwrap();
+    let ix = e.ix78_domain(c.pubkey(), false, true, 1);
+    let err = e.send_ixs(vec![ix], &[&c]).expect_err("plain 78 on domain 1, nothing pending");
+    assert!(is_custom(&err, NO_FEES), "want 38, got {err}");
+    let ix = e.ix78_domain(c.pubkey(), true, true, 1);
+    let cu = e.send_ixs(vec![ix], &[&c]).expect("bundled 78 on domain 1, nothing pending");
+    let ledger1_after = e.env.svm.get_account(&e.ledger1).map(|a| (a.owner, a.lamports, a.data.len()));
+    eprintln!("[R3D] noop_cu={cu} ledger1_after={ledger1_after:?}");
+    assert!(absent(&e), "F2: the bundled no-op must not create the sibling ledger PDA");
+    assert_eq!(e.snapshot(), before, "bundled no-op wrote nothing");
+    // the payer paid both tx fees; the cranker (also a signer, not the payer) paid no rent
+    assert_eq!(e.env.svm.get_balance(&c.pubkey()).unwrap(), lamports0, "cranker paid no rent");
+
+    // with a fee pending the crank books into domain 1 and creates its ledger then
+    let h = e.accrue_lp_fees_by_round_trips(14, 1);
+    assert!(h > 0);
+    let ix = e.ix78_domain(c.pubkey(), true, true, 1);
+    e.send_ixs(vec![ix], &[&c]).expect("bundled 78 on domain 1 with a fee pending");
+    let l1 = e.env.svm.get_account(&e.ledger1).expect("ledger1 created when there is a leg to book");
+    assert_eq!(l1.owner, e.env.program_id);
+    assert_eq!(l1.data.len(), state::backing_domain_ledger_account_len());
+    assert_eq!(e.read_harvestable(), 0);
+
+    let (bob, b_lp, b_usdc) = funded(&mut e, 100 * U);
+    e.bundled_deposit(&bob, b_lp, b_usdc, 100 * U as u128).expect("honest [78b, 75]");
+    let bob_got = e.redeem_all_senior(&bob, b_lp, b_usdc);
+    eprintln!("[R3D] h={h} bob_got={bob_got}");
+    assert!(bob_got + 1 >= 100 * U && bob_got <= 100 * U, "Bob at par, got {bob_got}");
+}
+
+/// F5 builder log: CU of the shapes the app sends, and the wire rule for tag 78 (3 bytes plain,
+/// 4 bytes with trailer 1; any other trailer or a 5th byte is InvalidInstructionData).
+#[test]
+fn r3e_bundle_cu_and_78_wire_log() {
+    let mut e = C7Env::new(100, 15);
+    // wire: 5-byte forms and a 0 trailer refused, before any account is read
+    for data in [vec![78u8, 0, 0, 1, 0], vec![78u8, 0, 0, 1, 1], vec![78u8, 0, 0, 0]] {
+        let c = Keypair::new();
+        e.env.ensure_signer_account(c.pubkey());
+        let mut ix = e.ix78(c.pubkey(), true, true);
+        ix.data = data.clone();
+        let err = e.send_ixs(vec![ix], &[&c]).expect_err("non-canonical 78");
+        eprintln!("[R3E] wire {data:?} -> {err}");
+        assert!(err.contains("InvalidInstructionData"), "{data:?}: got {err}");
+    }
+    // CU: bundled no-op alone
+    let noop = e.crank78(true, true).expect("bundled no-op");
+    // CU: [78b, 75] with a fee pending (harvest + deposit)
+    let h = e.accrue_lp_fees_by_round_trips(14, 1); // $15 junior: the exposure cap allows ~$14
+    let (bob, b_lp, b_usdc) = funded(&mut e, 100 * U);
+    let dep_pending = e.bundled_deposit(&bob, b_lp, b_usdc, 100 * U as u128).expect("[78b, 75] fee pending");
+    // CU: [78b, 75] with nothing pending
+    let (carl, c_lp, c_usdc) = funded(&mut e, 100 * U);
+    let dep_noop = e.bundled_deposit(&carl, c_lp, c_usdc, 100 * U as u128).expect("[78b, 75] nothing pending");
+    // CU: [78b, 77] and [78b, 78b, 77] with nothing pending (the app's exit; a spammed extra 78b)
+    let ix77 = e.request_all_and_ix77(&bob, b_lp, b_usdc);
+    let ix78 = e.ix78(bob.pubkey(), true, true);
+    let exit1 = e.send_ixs(vec![ix78, ix77], &[&bob]).expect("[78b, 77]");
+    let ix77 = e.request_all_and_ix77(&carl, c_lp, c_usdc);
+    let (a, b) = (e.ix78(carl.pubkey(), true, true), e.ix78(carl.pubkey(), true, true));
+    let exit2 = e.send_ixs(vec![a, b, ix77], &[&carl]).expect("[78b, 78b, 77]");
+    eprintln!(
+        "[R3E] cu: bundled_noop={noop} deposit_78b_75_fee_pending={dep_pending} (h={h}) \
+         deposit_78b_75_nothing_pending={dep_noop} exit_78b_77={exit1} exit_78b_78b_77={exit2}"
+    );
+    for cu in [noop, dep_pending, dep_noop, exit1, exit2] {
+        assert!(cu < 1_400_000, "within the tx CU limit");
+    }
 }
