@@ -352,6 +352,18 @@ pub fn step_imr_bps(lp_net_abs_q: u128, cap_q: u128, base_imr_bps: u64, max_imr_
     }
 }
 
+/// flipfix round 3: the exposure the step-down prices a taker open on: the users' OI on the
+/// taker's side after the fill (the LP's worst case once the other side's exempt closes land),
+/// and |LP after| when the fill grows the LP. `max`, so with `step_imr_bps` monotone the step
+/// is never below the old `|LP after|` one.
+pub fn step_exposure_q(lp_grows: bool, lp_after_abs_q: u128, users_taker_side_q: u128) -> u128 {
+    if lp_grows && lp_after_abs_q > users_taker_side_q {
+        lp_after_abs_q
+    } else {
+        users_taker_side_q
+    }
+}
+
 /// `|pos_q| * price_e6 / pos_scale` in atoms, `None` on overflow or a zero scale.
 pub fn notional_atoms(pos_abs_q: u128, price_e6: u64, pos_scale: u128) -> Option<u128> {
     mul_div_floor(pos_abs_q, price_e6 as u128, pos_scale)
@@ -372,6 +384,37 @@ pub fn leverage_gate_ok(equity_atoms: u128, notional: u128, imr_bps: u64) -> boo
 /// A fill joins the crowd iff it grows the vault LP's absolute inventory on the asset.
 pub fn joins_crowd(lp_before_q: i128, lp_after_q: i128) -> bool {
     lp_after_q.unsigned_abs() > lp_before_q.unsigned_abs()
+}
+
+/// gaudit cover-C-4: the fill moves the vault LP's SIGNED net away from flat: it opens from
+/// flat, flips sign (to any size), or grows on the same side. `joins_crowd` (|after| > |before|)
+/// misses an equal-or-smaller flip: LP -P -> +P passed every "only reduce" gate, and the
+/// taker's later exempt close then doubled |LP|. A fill that is not risk-increasing here only
+/// moves the LP toward flat (or leaves it), so a gate keyed on it never refuses a reduction.
+pub fn lp_moves_away_from_flat(lp_before_q: i128, lp_after_q: i128) -> bool {
+    lp_after_q != 0
+        && (lp_before_q == 0
+            || (lp_before_q > 0) != (lp_after_q > 0)
+            || lp_after_q.unsigned_abs() > lp_before_q.unsigned_abs())
+}
+
+/// `abs_q * price / pos_scale <= equity * lev_bps / 10_000` (both floored; overflow fails
+/// closed). The cap half of `vault_lp_exposure_allowed`, for callers that decide "grows" themselves.
+pub fn vault_lp_exposure_within_cap(
+    abs_q: u128,
+    equity_atoms: u128,
+    lev_bps: u32,
+    price_e6: u64,
+    pos_scale: u128,
+) -> bool {
+    let notional = match notional_atoms(abs_q, price_e6, pos_scale) {
+        Some(n) => n,
+        None => return false,
+    };
+    match equity_atoms.checked_mul(lev_bps as u128) {
+        Some(p) => notional <= p / BPS,
+        None => false,
+    }
 }
 
 /// Conservative equity for the step-down gate: `max(0, capital + min(pnl, 0) + min(fee, 0))`.
@@ -400,14 +443,7 @@ pub fn vault_lp_exposure_allowed(
     if !joins_crowd(lp_before_q, lp_after_q) {
         return true;
     }
-    let notional = match notional_atoms(lp_after_q.unsigned_abs(), price_e6, pos_scale) {
-        Some(n) => n,
-        None => return false,
-    };
-    match equity_atoms.checked_mul(lev_bps as u128) {
-        Some(p) => notional <= p / BPS,
-        None => false,
-    }
+    vault_lp_exposure_within_cap(lp_after_q.unsigned_abs(), equity_atoms, lev_bps, price_e6, pos_scale)
 }
 
 /// Resolved-market settlement of the vault LP's payout `P`: the senior shortfall against the
@@ -1239,9 +1275,37 @@ mod tests {
         assert_eq!(step_imr_bps(300, 1_000, 1_000, 5_000), 3_000);
         assert_eq!(step_imr_bps(900, 1_000, 1_000, 5_000), 5_000);
         assert_eq!(step_imr_bps(900, 0, 1_000, 5_000), 1_000);
+        // flipfix round 3: the priced exposure is never below |LP after| on a growing fill.
+        assert_eq!(step_exposure_q(true, 30, 10), 30);
+        assert_eq!(step_exposure_q(true, 10, 30), 30);
+        assert_eq!(step_exposure_q(false, 30, 10), 10);
+        assert_eq!(step_exposure_q(false, 0, 0), 0);
         assert!(leverage_gate_ok(300, 1_000, 3_000));
         assert!(!leverage_gate_ok(299, 1_000, 3_000));
         assert!(!leverage_gate_ok(u128::MAX, 1, 10_001));
+    }
+
+    #[test]
+    fn lp_risk_increasing_flips_and_growth_only() {
+        // cover-C-4: a flip of any size is risk-increasing; joins_crowd misses equal / smaller flips.
+        assert!(lp_moves_away_from_flat(-20, 20) && !joins_crowd(-20, 20));
+        assert!(lp_moves_away_from_flat(-20, 5) && !joins_crowd(-20, 5));
+        assert!(lp_moves_away_from_flat(0, -1) && lp_moves_away_from_flat(7, 8) && lp_moves_away_from_flat(-7, -8));
+        // toward flat / unchanged / to flat: never.
+        for (b, a) in [(-20i128, -5i128), (-20, 0), (20, 1), (0, 0), (9, 9), (-9, -9)] {
+            assert!(!lp_moves_away_from_flat(b, a), "{b}->{a}");
+        }
+        // exhaustive small grid: superset of joins_crowd; not risk-increasing => |a| <= |b|, same side or flat.
+        for b in -6i128..=6 {
+            for a in -6i128..=6 {
+                if joins_crowd(b, a) {
+                    assert!(lp_moves_away_from_flat(b, a));
+                }
+                if !lp_moves_away_from_flat(b, a) {
+                    assert!(a == 0 || (a.signum() == b.signum() && a.abs() <= b.abs()));
+                }
+            }
+        }
     }
 
     #[test]

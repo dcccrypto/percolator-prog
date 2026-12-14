@@ -15067,8 +15067,8 @@ pub mod risk_limits_v17 {
 
     /// F4 terminal fold: once a resolved market has NO portfolio left (`c_tot == 0`,
     /// `materialized_portfolio_count == 0`) and no LP-vault-funded backing domain, the LP leg
-    /// has no possible recipient on this market (tag 78 is Live-only and there are no LP
-    /// shares to credit). Rather than let CloseSlab burn it, it is re-booked onto the insurance
+    /// has no possible recipient on this market (no LP shares to credit and no bound vault
+    /// with a harvestable leg: tag 78 also runs terminal-flat, C-5). Rather than let CloseSlab burn it, it is re-booked onto the insurance
     /// (staker) leg so the terminal tag-87 sweep pays it to the bound stake pool.
     ///
     /// Returns `(lp_withdrawn', insurance_reserve_accrued')`. Conservation (Kani
@@ -16062,9 +16062,15 @@ pub mod processor {
     /// `buildCatchUpAndRefreshIxsV22`):
     /// 1. Each accrual is capped at `max_accrual_dt_slots` per instruction (the per-instruction
     ///    solvency envelope; the crank's GATE-2 stops after one capped segment and commits it).
-    ///    So send `ceil((now - slot_last) / max_accrual_dt_slots)` observe-cranks: tag 5
-    ///    `PermissionlessCrank` with an observation hint for the asset (and its oracle accounts
-    ///    for a Hybrid/external oracle), each of which returns `Ok` after committing one segment.
+    ///    So send observe-cranks: tag 5 `PermissionlessCrank` with an observation hint for the
+    ///    asset (and its oracle accounts for a Hybrid/external oracle), each of which returns
+    ///    `Ok` after committing one segment. `ceil((now - slot_last) / max_accrual_dt_slots)`
+    ///    is only the MINIMUM: a funding-bearing segment also stops at a pending funding mark
+    ///    inside it (`crank_single_segment_end_slot_view`), so up to 2 more calls are needed per
+    ///    crank slot (tests/fundfix_crank_pending_mark.rs fundfix_7; a third was suspected by
+    ///    review but not reproduced). Count the schedule exactly, or re-read the market and
+    ///    repeat until `slot_last == now`. Do NOT pad: a crank with nothing to accrue
+    ///    (`slot_last == now`) is refused with `EngineNonProgress` (22) and reverts its tx.
     /// 2. Then, in the SAME transaction as the last observe-crank (so no slot passes between
     ///    them), the refresh / liquidation crank of the target portfolio with the same hint. A
     ///    Hybrid asset additionally needs an authenticated report IN THAT SLOT
@@ -20807,8 +20813,10 @@ pub mod processor {
                     signed_position_for_asset_view(&group, &b, idx)?,
                 )
             };
-            if vault_lp_v18::joins_crowd(a_before, a_after)
-                || vault_lp_v18::joins_crowd(b_before, b_after)
+            // flipfix round 2: a flip of either side opens a position that does not face the
+            // vault LP (signed); a reduce or close of both sides still passes.
+            if vault_lp_v18::lp_moves_away_from_flat(a_before, a_after)
+                || vault_lp_v18::lp_moves_away_from_flat(b_before, b_after)
             {
                 return Err(PercolatorError::VaultLpExclusiveCounterparty.into());
             }
@@ -22161,7 +22169,18 @@ pub mod processor {
                 signed_position_for_asset_view(&group, &b, idx)?
             };
             if account_b_ai.key.to_bytes() != rec.vault_lp_portfolio {
-                if vault_lp_v18::joins_crowd(lp_before, lp_after) {
+                // flipfix round 2: an outside LP may not grow on a bound asset, and a flip of
+                // any size is growth (signed, from the point after the taker's reducing part).
+                let taker_after_cmp = if growth_asset {
+                    effective_signed_position_for_asset_view(&group, &a, idx)?
+                } else {
+                    signed_position_for_asset_view(&group, &a, idx)?
+                };
+                let lp_mid = growth_v19::lp_mid_q(lp_before, taker_before, taker_after_cmp)
+                    .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+                if vault_lp_v18::joins_crowd(lp_before, lp_after)
+                    || vault_lp_v18::lp_moves_away_from_flat(lp_mid, lp_after)
+                {
                     return Err(PercolatorError::VaultLpExclusiveCounterparty.into());
                 }
                 continue;
@@ -22176,6 +22195,23 @@ pub mod processor {
             } else {
                 lp_before
             };
+            // gaudit cover-C-4: the M-1 point on EVERY bound asset (growth: already `lp_before`;
+            // non-growth: from the raw positions `pre` holds), and one "the LP takes on risk"
+            // bit for the draw halt, the H2 cap and the step-down. A fill whose opening part
+            // moves the LP's SIGNED net away from flat (open from flat, flip of any size, growth)
+            // faces the same gates as a direct open: |after| > |before| alone let LP -P -> +P
+            // pass, and the taker's exempt close then doubled |LP| per round past Q2 / the draw
+            // halt / the tag-99 cap. A taker close has mid == after, so it never sets the bit
+            // through the signed term; the old |after| > |lp_before| term is kept as is.
+            let lp_mid = if growth_asset {
+                lp_before
+            } else {
+                let taker_after_raw = signed_position_for_asset_view(&group, &a, idx)?;
+                growth_v19::lp_mid_q(lp_before, taker_before, taker_after_raw)
+                    .ok_or(PercolatorError::EngineArithmeticOverflow)?
+            };
+            let lp_grows = lp_after.unsigned_abs() > lp_before.unsigned_abs()
+                || vault_lp_v18::lp_moves_away_from_flat(lp_mid, lp_after);
             // S-2 (security review 2026-10-03): the skew-funding numerator must be the vault LP's
             // ADL-EFFECTIVE position, the same measure as its denominator
             // `max(oi_eff_long_q, oi_eff_short_q)`; the raw basis overstates |LP| while A < 1.
@@ -22189,7 +22225,13 @@ pub mod processor {
                 let outstanding = draw
                     .outstanding_mirror_atoms
                     .saturating_add(draw.pending_moved_atoms);
-                if lp_after.unsigned_abs() > lp_before.unsigned_abs()
+                // flipfix round 2 (product rule): a taker close or reduce is never refused by
+                // the draw halt on any bound asset, so it is keyed on the opening part only
+                // (signed, from `lp_mid`). Bounded: under the halt no fill moves the LP away
+                // from flat, so max(users long, users short) cannot grow. Exempt closes can
+                // still grow |LP| (from |L - S| up to max(L, S) as measured when the halt
+                // began), but no further; the H2 cap below still holds |LP|.
+                if vault_lp_v18::lp_moves_away_from_flat(lp_mid, lp_after)
                     && vault_lp_v18::vault_lp_draw_halts(
                         outstanding,
                         vault_lp_v18::DRAW_OP_LP_RISK_INCREASING_FILL,
@@ -22201,14 +22243,8 @@ pub mod processor {
                 // only reductions / closes. L-4 (security review 2026-10-05): the M-1 measure on
                 // EVERY bound asset (growth: effective, already in `lp_before`; non-growth: the
                 // raw positions `pre` holds), so a taker's own reducing part is never "growth".
-                let q2_before = if growth_asset {
-                    lp_before
-                } else {
-                    let taker_after_raw = signed_position_for_asset_view(&group, &a, idx)?;
-                    growth_v19::lp_mid_q(lp_before, taker_before, taker_after_raw)
-                        .ok_or(PercolatorError::EngineArithmeticOverflow)?
-                };
-                if lp_after.unsigned_abs() > q2_before.unsigned_abs() {
+                // cover-C-4: signed, so a flip's opening part is growth too.
+                if vault_lp_v18::lp_moves_away_from_flat(lp_mid, lp_after) {
                     p2b_senior_capital_halt_check(&group, &b, idx)?;
                 }
             }
@@ -22230,26 +22266,58 @@ pub mod processor {
                     (0, None) => crate::constants::VAULT_LP_DEFAULT_MAX_LEV_BPS,
                     (v, _) => v,
                 };
-                if !vault_lp_v18::vault_lp_exposure_allowed(
-                    lp_before,
-                    lp_after,
-                    lp_equity,
-                    lev,
-                    price,
-                    percolator::POS_SCALE,
-                ) {
+                // A fill that does not grow the LP is always allowed (an over-cap LP must stay
+                // closable); cover-C-4: a flip counts as growth (`lp_grows`).
+                if lp_grows
+                    && !vault_lp_v18::vault_lp_exposure_within_cap(
+                        lp_after.unsigned_abs(),
+                        lp_equity,
+                        lev,
+                        price,
+                        percolator::POS_SCALE,
+                    )
+                {
                     return Err(PercolatorError::VaultLpExposureCapExceeded.into());
                 }
+                // cover-C-4 D: on a growth asset closes are exempt (M-1), so a cap on |LP| alone
+                // ratchets: open to the cap, the old crowd closes, open to the cap again, ...
+                // An explicit tag-99 cap is therefore also held on the users' OI on the side
+                // the LP's opening part faces (the N-1 measure; |LP| <= max(users long, users
+                // short) since the bound vault LP is every user's counterparty). A fill toward
+                // flat keeps that side <= the other one, so only `lp_grows` fills are checked.
+                // The default (lev 0) is λ_eff, already held per side by the growth gate (N-1).
+                if lp_grows && growth_asset && rec.vault_lp_max_lev_bps != 0 {
+                    vault_lp_users_side_cap_check(&group, idx, lp_after, lp_equity, lev, price)?;
+                }
             }
-            if rec.lev_cap_q != 0 && vault_lp_v18::joins_crowd(lp_before, lp_after) {
+            // flipfix round 3: every taker open is priced, not only one that grows the LP, and
+            // on max(|LP after| when it grows, the users' OI on the taker's side after the
+            // fill). Closes are exempt, so |LP| alone ratcheted with no flip: a thin side
+            // opens toward (or past) flat, joiners open at a low step, the thin side closes
+            // and leaves the LP holding the whole joiners' side. That side is the LP's
+            // worst-case exposure to the taker's side (the bound vault LP is every user's
+            // counterparty), the D / N-1 measure. Tighten-only: the step is monotone in the
+            // exposure and a close or reduce is never priced.
+            if rec.lev_cap_q != 0 {
                 let taker_after = if growth_asset {
                     effective_signed_position_for_asset_view(&group, &a, idx)?
                 } else {
                     signed_position_for_asset_view(&group, &a, idx)?
                 };
-                if taker_after.unsigned_abs() > taker_before.unsigned_abs() {
+                // flipfix round 2: a taker flip of any size opens a new position (its opening
+                // part faces the LP like a direct open); |taker_after| > |taker_before| alone
+                // let an equal or smaller flip skip the step-down.
+                if growth_v19::taker_risk_increasing(taker_before, taker_after) {
+                    let exposure = vault_lp_step_exposure_view(
+                        &group,
+                        idx,
+                        lp_grows,
+                        lp_after,
+                        rec.lp_net_q,
+                        taker_after,
+                    )?;
                     let imr = vault_lp_v18::step_imr_bps(
-                        lp_after.unsigned_abs(),
+                        exposure,
                         rec.lev_cap_q,
                         base_imr,
                         rec.lev_max_imr_bps,
@@ -22275,6 +22343,56 @@ pub mod processor {
                 }
             }
             write_asset_vault_lp_to_view(&mut group, idx, &rec)?;
+        }
+        Ok(())
+    }
+
+    /// flipfix round 3: the step-down exposure for a taker open (`taker_after_q` nonzero):
+    /// max(|LP after| if the fill grows the LP, the users' ADL-effective OI on the taker's side).
+    #[inline(never)]
+    fn vault_lp_step_exposure_view(
+        group: &state::MarketViewMutV16<'_>,
+        idx: usize,
+        lp_grows: bool,
+        lp_after_q: i128,
+        lp_eff_after_q: i128,
+        taker_after_q: i128,
+    ) -> Result<u128, ProgramError> {
+        let (oi_long, oi_short) = side_oi_snapshot_view(group, idx)?;
+        let taker_long = taker_after_q > 0;
+        let users = growth_v19::users_side_oi_q(
+            if taker_long { oi_long } else { oi_short },
+            lp_eff_after_q,
+            taker_long,
+        );
+        Ok(vault_lp_v18::step_exposure_q(lp_grows, lp_after_q.unsigned_abs(), users))
+    }
+
+    /// cover-C-4 D: users' ADL-effective OI on the side opposite the vault LP's post-fill
+    /// position (`lp_eff_after`, nonzero) is within `equity * lev_bps` of notional.
+    #[inline(never)]
+    fn vault_lp_users_side_cap_check(
+        group: &state::MarketViewMutV16<'_>,
+        idx: usize,
+        lp_eff_after: i128,
+        lp_equity: u128,
+        lev_bps: u32,
+        price: u64,
+    ) -> ProgramResult {
+        let (oi_long, oi_short) = side_oi_snapshot_view(group, idx)?;
+        let users = if lp_eff_after > 0 {
+            growth_v19::users_side_oi_q(oi_short, lp_eff_after, false)
+        } else {
+            growth_v19::users_side_oi_q(oi_long, lp_eff_after, true)
+        };
+        if !vault_lp_v18::vault_lp_exposure_within_cap(
+            users,
+            lp_equity,
+            lev_bps,
+            price,
+            percolator::POS_SCALE,
+        ) {
+            return Err(PercolatorError::VaultLpExposureCapExceeded.into());
         }
         Ok(())
     }
@@ -27506,9 +27624,10 @@ pub mod processor {
                 reject_permissionless_resolve_matured_live_view(&cfg, &group)?;
             }
             // P1 F4: on a terminal-empty market with no LP-vault-funded domain the LP leg has
-            // no recipient left (tag 78 is Live-only; no LP shares to credit), so re-book it
-            // onto this staker leg instead of letting CloseSlab burn it.
-            if terminal_empty && !lp_vault_funded_backing_domain_present_view(&group)? {
+            // no recipient left (no LP shares to credit and no bound vault with a harvestable
+            // leg; tag 78 also runs terminal-flat, see the predicate), so re-book it onto this
+            // staker leg instead of letting CloseSlab burn it.
+            if terminal_empty && !lp_vault_funded_backing_domain_present_view(&cfg, &group)? {
                 let (lp_withdrawn, insurance_reserve_accrued) =
                     risk_limits_v17::fold_lp_leg_into_insurance(
                         cfg.lp_fee_accrued_atoms,
@@ -27687,7 +27806,7 @@ pub mod processor {
         let overflow = || -> ProgramError { PercolatorError::EngineArithmeticOverflow.into() };
         let mut moved = false;
         if cfg.lp_fee_accrued_atoms > cfg.lp_fee_withdrawn_atoms
-            && !lp_vault_funded_backing_domain_present_view(group)?
+            && !lp_vault_funded_backing_domain_present_view(cfg, group)?
         {
             let (lp_withdrawn, insurance_reserve_accrued) =
                 risk_limits_v17::fold_lp_leg_into_insurance(
@@ -27894,9 +28013,25 @@ pub mod processor {
 
     /// P1 F4: same "funded AND stamped with the permanent LP-vault sentinel" scan CloseSlab
     /// uses for its dead-share-floor guard.
+    ///
+    /// C-5 (cover): a BOUND vault whose LP fee leg is still harvestable also counts as present
+    /// even with both pots Empty. Once the junior has withdrawn all principal (tag 102) the pots
+    /// are Empty, but tag 78 still runs on a terminal-flat bound market and credits the leg to
+    /// the junior, who recovers it through tag 102; the leg is not orphaned and tag 87 /
+    /// CloseSlab must not fold it to the staker / protocol leg. A bound vault can never be
+    /// closed by tag 80 (`VaultLpBoundCannotClose`), so tag 78 stays reachable. When nothing is
+    /// harvestable (`lp_vault_harvestable_fee_atoms == 0`) the fold stays available, so an
+    /// unrealisable claim cannot block CloseSlab.
     fn lp_vault_funded_backing_domain_present_view(
+        cfg: &WrapperConfigV16,
         group: &state::MarketViewMutV16<'_>,
     ) -> Result<bool, ProgramError> {
+        if cfg.lp_fee_accrued_atoms > cfg.lp_fee_withdrawn_atoms
+            && market_bound_vault_asset(group)?.is_some()
+            && lp_vault_harvestable_fee_atoms(cfg, group)? != 0
+        {
+            return Ok(true);
+        }
         let configured_domains =
             v16_domain_count_for_market_slots(group.header.config.max_market_slots.get())
                 .map_err(map_v16_error)?;
@@ -53674,11 +53809,15 @@ pub mod processor {
         let current = asset.effective_price.get();
         let exposed = asset.oi_eff_long_q.get() != 0 || asset.oi_eff_short_q.get() != 0;
         let cap_bps = group.header.config.max_price_move_bps_per_slot.get();
+        // fundfix (oracle C-1): the single segment stops at a pending funding mark's activation
+        // slot (`crank_single_segment_end_slot_view`). Equal to `now_slot` otherwise.
+        let segment_end_slot =
+            crank_single_segment_end_slot_view(profile, group, asset_index, now_slot)?;
         let segment_price = oracle_v16::effective_price_from_target(
             current,
             target,
             cap_bps,
-            asset_segment_dt_view(group, asset_index, now_slot)?,
+            asset_segment_dt_view(group, asset_index, segment_end_slot)?,
             exposed,
         );
         // The segment is stuck below one atom: take the carry path. (A zero cap means the
@@ -53710,7 +53849,8 @@ pub mod processor {
             Some(path) => path.last().map_or(current, |step| step.effective_price),
             None => {
                 // v2.2 band: the staircase price, then the band (edge / duration pin).
-                let (price, _) = band_shape_price_view(group, asset_index, now_slot, segment_price)?;
+                let (price, _) =
+                    band_shape_price_view(group, asset_index, segment_end_slot, segment_price)?;
                 if oracle_v16::profile_is_hybrid(profile)
                     && !oracle_v16::profile_hybrid_soft_stale_matured(profile, now_slot)
                     && price != profile.mark_ewma_e6
@@ -53761,8 +53901,13 @@ pub mod processor {
             cfg.oracle_leg_publish_times = profile.oracle_leg_publish_times;
         }
         let Some(path) = path else {
-            let funding_rate_e9 =
-                permissionless_funding_rate_e9_view(profile, group, asset_index, now_slot, price)?;
+            let funding_rate_e9 = permissionless_funding_rate_e9_view(
+                profile,
+                group,
+                asset_index,
+                segment_end_slot,
+                price,
+            )?;
             group
                 .set_asset_raw_oracle_target_not_atomic(asset_index, target)
                 .map_err(map_v16_error)?;
@@ -53770,12 +53915,20 @@ pub mod processor {
             // v2.2: band-shaped, rent-bearing inputs (a pinned accrual is no-move). The
             // observation carries the same values, so the engine's own refresh / liquidation
             // step certifies at exactly the committed P_last.
-            let (price, funding_rate_e9, rent_long, rent_short) =
-                band_rent_accrual_inputs_view(group, asset_index, now_slot, price, funding_rate_e9)?;
+            let (price, funding_rate_e9, rent_long, rent_short) = band_rent_accrual_inputs_view(
+                group,
+                asset_index,
+                segment_end_slot,
+                price,
+                funding_rate_e9,
+            )?;
+            // When the segment stopped at a pending mark, the asset ends short of `now_slot`
+            // and the caller commits and stops (as for a `max_accrual_dt_slots` cap); the next
+            // crank promotes the mark (`hybrid_target_for_crank_view`) and accrues the rest.
             let accrual = group
                 .accrue_asset_to_with_rent_not_atomic(
                     asset_index,
-                    now_slot,
+                    segment_end_slot,
                     price,
                     funding_rate_e9,
                     rent_long,
@@ -53902,39 +54055,70 @@ pub mod processor {
             return Err(PercolatorError::InvalidInstruction.into());
         }
         let asset = group.markets[asset_index].engine.asset;
-        let asset_slot = asset.slot_last.get();
-        let active_mark = if profile.funding_mark_e6 != 0 {
-            profile.funding_mark_e6
-        } else if profile.mark_ewma_last_slot <= asset_slot {
-            profile.mark_ewma_e6
-        } else {
-            // A legacy profile cannot recover the mark that preceded an already-pending update.
-            // Preserve the old non-retroactive behavior until the engine catches up.
-            return Ok(0);
-        };
-        let segment_dt = asset_segment_dt_view(group, asset_index, now_slot)?;
-        let has_pending =
-            profile.funding_mark_pending_e6 != 0 && profile.funding_mark_pending_slot > asset_slot;
         // A prospective mark must not rewrite either side of the premium for elapsed time. When a
-        // pending mark exists, derive the counterfactual index from the committed mark as well.
-        let funding_index = if has_pending {
-            let exposed = asset.oi_eff_long_q.get() != 0 || asset.oi_eff_short_q.get() != 0;
-            oracle_v16::effective_price_from_target(
-                asset.effective_price.get(),
-                active_mark,
-                group.header.config.max_price_move_bps_per_slot.get(),
-                segment_dt,
-                exposed,
-            )
-        } else {
-            effective_price
-        };
-        let premium = policy_v16::premium_funding_rate_e9(active_mark, funding_index, max_abs_rate)
-            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+        // pending mark exists, the index is the counterfactual one from the committed mark.
+        // fundfix (oracle C-1): that counterfactual moves ONE slot, as each step of the canonical
+        // path does (`funding_rate_from_checkpoint_view`, `segment_dt` 1). Moving it
+        // `segment_dt` slots made the rate depend on how the interval was split: a long crank
+        // segment walked the index onto the old mark and erased the premium, while per-slot
+        // cranks and the trade-time path kept it. The rate is per slot, so a segment that keeps
+        // the price and ends at or before the pending slot now accrues what the steps accrue.
+        let segment_dt = core::cmp::min(asset_segment_dt_view(group, asset_index, now_slot)?, 1);
         // P3 skew funding, combined IDENTICALLY in `funding_rate_from_checkpoint_view` (the
         // trade-time canonical path) so no route can accrue a different rate than the crank.
         let skew = vault_lp_skew_rate_e9_view(group, asset_index)?;
-        Ok(vault_lp_v18::combine_funding_rate_e9(premium, skew, max_abs_rate))
+        funding_rate_from_checkpoint_view(
+            profile,
+            max_abs_rate,
+            group.header.config.max_price_move_bps_per_slot.get(),
+            asset.oi_eff_long_q.get() != 0 || asset.oi_eff_short_q.get() != 0,
+            asset.slot_last.get(),
+            asset.effective_price.get(),
+            effective_price,
+            segment_dt,
+            skew,
+        )
+    }
+
+    /// fundfix (oracle C-1): the slot a single-segment crank accrual of `asset_index` may reach.
+    /// The segment's rate reads the funding mark in force at the asset's `slot_last`, so it must
+    /// not run past a pending mark (`funding_mark_pending_slot`) that activates inside it: the
+    /// canonical path (`canonical_accrual_path_for_target_view`, used by trades) switches to
+    /// the new mark at that slot, while a crank that ran past it charged the old mark's premium
+    /// for the whole segment (or erased it), so who settled the interval changed the funding.
+    /// Returns that slot when it lies strictly inside the segment `(slot_last, slot_last +
+    /// min(now - slot_last, max_accrual_dt_slots))`, else `now_slot` (unchanged behaviour).
+    /// Only a funding-bearing profile is split; without funding the mark switch moves nothing.
+    ///
+    /// Catch-up count: each stop is one extra crank call on top of the `max_accrual_dt_slots`
+    /// cap, so `ceil(lag / max_accrual_dt_slots)` calls can fall short. There is one pending
+    /// slot per profile; the stop promotes it (`advance_funding_mark_checkpoint_view`) and a
+    /// mark re-pushed in the same crank slot can become pending again, so the bound is up to
+    /// 2 extra calls per crank slot (fundfix_7 reproduces 2; a third was suspected, not reproduced).
+    /// Callers must not assume `ceil(lag / dt)` cranks reach `slot_last == now`, and must not pad
+    /// the count either: a crank at `slot_last == now` is refused 22 (fundfix_6).
+    fn crank_single_segment_end_slot_view(
+        profile: &state::AssetOracleProfileV16,
+        group: &state::MarketViewMutV16<'_>,
+        asset_index: usize,
+        now_slot: u64,
+    ) -> Result<u64, ProgramError> {
+        if profile.funding_mark_pending_e6 == 0
+            || !oracle_v16::profile_is_price_managed(profile)
+            || group.header.config.max_abs_funding_e9_per_slot.get() == 0
+        {
+            return Ok(now_slot);
+        }
+        let asset_slot = group.markets[asset_index].engine.asset.slot_last.get();
+        let segment_end = asset_slot
+            .checked_add(asset_segment_dt_view(group, asset_index, now_slot)?)
+            .ok_or(PercolatorError::EngineArithmeticOverflow)?;
+        let pending_slot = profile.funding_mark_pending_slot;
+        if pending_slot > asset_slot && pending_slot < segment_end {
+            Ok(pending_slot)
+        } else {
+            Ok(now_slot)
+        }
     }
 
     /// FIX (ADOPT upstream 06192caa, adapted): activates a due prospective mark
